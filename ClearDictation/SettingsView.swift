@@ -1,0 +1,217 @@
+import ClearDictationKit
+import SwiftUI
+
+struct SettingsView: View {
+    @Bindable var viewModel: AppViewModel
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    APIKeyFieldRow(
+                        title: "Groq (Whisper STT)",
+                        badge: "Required",
+                        placeholder: "gsk_…",
+                        text: $viewModel.keys.groq,
+                        isSaved: viewModel.isKeySaved(viewModel.keys.groq, comparedTo: viewModel.savedKeysSnapshot.groq)
+                    )
+
+                    APIKeyFieldRow(
+                        title: "OpenAI",
+                        badge: viewModel.config.provider == .openAI ? "Active" : nil,
+                        placeholder: "sk-…",
+                        text: $viewModel.keys.openAI,
+                        isSaved: viewModel.isKeySaved(viewModel.keys.openAI, comparedTo: viewModel.savedKeysSnapshot.openAI)
+                    )
+
+                    APIKeyFieldRow(
+                        title: "Anthropic",
+                        badge: viewModel.config.provider == .anthropic ? "Active" : nil,
+                        placeholder: "sk-ant-…",
+                        text: $viewModel.keys.anthropic,
+                        isSaved: viewModel.isKeySaved(viewModel.keys.anthropic, comparedTo: viewModel.savedKeysSnapshot.anthropic)
+                    )
+
+                    APIKeyFieldRow(
+                        title: "Google Gemini",
+                        badge: viewModel.config.provider == .gemini ? "Active" : nil,
+                        placeholder: "AIza…",
+                        text: $viewModel.keys.gemini,
+                        isSaved: viewModel.isKeySaved(viewModel.keys.gemini, comparedTo: viewModel.savedKeysSnapshot.gemini)
+                    )
+
+                    if let error = viewModel.keychainSaveError {
+                        Label(error, systemImage: "exclamationmark.triangle.fill")
+                            .font(.footnote)
+                            .foregroundStyle(.red)
+                    }
+                } header: {
+                    Text("API Keys")
+                } footer: {
+                    Text("Keys are stored securely in the shared Keychain and automatically read by the Clear Dictation keyboard.")
+                }
+
+                Section {
+                    Picker(
+                        "Provider",
+                        selection: Binding(
+                            get: { viewModel.config.provider },
+                            set: { viewModel.selectProvider($0) }
+                        )
+                    ) {
+                        ForEach(CleanupProvider.allCases) { provider in
+                            Text(provider.displayName).tag(provider)
+                        }
+                    }
+
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("Model ID")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+
+                        TextField("Model ID", text: $viewModel.config.model)
+                            .font(.system(.body, design: .monospaced))
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 8) {
+                                ForEach(ModelPreset.all) { preset in
+                                    let isSelected =
+                                        viewModel.config.provider == preset.provider &&
+                                        viewModel.config.model == preset.modelID
+                                    Button {
+                                        viewModel.applyPreset(preset)
+                                    } label: {
+                                        Text(preset.modelID)
+                                            .font(.caption.monospaced().weight(isSelected ? .semibold : .regular))
+                                            .padding(.horizontal, 10)
+                                            .padding(.vertical, 6)
+                                            .background(
+                                                isSelected ? Color.accentColor : Color(.tertiarySystemFill),
+                                                in: Capsule()
+                                            )
+                                            .foregroundStyle(isSelected ? .white : .primary)
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                            }
+                            .padding(.vertical, 2)
+                        }
+                    }
+                    .padding(.vertical, 4)
+
+                    Picker("OpenAI Service Tier", selection: $viewModel.config.openAIServiceTier) {
+                        ForEach(OpenAIServiceTier.allCases) { tier in
+                            Text(tier.rawValue.capitalized).tag(tier)
+                        }
+                    }
+
+                    Picker("Reasoning Effort", selection: $viewModel.config.reasoningEffort) {
+                        ForEach(ReasoningEffort.allCases) { effort in
+                            Text(effort.rawValue.capitalized).tag(effort)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+
+                    Toggle("Prompt Caching", isOn: $viewModel.config.enablePromptCache)
+
+                    HStack {
+                        Text("Language")
+                        Spacer()
+                        TextField("en", text: $viewModel.config.language)
+                            .multilineTextAlignment(.trailing)
+                            .font(.system(.body, design: .monospaced))
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                            .frame(maxWidth: 100)
+                    }
+                } header: {
+                    Text("Cleanup Model")
+                } footer: {
+                    Text("Preset chips switch both the provider and model ID. Language uses ISO 639-1 codes (e.g. en).")
+                }
+
+                Section {
+                    Toggle("Voice Isolation", isOn: $viewModel.config.voiceIsolation)
+                    Toggle("Haptics", isOn: $viewModel.config.hapticsEnabled)
+                } header: {
+                    Text("Capture & Feel")
+                } footer: {
+                    Text("Voice Isolation reduces background noise during in-keyboard capture. Haptics provide tactile cues on record start, stop, and paste.")
+                }
+            }
+            .navigationTitle("Settings")
+            .onChange(of: viewModel.keys) { _, _ in
+                viewModel.saveKeys()
+            }
+            .onChange(of: viewModel.config) { _, _ in
+                viewModel.saveConfig()
+            }
+        }
+    }
+}
+
+private struct APIKeyFieldRow: View {
+    let title: String
+    let badge: String?
+    let placeholder: String
+    @Binding var text: String
+    let isSaved: Bool
+
+    @State private var isRevealed = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 6) {
+                Text(title)
+                    .font(.subheadline.weight(.medium))
+
+                if let badge {
+                    Text(badge)
+                        .font(.caption2.weight(.semibold))
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(Color.accentColor.opacity(0.14), in: Capsule())
+                        .foregroundStyle(Color.accentColor)
+                }
+
+                Spacer()
+
+                if isSaved {
+                    HStack(spacing: 4) {
+                        Image(systemName: "checkmark.circle.fill")
+                        Text("Saved")
+                    }
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(.green)
+                }
+            }
+
+            HStack(spacing: 8) {
+                Group {
+                    if isRevealed {
+                        TextField(placeholder, text: $text)
+                    } else {
+                        SecureField(placeholder, text: $text)
+                    }
+                }
+                .font(.system(.callout, design: .monospaced))
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+                .textContentType(.password)
+
+                Button {
+                    isRevealed.toggle()
+                } label: {
+                    Image(systemName: isRevealed ? "eye.slash" : "eye")
+                        .foregroundStyle(.secondary)
+                        .frame(width: 28, height: 28)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(isRevealed ? "Hide \(title) API key" : "Show \(title) API key")
+            }
+        }
+        .padding(.vertical, 2)
+    }
+}

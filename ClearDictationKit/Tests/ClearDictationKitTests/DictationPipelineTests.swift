@@ -1,0 +1,523 @@
+import Foundation
+import os
+import Testing
+@testable import ClearDictationKit
+
+private final class MockURLProtocol: URLProtocol, @unchecked Sendable {
+    typealias Handler = @Sendable (URLRequest) throws -> (HTTPURLResponse, Data)
+
+    private static let lock = OSAllocatedUnfairLock<[String: Handler]>(initialState: [:])
+
+    static func register(id: String, handler: @escaping Handler) {
+        lock.withLock { $0[id] = handler }
+    }
+
+    static func unregister(id: String) {
+        lock.withLock { _ = $0.removeValue(forKey: id) }
+    }
+
+    static func makeSession(id: String) -> URLSession {
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [MockURLProtocol.self]
+        config.httpAdditionalHeaders = ["X-Mock-Session-ID": id]
+        return URLSession(configuration: config)
+    }
+
+    override class func canInit(with request: URLRequest) -> Bool {
+        true
+    }
+
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest {
+        request
+    }
+
+    override func startLoading() {
+        let sessionID = request.value(forHTTPHeaderField: "X-Mock-Session-ID") ?? ""
+        let handler = Self.lock.withLock { $0[sessionID] }
+
+        guard let handler else {
+            client?.urlProtocol(self, didFailWithError: URLError(.badURL))
+            return
+        }
+
+        // URLSession converts httpBody into httpBodyStream when passing to URLProtocol.
+        var normalizedRequest = request
+        if normalizedRequest.httpBody == nil, let stream = request.httpBodyStream {
+            stream.open()
+            defer { stream.close() }
+            var collected = Data()
+            var buffer = [UInt8](repeating: 0, count: 4096)
+            while stream.hasBytesAvailable {
+                let count = stream.read(&buffer, maxLength: buffer.count)
+                if count > 0 {
+                    collected.append(buffer, count: count)
+                } else {
+                    break
+                }
+            }
+            normalizedRequest.httpBody = collected
+        }
+
+        do {
+            let (response, data) = try handler(normalizedRequest)
+            client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+            client?.urlProtocol(self, didLoad: data)
+            client?.urlProtocolDidFinishLoading(self)
+        } catch {
+            client?.urlProtocol(self, didFailWithError: error)
+        }
+    }
+
+    override func stopLoading() {}
+}
+
+@Suite("DictationPipeline")
+struct DictationPipelineTests {
+    private func jsonObject(from data: Data?) throws -> [String: Any] {
+        let body = try #require(data)
+        return try #require(JSONSerialization.jsonObject(with: body) as? [String: Any])
+    }
+
+    // MARK: - Groq Request Builder
+
+    @Test("Builds Groq multipart request with sorted vocabulary prompt")
+    func groqRequestWithVocabulary() throws {
+        let pipeline = DictationPipeline()
+        var config = DictationConfig.default
+        config.language = "en"
+        config.vocabulary = [
+            "Sophie": "My wife",
+            "Astrid": "My daughter",
+            "Oso": "My dog",
+        ]
+
+        let request = pipeline.makeGroqRequest(
+            wavData: Data(repeating: 0x42, count: 64),
+            filename: "clip.wav",
+            config: config,
+            apiKey: "gsk_test_123",
+            boundary: "TestBoundary"
+        )
+
+        #expect(request.url?.absoluteString == "https://api.groq.com/openai/v1/audio/transcriptions")
+        #expect(request.httpMethod == "POST")
+        #expect(request.value(forHTTPHeaderField: "Authorization") == "Bearer gsk_test_123")
+        #expect(request.value(forHTTPHeaderField: "Content-Type") == "multipart/form-data; boundary=TestBoundary")
+
+        let bodyData = try #require(request.httpBody)
+        let bodyString = try #require(String(data: bodyData, encoding: .utf8))
+        #expect(bodyString.contains("name=\"file\"; filename=\"clip.wav\""))
+        #expect(bodyString.contains("Content-Type: audio/wav"))
+        #expect(bodyString.contains("name=\"model\"\r\n\r\nwhisper-large-v3"))
+        #expect(bodyString.contains("name=\"language\"\r\n\r\nen"))
+        #expect(bodyString.contains("name=\"temperature\"\r\n\r\n0"))
+        #expect(bodyString.contains("name=\"response_format\"\r\n\r\njson"))
+        #expect(bodyString.contains("name=\"prompt\"\r\n\r\nNames and spellings: Astrid, Oso, Sophie."))
+    }
+
+    @Test("Omits Groq prompt field when vocabulary is empty")
+    func groqRequestOmitsPromptWhenVocabularyEmpty() throws {
+        let pipeline = DictationPipeline()
+        var config = DictationConfig.default
+        config.vocabulary = [:]
+
+        let request = pipeline.makeGroqRequest(
+            wavData: Data(repeating: 0x01, count: 64),
+            config: config,
+            apiKey: "gsk_test_123",
+            boundary: "TestBoundary"
+        )
+
+        let bodyData = try #require(request.httpBody)
+        let bodyString = try #require(String(data: bodyData, encoding: .utf8))
+        #expect(!bodyString.contains("name=\"prompt\""))
+    }
+
+    // MARK: - OpenAI Request Builder
+
+    @Test("Builds OpenAI Responses request with fast tier and explicit prompt caching")
+    func openAIRequestCachedFast() throws {
+        let pipeline = DictationPipeline()
+        var config = DictationConfig.default
+        config.provider = .openAI
+        config.model = "gpt-6.1-sol"
+        config.openAIServiceTier = .fast
+        config.reasoningEffort = .medium
+        config.enablePromptCache = true
+        config.vocabulary = ["Oso": "My dog", "Astrid": "My daughter"]
+
+        let request = try pipeline.makeOpenAIRequest(
+            rawTranscript: "Um walk also at 5",
+            config: config,
+            apiKey: "sk-test-openai"
+        )
+
+        #expect(request.url?.absoluteString == "https://api.openai.com/v1/responses")
+        #expect(request.httpMethod == "POST")
+        #expect(request.value(forHTTPHeaderField: "Authorization") == "Bearer sk-test-openai")
+        #expect(request.value(forHTTPHeaderField: "Content-Type") == "application/json")
+
+        let json = try jsonObject(from: request.httpBody)
+        #expect(json["model"] as? String == "gpt-6.1-sol")
+        #expect(json["service_tier"] as? String == "fast")
+        #expect((json["reasoning"] as? [String: String])?["effort"] == "medium")
+        #expect(json["max_output_tokens"] as? Int == 8000)
+        #expect(json["store"] as? Bool == false)
+        #expect(json["prompt_cache_key"] as? String == "dictation-sol-fast-medium-v1")
+
+        let cacheOptions = try #require(json["prompt_cache_options"] as? [String: String])
+        #expect(cacheOptions["mode"] == "explicit")
+        #expect(cacheOptions["ttl"] == "30m")
+
+        let input = try #require(json["input"] as? [[String: Any]])
+        #expect(input.count == 2)
+        #expect(input[0]["role"] as? String == "developer")
+        #expect(input[1]["role"] as? String == "user")
+
+        let devContent = try #require((input[0]["content"] as? [[String: Any]])?.first)
+        #expect(devContent["type"] as? String == "input_text")
+        let devText = try #require(devContent["text"] as? String)
+        #expect(devText.hasPrefix(ClearDictationConstants.defaultSystemPrompt))
+        #expect(devText.contains("<vocabulary>\n{\"Astrid\":\"My daughter\",\"Oso\":\"My dog\"}\n</vocabulary>"))
+        #expect((devContent["prompt_cache_breakpoint"] as? [String: String])?["mode"] == "explicit")
+
+        let userContent = try #require((input[1]["content"] as? [[String: Any]])?.first)
+        #expect(userContent["type"] as? String == "input_text")
+        let userText = try #require(userContent["text"] as? String)
+        #expect(userText == "<transcript>\nUm walk also at 5\n</transcript>")
+    }
+
+    @Test("Omits OpenAI service_tier and prompt cache fields when standard and uncached")
+    func openAIRequestStandardUncached() throws {
+        let pipeline = DictationPipeline()
+        var config = DictationConfig.default
+        config.openAIServiceTier = .standard
+        config.enablePromptCache = false
+        config.reasoningEffort = .low
+
+        let request = try pipeline.makeOpenAIRequest(
+            rawTranscript: "Hello world",
+            config: config,
+            apiKey: "sk-test"
+        )
+
+        let json = try jsonObject(from: request.httpBody)
+        #expect(json["service_tier"] == nil)
+        #expect(json["prompt_cache_key"] == nil)
+        #expect(json["prompt_cache_options"] == nil)
+        #expect((json["reasoning"] as? [String: String])?["effort"] == "low")
+
+        let input = try #require(json["input"] as? [[String: Any]])
+        let devContent = try #require((input[0]["content"] as? [[String: Any]])?.first)
+        #expect(devContent["prompt_cache_breakpoint"] == nil)
+    }
+
+    // MARK: - Anthropic Request Builder
+
+    @Test("Builds Anthropic Messages request with adaptive thinking, stop sequence, and ephemeral cache")
+    func anthropicRequestBuilder() throws {
+        let pipeline = DictationPipeline()
+        var config = DictationConfig.default
+        config.provider = .anthropic
+        config.model = "claude-sonnet-5-5"
+        config.reasoningEffort = .high
+        config.enablePromptCache = true
+
+        let request = try pipeline.makeAnthropicRequest(
+            rawTranscript: "Testing one two",
+            config: config,
+            apiKey: "sk-ant-test"
+        )
+
+        #expect(request.url?.absoluteString == "https://api.anthropic.com/v1/messages")
+        #expect(request.value(forHTTPHeaderField: "x-api-key") == "sk-ant-test")
+        #expect(request.value(forHTTPHeaderField: "anthropic-version") == "2023-06-01")
+        #expect(request.value(forHTTPHeaderField: "Content-Type") == "application/json")
+
+        let json = try jsonObject(from: request.httpBody)
+        #expect(json["model"] as? String == "claude-sonnet-5-5")
+        #expect(json["max_tokens"] as? Int == 8000)
+        #expect((json["thinking"] as? [String: String])?["type"] == "adaptive")
+        #expect((json["output_config"] as? [String: String])?["effort"] == "high")
+        #expect(json["stop_sequences"] as? [String] == ["</output>"])
+
+        let system = try #require((json["system"] as? [[String: Any]])?.first)
+        #expect(system["type"] as? String == "text")
+        #expect((system["cache_control"] as? [String: String])?["type"] == "ephemeral")
+
+        let messages = try #require(json["messages"] as? [[String: Any]])
+        #expect(messages.count == 1)
+        #expect(messages[0]["role"] as? String == "user")
+        #expect(messages[0]["content"] as? String == "<transcript>\nTesting one two\n</transcript>")
+    }
+
+    @Test("Omits Anthropic cache_control when prompt cache is disabled")
+    func anthropicRequestUncached() throws {
+        let pipeline = DictationPipeline()
+        var config = DictationConfig.default
+        config.provider = .anthropic
+        config.model = "claude-sonnet-5-5"
+        config.enablePromptCache = false
+
+        let request = try pipeline.makeAnthropicRequest(
+            rawTranscript: "Hello",
+            config: config,
+            apiKey: "sk-ant-test"
+        )
+
+        let json = try jsonObject(from: request.httpBody)
+        let system = try #require((json["system"] as? [[String: Any]])?.first)
+        #expect(system["cache_control"] == nil)
+    }
+
+    // MARK: - Gemini Request Builder
+
+    @Test("Builds Gemini generateContent request with systemInstruction and transcript")
+    func geminiRequestBuilder() throws {
+        let pipeline = DictationPipeline()
+        var config = DictationConfig.default
+        config.provider = .gemini
+        config.model = "gemini-2.5-flash"
+
+        let request = try pipeline.makeGeminiRequest(
+            rawTranscript: "Send the deck by 3",
+            config: config,
+            apiKey: "AIza-test-key"
+        )
+
+        #expect(
+            request.url?.absoluteString
+                == "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=AIza-test-key"
+        )
+        #expect(request.httpMethod == "POST")
+
+        let json = try jsonObject(from: request.httpBody)
+        let sysInstruction = try #require(json["systemInstruction"] as? [String: Any])
+        let sysParts = try #require(sysInstruction["parts"] as? [[String: String]])
+        #expect(sysParts.first?["text"]?.contains("<vocabulary>") == true)
+
+        let contents = try #require(json["contents"] as? [[String: Any]])
+        let userParts = try #require(contents.first?["parts"] as? [[String: String]])
+        #expect(userParts.first?["text"] == "<transcript>\nSend the deck by 3\n</transcript>")
+    }
+
+    // MARK: - Mocked End-to-End Execution
+
+    @Test("Runs full Groq + OpenAI pipeline with stage callbacks and cached token extraction")
+    func fullRunOpenAI() async throws {
+        let sessionID = UUID().uuidString
+        MockURLProtocol.register(id: sessionID) { request in
+            let url = try #require(request.url)
+            if url.host == "api.groq.com" {
+                let body = Data(#"{"text":"Um tell the team standup is at 9, wait make it 9:30."}"#.utf8)
+                let resp = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!
+                return (resp, body)
+            }
+            if url.host == "api.openai.com" {
+                let responseJSON = """
+                {
+                  "id": "resp_123",
+                  "status": "completed",
+                  "output": [
+                    { "type": "reasoning", "summary": [] },
+                    {
+                      "type": "message",
+                      "role": "assistant",
+                      "content": [
+                        { "type": "output_text", "text": "Reasoning draft...\\n<output>Tell the team standup is at 9:30.</output>" }
+                      ]
+                    }
+                  ],
+                  "usage": {
+                    "input_tokens": 1113,
+                    "input_tokens_details": { "cached_tokens": 1080 },
+                    "output_tokens": 42
+                  }
+                }
+                """
+                let resp = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!
+                return (resp, Data(responseJSON.utf8))
+            }
+            throw URLError(.unsupportedURL)
+        }
+        defer { MockURLProtocol.unregister(id: sessionID) }
+
+        let tempURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("pipeline-\(UUID().uuidString).wav")
+        defer { try? FileManager.default.removeItem(at: tempURL) }
+        let writer = try AudioWAVWriter(url: tempURL, sampleRate: 16_000)
+        writer.append(pcm16Data: Data(repeating: 0x05, count: 640))
+        _ = writer.finish()
+
+        let stages = OSAllocatedUnfairLock<[PipelineStage]>(initialState: [])
+        let pipeline = DictationPipeline(session: MockURLProtocol.makeSession(id: sessionID))
+        let result = try await pipeline.run(
+            wavURL: tempURL,
+            config: .default,
+            keys: APIKeys(groq: "gsk_live", openAI: "sk_live"),
+            onStage: { stage in
+                stages.withLock { $0.append(stage) }
+            }
+        )
+
+        #expect(stages.withLock { $0 } == [.transcribing, .cleaningUp])
+        #expect(result.rawTranscript == "Um tell the team standup is at 9, wait make it 9:30.")
+        #expect(result.cleanedText == "Tell the team standup is at 9:30.")
+        #expect(result.cachedInputTokens == 1080)
+        #expect(result.transcriptionMs >= 0)
+        #expect(result.cleanupMs >= 0)
+    }
+
+    @Test("Anthropic retries once on claude-sonnet-5 when claude-sonnet-5-5 fails")
+    func anthropicFallbackOnError() async throws {
+        let sessionID = UUID().uuidString
+        let requestedModels = OSAllocatedUnfairLock<[String]>(initialState: [])
+
+        MockURLProtocol.register(id: sessionID) { request in
+            let url = try #require(request.url)
+            let body = try #require(request.httpBody)
+            let json = try #require(JSONSerialization.jsonObject(with: body) as? [String: Any])
+            let model = try #require(json["model"] as? String)
+            requestedModels.withLock { $0.append(model) }
+
+            if model == "claude-sonnet-5-5" {
+                let err = Data(#"{"error":{"message":"Overloaded"}}"#.utf8)
+                let resp = HTTPURLResponse(url: url, statusCode: 529, httpVersion: nil, headerFields: nil)!
+                return (resp, err)
+            }
+
+            let ok = """
+            {
+              "stop_reason": "stop_sequence",
+              "content": [
+                { "type": "thinking", "thinking": "Checking..." },
+                { "type": "text", "text": "<output>Fallback succeeded." }
+              ],
+              "usage": { "input_tokens": 50, "cache_read_input_tokens": 1800, "output_tokens": 12 }
+            }
+            """
+            let resp = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!
+            return (resp, Data(ok.utf8))
+        }
+        defer { MockURLProtocol.unregister(id: sessionID) }
+
+        var config = DictationConfig.default
+        config.provider = .anthropic
+        config.model = "claude-sonnet-5-5"
+
+        let pipeline = DictationPipeline(session: MockURLProtocol.makeSession(id: sessionID))
+        let result = try await pipeline.cleanupTranscript("fallback test", config: config, apiKey: "sk-ant-test")
+
+        #expect(requestedModels.withLock { $0 } == ["claude-sonnet-5-5", "claude-sonnet-5"])
+        #expect(result.text == "Fallback succeeded.")
+        #expect(result.cachedTokens == 1800)
+    }
+
+    @Test("Anthropic retries once on claude-sonnet-5 when claude-sonnet-5-5 truncates with max_tokens")
+    func anthropicFallbackOnTruncation() async throws {
+        let sessionID = UUID().uuidString
+        let requestedModels = OSAllocatedUnfairLock<[String]>(initialState: [])
+
+        MockURLProtocol.register(id: sessionID) { request in
+            let url = try #require(request.url)
+            let body = try #require(request.httpBody)
+            let json = try #require(JSONSerialization.jsonObject(with: body) as? [String: Any])
+            let model = try #require(json["model"] as? String)
+            requestedModels.withLock { $0.append(model) }
+
+            if model == "claude-sonnet-5-5" {
+                let truncated = """
+                {
+                  "stop_reason": "max_tokens",
+                  "content": [
+                    { "type": "text", "text": "<output>Truncated half" }
+                  ],
+                  "usage": { "input_tokens": 50, "cache_read_input_tokens": 0, "output_tokens": 8000 }
+                }
+                """
+                let resp = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!
+                return (resp, Data(truncated.utf8))
+            }
+
+            let ok = """
+            {
+              "stop_reason": "stop_sequence",
+              "content": [
+                { "type": "text", "text": "<output>Complete sentence." }
+              ],
+              "usage": { "input_tokens": 50, "cache_read_input_tokens": 900, "output_tokens": 20 }
+            }
+            """
+            let resp = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!
+            return (resp, Data(ok.utf8))
+        }
+        defer { MockURLProtocol.unregister(id: sessionID) }
+
+        var config = DictationConfig.default
+        config.provider = .anthropic
+        config.model = "claude-sonnet-5-5"
+
+        let pipeline = DictationPipeline(session: MockURLProtocol.makeSession(id: sessionID))
+        let result = try await pipeline.cleanupTranscript("truncation test", config: config, apiKey: "sk-ant-test")
+
+        #expect(requestedModels.withLock { $0 } == ["claude-sonnet-5-5", "claude-sonnet-5"])
+        #expect(result.text == "Complete sentence.")
+        #expect(result.cachedTokens == 900)
+    }
+
+    @Test("Gemini parses response and skips thought parts")
+    func geminiResponseParsing() async throws {
+        let sessionID = UUID().uuidString
+        MockURLProtocol.register(id: sessionID) { request in
+            let url = try #require(request.url)
+            let responseJSON = """
+            {
+              "candidates": [
+                {
+                  "content": {
+                    "parts": [
+                      { "thought": true, "text": "<output>Internal draft</output>" },
+                      { "text": "<output>Final Gemini message.</output>" }
+                    ]
+                  }
+                }
+              ],
+              "usageMetadata": {
+                "cachedContentTokenCount": 512
+              }
+            }
+            """
+            let resp = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!
+            return (resp, Data(responseJSON.utf8))
+        }
+        defer { MockURLProtocol.unregister(id: sessionID) }
+
+        var config = DictationConfig.default
+        config.provider = .gemini
+        config.model = "gemini-2.5-flash"
+
+        let pipeline = DictationPipeline(session: MockURLProtocol.makeSession(id: sessionID))
+        let result = try await pipeline.cleanupTranscript("um final gemini message", config: config, apiKey: "AIza-key")
+
+        #expect(result.text == "Final Gemini message.")
+        #expect(result.cachedTokens == 512)
+    }
+
+    @Test("Validates missing keys and empty audio before network requests")
+    func validatesPreconditions() async {
+        let pipeline = DictationPipeline()
+        let missingFile = FileManager.default.temporaryDirectory.appendingPathComponent("missing-\(UUID().uuidString).wav")
+
+        await #expect(throws: DictationPipelineError.missingGroqKey) {
+            _ = try await pipeline.run(wavURL: missingFile, config: .default, keys: APIKeys(groq: "", openAI: "sk"))
+        }
+
+        await #expect(throws: DictationPipelineError.missingCleanupKey(.openAI)) {
+            _ = try await pipeline.run(wavURL: missingFile, config: .default, keys: APIKeys(groq: "gsk", openAI: "  "))
+        }
+
+        await #expect(throws: DictationPipelineError.emptyAudio) {
+            _ = try await pipeline.transcribeAudio(wavURL: missingFile, config: .default, groqAPIKey: "gsk")
+        }
+    }
+}

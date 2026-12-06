@@ -1,0 +1,209 @@
+import Foundation
+
+public enum CleanupProvider: String, Codable, CaseIterable, Sendable, Identifiable {
+    case openAI
+    case anthropic
+    case gemini
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .openAI: "OpenAI"
+        case .anthropic: "Anthropic"
+        case .gemini: "Google Gemini"
+        }
+    }
+
+    public var defaultModel: String {
+        switch self {
+        case .openAI: "gpt-6.1-sol"
+        case .anthropic: "claude-sonnet-5-5"
+        case .gemini: "gemini-2.5-flash"
+        }
+    }
+}
+
+public enum ReasoningEffort: String, Codable, CaseIterable, Sendable, Identifiable {
+    case low
+    case medium
+    case high
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .low: "Low"
+        case .medium: "Medium"
+        case .high: "High"
+        }
+    }
+}
+
+public enum OpenAIServiceTier: String, Codable, CaseIterable, Sendable, Identifiable {
+    case fast
+    case standard
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .fast: "Fast"
+        case .standard: "Standard"
+        }
+    }
+}
+
+public struct DictationConfig: Codable, Equatable, Sendable {
+    public var provider: CleanupProvider
+    public var model: String
+    public var openAIServiceTier: OpenAIServiceTier
+    public var reasoningEffort: ReasoningEffort
+    public var enablePromptCache: Bool
+    public var language: String
+    public var vocabulary: [String: String]
+    public var systemPrompt: String
+    public var voiceIsolation: Bool
+    public var hapticsEnabled: Bool
+
+    public init(
+        provider: CleanupProvider = .openAI,
+        model: String = CleanupProvider.openAI.defaultModel,
+        openAIServiceTier: OpenAIServiceTier = .fast,
+        reasoningEffort: ReasoningEffort = .medium,
+        enablePromptCache: Bool = true,
+        language: String = "en",
+        vocabulary: [String: String] = ClearDictationConstants.defaultVocabulary,
+        systemPrompt: String = ClearDictationConstants.defaultSystemPrompt,
+        voiceIsolation: Bool = true,
+        hapticsEnabled: Bool = true
+    ) {
+        self.provider = provider
+        self.model = model
+        self.openAIServiceTier = openAIServiceTier
+        self.reasoningEffort = reasoningEffort
+        self.enablePromptCache = enablePromptCache
+        self.language = language
+        self.vocabulary = vocabulary
+        self.systemPrompt = systemPrompt
+        self.voiceIsolation = voiceIsolation
+        self.hapticsEnabled = hapticsEnabled
+    }
+
+    public static let `default` = DictationConfig()
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        let defaults = DictationConfig.default
+        self.provider = try container.decodeIfPresent(CleanupProvider.self, forKey: .provider) ?? defaults.provider
+        self.model = try container.decodeIfPresent(String.self, forKey: .model) ?? self.provider.defaultModel
+        self.openAIServiceTier = try container.decodeIfPresent(OpenAIServiceTier.self, forKey: .openAIServiceTier) ?? defaults.openAIServiceTier
+        self.reasoningEffort = try container.decodeIfPresent(ReasoningEffort.self, forKey: .reasoningEffort) ?? defaults.reasoningEffort
+        self.enablePromptCache = try container.decodeIfPresent(Bool.self, forKey: .enablePromptCache) ?? defaults.enablePromptCache
+        self.language = try container.decodeIfPresent(String.self, forKey: .language) ?? defaults.language
+        self.vocabulary = try container.decodeIfPresent([String: String].self, forKey: .vocabulary) ?? defaults.vocabulary
+        self.systemPrompt = try container.decodeIfPresent(String.self, forKey: .systemPrompt) ?? defaults.systemPrompt
+        self.voiceIsolation = try container.decodeIfPresent(Bool.self, forKey: .voiceIsolation) ?? defaults.voiceIsolation
+        self.hapticsEnabled = try container.decodeIfPresent(Bool.self, forKey: .hapticsEnabled) ?? defaults.hapticsEnabled
+    }
+}
+
+public struct APIKeys: Sendable, Equatable {
+    public var groq: String
+    public var openAI: String
+    public var anthropic: String
+    public var gemini: String
+
+    public init(groq: String = "", openAI: String = "", anthropic: String = "", gemini: String = "") {
+        self.groq = groq
+        self.openAI = openAI
+        self.anthropic = anthropic
+        self.gemini = gemini
+    }
+
+    public func cleanupKey(for provider: CleanupProvider) -> String {
+        switch provider {
+        case .openAI: openAI
+        case .anthropic: anthropic
+        case .gemini: gemini
+        }
+    }
+
+    public func isReady(for provider: CleanupProvider) -> Bool {
+        !groq.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            && !cleanupKey(for: provider).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+}
+
+public struct DictationHistoryItem: Codable, Identifiable, Equatable, Sendable {
+    public let id: UUID
+    public let createdAt: Date
+    public let rawTranscript: String
+    public let cleanedText: String
+    public let provider: CleanupProvider
+    public let model: String
+    public let transcriptionMs: Int
+    public let cleanupMs: Int
+    public let cachedInputTokens: Int?
+
+    public init(
+        id: UUID = UUID(),
+        createdAt: Date = Date(),
+        rawTranscript: String,
+        cleanedText: String,
+        provider: CleanupProvider,
+        model: String,
+        transcriptionMs: Int,
+        cleanupMs: Int,
+        cachedInputTokens: Int? = nil
+    ) {
+        self.id = id
+        self.createdAt = createdAt
+        self.rawTranscript = rawTranscript
+        self.cleanedText = cleanedText
+        self.provider = provider
+        self.model = model
+        self.transcriptionMs = transcriptionMs
+        self.cleanupMs = cleanupMs
+        self.cachedInputTokens = cachedInputTokens
+    }
+}
+
+public struct HeldDictation: Codable, Equatable, Sendable {
+    public let id: UUID
+    public let text: String
+    public let createdAt: Date
+
+    public init(id: UUID = UUID(), text: String, createdAt: Date = Date()) {
+        self.id = id
+        self.text = text
+        self.createdAt = createdAt
+    }
+}
+
+public enum PipelineStage: Sendable, Equatable {
+    case transcribing
+    case cleaningUp
+}
+
+public struct DictationResult: Sendable, Equatable {
+    public let rawTranscript: String
+    public let cleanedText: String
+    public let transcriptionMs: Int
+    public let cleanupMs: Int
+    public let cachedInputTokens: Int?
+
+    public init(
+        rawTranscript: String,
+        cleanedText: String,
+        transcriptionMs: Int,
+        cleanupMs: Int,
+        cachedInputTokens: Int? = nil
+    ) {
+        self.rawTranscript = rawTranscript
+        self.cleanedText = cleanedText
+        self.transcriptionMs = transcriptionMs
+        self.cleanupMs = cleanupMs
+        self.cachedInputTokens = cachedInputTokens
+    }
+}

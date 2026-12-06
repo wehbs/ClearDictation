@@ -1,0 +1,161 @@
+import Foundation
+
+public enum AudioWAVWriterError: LocalizedError, Equatable, Sendable {
+    case invalidSampleRate(Double)
+    case couldNotCreateFile(URL)
+
+    public var errorDescription: String? {
+        switch self {
+        case .invalidSampleRate(let rate):
+            "Invalid audio sample rate: \(rate)."
+        case .couldNotCreateFile(let url):
+            "Could not create WAV file at \(url.path)."
+        }
+    }
+}
+
+public final class AudioWAVWriter: @unchecked Sendable {
+    public let url: URL
+    public let sampleRate: Double
+
+    private static let channels: UInt16 = 1
+    private static let bitsPerSample: UInt16 = 16
+    private static let bytesPerFrame: Int64 = 2
+    private static let headerSize: Int = 44
+
+    private let queue = DispatchQueue(label: "wehbellc.ClearDictation.AudioWAVWriter")
+    private var fileHandle: FileHandle?
+    private var dataBytesWritten: Int64 = 0
+    private var isClosed = false
+    private var finalStats: (frames: Int64, durationSeconds: Double) = (0, 0)
+
+    public init(url: URL, sampleRate: Double) throws {
+        guard sampleRate.isFinite, sampleRate > 0 else {
+            throw AudioWAVWriterError.invalidSampleRate(sampleRate)
+        }
+
+        self.url = url
+        self.sampleRate = sampleRate
+
+        let fileManager = FileManager.default
+        let directory = url.deletingLastPathComponent()
+        try fileManager.createDirectory(at: directory, withIntermediateDirectories: true)
+
+        if fileManager.fileExists(atPath: url.path) {
+            try fileManager.removeItem(at: url)
+        }
+
+        guard fileManager.createFile(atPath: url.path, contents: nil) else {
+            throw AudioWAVWriterError.couldNotCreateFile(url)
+        }
+
+        let handle = try FileHandle(forWritingTo: url)
+        let placeholderHeader = Self.makeWAVHeader(sampleRate: sampleRate, dataByteCount: 0)
+        try handle.write(contentsOf: placeholderHeader)
+        self.fileHandle = handle
+    }
+
+    deinit {
+        if let handle = fileHandle {
+            try? handle.close()
+        }
+    }
+
+    public func append(pcm16Data: Data) {
+        guard !pcm16Data.isEmpty else { return }
+        queue.async { [self] in
+            guard !isClosed, let handle = fileHandle else { return }
+            do {
+                try handle.write(contentsOf: pcm16Data)
+                dataBytesWritten += Int64(pcm16Data.count)
+            } catch {
+                // Keep writer resilient on transient I/O errors during live capture.
+            }
+        }
+    }
+
+    public func finish() -> (frames: Int64, durationSeconds: Double) {
+        queue.sync {
+            if isClosed {
+                return finalStats
+            }
+            isClosed = true
+
+            if let handle = fileHandle {
+                if dataBytesWritten % Self.bytesPerFrame != 0 {
+                    // Pad trailing odd byte so 16-bit PCM frames stay aligned.
+                    do {
+                        try handle.write(contentsOf: Data([0]))
+                        dataBytesWritten += 1
+                    } catch {
+                        dataBytesWritten -= 1
+                    }
+                }
+
+                let clampedByteCount = UInt32(min(max(dataBytesWritten, 0), Int64(UInt32.max) - 36))
+                let header = Self.makeWAVHeader(sampleRate: sampleRate, dataByteCount: clampedByteCount)
+                do {
+                    try handle.seek(toOffset: 0)
+                    try handle.write(contentsOf: header)
+                    try handle.synchronize()
+                } catch {
+                    // Best-effort flush before closing.
+                }
+                try? handle.close()
+                fileHandle = nil
+            }
+
+            let frames = dataBytesWritten / Self.bytesPerFrame
+            let duration = Double(frames) / sampleRate
+            finalStats = (frames: frames, durationSeconds: duration)
+            return finalStats
+        }
+    }
+
+    public func discard() {
+        queue.sync {
+            isClosed = true
+            if let handle = fileHandle {
+                try? handle.close()
+                fileHandle = nil
+            }
+            dataBytesWritten = 0
+            finalStats = (0, 0)
+            try? FileManager.default.removeItem(at: url)
+        }
+    }
+
+    // MARK: - RIFF/WAVE Header
+
+    private static func makeWAVHeader(sampleRate: Double, dataByteCount: UInt32) -> Data {
+        let rate = UInt32(sampleRate.rounded())
+        let byteRate = rate * UInt32(channels) * UInt32(bitsPerSample / 8)
+        let blockAlign = channels * (bitsPerSample / 8)
+        let riffChunkSize = UInt32(36) &+ dataByteCount
+
+        var header = Data(capacity: headerSize)
+        header.append(contentsOf: [0x52, 0x49, 0x46, 0x46]) // "RIFF"
+        header.appendLittleEndian(riffChunkSize)
+        header.append(contentsOf: [0x57, 0x41, 0x56, 0x45]) // "WAVE"
+        header.append(contentsOf: [0x66, 0x6D, 0x74, 0x20]) // "fmt "
+        header.appendLittleEndian(UInt32(16))               // Subchunk1Size (PCM)
+        header.appendLittleEndian(UInt16(1))                // AudioFormat (1 = PCM)
+        header.appendLittleEndian(channels)                 // NumChannels (1 = mono)
+        header.appendLittleEndian(rate)                     // SampleRate
+        header.appendLittleEndian(byteRate)                 // ByteRate
+        header.appendLittleEndian(blockAlign)               // BlockAlign
+        header.appendLittleEndian(bitsPerSample)            // BitsPerSample (16)
+        header.append(contentsOf: [0x64, 0x61, 0x74, 0x61]) // "data"
+        header.appendLittleEndian(dataByteCount)            // Subchunk2Size
+        return header
+    }
+}
+
+private extension Data {
+    mutating func appendLittleEndian<T: FixedWidthInteger>(_ value: T) {
+        var little = value.littleEndian
+        Swift.withUnsafeBytes(of: &little) { buffer in
+            append(contentsOf: buffer)
+        }
+    }
+}

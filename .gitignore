@@ -1,0 +1,13 @@
+.DS_Store
+.build/
+.swiftpm/
+DerivedData/
+*.xcuserdatad
+*.xcuserstate
+*.xcscmblueprint
+*.xccheckout
+*.moved-aside
+ClearDictation.xcodeproj/xcuserdata/
+ClearDictation.xcodeproj/project.xcworkspace/xcuserdata/
+.env
+.env.*
