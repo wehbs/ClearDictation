@@ -58,7 +58,7 @@ final class KeyboardViewModel {
     }
 
     private static let quickTapLockThreshold: TimeInterval = 0.35
-    private static let waveformBarCount = 10
+    private static let waveformBarCount = 24
 
     private(set) var state: DictationState = .idle
     private(set) var config: DictationConfig
@@ -91,6 +91,21 @@ final class KeyboardViewModel {
 
     var providerBadgeText: String {
         "\(config.provider.displayName) · \(config.model)"
+    }
+
+    var activeStyleName: String {
+        config.style.displayName
+    }
+
+    func cycleStyle() {
+        let styles = DictationStyle.allCases
+        guard let idx = styles.firstIndex(of: config.style) else { return }
+        let next = styles[(idx + 1) % styles.count]
+        var updated = settingsStore.loadConfig()
+        updated.style = next
+        settingsStore.saveConfig(updated)
+        config = updated
+        triggerImpact(.light)
     }
 
     private let settingsStore: DictationSettingsStore

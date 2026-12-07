@@ -8,22 +8,68 @@ struct DictationKeyboardView: View {
     @State private var isHoldingHero = false
     @State private var startedPressWhileLocked = false
 
+    private var emeraldAccent: Color {
+        colorScheme == .dark
+            ? Color(red: 0.24, green: 0.86, blue: 0.62)
+            : Color(red: 0.07, green: 0.52, blue: 0.37)
+    }
+
+    private var tealAccent: Color {
+        colorScheme == .dark
+            ? Color(red: 0.16, green: 0.78, blue: 0.84)
+            : Color(red: 0.06, green: 0.56, blue: 0.64)
+    }
+
     var body: some View {
-        VStack(spacing: 6) {
-            topStatusBar
-                .frame(height: 36)
+        ZStack {
+            // Ambient fluid soundwave ribbon behind the center stage
+            if viewModel.setupIssue == nil || viewModel.state.isRecording || viewModel.state.isProcessing {
+                FluidSoundwaveBackdrop(
+                    mode: waveMode,
+                    audioLevel: currentAudioLevel,
+                    emerald: emeraldAccent,
+                    teal: tealAccent,
+                    colorScheme: colorScheme
+                )
+                .allowsHitTesting(false)
+            }
 
-            centerHeroArea
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            VStack(spacing: 6) {
+                topStatusBar
+                    .frame(height: 36)
 
-            bottomUtilityBar
-                .frame(height: 44)
+                centerHeroArea
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+                bottomUtilityBar
+                    .frame(height: 44)
+            }
+            .padding(.horizontal, 10)
+            .padding(.top, 8)
+            .padding(.bottom, 8)
         }
-        .padding(.horizontal, 10)
-        .padding(.top, 8)
-        .padding(.bottom, 8)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(Color.clear)
+    }
+
+    private var waveMode: SoundwaveMode {
+        switch viewModel.state {
+        case .recording:
+            return .recording
+        case .transcribing, .cleaningUp:
+            return .processing
+        case .inserted:
+            return .inserted
+        case .idle, .error:
+            return .idle
+        }
+    }
+
+    private var currentAudioLevel: Double {
+        if case .recording(_, _, let level) = viewModel.state {
+            return Double(min(max(level, 0), 1))
+        }
+        return 0
     }
 
     // MARK: - Top Status Bar
@@ -37,11 +83,12 @@ struct DictationKeyboardView: View {
             if viewModel.state.isRecording || viewModel.state.isProcessing {
                 Button(action: viewModel.cancelActiveOperation) {
                     Text("Cancel")
-                        .font(.system(size: 13, weight: .semibold))
+                        .font(.system(size: 12, weight: .semibold))
                         .foregroundStyle(.secondary)
                         .padding(.horizontal, 12)
                         .frame(height: 30)
                         .background(pillBackground, in: Capsule())
+                        .overlay(Capsule().strokeBorder(pillBorder, lineWidth: 0.75))
                 }
                 .buttonStyle(.plain)
                 .transition(.opacity.combined(with: .scale(scale: 0.94)))
@@ -56,14 +103,33 @@ struct DictationKeyboardView: View {
                     .foregroundStyle(.white)
                     .padding(.horizontal, 12)
                     .frame(height: 30)
-                    .background(Color.accentColor, in: Capsule())
+                    .background(emeraldAccent, in: Capsule())
                 }
                 .buttonStyle(.plain)
                 .transition(.opacity.combined(with: .scale(scale: 0.94)))
+            } else if viewModel.setupIssue == nil, viewModel.heldDictation == nil {
+                // Quick 1-tap style switcher pill right inside the keyboard
+                Button(action: viewModel.cycleStyle) {
+                    HStack(spacing: 5) {
+                        Image(systemName: "sparkles")
+                            .font(.system(size: 10, weight: .bold))
+                            .foregroundStyle(emeraldAccent)
+                        Text(viewModel.activeStyleName)
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(.primary)
+                            .lineLimit(1)
+                    }
+                    .padding(.horizontal, 11)
+                    .frame(height: 30)
+                    .background(pillBackground, in: Capsule())
+                    .overlay(Capsule().strokeBorder(pillBorder, lineWidth: 0.75))
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Writing style: \(viewModel.activeStyleName). Tap to switch.")
             }
         }
-        .animation(.easeInOut(duration: 0.16), value: viewModel.state)
-        .animation(.easeInOut(duration: 0.16), value: viewModel.heldDictation != nil)
+        .animation(.easeInOut(duration: 0.18), value: viewModel.state)
+        .animation(.easeInOut(duration: 0.18), value: viewModel.heldDictation != nil)
     }
 
     @ViewBuilder
@@ -85,12 +151,13 @@ struct DictationKeyboardView: View {
                 .padding(.horizontal, 11)
                 .frame(height: 30)
                 .background(pillBackground, in: Capsule())
+                .overlay(Capsule().strokeBorder(pillBorder, lineWidth: 0.75))
             } else {
                 HStack(spacing: 6) {
-                    Image(systemName: "waveform")
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(.secondary)
-                    Text(viewModel.providerBadgeText)
+                    Circle()
+                        .fill(emeraldAccent)
+                        .frame(width: 6, height: 6)
+                    Text(viewModel.config.model)
                         .font(.system(size: 12, weight: .medium))
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
@@ -99,28 +166,27 @@ struct DictationKeyboardView: View {
                 .padding(.horizontal, 11)
                 .frame(height: 30)
                 .background(pillBackground, in: Capsule())
+                .overlay(Capsule().strokeBorder(pillBorder, lineWidth: 0.75))
             }
 
         case .recording(let startedAt, let locked, _):
-            HStack(spacing: 8) {
-                Circle()
-                    .fill(Color.red)
-                    .frame(width: 8, height: 8)
+            HStack(spacing: 7) {
+                PulsingRecordDot()
                 TimelineView(.periodic(from: startedAt, by: 0.2)) { context in
                     Text(Self.formattedElapsed(since: startedAt, now: context.date))
                         .font(.system(size: 13, weight: .semibold, design: .monospaced))
                         .foregroundStyle(.primary)
                         .monospacedDigit()
                 }
-                LiveWaveformStrip(levels: viewModel.recentAudioLevels)
                 Text(locked ? "Hands-Free" : "Listening")
                     .font(.system(size: 12, weight: .medium))
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(emeraldAccent)
                     .lineLimit(1)
             }
-            .padding(.horizontal, 11)
+            .padding(.horizontal, 12)
             .frame(height: 30)
             .background(pillBackground, in: Capsule())
+            .overlay(Capsule().strokeBorder(emeraldAccent.opacity(0.38), lineWidth: 1))
 
         case .transcribing:
             processingPill(label: "Transcribing…")
@@ -132,7 +198,7 @@ struct DictationKeyboardView: View {
             HStack(spacing: 6) {
                 Image(systemName: "checkmark.circle.fill")
                     .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(.green)
+                    .foregroundStyle(emeraldAccent)
                 Text(preview)
                     .font(.system(size: 12, weight: .medium))
                     .foregroundStyle(.primary)
@@ -142,6 +208,7 @@ struct DictationKeyboardView: View {
             .padding(.horizontal, 11)
             .frame(height: 30)
             .background(pillBackground, in: Capsule())
+            .overlay(Capsule().strokeBorder(emeraldAccent.opacity(0.35), lineWidth: 1))
 
         case .error(let message):
             Button(action: viewModel.dismissError) {
@@ -158,6 +225,7 @@ struct DictationKeyboardView: View {
                 .padding(.horizontal, 11)
                 .frame(height: 30)
                 .background(pillBackground, in: Capsule())
+                .overlay(Capsule().strokeBorder(Color.red.opacity(0.35), lineWidth: 1))
             }
             .buttonStyle(.plain)
         }
@@ -167,14 +235,16 @@ struct DictationKeyboardView: View {
         HStack(spacing: 7) {
             ProgressView()
                 .controlSize(.mini)
+                .tint(emeraldAccent)
             Text(label)
                 .font(.system(size: 12, weight: .semibold))
                 .foregroundStyle(.primary)
                 .lineLimit(1)
         }
-        .padding(.horizontal, 11)
+        .padding(.horizontal, 12)
         .frame(height: 30)
         .background(pillBackground, in: Capsule())
+        .overlay(Capsule().strokeBorder(tealAccent.opacity(0.4), lineWidth: 1))
     }
 
     private func heldDictationChip(_ held: HeldDictation) -> some View {
@@ -203,7 +273,7 @@ struct DictationKeyboardView: View {
             .buttonStyle(.plain)
             .accessibilityLabel("Dismiss held dictation")
         }
-        .background(Color.accentColor, in: Capsule())
+        .background(emeraldAccent, in: Capsule())
         .accessibilityHint(held.text)
     }
 
@@ -215,102 +285,157 @@ struct DictationKeyboardView: View {
             setupPromptCard(issue)
         } else {
             HStack(spacing: 0) {
-                // Left column balances the Hands-Free pill so the hero mic stays centered.
-                leftHeroHint
+                leftSideStage
                     .frame(maxWidth: .infinity)
 
-                heroMicButton
+                heroMicOrb
 
-                handsFreeButton
+                rightSideStage
                     .frame(maxWidth: .infinity)
             }
         }
     }
 
     @ViewBuilder
-    private var leftHeroHint: some View {
-        switch viewModel.state {
-        case .idle:
-            Text("Tap or hold\nto dictate")
-                .font(.system(size: 11, weight: .medium))
-                .foregroundStyle(.tertiary)
-                .multilineTextAlignment(.center)
-                .allowsHitTesting(false)
-        case .recording(_, let locked, _):
-            Text(locked ? "Tap stop\nwhen done" : "Release to send\nor slide →")
-                .font(.system(size: 11, weight: .medium))
-                .foregroundStyle(.secondary)
-                .multilineTextAlignment(.center)
-                .allowsHitTesting(false)
-        case .transcribing, .cleaningUp, .inserted, .error:
-            Color.clear.frame(height: 1)
+    private var leftSideStage: some View {
+        if viewModel.state.isRecording {
+            SymmetricEqualizerBars(
+                levels: Array(viewModel.recentAudioLevels.prefix(10)),
+                accent: emeraldAccent,
+                secondary: tealAccent,
+                mirrored: true
+            )
+            .padding(.horizontal, 12)
+            .transition(.opacity)
+        } else if viewModel.state.isProcessing {
+            ProcessingDotWave(accent: emeraldAccent, secondary: tealAccent)
+                .transition(.opacity)
+        } else {
+            VStack(spacing: 2) {
+                Text("Tap or hold")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(.secondary)
+                Text("to dictate")
+                    .font(.system(size: 11, weight: .regular))
+                    .foregroundStyle(.tertiary)
+            }
+            .multilineTextAlignment(.center)
+            .allowsHitTesting(false)
+            .transition(.opacity)
         }
     }
 
-    private var heroMicButton: some View {
+    @ViewBuilder
+    private var rightSideStage: some View {
+        if viewModel.state.isRecording && !viewModel.state.isLockedRecording {
+            VStack(spacing: 6) {
+                SymmetricEqualizerBars(
+                    levels: Array(viewModel.recentAudioLevels.suffix(10)),
+                    accent: emeraldAccent,
+                    secondary: tealAccent,
+                    mirrored: false
+                )
+                handsFreeCompactPill
+            }
+            .padding(.horizontal, 10)
+            .transition(.opacity)
+        } else if viewModel.state.isLockedRecording {
+            handsFreeButton
+                .transition(.opacity)
+        } else if viewModel.state.isProcessing {
+            ProcessingDotWave(accent: tealAccent, secondary: emeraldAccent)
+                .transition(.opacity)
+        } else {
+            handsFreeButton
+                .transition(.opacity)
+        }
+    }
+
+    private var heroMicOrb: some View {
         let isRecording = viewModel.state.isRecording
         let isLocked = viewModel.state.isLockedRecording
         let isProcessing = viewModel.state.isProcessing
-        let audioLevel: CGFloat = {
-            if case .recording(_, _, let level) = viewModel.state {
-                return CGFloat(min(max(level, 0), 1))
-            }
-            return 0
-        }()
-
-        let buttonSize: CGFloat = 92
+        let audioLevel = CGFloat(currentAudioLevel)
+        let orbSize: CGFloat = 88
 
         return ZStack {
-            // Subtle pulsing audio-level rings while recording.
+            // Soft outer aura
+            Circle()
+                .fill(
+                    RadialGradient(
+                        colors: [
+                            (isRecording ? emeraldAccent : (isProcessing ? tealAccent : emeraldAccent))
+                                .opacity(isRecording ? 0.34 : (isProcessing ? 0.22 : 0.12)),
+                            .clear
+                        ],
+                        center: .center,
+                        startRadius: orbSize * 0.35,
+                        endRadius: orbSize * (isRecording ? (0.85 + audioLevel * 0.45) : 0.72)
+                    )
+                )
+                .frame(width: orbSize * 1.75, height: orbSize * 1.75)
+                .animation(.easeOut(duration: 0.12), value: audioLevel)
+
+            // Reactive pulse ring while recording
             if isRecording {
                 Circle()
-                    .fill(Color.red.opacity(0.14))
-                    .frame(width: buttonSize, height: buttonSize)
-                    .scaleEffect(1.08 + audioLevel * 0.44)
-                    .animation(.easeOut(duration: 0.11), value: audioLevel)
-
-                Circle()
-                    .stroke(Color.red.opacity(0.32), lineWidth: 2)
-                    .frame(width: buttonSize, height: buttonSize)
-                    .scaleEffect(1.04 + audioLevel * 0.26)
-                    .animation(.easeOut(duration: 0.09), value: audioLevel)
+                    .stroke(
+                        LinearGradient(
+                            colors: [emeraldAccent.opacity(0.75), tealAccent.opacity(0.45)],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
+                        ),
+                        lineWidth: 2
+                    )
+                    .frame(width: orbSize, height: orbSize)
+                    .scaleEffect(1.06 + audioLevel * 0.28)
+                    .animation(.easeOut(duration: 0.1), value: audioLevel)
             }
 
+            // Rotating aurora ring while transcribing / polishing
+            if isProcessing {
+                RotatingAuroraRing(size: orbSize + 10, emerald: emeraldAccent, teal: tealAccent)
+            }
+
+            // Main sculpted orb
             Circle()
-                .fill(heroButtonFill(isRecording: isRecording, isProcessing: isProcessing))
-                .frame(width: buttonSize, height: buttonSize)
+                .fill(heroOrbFill(isRecording: isRecording, isProcessing: isProcessing))
+                .frame(width: orbSize, height: orbSize)
                 .overlay(
                     Circle()
-                        .strokeBorder(heroButtonBorder(isRecording: isRecording), lineWidth: 1)
+                        .strokeBorder(heroOrbBorder(isRecording: isRecording, isProcessing: isProcessing), lineWidth: 1.2)
                 )
                 .shadow(
                     color: isRecording
-                        ? Color.red.opacity(0.35)
-                        : Color.black.opacity(colorScheme == .dark ? 0.35 : 0.12),
-                    radius: isRecording ? 12 : 6,
-                    y: isRecording ? 4 : 2
+                        ? emeraldAccent.opacity(0.42)
+                        : Color.black.opacity(colorScheme == .dark ? 0.45 : 0.16),
+                    radius: isRecording ? 16 : 8,
+                    y: isRecording ? 5 : 3
                 )
 
+            // Center glyph
             Group {
                 if isProcessing {
-                    ProgressView()
-                        .tint(colorScheme == .dark ? .white : .primary)
-                        .scaleEffect(1.2)
+                    Image(systemName: "waveform")
+                        .font(.system(size: 30, weight: .semibold))
+                        .foregroundStyle(emeraldAccent)
+                        .symbolEffect(.variableColor.iterative, isActive: isProcessing)
                 } else if isLocked {
                     Image(systemName: "stop.fill")
-                        .font(.system(size: 30, weight: .semibold))
+                        .font(.system(size: 28, weight: .semibold))
                         .foregroundStyle(.white)
                 } else {
                     Image(systemName: "mic.fill")
-                        .font(.system(size: 34, weight: .semibold))
-                        .foregroundStyle(isRecording ? .white : .primary)
+                        .font(.system(size: 32, weight: .semibold))
+                        .foregroundStyle(heroIconForeground(isRecording: isRecording))
                 }
             }
         }
-        .scaleEffect(isHoldingHero && !isLocked ? 0.94 : 1.0)
-        .animation(.spring(response: 0.2, dampingFraction: 0.7), value: isHoldingHero)
-        .animation(.easeInOut(duration: 0.16), value: isRecording)
-        .animation(.easeInOut(duration: 0.16), value: isLocked)
+        .frame(width: orbSize + 24, height: orbSize + 24)
+        .scaleEffect(isHoldingHero && !isLocked ? 0.93 : 1.0)
+        .animation(.spring(response: 0.22, dampingFraction: 0.7), value: isHoldingHero)
+        .animation(.easeInOut(duration: 0.18), value: isRecording)
+        .animation(.easeInOut(duration: 0.18), value: isLocked)
         .contentShape(Circle())
         .gesture(
             DragGesture(minimumDistance: 0)
@@ -326,8 +451,7 @@ struct DictationKeyboardView: View {
                     } else if !startedPressWhileLocked,
                               viewModel.state.isRecording,
                               !viewModel.state.isLockedRecording,
-                              value.translation.width > 64 {
-                        // Slide right toward Hands-Free pill to lock recording.
+                              value.translation.width > 56 {
                         viewModel.toggleHandsFreeLock()
                     }
                 }
@@ -343,43 +467,59 @@ struct DictationKeyboardView: View {
         )
         .allowsHitTesting(!isProcessing)
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel(isLocked ? "Stop recording" : (isRecording ? "Recording" : "Hold to dictate"))
+        .accessibilityLabel(isLocked ? "Stop recording" : (isRecording ? "Recording" : "Tap or hold to dictate"))
         .accessibilityAddTraits(.isButton)
+    }
+
+    private var handsFreeCompactPill: some View {
+        Button(action: viewModel.toggleHandsFreeLock) {
+            HStack(spacing: 4) {
+                Image(systemName: "lock.fill")
+                    .font(.system(size: 10, weight: .semibold))
+                Text("Lock")
+                    .font(.system(size: 11, weight: .semibold))
+            }
+            .foregroundStyle(emeraldAccent)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 5)
+            .background(pillBackground, in: Capsule())
+            .overlay(Capsule().strokeBorder(emeraldAccent.opacity(0.45), lineWidth: 1))
+        }
+        .buttonStyle(.plain)
     }
 
     @ViewBuilder
     private var handsFreeButton: some View {
-        let isRecording = viewModel.state.isRecording
         let isLocked = viewModel.state.isLockedRecording
         let isProcessing = viewModel.state.isProcessing
 
         Button(action: viewModel.toggleHandsFreeLock) {
             VStack(spacing: 4) {
-                Image(systemName: isLocked ? "checkmark.circle.fill" : (isRecording ? "lock.fill" : "lock.open"))
-                    .font(.system(size: 16, weight: .semibold))
-                Text(isLocked ? "Done" : (isRecording ? "Lock" : "Hands-Free"))
+                Image(systemName: isLocked ? "checkmark.circle.fill" : "waveform.circle")
+                    .font(.system(size: 17, weight: .semibold))
+                Text(isLocked ? "Finish" : "Hands-Free")
                     .font(.system(size: 11, weight: .semibold))
                     .lineLimit(1)
             }
-            .foregroundStyle(isLocked ? .white : (isRecording ? Color.red : .primary))
-            .frame(width: 82, height: 52)
+            .foregroundStyle(isLocked ? .white : .primary)
+            .frame(width: 86, height: 52)
             .background(
-                RoundedRectangle(cornerRadius: 14, style: .continuous)
-                    .fill(isLocked ? Color.accentColor : keycapFill)
+                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                    .fill(isLocked ? emeraldAccent : keycapFill)
             )
             .overlay(
-                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                RoundedRectangle(cornerRadius: 16, style: .continuous)
                     .strokeBorder(
-                        isRecording && !isLocked ? Color.red.opacity(0.45) : keycapBorder,
+                        isLocked ? Color.white.opacity(0.22) : keycapBorder,
                         lineWidth: 1
                     )
             )
-            .shadow(color: keycapShadow, radius: 1, y: 1)
+            .shadow(color: isLocked ? emeraldAccent.opacity(0.32) : keycapShadow, radius: isLocked ? 8 : 1.5, y: 1.5)
         }
         .buttonStyle(.plain)
         .disabled(isProcessing)
         .opacity(isProcessing ? 0.45 : 1.0)
-        .accessibilityLabel(isLocked ? "Finish hands-free dictation" : (isRecording ? "Lock hands-free" : "Start hands-free dictation"))
+        .accessibilityLabel(isLocked ? "Finish hands-free dictation" : "Start hands-free dictation")
     }
 
     private func setupPromptCard(_ issue: KeyboardViewModel.SetupIssue) -> some View {
@@ -406,7 +546,7 @@ struct DictationKeyboardView: View {
                     Image(systemName: "arrow.up.right")
                         .font(.system(size: 10, weight: .bold))
                 }
-                .foregroundStyle(Color.accentColor)
+                .foregroundStyle(emeraldAccent)
                 .padding(.top, 2)
             }
         }
@@ -414,11 +554,11 @@ struct DictationKeyboardView: View {
         .padding(.vertical, 13)
         .frame(maxWidth: .infinity)
         .background(
-            RoundedRectangle(cornerRadius: 16, style: .continuous)
+            RoundedRectangle(cornerRadius: 18, style: .continuous)
                 .fill(keycapFill)
         )
         .overlay(
-            RoundedRectangle(cornerRadius: 16, style: .continuous)
+            RoundedRectangle(cornerRadius: 18, style: .continuous)
                 .strokeBorder(keycapBorder, lineWidth: 1)
         )
         .padding(.horizontal, 8)
@@ -461,8 +601,12 @@ struct DictationKeyboardView: View {
                     .padding(.horizontal, 11)
                     .frame(height: 42)
                     .background(
-                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
                             .fill(secondaryKeycapFill)
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .strokeBorder(keycapBorder, lineWidth: 0.75)
                     )
                     .shadow(color: keycapShadow, radius: 0.5, y: 1)
                 }
@@ -478,8 +622,12 @@ struct DictationKeyboardView: View {
                     .frame(maxWidth: .infinity)
                     .frame(height: 42)
                     .background(
-                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
                             .fill(keycapFill)
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .strokeBorder(keycapBorder, lineWidth: 0.75)
                     )
                     .shadow(color: keycapShadow, radius: 0.5, y: 1)
             }
@@ -496,6 +644,7 @@ struct DictationKeyboardView: View {
 
             RepeatingBackspaceKey(
                 fill: secondaryKeycapFill,
+                border: keycapBorder,
                 shadow: keycapShadow,
                 onDelete: { isRepeat in
                     viewModel.deleteBackward(withHaptic: !isRepeat)
@@ -510,20 +659,26 @@ struct DictationKeyboardView: View {
 
     private var pillBackground: Color {
         colorScheme == .dark
+            ? Color.white.opacity(0.09)
+            : Color.white.opacity(0.82)
+    }
+
+    private var pillBorder: Color {
+        colorScheme == .dark
             ? Color.white.opacity(0.11)
             : Color.black.opacity(0.06)
     }
 
     private var keycapFill: Color {
         colorScheme == .dark
-            ? Color(white: 0.28)
-            : Color.white
+            ? Color.white.opacity(0.13)
+            : Color.white.opacity(0.92)
     }
 
     private var secondaryKeycapFill: Color {
         colorScheme == .dark
-            ? Color(white: 0.21)
-            : Color(red: 0.68, green: 0.70, blue: 0.74).opacity(0.65)
+            ? Color.white.opacity(0.08)
+            : Color(red: 0.72, green: 0.74, blue: 0.77).opacity(0.55)
     }
 
     private var keycapBorder: Color {
@@ -534,37 +689,54 @@ struct DictationKeyboardView: View {
 
     private var keycapShadow: Color {
         colorScheme == .dark
-            ? Color.black.opacity(0.45)
-            : Color.black.opacity(0.22)
+            ? Color.black.opacity(0.35)
+            : Color.black.opacity(0.14)
     }
 
-    private func heroButtonFill(isRecording: Bool, isProcessing: Bool) -> AnyShapeStyle {
+    private func heroOrbFill(isRecording: Bool, isProcessing: Bool) -> AnyShapeStyle {
         if isRecording {
             return AnyShapeStyle(
                 LinearGradient(
-                    colors: [Color(red: 0.98, green: 0.26, blue: 0.24), Color(red: 0.85, green: 0.14, blue: 0.18)],
-                    startPoint: .top,
-                    endPoint: .bottom
+                    colors: [emeraldAccent, tealAccent],
+                    startPoint: .topLeading,
+                    endPoint: .bottomTrailing
                 )
             )
         }
         if isProcessing {
             return AnyShapeStyle(
-                colorScheme == .dark ? Color(white: 0.24) : Color(white: 0.94)
+                colorScheme == .dark ? Color(white: 0.15) : Color.white
             )
         }
+        // Sculpted editorial ink orb in Light Mode, crisp elevated charcoal in Dark Mode
         return AnyShapeStyle(
-            colorScheme == .dark ? Color(white: 0.27) : Color.white
+            LinearGradient(
+                colors: colorScheme == .dark
+                    ? [Color(red: 0.18, green: 0.20, blue: 0.20), Color(red: 0.11, green: 0.12, blue: 0.13)]
+                    : [Color(red: 0.16, green: 0.17, blue: 0.19), Color(red: 0.09, green: 0.10, blue: 0.12)],
+                startPoint: .topLeading,
+                endPoint: .bottomTrailing
+            )
         )
     }
 
-    private func heroButtonBorder(isRecording: Bool) -> Color {
+    private func heroOrbBorder(isRecording: Bool, isProcessing: Bool) -> Color {
         if isRecording {
-            return Color.white.opacity(0.25)
+            return Color.white.opacity(0.32)
+        }
+        if isProcessing {
+            return emeraldAccent.opacity(0.45)
         }
         return colorScheme == .dark
-            ? Color.white.opacity(0.14)
-            : Color.black.opacity(0.08)
+            ? emeraldAccent.opacity(0.38)
+            : Color.white.opacity(0.18)
+    }
+
+    private func heroIconForeground(isRecording: Bool) -> Color {
+        if isRecording {
+            return .white
+        }
+        return colorScheme == .dark ? emeraldAccent : .white
     }
 
     private static func formattedElapsed(since start: Date, now: Date) -> String {
@@ -575,24 +747,188 @@ struct DictationKeyboardView: View {
     }
 }
 
-// MARK: - Utility Key Components
+// MARK: - Fluid Soundwave Canvas & Visualizers
 
-private struct LiveWaveformStrip: View {
-    let levels: [Float]
+private enum SoundwaveMode {
+    case idle
+    case recording
+    case processing
+    case inserted
+}
+
+private struct FluidSoundwaveBackdrop: View {
+    let mode: SoundwaveMode
+    let audioLevel: Double
+    let emerald: Color
+    let teal: Color
+    let colorScheme: ColorScheme
 
     var body: some View {
-        HStack(spacing: 2) {
-            ForEach(Array(levels.enumerated()), id: \.offset) { _, level in
-                let normalized = CGFloat(min(max(level, 0.12), 1.0))
-                Capsule(style: .continuous)
-                    .fill(Color.red.opacity(0.88))
-                    .frame(width: 2.5, height: 3 + normalized * 13)
+        TimelineView(.animation(minimumInterval: 1.0 / 30.0)) { timeline in
+            let t = timeline.date.timeIntervalSinceReferenceDate
+            Canvas { context, size in
+                let midY = size.height * 0.50
+                let width = size.width
+                guard width > 0 else { return }
+
+                let baseAmplitude: Double
+                let speed: Double
+                let opacityScale: Double
+
+                switch mode {
+                case .idle:
+                    baseAmplitude = 6.5
+                    speed = 0.85
+                    opacityScale = colorScheme == .dark ? 0.24 : 0.18
+                case .recording:
+                    baseAmplitude = 10.0 + audioLevel * 34.0
+                    speed = 3.2
+                    opacityScale = colorScheme == .dark ? 0.55 : 0.42
+                case .processing:
+                    baseAmplitude = 14.0
+                    speed = 2.4
+                    opacityScale = colorScheme == .dark ? 0.45 : 0.34
+                case .inserted:
+                    baseAmplitude = 8.0
+                    speed = 1.2
+                    opacityScale = colorScheme == .dark ? 0.30 : 0.22
+                }
+
+                let layers: [(freq: Double, phase: Double, ampMult: Double, lineWidth: CGFloat, color: Color, alpha: Double)] = [
+                    (2.2, 0.0, 1.0, 2.2, emerald, opacityScale),
+                    (3.1, 1.9, 0.72, 1.6, teal, opacityScale * 0.8),
+                    (1.6, 3.6, 0.48, 1.2, emerald, opacityScale * 0.55),
+                ]
+
+                let step: CGFloat = 6
+                for layer in layers {
+                    var path = Path()
+                    var x: CGFloat = 0
+                    var isFirst = true
+                    while x <= width {
+                        let progress = Double(x / width)
+                        // Taper smoothly at the left and right keyboard edges
+                        let edgeEnvelope = sin(progress * .pi)
+                        let envelope = edgeEnvelope * edgeEnvelope
+                        let wave = sin(progress * .pi * 2.0 * layer.freq + t * speed + layer.phase)
+                        let harmonic = cos(progress * .pi * 3.0 - t * speed * 0.7 + layer.phase) * 0.35
+                        let y = midY + CGFloat((wave + harmonic) * baseAmplitude * layer.ampMult * envelope)
+
+                        if isFirst {
+                            path.move(to: CGPoint(x: x, y: y))
+                            isFirst = false
+                        } else {
+                            path.addLine(to: CGPoint(x: x, y: y))
+                        }
+                        x += step
+                    }
+
+                    context.stroke(
+                        path,
+                        with: .linearGradient(
+                            Gradient(colors: [
+                                layer.color.opacity(0),
+                                layer.color.opacity(layer.alpha),
+                                teal.opacity(layer.alpha),
+                                layer.color.opacity(0),
+                            ]),
+                            startPoint: CGPoint(x: 0, y: midY),
+                            endPoint: CGPoint(x: width, y: midY)
+                        ),
+                        style: StrokeStyle(lineWidth: layer.lineWidth, lineCap: .round, lineJoin: .round)
+                    )
+                }
             }
         }
-        .frame(height: 16)
+    }
+}
+
+private struct SymmetricEqualizerBars: View {
+    let levels: [Float]
+    let accent: Color
+    let secondary: Color
+    let mirrored: Bool
+
+    var body: some View {
+        let ordered = mirrored ? Array(levels.reversed()) : levels
+        HStack(spacing: 3) {
+            ForEach(Array(ordered.enumerated()), id: \.offset) { index, level in
+                let ratio = Double(index) / Double(max(ordered.count - 1, 1))
+                // Taller near the mic orb, tapering smoothly toward the edges
+                let taper = mirrored ? (0.45 + ratio * 0.55) : (1.0 - ratio * 0.55)
+                let height = 5 + CGFloat(min(max(level, 0.1), 1.0)) * 34 * CGFloat(taper)
+                Capsule(style: .continuous)
+                    .fill(
+                        LinearGradient(
+                            colors: [accent, secondary],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        )
+                    )
+                    .frame(width: 3.5, height: height)
+            }
+        }
+        .frame(height: 40)
         .animation(.easeOut(duration: 0.1), value: levels)
     }
 }
+
+private struct ProcessingDotWave: View {
+    let accent: Color
+    let secondary: Color
+
+    var body: some View {
+        TimelineView(.animation(minimumInterval: 1.0 / 24.0)) { timeline in
+            let t = timeline.date.timeIntervalSinceReferenceDate * 4.0
+            HStack(spacing: 5) {
+                ForEach(0..<5, id: \.self) { index in
+                    let wave = (sin(t + Double(index) * 0.7) + 1) * 0.5
+                    Capsule(style: .continuous)
+                        .fill(index.isMultiple(of: 2) ? accent : secondary)
+                        .opacity(0.45 + wave * 0.55)
+                        .frame(width: 4, height: 8 + CGFloat(wave) * 18)
+                }
+            }
+            .frame(height: 28)
+        }
+    }
+}
+
+private struct RotatingAuroraRing: View {
+    let size: CGFloat
+    let emerald: Color
+    let teal: Color
+
+    var body: some View {
+        TimelineView(.animation(minimumInterval: 1.0 / 30.0)) { timeline in
+            let angle = timeline.date.timeIntervalSinceReferenceDate.truncatingRemainder(dividingBy: 1.4) / 1.4 * 360.0
+            Circle()
+                .stroke(
+                    AngularGradient(
+                        colors: [emerald, teal, emerald.opacity(0.1), emerald],
+                        center: .center
+                    ),
+                    lineWidth: 2.5
+                )
+                .frame(width: size, height: size)
+                .rotationEffect(.degrees(angle))
+        }
+    }
+}
+
+private struct PulsingRecordDot: View {
+    var body: some View {
+        TimelineView(.animation(minimumInterval: 1.0 / 15.0)) { timeline in
+            let pulse = (sin(timeline.date.timeIntervalSinceReferenceDate * 5.0) + 1) * 0.5
+            Circle()
+                .fill(Color.red)
+                .frame(width: 8, height: 8)
+                .opacity(0.45 + pulse * 0.55)
+        }
+    }
+}
+
+// MARK: - Utility Key Components
 
 private struct UtilityKeyButton: View {
     let systemImage: String
@@ -610,8 +946,12 @@ private struct UtilityKeyButton: View {
                 .foregroundStyle(.primary)
                 .frame(width: width, height: 42)
                 .background(
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
                         .fill(fillColor)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .strokeBorder(borderColor, lineWidth: 0.75)
                 )
                 .shadow(color: shadowColor, radius: 0.5, y: 1)
         }
@@ -622,19 +962,24 @@ private struct UtilityKeyButton: View {
     private var fillColor: Color {
         if isSecondary {
             return colorScheme == .dark
-                ? Color(white: 0.21)
-                : Color(red: 0.68, green: 0.70, blue: 0.74).opacity(0.65)
+                ? Color.white.opacity(0.08)
+                : Color(red: 0.72, green: 0.74, blue: 0.77).opacity(0.55)
         }
-        return colorScheme == .dark ? Color(white: 0.28) : Color.white
+        return colorScheme == .dark ? Color.white.opacity(0.13) : Color.white.opacity(0.92)
+    }
+
+    private var borderColor: Color {
+        colorScheme == .dark ? Color.white.opacity(0.10) : Color.black.opacity(0.06)
     }
 
     private var shadowColor: Color {
-        colorScheme == .dark ? Color.black.opacity(0.45) : Color.black.opacity(0.22)
+        colorScheme == .dark ? Color.black.opacity(0.35) : Color.black.opacity(0.14)
     }
 }
 
 private struct RepeatingBackspaceKey: View {
     let fill: Color
+    let border: Color
     let shadow: Color
     let onDelete: (_ isRepeat: Bool) -> Void
 
@@ -647,12 +992,16 @@ private struct RepeatingBackspaceKey: View {
             .foregroundStyle(.primary)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background(
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
                     .fill(fill)
                     .opacity(isPressed ? 0.75 : 1.0)
             )
+            .overlay(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .strokeBorder(border, lineWidth: 0.75)
+            )
             .shadow(color: shadow, radius: 0.5, y: 1)
-            .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+            .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
             .gesture(
                 DragGesture(minimumDistance: 0)
                     .onChanged { _ in
