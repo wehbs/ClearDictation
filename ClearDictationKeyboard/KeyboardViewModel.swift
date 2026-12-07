@@ -57,7 +57,7 @@ final class KeyboardViewModel {
 
     enum SetupIssue: Equatable {
         case fullAccessRequired
-        case missingAPIKeys(providerName: String)
+        case missingAPIKeys(requiredKeys: String)
 
         var badgeText: String {
             switch self {
@@ -72,8 +72,8 @@ final class KeyboardViewModel {
             switch self {
             case .fullAccessRequired:
                 return "Enable Allow Full Access in Settings → Keyboards → Clear Dictation for mic & network."
-            case .missingAPIKeys(let providerName):
-                return "Tap to open Clear Dictation and add your Groq and \(providerName) API keys."
+            case .missingAPIKeys(let requiredKeys):
+                return "Tap to open Clear Dictation and add your \(requiredKeys) API key."
             }
         }
     }
@@ -101,7 +101,8 @@ final class KeyboardViewModel {
             return .fullAccessRequired
         }
         if !isAPIReady {
-            return .missingAPIKeys(providerName: config.provider.displayName)
+            let needed = APIKeys().missingKeyDescription(for: config) ?? config.provider.displayName
+            return .missingAPIKeys(requiredKeys: needed)
         }
         return nil
     }
@@ -110,12 +111,26 @@ final class KeyboardViewModel {
         setupIssue == nil
     }
 
+    var activeModelDisplay: String {
+        switch config.transcriptionEngine {
+        case .geminiTranscribe:
+            return "gemini-3.5-transcribe"
+        case .geminiNativeAudio:
+            let trimmed = config.model.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.lowercased().hasPrefix("gemini") && trimmed != "gemini-3.5-transcribe"
+                ? trimmed
+                : CleanupProvider.gemini.defaultModel
+        case .groqWhisper, .openAITranscribe:
+            return config.model
+        }
+    }
+
     var providerBadgeText: String {
-        "\(config.provider.displayName) · \(config.model)"
+        "\(config.provider.displayName) · \(activeModelDisplay)"
     }
 
     var activeStyleName: String {
-        config.style.displayName
+        config.transcriptionEngine.supportsStylePresets ? config.style.displayName : "Smart 1-Hop"
     }
 
     func cycleStyle() {
@@ -230,7 +245,7 @@ final class KeyboardViewModel {
         let latestConfig = settingsStore.loadConfig()
         config = latestConfig
         let keys = keychain.loadKeys()
-        isAPIReady = keys.isReady(for: latestConfig.provider)
+        isAPIReady = keys.isReady(for: latestConfig)
         heldDictation = settingsStore.loadHeldDictation()
     }
 
@@ -566,7 +581,7 @@ final class KeyboardViewModel {
         let activeConfig = settingsStore.loadConfig()
         config = activeConfig
         let keys = keychain.loadKeys()
-        isAPIReady = keys.isReady(for: activeConfig.provider)
+        isAPIReady = keys.isReady(for: activeConfig)
 
         pipelineTask?.cancel()
         pipelineTask = Task { @MainActor [weak self] in
@@ -634,13 +649,17 @@ final class KeyboardViewModel {
                 self.clearRetryableAudio()
 
                 if activeConfig.saveHistory {
+                    let loggedProvider: CleanupProvider = activeConfig.transcriptionEngine.isSingleHop ? .gemini : activeConfig.provider
+                    let loggedModel: String = activeConfig.transcriptionEngine == .geminiTranscribe
+                        ? "gemini-3.5-transcribe"
+                        : (activeConfig.transcriptionEngine == .geminiNativeAudio ? self.activeModelDisplay : activeConfig.model)
                     let historyItem = DictationHistoryItem(
                         id: UUID(),
                         createdAt: Date(),
                         rawTranscript: result.rawTranscript,
                         cleanedText: result.cleanedText,
-                        provider: activeConfig.provider,
-                        model: activeConfig.model,
+                        provider: loggedProvider,
+                        model: loggedModel,
                         transcriptionMs: result.transcriptionMs,
                         cleanupMs: result.cleanupMs,
                         cachedInputTokens: result.cachedInputTokens

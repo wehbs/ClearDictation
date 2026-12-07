@@ -17,10 +17,58 @@ public enum CleanupProvider: String, Codable, CaseIterable, Sendable, Identifiab
 
     public var defaultModel: String {
         switch self {
-        case .openAI: "gpt-6.1-sol"
-        case .anthropic: "claude-sonnet-5-5"
-        case .gemini: "gemini-2.5-flash"
+        case .openAI: "gpt-6.2-sol"
+        case .anthropic: "claude-haiku-5-5"
+        case .gemini: "gemini-4-hydrogen"
         }
+    }
+}
+
+public enum TranscriptionEngine: String, Codable, CaseIterable, Sendable, Identifiable {
+    case groqWhisper
+    case openAITranscribe
+    case geminiTranscribe
+    case geminiNativeAudio
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .groqWhisper: "Groq Whisper + Cleanup LLM"
+        case .openAITranscribe: "OpenAI 1-Key (gpt-transcribe)"
+        case .geminiTranscribe: "Gemini 3.5 Transcribe (1-Hop)"
+        case .geminiNativeAudio: "Gemini 4 Hydrogen (1-Hop Audio)"
+        }
+    }
+
+    public var shortBadge: String {
+        switch self {
+        case .groqWhisper: "GROQ V3"
+        case .openAITranscribe: "GPT-TRANSCRIBE"
+        case .geminiTranscribe: "1-HOP SMART"
+        case .geminiNativeAudio: "1-HOP AUDIO"
+        }
+    }
+
+    public var subtitle: String {
+        switch self {
+        case .groqWhisper: "2 keys · Groq Whisper v3 STT + your selected cleanup model"
+        case .openAITranscribe: "1 OpenAI key · gpt-transcribe + GPT-6.2 Sol / Terra cleanup"
+        case .geminiTranscribe: "1 Google key · Fastest & cheapest (built-in Smart cleanup + lexicon)"
+        case .geminiNativeAudio: "1 Google key · Raw audio + full Style presets & custom instructions"
+        }
+    }
+
+    public var isSingleHop: Bool {
+        self == .geminiTranscribe || self == .geminiNativeAudio
+    }
+
+    public var supportsStylePresets: Bool {
+        self != .geminiTranscribe
+    }
+
+    public var requiresGroqKey: Bool {
+        self == .groqWhisper
     }
 }
 
@@ -135,6 +183,7 @@ public enum HardwareColorway: String, Codable, CaseIterable, Sendable, Identifia
 }
 
 public struct DictationConfig: Codable, Equatable, Sendable {
+    public var transcriptionEngine: TranscriptionEngine
     public var provider: CleanupProvider
     public var model: String
     public var openAIServiceTier: OpenAIServiceTier
@@ -151,8 +200,9 @@ public struct DictationConfig: Codable, Equatable, Sendable {
     public var saveHistory: Bool
 
     public init(
+        transcriptionEngine: TranscriptionEngine = .groqWhisper,
         provider: CleanupProvider = .openAI,
-        model: String = CleanupProvider.openAI.defaultModel,
+        model: String = "gpt-6.1-sol",
         openAIServiceTier: OpenAIServiceTier = .fast,
         reasoningEffort: ReasoningEffort = .medium,
         enablePromptCache: Bool = true,
@@ -166,6 +216,7 @@ public struct DictationConfig: Codable, Equatable, Sendable {
         hapticsEnabled: Bool = true,
         saveHistory: Bool = true
     ) {
+        self.transcriptionEngine = transcriptionEngine
         self.provider = provider
         self.model = model
         self.openAIServiceTier = openAIServiceTier
@@ -187,6 +238,7 @@ public struct DictationConfig: Codable, Equatable, Sendable {
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         let defaults = DictationConfig.default
+        self.transcriptionEngine = try container.decodeIfPresent(TranscriptionEngine.self, forKey: .transcriptionEngine) ?? defaults.transcriptionEngine
         self.provider = try container.decodeIfPresent(CleanupProvider.self, forKey: .provider) ?? defaults.provider
         self.model = try container.decodeIfPresent(String.self, forKey: .model) ?? self.provider.defaultModel
         self.openAIServiceTier = try container.decodeIfPresent(OpenAIServiceTier.self, forKey: .openAIServiceTier) ?? defaults.openAIServiceTier
@@ -228,6 +280,37 @@ public struct APIKeys: Sendable, Equatable {
     public func isReady(for provider: CleanupProvider) -> Bool {
         !groq.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             && !cleanupKey(for: provider).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    public func isReady(for config: DictationConfig) -> Bool {
+        let hasGroq = !groq.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let hasOpenAI = !openAI.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let hasGemini = !gemini.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let hasCleanup = !cleanupKey(for: config.provider).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+
+        switch config.transcriptionEngine {
+        case .groqWhisper:
+            return hasGroq && hasCleanup
+        case .openAITranscribe:
+            return hasOpenAI && hasCleanup
+        case .geminiTranscribe, .geminiNativeAudio:
+            return hasGemini
+        }
+    }
+
+    public func missingKeyDescription(for config: DictationConfig) -> String? {
+        guard !isReady(for: config) else { return nil }
+        switch config.transcriptionEngine {
+        case .groqWhisper:
+            return "Groq & \(config.provider.displayName)"
+        case .openAITranscribe:
+            if config.provider == .openAI {
+                return "OpenAI"
+            }
+            return "OpenAI & \(config.provider.displayName)"
+        case .geminiTranscribe, .geminiNativeAudio:
+            return "Google Gemini"
+        }
     }
 }
 

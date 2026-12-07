@@ -97,15 +97,25 @@ struct OnboardingSheetView: View {
                         SetupStepCard(
                             number: 2,
                             title: "API Keys",
-                            subtitle: "Bring your own Groq (Whisper STT) + \(viewModel.config.provider.displayName) key. Stored in your device Keychain.",
+                            subtitle: apiKeySubtitle,
                             statusText: viewModel.areKeysConfigured ? "Ready" : "Missing",
                             statusColor: viewModel.areKeysConfigured ? palette.ledGreen : palette.ledAmber,
                             isDone: viewModel.areKeysConfigured,
                             palette: palette
                         ) {
                             HStack(spacing: 12) {
-                                MiniKeyPill(name: "Groq STT", isSet: viewModel.hasGroqKey, palette: palette)
-                                MiniKeyPill(name: viewModel.config.provider.displayName, isSet: viewModel.hasActiveCleanupKey, palette: palette)
+                                switch viewModel.config.transcriptionEngine {
+                                case .groqWhisper:
+                                    MiniKeyPill(name: "Groq STT", isSet: viewModel.hasGroqKey, palette: palette)
+                                    MiniKeyPill(name: viewModel.config.provider.displayName, isSet: viewModel.hasActiveCleanupKey, palette: palette)
+                                case .openAITranscribe:
+                                    MiniKeyPill(name: "OpenAI", isSet: viewModel.hasOpenAIKey, palette: palette)
+                                    if viewModel.config.provider != .openAI {
+                                        MiniKeyPill(name: viewModel.config.provider.displayName, isSet: viewModel.hasActiveCleanupKey, palette: palette)
+                                    }
+                                case .geminiTranscribe, .geminiNativeAudio:
+                                    MiniKeyPill(name: "Google Gemini", isSet: viewModel.hasGeminiKey, palette: palette)
+                                }
                             }
 
                             if !viewModel.areKeysConfigured {
@@ -176,6 +186,17 @@ struct OnboardingSheetView: View {
             .onAppear {
                 viewModel.refreshLiveState()
             }
+        }
+    }
+
+    private var apiKeySubtitle: String {
+        switch viewModel.config.transcriptionEngine {
+        case .groqWhisper:
+            return "Bring your own Groq (Whisper STT) + \(viewModel.config.provider.displayName) key. Stored in your device Keychain."
+        case .openAITranscribe:
+            return "1-Key OpenAI mode (gpt-transcribe + \(viewModel.activeModelDisplay)). Stored in your device Keychain."
+        case .geminiTranscribe, .geminiNativeAudio:
+            return "1-Key Google Gemini mode (\(viewModel.activeModelDisplay)). Stored in your device Keychain."
         }
     }
 

@@ -141,10 +141,11 @@ struct DictationKeyboardView: View {
             } else {
                 HStack(spacing: 7) {
                     KeyboardLED(color: palette.ledGreen, size: 7)
-                    Text("READY · \(viewModel.config.model.uppercased())")
+                    Text("READY · \(viewModel.activeModelDisplay.uppercased())")
                         .font(.system(size: 10.5, weight: .bold, design: .monospaced))
                         .foregroundStyle(Color.white.opacity(0.88))
                         .lineLimit(1)
+                        .minimumScaleFactor(0.8)
                         .truncationMode(.tail)
                 }
             }
@@ -244,8 +245,21 @@ struct DictationKeyboardView: View {
             }
             .buttonStyle(.plain)
         } else if viewModel.setupIssue == nil, viewModel.heldDictation == nil {
-            Button(action: viewModel.cycleStyle) {
-                Text(viewModel.activeStyleName.uppercased())
+            if viewModel.config.transcriptionEngine.supportsStylePresets {
+                Button(action: viewModel.cycleStyle) {
+                    Text(viewModel.activeStyleName.uppercased())
+                        .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                        .tracking(0.4)
+                        .foregroundStyle(palette.accentHighlight)
+                        .lineLimit(1)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 5)
+                        .background(Color.white.opacity(0.09), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Writing style: \(viewModel.activeStyleName). Tap to switch.")
+            } else {
+                Text("SMART 1-HOP")
                     .font(.system(size: 9.5, weight: .bold, design: .monospaced))
                     .tracking(0.4)
                     .foregroundStyle(palette.accentHighlight)
@@ -254,8 +268,6 @@ struct DictationKeyboardView: View {
                     .padding(.vertical, 5)
                     .background(Color.white.opacity(0.09), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
             }
-            .buttonStyle(.plain)
-            .accessibilityLabel("Writing style: \(viewModel.activeStyleName). Tap to switch.")
         }
     }
 

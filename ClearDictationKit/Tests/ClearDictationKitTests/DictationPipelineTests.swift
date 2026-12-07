@@ -685,4 +685,202 @@ struct DictationPipelineTests {
         let keptGenuine = try await pipeline.transcribeAudio(wavURL: tempURL, config: .default, groqAPIKey: "gsk_live")
         #expect(keptGenuine == "Thank you for watching.")
     }
+
+    // MARK: - 1-Key Engines (Gemini 3.5 Transcribe, Gemini 4 Hydrogen Native Audio, OpenAI gpt-transcribe)
+
+    @Test("APIKeys.isReady(for config:) unlocks 1-key Google and 1-key OpenAI setups without Groq")
+    func oneKeyReadiness() {
+        var geminiTranscribeConfig = DictationConfig.default
+        geminiTranscribeConfig.transcriptionEngine = .geminiTranscribe
+        #expect(APIKeys(gemini: "AIza_test").isReady(for: geminiTranscribeConfig) == true)
+        #expect(APIKeys(openAI: "sk_test").isReady(for: geminiTranscribeConfig) == false)
+
+        var geminiAudioConfig = DictationConfig.default
+        geminiAudioConfig.transcriptionEngine = .geminiNativeAudio
+        #expect(APIKeys(gemini: "AIza_test").isReady(for: geminiAudioConfig) == true)
+
+        var openAIOnlyConfig = DictationConfig.default
+        openAIOnlyConfig.transcriptionEngine = .openAITranscribe
+        openAIOnlyConfig.provider = .openAI
+        #expect(APIKeys(openAI: "sk_test").isReady(for: openAIOnlyConfig) == true)
+        #expect(APIKeys(groq: "gsk_test").isReady(for: openAIOnlyConfig) == false)
+
+        var groqConfig = DictationConfig.default
+        groqConfig.transcriptionEngine = .groqWhisper
+        groqConfig.provider = .openAI
+        #expect(APIKeys(openAI: "sk_test").isReady(for: groqConfig) == false)
+        #expect(APIKeys(groq: "gsk_test", openAI: "sk_test").isReady(for: groqConfig) == true)
+    }
+
+    @Test("Runs 1-hop Gemini 3.5 Transcribe via Interactions API with inline WAV and custom_vocabulary")
+    func geminiTranscribeOneHop() async throws {
+        let sessionID = UUID().uuidString
+        MockURLProtocol.register(id: sessionID) { request in
+            let url = try #require(request.url)
+            #expect(url.absoluteString == "https://generativelanguage.googleapis.com/v1beta/interactions")
+            #expect(request.value(forHTTPHeaderField: "x-goog-api-key") == "AIza_live")
+
+            let body = try #require(request.httpBody)
+            let json = try #require(JSONSerialization.jsonObject(with: body) as? [String: Any])
+            #expect(json["model"] as? String == "gemini-3.5-transcribe")
+            let genCfg = try #require(json["generation_config"] as? [String: Any])
+            let trCfg = try #require(genCfg["transcription_config"] as? [String: Any])
+            #expect((trCfg["mode"] as? [String: String])?["type"] == "smart")
+            #expect((trCfg["custom_vocabulary"] as? [String])?.contains("Oso") == true)
+
+            let responseJSON = """
+            {
+              "status": "completed",
+              "steps": [
+                {
+                  "type": "model_output",
+                  "content": [
+                    { "type": "text", "text": "Remind Sophie to walk Oso." }
+                  ]
+                }
+              ],
+              "usage": { "total_input_tokens": 210, "total_output_tokens": 12, "total_cached_tokens": 0 }
+            }
+            """
+            let resp = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!
+            return (resp, Data(responseJSON.utf8))
+        }
+        defer { MockURLProtocol.unregister(id: sessionID) }
+
+        let tempURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("gem-tr-\(UUID().uuidString).wav")
+        defer { try? FileManager.default.removeItem(at: tempURL) }
+        let writer = try AudioWAVWriter(url: tempURL, sampleRate: 16_000)
+        writer.append(pcm16Data: Data(repeating: 0x10, count: 3200))
+        _ = writer.finish()
+
+        var config = DictationConfig.default
+        config.transcriptionEngine = .geminiTranscribe
+        config.vocabulary = ["Oso": "My dog", "Sophie": "My wife"]
+
+        let pipeline = DictationPipeline(session: MockURLProtocol.makeSession(id: sessionID))
+        let result = try await pipeline.run(
+            wavURL: tempURL,
+            config: config,
+            keys: APIKeys(gemini: "AIza_live")
+        )
+
+        #expect(result.cleanedText == "Remind Sophie to walk Oso.")
+        #expect(result.cleanupMs == 0)
+    }
+
+    @Test("Runs 1-hop Gemini 4 Hydrogen native audio with system prompt and output extraction")
+    func geminiNativeAudioOneHop() async throws {
+        let sessionID = UUID().uuidString
+        MockURLProtocol.register(id: sessionID) { request in
+            let url = try #require(request.url)
+            #expect(url.absoluteString == "https://generativelanguage.googleapis.com/v1beta/models/gemini-4-hydrogen:generateContent")
+            #expect(request.value(forHTTPHeaderField: "x-goog-api-key") == "AIza_live")
+
+            let body = try #require(request.httpBody)
+            let json = try #require(JSONSerialization.jsonObject(with: body) as? [String: Any])
+            let contents = try #require(json["contents"] as? [[String: Any]])
+            let parts = try #require(contents.first?["parts"] as? [[String: Any]])
+            let inlineData = try #require(parts.first?["inlineData"] as? [String: String])
+            #expect(inlineData["mimeType"] == "audio/wav")
+
+            let responseJSON = """
+            {
+              "candidates": [
+                {
+                  "content": {
+                    "parts": [
+                      { "thought": true, "text": "Checking self-correction..." },
+                      { "text": "<output>Tell the team standup is at 9:30.</output>" }
+                    ]
+                  }
+                }
+              ],
+              "usageMetadata": { "cachedContentTokenCount": 420 }
+            }
+            """
+            let resp = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!
+            return (resp, Data(responseJSON.utf8))
+        }
+        defer { MockURLProtocol.unregister(id: sessionID) }
+
+        let tempURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("gem-aud-\(UUID().uuidString).wav")
+        defer { try? FileManager.default.removeItem(at: tempURL) }
+        let writer = try AudioWAVWriter(url: tempURL, sampleRate: 16_000)
+        writer.append(pcm16Data: Data(repeating: 0x10, count: 3200))
+        _ = writer.finish()
+
+        var config = DictationConfig.default
+        config.transcriptionEngine = .geminiNativeAudio
+        config.provider = .gemini
+        config.model = "gemini-4-hydrogen"
+
+        let pipeline = DictationPipeline(session: MockURLProtocol.makeSession(id: sessionID))
+        let result = try await pipeline.run(
+            wavURL: tempURL,
+            config: config,
+            keys: APIKeys(gemini: "AIza_live")
+        )
+
+        #expect(result.cleanedText == "Tell the team standup is at 9:30.")
+        #expect(result.cachedInputTokens == 420)
+        #expect(result.cleanupMs == 0)
+    }
+
+    @Test("Runs 1-key OpenAI gpt-transcribe + gpt-6.2-sol pipeline without Groq")
+    func openAIOneKeyPipeline() async throws {
+        let sessionID = UUID().uuidString
+        MockURLProtocol.register(id: sessionID) { request in
+            let url = try #require(request.url)
+            if url.path == "/v1/audio/transcriptions" {
+                let bodyString = String(decoding: try #require(request.httpBody), as: UTF8.self)
+                #expect(bodyString.contains("gpt-transcribe"))
+                let resp = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!
+                return (resp, Data(#"{"text":"Um tell Sophie hi"}"#.utf8))
+            }
+            if url.path == "/v1/responses" {
+                let respJSON = """
+                {
+                  "output": [
+                    {
+                      "type": "message",
+                      "content": [
+                        { "type": "output_text", "text": "<output>Tell Sophie hi.</output>" }
+                      ]
+                    }
+                  ],
+                  "usage": { "input_tokens_details": { "cached_tokens": 900 } }
+                }
+                """
+                let resp = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!
+                return (resp, Data(respJSON.utf8))
+            }
+            throw URLError(.unsupportedURL)
+        }
+        defer { MockURLProtocol.unregister(id: sessionID) }
+
+        let tempURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("oai-1key-\(UUID().uuidString).wav")
+        defer { try? FileManager.default.removeItem(at: tempURL) }
+        let writer = try AudioWAVWriter(url: tempURL, sampleRate: 16_000)
+        writer.append(pcm16Data: Data(repeating: 0x10, count: 3200))
+        _ = writer.finish()
+
+        var config = DictationConfig.default
+        config.transcriptionEngine = .openAITranscribe
+        config.provider = .openAI
+        config.model = "gpt-6.2-sol"
+
+        let pipeline = DictationPipeline(session: MockURLProtocol.makeSession(id: sessionID))
+        let result = try await pipeline.run(
+            wavURL: tempURL,
+            config: config,
+            keys: APIKeys(openAI: "sk_live")
+        )
+
+        #expect(result.rawTranscript == "Um tell Sophie hi")
+        #expect(result.cleanedText == "Tell Sophie hi.")
+        #expect(result.cachedInputTokens == 900)
+    }
 }

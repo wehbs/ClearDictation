@@ -67,36 +67,65 @@ struct SettingsView: View {
                 }
 
                 Section {
+                    Picker(
+                        "Engine",
+                        selection: Binding(
+                            get: { viewModel.config.transcriptionEngine },
+                            set: { viewModel.selectTranscriptionEngine($0) }
+                        )
+                    ) {
+                        ForEach(TranscriptionEngine.allCases) { engine in
+                            Text(engine.displayName).tag(engine)
+                        }
+                    }
+
+                    HStack {
+                        Text("Language")
+                        Spacer()
+                        TextField("en", text: $viewModel.config.language)
+                            .multilineTextAlignment(.trailing)
+                            .font(.system(.body, design: .monospaced))
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                            .frame(maxWidth: 100)
+                    }
+                } header: {
+                    Text("Dictation Engine")
+                } footer: {
+                    Text(viewModel.config.transcriptionEngine.subtitle)
+                }
+
+                Section {
                     APIKeyFieldRow(
-                        title: "Groq (Whisper STT)",
-                        badge: "Required",
-                        placeholder: "gsk_…",
-                        text: $viewModel.keys.groq,
-                        isSaved: viewModel.isKeySaved(viewModel.keys.groq, comparedTo: viewModel.savedKeysSnapshot.groq)
+                        title: "Google Gemini",
+                        badge: geminiKeyBadge,
+                        placeholder: "AIza…",
+                        text: $viewModel.keys.gemini,
+                        isSaved: viewModel.isKeySaved(viewModel.keys.gemini, comparedTo: viewModel.savedKeysSnapshot.gemini)
                     )
 
                     APIKeyFieldRow(
                         title: "OpenAI",
-                        badge: viewModel.config.provider == .openAI ? "Active" : nil,
+                        badge: openAIKeyBadge,
                         placeholder: "sk-…",
                         text: $viewModel.keys.openAI,
                         isSaved: viewModel.isKeySaved(viewModel.keys.openAI, comparedTo: viewModel.savedKeysSnapshot.openAI)
                     )
 
                     APIKeyFieldRow(
-                        title: "Anthropic",
-                        badge: viewModel.config.provider == .anthropic ? "Active" : nil,
-                        placeholder: "sk-ant-…",
-                        text: $viewModel.keys.anthropic,
-                        isSaved: viewModel.isKeySaved(viewModel.keys.anthropic, comparedTo: viewModel.savedKeysSnapshot.anthropic)
+                        title: "Groq (Whisper STT)",
+                        badge: viewModel.config.transcriptionEngine == .groqWhisper ? "Required" : nil,
+                        placeholder: "gsk_…",
+                        text: $viewModel.keys.groq,
+                        isSaved: viewModel.isKeySaved(viewModel.keys.groq, comparedTo: viewModel.savedKeysSnapshot.groq)
                     )
 
                     APIKeyFieldRow(
-                        title: "Google Gemini",
-                        badge: viewModel.config.provider == .gemini ? "Active" : nil,
-                        placeholder: "AIza…",
-                        text: $viewModel.keys.gemini,
-                        isSaved: viewModel.isKeySaved(viewModel.keys.gemini, comparedTo: viewModel.savedKeysSnapshot.gemini)
+                        title: "Anthropic",
+                        badge: anthropicKeyBadge,
+                        placeholder: "sk-ant-…",
+                        text: $viewModel.keys.anthropic,
+                        isSaved: viewModel.isKeySaved(viewModel.keys.anthropic, comparedTo: viewModel.savedKeysSnapshot.anthropic)
                     )
 
                     if let error = viewModel.keychainSaveError {
@@ -130,11 +159,18 @@ struct SettingsView: View {
                         .controlSize(.small)
                         .disabled(viewModel.isTestingConnections || !viewModel.areKeysConfigured)
 
-                        if let groqResult = viewModel.groqCheckResult,
-                           let cleanupResult = viewModel.cleanupCheckResult {
+                        if viewModel.groqCheckResult != nil || viewModel.cleanupCheckResult != nil {
                             HStack(spacing: 12) {
-                                ConnectionStatusBadge(name: "Groq STT", result: groqResult)
-                                ConnectionStatusBadge(name: viewModel.config.provider.displayName, result: cleanupResult)
+                                if let firstResult = viewModel.groqCheckResult {
+                                    let firstName = viewModel.config.transcriptionEngine == .openAITranscribe ? "OpenAI STT" : "Groq STT"
+                                    ConnectionStatusBadge(name: firstName, result: firstResult)
+                                }
+                                if let secondResult = viewModel.cleanupCheckResult {
+                                    let secondName = viewModel.config.transcriptionEngine.isSingleHop
+                                        ? "Google Gemini"
+                                        : viewModel.config.provider.displayName
+                                    ConnectionStatusBadge(name: secondName, result: secondResult)
+                                }
                             }
                             .padding(.top, 2)
                         }
@@ -143,98 +179,100 @@ struct SettingsView: View {
                 } header: {
                     Text("API Keys")
                 } footer: {
-                    Text("Keys are stored securely in the shared Keychain and sent directly to Groq and your selected cleanup provider. Clear Dictation has no backend server.")
+                    Text("Keys are stored securely in the shared Keychain and sent directly to your chosen provider. Clear Dictation has no backend server.")
                 }
 
-                Section {
-                    Picker(
-                        "Provider",
-                        selection: Binding(
-                            get: { viewModel.config.provider },
-                            set: { viewModel.selectProvider($0) }
-                        )
-                    ) {
-                        ForEach(CleanupProvider.allCases) { provider in
-                            Text(provider.displayName).tag(provider)
-                        }
-                    }
-
-                    VStack(alignment: .leading, spacing: 8) {
-                        Text("Model ID")
-                            .font(.footnote)
-                            .foregroundStyle(.secondary)
-
-                        TextField("Model ID", text: $viewModel.config.model)
-                            .font(.system(.body, design: .monospaced))
-                            .textInputAutocapitalization(.never)
-                            .autocorrectionDisabled()
-
-                        ScrollView(.horizontal, showsIndicators: false) {
-                            HStack(spacing: 8) {
-                                ForEach(ModelPreset.all) { preset in
-                                    let isSelected =
-                                        viewModel.config.provider == preset.provider &&
-                                        viewModel.config.model == preset.modelID
-                                    Button {
-                                        viewModel.applyPreset(preset)
-                                    } label: {
-                                        Text(preset.modelID)
-                                            .font(.caption.monospaced().weight(isSelected ? .semibold : .regular))
-                                            .padding(.horizontal, 10)
-                                            .padding(.vertical, 6)
-                                            .background(
-                                                isSelected ? Color.accentColor : Color(.tertiarySystemFill),
-                                                in: Capsule()
-                                            )
-                                            .foregroundStyle(isSelected ? .white : .primary)
-                                    }
-                                    .buttonStyle(.plain)
-                                }
-                            }
-                            .padding(.vertical, 2)
-                        }
-                    }
-                    .padding(.vertical, 4)
-
-                    if viewModel.config.provider == .openAI {
-                        Picker("OpenAI Service Tier", selection: $viewModel.config.openAIServiceTier) {
-                            ForEach(OpenAIServiceTier.allCases) { tier in
-                                Text(tier.rawValue.capitalized).tag(tier)
+                if !viewModel.config.transcriptionEngine.isSingleHop {
+                    Section {
+                        Picker(
+                            "Provider",
+                            selection: Binding(
+                                get: { viewModel.config.provider },
+                                set: { viewModel.selectProvider($0) }
+                            )
+                        ) {
+                            ForEach(CleanupProvider.allCases) { provider in
+                                Text(provider.displayName).tag(provider)
                             }
                         }
-                    }
 
-                    if viewModel.config.provider == .openAI || viewModel.config.provider == .anthropic {
-                        VStack(alignment: .leading, spacing: 6) {
-                            Text("Reasoning Effort")
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text("Model ID")
                                 .font(.footnote)
                                 .foregroundStyle(.secondary)
-                            Picker("Reasoning Effort", selection: $viewModel.config.reasoningEffort) {
-                                ForEach(ReasoningEffort.allCases) { effort in
-                                    Text(effort.rawValue.capitalized).tag(effort)
+
+                            TextField("Model ID", text: $viewModel.config.model)
+                                .font(.system(.body, design: .monospaced))
+                                .textInputAutocapitalization(.never)
+                                .autocorrectionDisabled()
+
+                            ScrollView(.horizontal, showsIndicators: false) {
+                                HStack(spacing: 8) {
+                                    ForEach(ModelPreset.all) { preset in
+                                        let isSelected =
+                                            viewModel.config.provider == preset.provider &&
+                                            viewModel.config.model == preset.modelID
+                                        Button {
+                                            viewModel.applyPreset(preset)
+                                        } label: {
+                                            Text(preset.modelID)
+                                                .font(.caption.monospaced().weight(isSelected ? .semibold : .regular))
+                                                .padding(.horizontal, 10)
+                                                .padding(.vertical, 6)
+                                                .background(
+                                                    isSelected ? Color.accentColor : Color(.tertiarySystemFill),
+                                                    in: Capsule()
+                                                )
+                                                .foregroundStyle(isSelected ? .white : .primary)
+                                        }
+                                        .buttonStyle(.plain)
+                                    }
+                                }
+                                .padding(.vertical, 2)
+                            }
+                        }
+                        .padding(.vertical, 4)
+
+                        if viewModel.config.provider == .openAI {
+                            Picker("OpenAI Service Tier", selection: $viewModel.config.openAIServiceTier) {
+                                ForEach(OpenAIServiceTier.allCases) { tier in
+                                    Text(tier.rawValue.capitalized).tag(tier)
                                 }
                             }
-                            .pickerStyle(.segmented)
                         }
-                        .padding(.vertical, 2)
 
-                        Toggle("Prompt Caching", isOn: $viewModel.config.enablePromptCache)
+                        if viewModel.config.provider == .openAI || viewModel.config.provider == .anthropic {
+                            VStack(alignment: .leading, spacing: 6) {
+                                Text("Reasoning Effort")
+                                    .font(.footnote)
+                                    .foregroundStyle(.secondary)
+                                Picker("Reasoning Effort", selection: $viewModel.config.reasoningEffort) {
+                                    ForEach(ReasoningEffort.allCases) { effort in
+                                        Text(effort.rawValue.capitalized).tag(effort)
+                                    }
+                                }
+                                .pickerStyle(.segmented)
+                            }
+                            .padding(.vertical, 2)
+
+                            Toggle("Prompt Caching", isOn: $viewModel.config.enablePromptCache)
+                        }
+                    } header: {
+                        Text("Cleanup Model")
+                    } footer: {
+                        Text("Preset chips switch both the cleanup provider and model ID.")
                     }
-
-                    HStack {
-                        Text("Language")
-                        Spacer()
-                        TextField("en", text: $viewModel.config.language)
-                            .multilineTextAlignment(.trailing)
+                } else if viewModel.config.transcriptionEngine == .geminiNativeAudio {
+                    Section {
+                        TextField("gemini-4-hydrogen", text: $viewModel.config.model)
                             .font(.system(.body, design: .monospaced))
                             .textInputAutocapitalization(.never)
                             .autocorrectionDisabled()
-                            .frame(maxWidth: 100)
+                    } header: {
+                        Text("Gemini Audio Model")
+                    } footer: {
+                        Text("Default: gemini-4-hydrogen. Processes raw audio + your Style presets and custom instructions in one hop.")
                     }
-                } header: {
-                    Text("Cleanup Model")
-                } footer: {
-                    Text("Preset chips switch both the provider and model ID. Language uses ISO 639-1 codes (e.g. en).")
                 }
 
                 Section {
@@ -269,6 +307,30 @@ struct SettingsView: View {
                 viewModel.flushPendingKeySave()
             }
         }
+    }
+
+    private var geminiKeyBadge: String? {
+        if viewModel.config.transcriptionEngine.isSingleHop {
+            return "1-Key Active"
+        }
+        return viewModel.config.provider == .gemini ? "Active" : nil
+    }
+
+    private var openAIKeyBadge: String? {
+        switch viewModel.config.transcriptionEngine {
+        case .openAITranscribe:
+            return viewModel.config.provider == .openAI ? "1-Key Active" : "STT Required"
+        case .groqWhisper:
+            return viewModel.config.provider == .openAI ? "Active" : nil
+        case .geminiTranscribe, .geminiNativeAudio:
+            return nil
+        }
+    }
+
+    private var anthropicKeyBadge: String? {
+        !viewModel.config.transcriptionEngine.isSingleHop && viewModel.config.provider == .anthropic
+            ? "Active"
+            : nil
     }
 }
 

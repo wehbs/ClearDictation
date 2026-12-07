@@ -226,7 +226,7 @@ struct HomeView: View {
 
                     Spacer()
 
-                    Text("16KHZ · GROQ V3")
+                    Text("16KHZ · \(viewModel.config.transcriptionEngine.shortBadge)")
                         .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
                         .tracking(0.7)
                         .foregroundStyle(Color.white.opacity(0.45))
@@ -263,9 +263,9 @@ struct HomeView: View {
                     .fill(Color.white.opacity(0.09))
                     .frame(height: 1)
 
-                HStack(spacing: 0) {
-                    oledSpecCell(label: "MODEL", value: viewModel.config.model, highlight: false)
-                    oledSpecCell(label: "STYLE", value: viewModel.activeStyleLabel, highlight: false)
+                HStack(spacing: 10) {
+                    oledSpecCell(label: "MODEL", value: compactOLEDModel, highlight: false)
+                    oledSpecCell(label: "STYLE", value: viewModel.activeStyleDisplay, highlight: false)
                     oledSpecCell(
                         label: "SPEED",
                         value: viewModel.averageLatencyMs.map { "\($0)ms" } ?? "READY",
@@ -275,6 +275,14 @@ struct HomeView: View {
             }
             .padding(16)
         }
+    }
+
+    private var compactOLEDModel: String {
+        let model = viewModel.activeModelDisplay
+        if model == "gemini-3.5-transcribe" {
+            return "gemini-3.5-stt"
+        }
+        return model
     }
 
     private func oledSpecCell(label: String, value: String, highlight: Bool) -> some View {
@@ -287,7 +295,7 @@ struct HomeView: View {
                 .font(.system(size: 11.5, weight: .bold, design: .monospaced))
                 .foregroundStyle(highlight ? palette.accentHighlight : .white)
                 .lineLimit(1)
-                .minimumScaleFactor(0.8)
+                .minimumScaleFactor(0.72)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
     }
