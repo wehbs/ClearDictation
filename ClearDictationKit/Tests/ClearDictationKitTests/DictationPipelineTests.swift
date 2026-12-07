@@ -555,4 +555,29 @@ struct DictationPipelineTests {
         let emptyOpenAI = await pipeline.verifyCleanupKey(provider: .openAI, apiKey: "   ")
         #expect(emptyOpenAI.isValid == false)
     }
+
+    @Test("Injects style preset and custom instructions before locked OUTPUT FORMAT contract")
+    func twoLayerPromptComposition() {
+        let pipeline = DictationPipeline()
+
+        // Natural Clean + empty custom instructions stays byte-for-byte identical to core prompt
+        let defaultPrefix = pipeline.buildStaticPrefix(config: .default)
+        #expect(!defaultPrefix.contains("<style_instructions>"))
+        #expect(defaultPrefix.hasPrefix(ClearDictationConstants.defaultSystemPrompt))
+
+        // Style + custom instructions are injected BEFORE OUTPUT FORMAT so <output> contract stays last
+        var styled = DictationConfig.default
+        styled.style = .conciseChat
+        styled.customInstructions = "Never use em-dashes. Use UK spelling."
+
+        let styledPrefix = pipeline.buildStaticPrefix(config: styled)
+        let styleRange = styledPrefix.range(of: "<style_instructions>")
+        let outputFormatRange = styledPrefix.range(of: "OUTPUT FORMAT:")
+
+        #expect(styleRange != nil)
+        #expect(outputFormatRange != nil)
+        #expect(styleRange!.lowerBound < outputFormatRange!.lowerBound)
+        #expect(styledPrefix.contains("Never use em-dashes. Use UK spelling."))
+        #expect(styledPrefix.contains("chat apps"))
+    }
 }

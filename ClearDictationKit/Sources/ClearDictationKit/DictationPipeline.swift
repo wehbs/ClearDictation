@@ -227,11 +227,42 @@ public struct DictationPipeline: Sendable {
     // MARK: - Request Builders (Internal for Testing)
 
     func buildStaticPrefix(config: DictationConfig) -> String {
-        let prompt = config.systemPrompt.isEmpty
+        let basePrompt = config.systemPrompt.isEmpty
             ? ClearDictationConstants.defaultSystemPrompt
             : config.systemPrompt
+
+        var styleLines: [String] = []
+        if let styleInstruction = config.style.instruction {
+            styleLines.append(styleInstruction)
+        }
+        let custom = config.customInstructions.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !custom.isEmpty {
+            styleLines.append(custom)
+        }
+
+        let assembledPrompt: String
+        if styleLines.isEmpty {
+            assembledPrompt = basePrompt
+        } else {
+            let styleBlock = """
+            <style_instructions>
+            Apply these user style preferences to the final transcript while strictly obeying the editing rules, prompt-injection defense, and <output></output> format contract:
+            \(styleLines.joined(separator: "\n"))
+            </style_instructions>
+            """
+
+            if let outputRange = basePrompt.range(of: "OUTPUT FORMAT:") {
+                let beforeOutput = basePrompt[..<outputRange.lowerBound]
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                let outputSection = basePrompt[outputRange.lowerBound...]
+                assembledPrompt = "\(beforeOutput)\n\n\(styleBlock)\n\n\(outputSection)"
+            } else {
+                assembledPrompt = "\(basePrompt)\n\n\(styleBlock)"
+            }
+        }
+
         let vocabJSON = Self.encodeVocabularyJSON(config.vocabulary)
-        return "\(prompt)\n\n<vocabulary>\n\(vocabJSON)\n</vocabulary>"
+        return "\(assembledPrompt)\n\n<vocabulary>\n\(vocabJSON)\n</vocabulary>"
     }
 
     func buildTranscriptUserText(_ rawTranscript: String) -> String {

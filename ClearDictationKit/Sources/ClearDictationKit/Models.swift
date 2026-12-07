@@ -54,6 +54,59 @@ public enum OpenAIServiceTier: String, Codable, CaseIterable, Sendable, Identifi
     }
 }
 
+public enum DictationStyle: String, Codable, CaseIterable, Sendable, Identifiable {
+    case naturalClean
+    case conciseChat
+    case polishedEmail
+    case veryCasual
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .naturalClean: "Natural Clean"
+        case .conciseChat: "Concise Chat"
+        case .polishedEmail: "Polished Email"
+        case .veryCasual: "very casual"
+        }
+    }
+
+    public var subtitle: String {
+        switch self {
+        case .naturalClean: "Self-corrections, filler removal & clean punctuation"
+        case .conciseChat: "Tight, conversational phrasing for Messages & Slack"
+        case .polishedEmail: "Clear structure, grammar & professional tone"
+        case .veryCasual: "lowercase, relaxed punctuation"
+        }
+    }
+
+    public var exampleText: String {
+        switch self {
+        case .naturalClean:
+            "Tell Sophie I'm leaving in 5 minutes and picking up coffee on the way."
+        case .conciseChat:
+            "Leaving in 5, grabbing coffee on the way"
+        case .polishedEmail:
+            "Hi team, I'll send over the updated deck by 3:00 PM today. Let me know if you have any feedback."
+        case .veryCasual:
+            "hey are you free for lunch tomorrow? let's do 12 if that works for you"
+        }
+    }
+
+    public var instruction: String? {
+        switch self {
+        case .naturalClean:
+            nil
+        case .conciseChat:
+            "Keep phrasing tight and conversational for chat apps (Messages, Slack, WhatsApp). Preserve the speaker's exact intent while trimming rambling phrasing and avoiding overly stiff punctuation."
+        case .polishedEmail:
+            "Use clear paragraph breaks, crisp grammar, and polished punctuation suited for professional email or notes while keeping the speaker's natural voice."
+        case .veryCasual:
+            "Write in a very casual texting style: use lowercase at the start of sentences unless it is a proper noun or 'I', keep question marks, and omit trailing periods."
+        }
+    }
+}
+
 public struct DictationConfig: Codable, Equatable, Sendable {
     public var provider: CleanupProvider
     public var model: String
@@ -63,6 +116,8 @@ public struct DictationConfig: Codable, Equatable, Sendable {
     public var language: String
     public var vocabulary: [String: String]
     public var systemPrompt: String
+    public var style: DictationStyle
+    public var customInstructions: String
     public var voiceIsolation: Bool
     public var hapticsEnabled: Bool
     public var saveHistory: Bool
@@ -76,6 +131,8 @@ public struct DictationConfig: Codable, Equatable, Sendable {
         language: String = "en",
         vocabulary: [String: String] = ClearDictationConstants.defaultVocabulary,
         systemPrompt: String = ClearDictationConstants.defaultSystemPrompt,
+        style: DictationStyle = .naturalClean,
+        customInstructions: String = "",
         voiceIsolation: Bool = true,
         hapticsEnabled: Bool = true,
         saveHistory: Bool = true
@@ -88,6 +145,8 @@ public struct DictationConfig: Codable, Equatable, Sendable {
         self.language = language
         self.vocabulary = vocabulary
         self.systemPrompt = systemPrompt
+        self.style = style
+        self.customInstructions = customInstructions
         self.voiceIsolation = voiceIsolation
         self.hapticsEnabled = hapticsEnabled
         self.saveHistory = saveHistory
@@ -106,6 +165,8 @@ public struct DictationConfig: Codable, Equatable, Sendable {
         self.language = try container.decodeIfPresent(String.self, forKey: .language) ?? defaults.language
         self.vocabulary = try container.decodeIfPresent([String: String].self, forKey: .vocabulary) ?? defaults.vocabulary
         self.systemPrompt = try container.decodeIfPresent(String.self, forKey: .systemPrompt) ?? defaults.systemPrompt
+        self.style = try container.decodeIfPresent(DictationStyle.self, forKey: .style) ?? defaults.style
+        self.customInstructions = try container.decodeIfPresent(String.self, forKey: .customInstructions) ?? defaults.customInstructions
         self.voiceIsolation = try container.decodeIfPresent(Bool.self, forKey: .voiceIsolation) ?? defaults.voiceIsolation
         self.hapticsEnabled = try container.decodeIfPresent(Bool.self, forKey: .hapticsEnabled) ?? defaults.hapticsEnabled
         self.saveHistory = try container.decodeIfPresent(Bool.self, forKey: .saveHistory) ?? defaults.saveHistory

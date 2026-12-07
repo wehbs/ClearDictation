@@ -30,48 +30,6 @@ struct ModelPreset: Identifiable, Hashable {
     ]
 }
 
-struct DictationStylePreset: Identifiable, Equatable {
-    let id: String
-    let title: String
-    let subtitle: String
-    let exampleText: String
-    let prompt: String
-
-    static let all: [DictationStylePreset] = [
-        DictationStylePreset(
-            id: "default",
-            title: "Natural Clean",
-            subtitle: "Self-corrections, filler removal & clean punctuation",
-            exampleText: "Tell Sophie I'm leaving in 5 minutes and picking up coffee on the way.",
-            prompt: ClearDictationConstants.defaultSystemPrompt
-        ),
-        DictationStylePreset(
-            id: "concise",
-            title: "Concise Chat",
-            subtitle: "Tight, conversational phrasing for Messages & Slack",
-            exampleText: "Leaving in 5, grabbing coffee on the way",
-            prompt: ClearDictationConstants.defaultSystemPrompt
-                + "\nADDITIONAL STYLE:\nKeep phrasing tight and conversational for chat apps (Messages, Slack, WhatsApp). Preserve the speaker's exact intent while trimming rambling phrasing and avoiding overly stiff punctuation."
-        ),
-        DictationStylePreset(
-            id: "formal",
-            title: "Polished Email",
-            subtitle: "Clear structure, grammar & professional tone",
-            exampleText: "Hi team, I'll send over the updated deck by 3:00 PM today. Let me know if you have any feedback.",
-            prompt: ClearDictationConstants.defaultSystemPrompt
-                + "\nADDITIONAL STYLE:\nUse clear paragraph breaks, crisp grammar, and polished punctuation suited for professional email or notes while keeping the speaker's natural voice."
-        ),
-        DictationStylePreset(
-            id: "casual",
-            title: "very casual",
-            subtitle: "lowercase, relaxed punctuation",
-            exampleText: "hey are you free for lunch tomorrow? let's do 12 if that works for you",
-            prompt: ClearDictationConstants.defaultSystemPrompt
-                + "\nADDITIONAL STYLE:\nWrite in a very casual texting style: use lowercase at the start of sentences unless it is a proper noun or 'I', keep question marks, and omit trailing periods."
-        ),
-    ]
-}
-
 @MainActor
 @Observable
 final class AppViewModel {
@@ -107,7 +65,12 @@ final class AppViewModel {
         self.settingsStore = settingsStore
         self.keychain = keychain
         self.pipeline = pipeline
-        let loadedConfig = settingsStore.loadConfig()
+        var loadedConfig = settingsStore.loadConfig()
+        // Keep the core engine prompt app-managed so protocol tags & safety rules stay intact.
+        if loadedConfig.systemPrompt != ClearDictationConstants.defaultSystemPrompt {
+            loadedConfig.systemPrompt = ClearDictationConstants.defaultSystemPrompt
+            settingsStore.saveConfig(loadedConfig)
+        }
         let loadedKeys = keychain.loadKeys()
         self.config = loadedConfig
         self.keys = loadedKeys
@@ -160,12 +123,12 @@ final class AppViewModel {
         return Double(totalMs) / Double(history.count) / 1000.0
     }
 
-    var activeStylePreset: DictationStylePreset? {
-        DictationStylePreset.all.first { $0.prompt == config.systemPrompt }
+    var activeStyleLabel: String {
+        config.style.displayName
     }
 
-    var activeStyleLabel: String {
-        activeStylePreset?.title ?? "Custom"
+    var hasCustomInstructions: Bool {
+        !trimmed(config.customInstructions).isEmpty
     }
 
     var sortedVocabularyEntries: [(term: String, rule: String)] {
@@ -323,10 +286,18 @@ final class AppViewModel {
         saveConfig()
     }
 
-    func applyStylePreset(_ preset: DictationStylePreset) {
-        config.systemPrompt = preset.prompt
+    func selectStyle(_ style: DictationStyle) {
+        guard config.style != style else { return }
+        config.style = style
+        config.systemPrompt = ClearDictationConstants.defaultSystemPrompt
         saveConfig()
-        showToast("Style set to \(preset.title)")
+        showToast("Style set to \(style.displayName)")
+    }
+
+    func clearCustomInstructions() {
+        config.customInstructions = ""
+        saveConfig()
+        showToast("Custom instructions cleared")
     }
 
     // MARK: - Vocabulary & Prompt
@@ -352,12 +323,6 @@ final class AppViewModel {
         config.vocabulary = ClearDictationConstants.defaultVocabulary
         saveConfig()
         showToast("Dictionary reset")
-    }
-
-    func resetSystemPromptToDefault() {
-        config.systemPrompt = ClearDictationConstants.defaultSystemPrompt
-        saveConfig()
-        showToast("Prompt reset to default")
     }
 
     // MARK: - History & Held Dictation
