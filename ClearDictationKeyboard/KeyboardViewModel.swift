@@ -50,12 +50,15 @@ final class KeyboardViewModel {
         var guidanceText: String {
             switch self {
             case .fullAccessRequired:
-                return "Enable Allow Full Access in Settings → Keyboards → ClearDictation for mic & network."
+                return "Enable Allow Full Access in Settings → Keyboards → Clear Dictation for mic & network."
             case .missingAPIKeys(let providerName):
-                return "Open ClearDictation to add your Groq and \(providerName) API keys."
+                return "Tap to open Clear Dictation and add your Groq and \(providerName) API keys."
             }
         }
     }
+
+    private static let quickTapLockThreshold: TimeInterval = 0.35
+    private static let waveformBarCount = 10
 
     private(set) var state: DictationState = .idle
     private(set) var config: DictationConfig
@@ -63,10 +66,13 @@ final class KeyboardViewModel {
     private(set) var isAPIReady: Bool = false
     private(set) var heldDictation: HeldDictation?
     private(set) var needsInputModeSwitchKey: Bool = true
-    private(set) var lastInsertedCharacterCount: Int = 0
+    private(set) var lastInsertedText: String?
+    private(set) var recentAudioLevels: [Float] = Array(repeating: 0.08, count: waveformBarCount)
+    private(set) var canRetryLastCapture: Bool = false
 
     var canUndoLastDictation: Bool {
-        lastInsertedCharacterCount > 0
+        guard let lastInsertedText, !lastInsertedText.isEmpty else { return false }
+        return true
     }
 
     var setupIssue: SetupIssue? {
@@ -94,12 +100,14 @@ final class KeyboardViewModel {
 
     private var proxyProvider: (() -> UITextDocumentProxy?)?
     private var advanceInputModeHandler: (() -> Void)?
+    private var openURLHandler: ((URL) -> Void)?
 
     private var isKeyboardVisible = false
     private var sessionID: UInt64 = 0
     private var isStartingCapture = false
     private var pendingReleaseWhileStarting = false
     private var activeRecordingStartedAt: Date?
+    private var retryableWavURL: URL?
 
     private var startTask: Task<Void, Never>?
     private var pipelineTask: Task<Void, Never>?
@@ -123,10 +131,12 @@ final class KeyboardViewModel {
 
     func bind(
         proxyProvider: @escaping () -> UITextDocumentProxy?,
-        advanceInputMode: @escaping () -> Void
+        advanceInputMode: @escaping () -> Void,
+        openURL: @escaping (URL) -> Void
     ) {
         self.proxyProvider = proxyProvider
         self.advanceInputModeHandler = advanceInputMode
+        self.openURLHandler = openURL
     }
 
     func handleAppear(
@@ -144,6 +154,15 @@ final class KeyboardViewModel {
 
     func handleInputModeSwitchKeyChanged(_ needsSwitchKey: Bool) {
         needsInputModeSwitchKey = needsSwitchKey
+    }
+
+    func handleTextDidChange() {
+        guard let expected = lastInsertedText else { return }
+        guard let before = proxyProvider?()?.documentContextBeforeInput,
+              before.hasSuffix(expected) else {
+            lastInsertedText = nil
+            return
+        }
     }
 
     func handleDisappear() {
@@ -167,6 +186,7 @@ final class KeyboardViewModel {
         startTask = nil
         statusResetTask?.cancel()
         statusResetTask = nil
+        clearRetryableAudio()
         webCapture.teardown()
     }
 
@@ -193,17 +213,19 @@ final class KeyboardViewModel {
     }
 
     func endHoldToTalk() {
-        guard case .recording(_, let locked, _) = state, !locked else { return }
+        guard case .recording(let startedAt, let locked, let level) = state, !locked else { return }
+
+        let elapsed = activeRecordingStartedAt.map { Date().timeIntervalSince($0) } ?? 0
+        if elapsed < Self.quickTapLockThreshold {
+            // Quick tap seamlessly transitions into Hands-Free recording instead of erroring.
+            pendingReleaseWhileStarting = false
+            state = .recording(startedAt: startedAt, locked: true, level: level)
+            triggerImpact(.medium)
+            return
+        }
 
         if isStartingCapture {
-            let elapsed = activeRecordingStartedAt.map { Date().timeIntervalSince($0) } ?? 0
-            if elapsed < 0.25 {
-                // Quick accidental tap on Hold-to-Talk: cancel gracefully instead of erroring.
-                cancelActiveRecording()
-                showTransientError("Hold to speak, or tap Hands-Free")
-            } else {
-                pendingReleaseWhileStarting = true
-            }
+            pendingReleaseWhileStarting = true
             return
         }
 
@@ -238,6 +260,7 @@ final class KeyboardViewModel {
     func cancelActiveOperation() {
         statusResetTask?.cancel()
         statusResetTask = nil
+        clearRetryableAudio()
 
         if state.isRecording {
             cancelActiveRecording()
@@ -259,16 +282,44 @@ final class KeyboardViewModel {
         }
     }
 
+    func retryLastDictation() {
+        guard let wavURL = retryableWavURL else { return }
+        guard FileManager.default.fileExists(atPath: wavURL.path) else {
+            clearRetryableAudio()
+            showTransientError("Recording expired — please speak again", duration: 2.5)
+            return
+        }
+
+        refreshEnvironment()
+        guard ensureReadyForDictation() else { return }
+
+        statusResetTask?.cancel()
+        statusResetTask = nil
+        sessionID &+= 1
+        let currentSession = sessionID
+        state = .transcribing
+        triggerImpact(.light)
+
+        let activeConfig = config
+        let keys = keychain.loadKeys()
+        runPipeline(wavURL: wavURL, config: activeConfig, keys: keys, sessionID: currentSession)
+    }
+
+    func openCompanionSettings() {
+        guard let url = URL(string: "cleardictation://settings") else { return }
+        openURLHandler?(url)
+    }
+
     // MARK: - Held Dictation Recovery
 
     func insertHeldDictation() {
         guard let held = heldDictation else { return }
-        let insertedCount = insertFormattedText(held.text)
+        let inserted = insertFormattedText(held.text)
         settingsStore.clearHeldDictation()
         heldDictation = nil
 
-        guard insertedCount > 0 else { return }
-        lastInsertedCharacterCount = insertedCount
+        guard let inserted else { return }
+        lastInsertedText = inserted
         triggerNotification(.success)
         showInsertedPreview(held.text)
     }
@@ -282,10 +333,15 @@ final class KeyboardViewModel {
     // MARK: - Utility Keys
 
     func undoLastDictation() {
-        guard lastInsertedCharacterCount > 0, let proxy = proxyProvider?() else { return }
-        let count = lastInsertedCharacterCount
-        lastInsertedCharacterCount = 0
-        for _ in 0..<count {
+        guard let inserted = lastInsertedText, !inserted.isEmpty, let proxy = proxyProvider?() else { return }
+        lastInsertedText = nil
+
+        // Only delete if the cursor is still immediately after the inserted dictation.
+        guard let before = proxy.documentContextBeforeInput, before.hasSuffix(inserted) else {
+            return
+        }
+
+        for _ in 0..<inserted.count {
             proxy.deleteBackward()
         }
         if case .inserted = state {
@@ -297,19 +353,19 @@ final class KeyboardViewModel {
     }
 
     func insertSpace() {
-        lastInsertedCharacterCount = 0
+        lastInsertedText = nil
         proxyProvider?()?.insertText(" ")
         triggerImpact(.light)
     }
 
     func insertReturn() {
-        lastInsertedCharacterCount = 0
+        lastInsertedText = nil
         proxyProvider?()?.insertText("\n")
         triggerImpact(.light)
     }
 
     func deleteBackward(withHaptic: Bool = true) {
-        lastInsertedCharacterCount = 0
+        lastInsertedText = nil
         proxyProvider?()?.deleteBackward()
         if withHaptic {
             triggerImpact(.light)
@@ -348,6 +404,8 @@ final class KeyboardViewModel {
         statusResetTask?.cancel()
         statusResetTask = nil
         startTask?.cancel()
+        clearRetryableAudio()
+        recentAudioLevels = Array(repeating: 0.08, count: Self.waveformBarCount)
 
         sessionID &+= 1
         let currentSession = sessionID
@@ -369,9 +427,12 @@ final class KeyboardViewModel {
                     onLevel: { [weak self] peak in
                         guard let self, self.sessionID == currentSession else { return }
                         if case .recording(let started, let isLocked, let previousLevel) = self.state {
-                            // Smooth level slightly for fluid visual rings.
+                            // Smooth level slightly for fluid visual rings and rolling waveform bars.
                             let smoothed = max(peak, previousLevel * 0.65)
                             self.state = .recording(startedAt: started, locked: isLocked, level: smoothed)
+                            let barHeight = min(1.0, max(0.08, pow(peak, 0.65)))
+                            self.recentAudioLevels.removeFirst()
+                            self.recentAudioLevels.append(barHeight)
                         }
                     },
                     onError: { [weak self] message in
@@ -446,20 +507,41 @@ final class KeyboardViewModel {
                 return
             }
 
-            defer {
+            guard self.sessionID == currentSession, !Task.isCancelled else {
                 try? FileManager.default.removeItem(at: captureResult.wavURL)
+                return
             }
 
-            guard self.sessionID == currentSession, !Task.isCancelled else { return }
-
             guard captureResult.frames > 0, captureResult.durationSeconds >= 0.2 else {
+                try? FileManager.default.removeItem(at: captureResult.wavURL)
                 self.showTransientError("Hold a little longer to speak", duration: 2.2)
                 return
             }
 
+            self.retryableWavURL = captureResult.wavURL
+            self.canRetryLastCapture = true
+            self.runPipeline(
+                wavURL: captureResult.wavURL,
+                config: activeConfig,
+                keys: keys,
+                sessionID: currentSession
+            )
+        }
+    }
+
+    private func runPipeline(
+        wavURL: URL,
+        config activeConfig: DictationConfig,
+        keys: APIKeys,
+        sessionID currentSession: UInt64
+    ) {
+        pipelineTask?.cancel()
+        pipelineTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+
             do {
                 let result = try await self.pipeline.run(
-                    wavURL: captureResult.wavURL,
+                    wavURL: wavURL,
                     config: activeConfig,
                     keys: keys,
                     onStage: { [weak self] stage in
@@ -477,18 +559,23 @@ final class KeyboardViewModel {
 
                 guard self.sessionID == currentSession, !Task.isCancelled else { return }
 
-                let historyItem = DictationHistoryItem(
-                    id: UUID(),
-                    createdAt: Date(),
-                    rawTranscript: result.rawTranscript,
-                    cleanedText: result.cleanedText,
-                    provider: activeConfig.provider,
-                    model: activeConfig.model,
-                    transcriptionMs: result.transcriptionMs,
-                    cleanupMs: result.cleanupMs,
-                    cachedInputTokens: result.cachedInputTokens
-                )
-                self.settingsStore.appendHistory(historyItem)
+                // Audio succeeded — remove temp WAV file now.
+                self.clearRetryableAudio()
+
+                if activeConfig.saveHistory {
+                    let historyItem = DictationHistoryItem(
+                        id: UUID(),
+                        createdAt: Date(),
+                        rawTranscript: result.rawTranscript,
+                        cleanedText: result.cleanedText,
+                        provider: activeConfig.provider,
+                        model: activeConfig.model,
+                        transcriptionMs: result.transcriptionMs,
+                        cleanupMs: result.cleanupMs,
+                        cachedInputTokens: result.cachedInputTokens
+                    )
+                    self.settingsStore.appendHistory(historyItem)
+                }
 
                 let cleaned = result.cleanedText.trimmingCharacters(in: .whitespacesAndNewlines)
                 guard !cleaned.isEmpty else {
@@ -497,8 +584,8 @@ final class KeyboardViewModel {
                 }
 
                 if self.isKeyboardVisible, self.proxyProvider?() != nil {
-                    let insertedCount = self.insertFormattedText(cleaned)
-                    self.lastInsertedCharacterCount = insertedCount
+                    let inserted = self.insertFormattedText(cleaned)
+                    self.lastInsertedText = inserted
                     self.triggerNotification(.success)
                     self.showInsertedPreview(cleaned)
                 } else {
@@ -510,18 +597,34 @@ final class KeyboardViewModel {
             } catch {
                 guard self.sessionID == currentSession, !Task.isCancelled else { return }
                 self.triggerNotification(.error)
-                self.showTransientError(Self.userFriendlyError(error), duration: 4.5)
+                // Keep retryableWavURL on network/API errors so user can tap Retry without re-speaking.
+                let isRetryable = Self.isRetryableError(error)
+                if !isRetryable {
+                    self.clearRetryableAudio()
+                }
+                self.showTransientError(
+                    Self.userFriendlyError(error),
+                    duration: isRetryable ? 8.0 : 4.5
+                )
             }
         }
     }
 
+    private func clearRetryableAudio() {
+        if let url = retryableWavURL {
+            try? FileManager.default.removeItem(at: url)
+            retryableWavURL = nil
+        }
+        canRetryLastCapture = false
+    }
+
     @discardableResult
-    private func insertFormattedText(_ text: String) -> Int {
-        guard let proxy = proxyProvider?() else { return 0 }
+    private func insertFormattedText(_ text: String) -> String? {
+        guard let proxy = proxyProvider?() else { return nil }
         let formatted = Self.formattedInsertion(for: text, contextBeforeInput: proxy.documentContextBeforeInput)
-        guard !formatted.isEmpty else { return 0 }
+        guard !formatted.isEmpty else { return nil }
         proxy.insertText(formatted)
-        return formatted.count
+        return formatted
     }
 
     private func showInsertedPreview(_ preview: String) {
@@ -548,13 +651,37 @@ final class KeyboardViewModel {
         }
     }
 
+    private static func isRetryableError(_ error: Error) -> Bool {
+        if let pipelineError = error as? DictationPipelineError {
+            switch pipelineError {
+            case .emptyAudio, .emptyTranscript, .missingGroqKey, .missingCleanupKey:
+                return false
+            case .httpError(_, let code, _):
+                return code != 401 && code != 403
+            case .invalidResponse:
+                return true
+            }
+        }
+        return true
+    }
+
     private static func userFriendlyError(_ error: Error) -> String {
+        if let urlError = error as? URLError {
+            switch urlError.code {
+            case .notConnectedToInternet, .networkConnectionLost:
+                return "No internet connection"
+            case .timedOut:
+                return "Request timed out"
+            default:
+                break
+            }
+        }
         if let pipelineError = error as? DictationPipelineError {
             switch pipelineError {
             case .missingGroqKey:
-                return "Add Groq API key in ClearDictation"
+                return "Add Groq API key in Clear Dictation"
             case .missingCleanupKey(let provider):
-                return "Add \(provider.displayName) API key in ClearDictation"
+                return "Add \(provider.displayName) API key in Clear Dictation"
             case .emptyAudio:
                 return "No audio captured — try again"
             case .emptyTranscript:

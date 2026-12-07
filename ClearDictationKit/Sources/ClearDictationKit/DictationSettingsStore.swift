@@ -64,6 +64,16 @@ public final class DictationSettingsStore: Sendable {
         }
     }
 
+    public func deleteHistoryItem(id: UUID) {
+        lock.withLock {
+            var items = loadHistoryUnlocked()
+            items.removeAll { $0.id == id }
+            if let data = try? JSONEncoder().encode(items) {
+                defaults.set(data, forKey: StorageKey.history)
+            }
+        }
+    }
+
     public func clearHistory() {
         lock.withLock {
             defaults.removeObject(forKey: StorageKey.history)

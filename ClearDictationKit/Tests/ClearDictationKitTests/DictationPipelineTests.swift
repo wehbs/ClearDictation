@@ -287,8 +287,9 @@ struct DictationPipelineTests {
 
         #expect(
             request.url?.absoluteString
-                == "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=AIza-test-key"
+                == "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent"
         )
+        #expect(request.value(forHTTPHeaderField: "x-goog-api-key") == "AIza-test-key")
         #expect(request.httpMethod == "POST")
 
         let json = try jsonObject(from: request.httpBody)
@@ -519,5 +520,39 @@ struct DictationPipelineTests {
         await #expect(throws: DictationPipelineError.emptyAudio) {
             _ = try await pipeline.transcribeAudio(wavURL: missingFile, config: .default, groqAPIKey: "gsk")
         }
+    }
+
+    @Test("Verifies Groq and cleanup API keys via lightweight models endpoints")
+    func verifiesAPIKeys() async {
+        let sessionID = UUID().uuidString
+        MockURLProtocol.register(id: sessionID) { request in
+            let url = try #require(request.url)
+            if url.host == "api.groq.com" {
+                let ok = request.value(forHTTPHeaderField: "Authorization") == "Bearer gsk_good"
+                let resp = HTTPURLResponse(url: url, statusCode: ok ? 200 : 401, httpVersion: nil, headerFields: nil)!
+                return (resp, Data(#"{"data":[]}"#.utf8))
+            }
+            if url.host == "generativelanguage.googleapis.com" {
+                let ok = request.value(forHTTPHeaderField: "x-goog-api-key") == "AIza_good"
+                let resp = HTTPURLResponse(url: url, statusCode: ok ? 200 : 403, httpVersion: nil, headerFields: nil)!
+                return (resp, Data(#"{"models":[]}"#.utf8))
+            }
+            throw URLError(.unsupportedURL)
+        }
+        defer { MockURLProtocol.unregister(id: sessionID) }
+
+        let pipeline = DictationPipeline(session: MockURLProtocol.makeSession(id: sessionID))
+        let goodGroq = await pipeline.verifyGroqKey("gsk_good")
+        #expect(goodGroq.isValid == true)
+
+        let badGroq = await pipeline.verifyGroqKey("gsk_bad")
+        #expect(badGroq.isValid == false)
+        #expect(badGroq.detail == "Invalid API key")
+
+        let goodGemini = await pipeline.verifyCleanupKey(provider: .gemini, apiKey: "AIza_good")
+        #expect(goodGemini.isValid == true)
+
+        let emptyOpenAI = await pipeline.verifyCleanupKey(provider: .openAI, apiKey: "   ")
+        #expect(emptyOpenAI.isValid == false)
     }
 }

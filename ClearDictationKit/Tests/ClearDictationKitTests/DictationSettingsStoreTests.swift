@@ -47,6 +47,7 @@ struct DictationSettingsStoreTests {
         #expect(decoded.language == "fr")
         #expect(decoded.enablePromptCache == true)
         #expect(decoded.reasoningEffort == .medium)
+        #expect(decoded.saveHistory == true)
         #expect(decoded.systemPrompt == ClearDictationConstants.defaultSystemPrompt)
     }
 
@@ -83,6 +84,11 @@ struct DictationSettingsStoreTests {
         #expect(loaded.count == 2)
         #expect(loaded[0] == second)
         #expect(loaded[1] == first)
+
+        store.deleteHistoryItem(id: second.id)
+        let afterDelete = store.loadHistory()
+        #expect(afterDelete.count == 1)
+        #expect(afterDelete[0] == first)
 
         store.clearHistory()
         #expect(store.loadHistory().isEmpty)

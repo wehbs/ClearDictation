@@ -4,6 +4,16 @@ import SwiftUI
 struct HistoryView: View {
     @Bindable var viewModel: AppViewModel
     @State private var showClearHistoryConfirmation = false
+    @State private var searchText = ""
+
+    private var filteredHistory: [DictationHistoryItem] {
+        let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !query.isEmpty else { return viewModel.history }
+        return viewModel.history.filter {
+            $0.cleanedText.localizedCaseInsensitiveContains(query) ||
+            $0.rawTranscript.localizedCaseInsensitiveContains(query)
+        }
+    }
 
     var body: some View {
         NavigationStack {
@@ -32,23 +42,38 @@ struct HistoryView: View {
 
                         if !viewModel.history.isEmpty {
                             Section {
-                                ForEach(viewModel.history) { item in
-                                    HistoryItemRow(
-                                        item: item,
-                                        onCopy: { viewModel.copyToClipboard($0) }
-                                    )
+                                if filteredHistory.isEmpty {
+                                    Text("No dictations match \"\(searchText)\".")
+                                        .font(.subheadline)
+                                        .foregroundStyle(.secondary)
+                                        .padding(.vertical, 4)
+                                } else {
+                                    ForEach(filteredHistory) { item in
+                                        HistoryItemRow(
+                                            item: item,
+                                            onCopy: { viewModel.copyToClipboard($0) }
+                                        )
+                                        .swipeActions(edge: .trailing, allowsFullSwipe: true) {
+                                            Button(role: .destructive) {
+                                                viewModel.deleteHistoryItem(item)
+                                            } label: {
+                                                Label("Delete", systemImage: "trash")
+                                            }
+                                        }
+                                    }
                                 }
                             } header: {
                                 HStack {
                                     Text("Recent Dictations")
                                     Spacer()
-                                    Text("\(viewModel.history.count)")
+                                    Text("\(filteredHistory.count)")
                                         .font(.caption.monospacedDigit())
                                         .foregroundStyle(.secondary)
                                 }
                             }
                         }
                     }
+                    .searchable(text: $searchText, prompt: "Search dictations")
                     .refreshable {
                         viewModel.refreshHistory()
                     }

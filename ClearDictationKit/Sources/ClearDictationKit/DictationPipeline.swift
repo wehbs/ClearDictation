@@ -11,9 +11,9 @@ public enum DictationPipelineError: LocalizedError, Equatable, Sendable {
     public var errorDescription: String? {
         switch self {
         case .missingGroqKey:
-            "Missing Groq API key. Add your Groq key in ClearDictation settings."
+            "Missing Groq API key. Add your Groq key in Clear Dictation settings."
         case .missingCleanupKey(let provider):
-            "Missing \(provider.displayName) API key. Add your key in ClearDictation settings."
+            "Missing \(provider.displayName) API key. Add your key in Clear Dictation settings."
         case .emptyAudio:
             "No audio was recorded."
         case .emptyTranscript:
@@ -38,6 +38,9 @@ public struct DictationPipeline: Sendable {
     private static let openAIPromptCacheKey = "dictation-sol-fast-medium-v1"
     private static let anthropicPrimaryModel = "claude-sonnet-5-5"
     private static let anthropicFallbackModel = "claude-sonnet-5"
+    private static let sttTimeoutSeconds: TimeInterval = 20
+    private static let cleanupTimeoutSeconds: TimeInterval = 25
+    private static let keyCheckTimeoutSeconds: TimeInterval = 10
     private static let wavHeaderSize = 44
 
     private let session: URLSession
@@ -156,6 +159,71 @@ public struct DictationPipeline: Sendable {
         )
     }
 
+    // MARK: - Lightweight API Key Verification
+
+    public func verifyGroqKey(_ apiKey: String) async -> KeyCheckResult {
+        let trimmed = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            return KeyCheckResult(isValid: false, detail: "Missing Groq API key")
+        }
+
+        var request = URLRequest(url: URL(string: "https://api.groq.com/openai/v1/models")!)
+        request.httpMethod = "GET"
+        request.timeoutInterval = Self.keyCheckTimeoutSeconds
+        request.setValue("Bearer \(trimmed)", forHTTPHeaderField: "Authorization")
+        return await performKeyCheck(request, providerName: "Groq")
+    }
+
+    public func verifyCleanupKey(provider: CleanupProvider, apiKey: String) async -> KeyCheckResult {
+        let trimmed = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            return KeyCheckResult(isValid: false, detail: "Missing \(provider.displayName) API key")
+        }
+
+        var request: URLRequest
+        switch provider {
+        case .openAI:
+            request = URLRequest(url: URL(string: "https://api.openai.com/v1/models")!)
+            request.setValue("Bearer \(trimmed)", forHTTPHeaderField: "Authorization")
+        case .anthropic:
+            request = URLRequest(url: URL(string: "https://api.anthropic.com/v1/models")!)
+            request.setValue(trimmed, forHTTPHeaderField: "x-api-key")
+            request.setValue(Self.anthropicVersion, forHTTPHeaderField: "anthropic-version")
+        case .gemini:
+            request = URLRequest(url: URL(string: "https://generativelanguage.googleapis.com/v1beta/models")!)
+            request.setValue(trimmed, forHTTPHeaderField: "x-goog-api-key")
+        }
+        request.httpMethod = "GET"
+        request.timeoutInterval = Self.keyCheckTimeoutSeconds
+        return await performKeyCheck(request, providerName: provider.displayName)
+    }
+
+    private func performKeyCheck(_ request: URLRequest, providerName: String) async -> KeyCheckResult {
+        do {
+            let (data, response) = try await session.data(for: request)
+            guard let http = response as? HTTPURLResponse else {
+                return KeyCheckResult(isValid: false, detail: "Invalid response from \(providerName)")
+            }
+            if (200...299).contains(http.statusCode) {
+                return KeyCheckResult(isValid: true, detail: "Connected")
+            }
+            if http.statusCode == 401 || http.statusCode == 403 {
+                return KeyCheckResult(isValid: false, detail: "Invalid API key")
+            }
+            let message = Self.extractErrorMessage(from: data)
+            return KeyCheckResult(
+                isValid: false,
+                detail: message.isEmpty ? "HTTP \(http.statusCode)" : message
+            )
+        } catch let urlError as URLError where urlError.code == .notConnectedToInternet {
+            return KeyCheckResult(isValid: false, detail: "No internet connection")
+        } catch let urlError as URLError where urlError.code == .timedOut {
+            return KeyCheckResult(isValid: false, detail: "Connection timed out")
+        } catch {
+            return KeyCheckResult(isValid: false, detail: error.localizedDescription)
+        }
+    }
+
     // MARK: - Request Builders (Internal for Testing)
 
     func buildStaticPrefix(config: DictationConfig) -> String {
@@ -179,6 +247,7 @@ public struct DictationPipeline: Sendable {
     ) -> URLRequest {
         var request = URLRequest(url: Self.groqEndpoint)
         request.httpMethod = "POST"
+        request.timeoutInterval = Self.sttTimeoutSeconds
         request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
         request.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
 
@@ -266,6 +335,7 @@ public struct DictationPipeline: Sendable {
 
         var request = URLRequest(url: Self.openAIEndpoint)
         request.httpMethod = "POST"
+        request.timeoutInterval = Self.cleanupTimeoutSeconds
         request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.httpBody = try JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys])
@@ -307,6 +377,7 @@ public struct DictationPipeline: Sendable {
 
         var request = URLRequest(url: Self.anthropicEndpoint)
         request.httpMethod = "POST"
+        request.timeoutInterval = Self.cleanupTimeoutSeconds
         request.setValue(apiKey, forHTTPHeaderField: "x-api-key")
         request.setValue(Self.anthropicVersion, forHTTPHeaderField: "anthropic-version")
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
@@ -330,7 +401,6 @@ public struct DictationPipeline: Sendable {
         components.scheme = "https"
         components.host = "generativelanguage.googleapis.com"
         components.percentEncodedPath = "/v1beta/models/\(encodedModel):generateContent"
-        components.queryItems = [URLQueryItem(name: "key", value: apiKey)]
 
         guard let url = components.url else {
             throw DictationPipelineError.invalidResponse(stage: "Cleanup (Gemini)")
@@ -357,6 +427,8 @@ public struct DictationPipeline: Sendable {
 
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
+        request.timeoutInterval = Self.cleanupTimeoutSeconds
+        request.setValue(apiKey, forHTTPHeaderField: "x-goog-api-key")
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.httpBody = try JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys])
         return request

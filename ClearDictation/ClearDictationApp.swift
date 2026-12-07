@@ -8,6 +8,9 @@ struct ClearDictationApp: App {
     var body: some Scene {
         WindowGroup {
             ContentView(viewModel: viewModel)
+                .onOpenURL { url in
+                    viewModel.handleDeepLink(url)
+                }
                 .onChange(of: scenePhase) { _, newPhase in
                     if newPhase == .active {
                         viewModel.refreshLiveState()

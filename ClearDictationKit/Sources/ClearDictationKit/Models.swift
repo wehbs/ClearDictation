@@ -65,6 +65,7 @@ public struct DictationConfig: Codable, Equatable, Sendable {
     public var systemPrompt: String
     public var voiceIsolation: Bool
     public var hapticsEnabled: Bool
+    public var saveHistory: Bool
 
     public init(
         provider: CleanupProvider = .openAI,
@@ -76,7 +77,8 @@ public struct DictationConfig: Codable, Equatable, Sendable {
         vocabulary: [String: String] = ClearDictationConstants.defaultVocabulary,
         systemPrompt: String = ClearDictationConstants.defaultSystemPrompt,
         voiceIsolation: Bool = true,
-        hapticsEnabled: Bool = true
+        hapticsEnabled: Bool = true,
+        saveHistory: Bool = true
     ) {
         self.provider = provider
         self.model = model
@@ -88,6 +90,7 @@ public struct DictationConfig: Codable, Equatable, Sendable {
         self.systemPrompt = systemPrompt
         self.voiceIsolation = voiceIsolation
         self.hapticsEnabled = hapticsEnabled
+        self.saveHistory = saveHistory
     }
 
     public static let `default` = DictationConfig()
@@ -105,6 +108,7 @@ public struct DictationConfig: Codable, Equatable, Sendable {
         self.systemPrompt = try container.decodeIfPresent(String.self, forKey: .systemPrompt) ?? defaults.systemPrompt
         self.voiceIsolation = try container.decodeIfPresent(Bool.self, forKey: .voiceIsolation) ?? defaults.voiceIsolation
         self.hapticsEnabled = try container.decodeIfPresent(Bool.self, forKey: .hapticsEnabled) ?? defaults.hapticsEnabled
+        self.saveHistory = try container.decodeIfPresent(Bool.self, forKey: .saveHistory) ?? defaults.saveHistory
     }
 }
 
@@ -205,5 +209,15 @@ public struct DictationResult: Sendable, Equatable {
         self.transcriptionMs = transcriptionMs
         self.cleanupMs = cleanupMs
         self.cachedInputTokens = cachedInputTokens
+    }
+}
+
+public struct KeyCheckResult: Sendable, Equatable {
+    public let isValid: Bool
+    public let detail: String
+
+    public init(isValid: Bool, detail: String) {
+        self.isValid = isValid
+        self.detail = detail
     }
 }

@@ -41,14 +41,50 @@ struct SettingsView: View {
                     )
 
                     if let error = viewModel.keychainSaveError {
-                        Label(error, systemImage: "exclamationmark.triangle.fill")
-                            .font(.footnote)
-                            .foregroundStyle(.red)
+                        HStack(spacing: 6) {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                            Text(error)
+                        }
+                        .font(.footnote)
+                        .foregroundStyle(.red)
                     }
+
+                    VStack(alignment: .leading, spacing: 8) {
+                        Button {
+                            Task {
+                                await viewModel.testConnections()
+                            }
+                        } label: {
+                            HStack(spacing: 6) {
+                                if viewModel.isTestingConnections {
+                                    ProgressView()
+                                        .controlSize(.small)
+                                    Text("Testing Connection…")
+                                } else {
+                                    Image(systemName: "antenna.radiowaves.left.and.right")
+                                    Text("Test API Connection")
+                                }
+                            }
+                            .frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .disabled(viewModel.isTestingConnections || !viewModel.areKeysConfigured)
+
+                        if let groqResult = viewModel.groqCheckResult,
+                           let cleanupResult = viewModel.cleanupCheckResult {
+                            HStack(spacing: 12) {
+                                ConnectionStatusBadge(name: "Groq STT", result: groqResult)
+                                ConnectionStatusBadge(name: viewModel.config.provider.displayName, result: cleanupResult)
+                            }
+                            .padding(.top, 2)
+                        }
+                    }
+                    .padding(.vertical, 2)
                 } header: {
                     Text("API Keys")
                 } footer: {
-                    Text("Keys are stored securely in the shared Keychain and automatically read by the Clear Dictation keyboard.")
+                    Text("Keys are stored securely in the shared Keychain and sent directly to Groq and your selected cleanup provider. Clear Dictation has no backend server.")
                 }
 
                 Section {
@@ -101,20 +137,30 @@ struct SettingsView: View {
                     }
                     .padding(.vertical, 4)
 
-                    Picker("OpenAI Service Tier", selection: $viewModel.config.openAIServiceTier) {
-                        ForEach(OpenAIServiceTier.allCases) { tier in
-                            Text(tier.rawValue.capitalized).tag(tier)
+                    if viewModel.config.provider == .openAI {
+                        Picker("OpenAI Service Tier", selection: $viewModel.config.openAIServiceTier) {
+                            ForEach(OpenAIServiceTier.allCases) { tier in
+                                Text(tier.rawValue.capitalized).tag(tier)
+                            }
                         }
                     }
 
-                    Picker("Reasoning Effort", selection: $viewModel.config.reasoningEffort) {
-                        ForEach(ReasoningEffort.allCases) { effort in
-                            Text(effort.rawValue.capitalized).tag(effort)
+                    if viewModel.config.provider == .openAI || viewModel.config.provider == .anthropic {
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text("Reasoning Effort")
+                                .font(.footnote)
+                                .foregroundStyle(.secondary)
+                            Picker("Reasoning Effort", selection: $viewModel.config.reasoningEffort) {
+                                ForEach(ReasoningEffort.allCases) { effort in
+                                    Text(effort.rawValue.capitalized).tag(effort)
+                                }
+                            }
+                            .pickerStyle(.segmented)
                         }
-                    }
-                    .pickerStyle(.segmented)
+                        .padding(.vertical, 2)
 
-                    Toggle("Prompt Caching", isOn: $viewModel.config.enablePromptCache)
+                        Toggle("Prompt Caching", isOn: $viewModel.config.enablePromptCache)
+                    }
 
                     HStack {
                         Text("Language")
@@ -135,18 +181,23 @@ struct SettingsView: View {
                 Section {
                     Toggle("Voice Isolation", isOn: $viewModel.config.voiceIsolation)
                     Toggle("Haptics", isOn: $viewModel.config.hapticsEnabled)
+                    Toggle("Save Dictation History", isOn: $viewModel.config.saveHistory)
                 } header: {
-                    Text("Capture & Feel")
+                    Text("Capture & Privacy")
                 } footer: {
-                    Text("Voice Isolation reduces background noise during in-keyboard capture. Haptics provide tactile cues on record start, stop, and paste.")
+                    Text("Voice Isolation reduces background noise during in-keyboard capture. Disable Save Dictation History if you prefer not to keep local transcripts.")
                 }
             }
+            .scrollDismissesKeyboard(.interactively)
             .navigationTitle("Settings")
             .onChange(of: viewModel.keys) { _, _ in
-                viewModel.saveKeys()
+                viewModel.scheduleSaveKeys()
             }
             .onChange(of: viewModel.config) { _, _ in
                 viewModel.saveConfig()
+            }
+            .onDisappear {
+                viewModel.flushPendingKeySave()
             }
         }
     }
@@ -213,5 +264,21 @@ private struct APIKeyFieldRow: View {
             }
         }
         .padding(.vertical, 2)
+    }
+}
+
+private struct ConnectionStatusBadge: View {
+    let name: String
+    let result: KeyCheckResult
+
+    var body: some View {
+        HStack(spacing: 4) {
+            Image(systemName: result.isValid ? "checkmark.circle.fill" : "xmark.circle.fill")
+                .foregroundStyle(result.isValid ? .green : .red)
+            Text(result.isValid ? "\(name): OK" : "\(name): \(result.detail)")
+                .foregroundStyle(result.isValid ? .green : .red)
+                .lineLimit(1)
+        }
+        .font(.caption.weight(.medium))
     }
 }

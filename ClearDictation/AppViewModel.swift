@@ -35,7 +35,10 @@ struct ModelPreset: Identifiable, Hashable {
 final class AppViewModel {
     private let settingsStore: DictationSettingsStore
     private let keychain: SharedKeychain
+    private let pipeline: DictationPipeline
+    private var keySaveTask: Task<Void, Never>?
 
+    var selectedTab: AppTab = .setup
     var config: DictationConfig
     var keys: APIKeys
     private(set) var savedKeysSnapshot: APIKeys
@@ -44,15 +47,20 @@ final class AppViewModel {
     private(set) var micPermission: AVAudioApplication.recordPermission
     private(set) var isKeyboardEnabled: Bool
     private(set) var keychainSaveError: String?
+    private(set) var isTestingConnections = false
+    private(set) var groqCheckResult: KeyCheckResult?
+    private(set) var cleanupCheckResult: KeyCheckResult?
 
     var playgroundText: String = ""
 
     init(
         settingsStore: DictationSettingsStore = .shared,
-        keychain: SharedKeychain = .shared
+        keychain: SharedKeychain = .shared,
+        pipeline: DictationPipeline = DictationPipeline()
     ) {
         self.settingsStore = settingsStore
         self.keychain = keychain
+        self.pipeline = pipeline
         let loadedConfig = settingsStore.loadConfig()
         let loadedKeys = keychain.loadKeys()
         self.config = loadedConfig
@@ -132,6 +140,8 @@ final class AppViewModel {
     }
 
     func saveKeys() {
+        keySaveTask?.cancel()
+        keySaveTask = nil
         let cleaned = sanitizedKeys(keys)
         do {
             try keychain.saveKeys(cleaned)
@@ -142,9 +152,63 @@ final class AppViewModel {
         }
     }
 
+    func scheduleSaveKeys() {
+        groqCheckResult = nil
+        cleanupCheckResult = nil
+        keySaveTask?.cancel()
+        keySaveTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(350))
+            guard let self, !Task.isCancelled else { return }
+            self.saveKeys()
+        }
+    }
+
+    func flushPendingKeySave() {
+        guard keySaveTask != nil else { return }
+        saveKeys()
+    }
+
+    func testConnections() async {
+        saveKeys()
+        isTestingConnections = true
+        groqCheckResult = nil
+        cleanupCheckResult = nil
+
+        let currentKeys = sanitizedKeys(keys)
+        let activeProvider = config.provider
+        let pipeline = self.pipeline
+
+        async let groqTask = pipeline.verifyGroqKey(currentKeys.groq)
+        async let cleanupTask = pipeline.verifyCleanupKey(
+            provider: activeProvider,
+            apiKey: currentKeys.cleanupKey(for: activeProvider)
+        )
+
+        let (groqResult, cleanupResult) = await (groqTask, cleanupTask)
+        groqCheckResult = groqResult
+        cleanupCheckResult = cleanupResult
+        isTestingConnections = false
+    }
+
+    func handleDeepLink(_ url: URL) {
+        guard url.scheme?.lowercased() == "cleardictation" else { return }
+        let target = (url.host ?? url.path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))).lowercased()
+        switch target {
+        case "settings", "keys":
+            selectedTab = .settings
+        case "prompt", "vocab", "vocabulary":
+            selectedTab = .promptAndVocab
+        case "history":
+            selectedTab = .history
+        default:
+            selectedTab = .setup
+        }
+    }
+
     func selectProvider(_ newProvider: CleanupProvider) {
         guard config.provider != newProvider else { return }
         config.provider = newProvider
+        cleanupCheckResult = nil
         let currentModel = trimmed(config.model)
         let matchesAnotherProviderPreset = ModelPreset.all.contains {
             $0.modelID == currentModel && $0.provider != newProvider
@@ -159,6 +223,9 @@ final class AppViewModel {
     }
 
     func applyPreset(_ preset: ModelPreset) {
+        if config.provider != preset.provider {
+            cleanupCheckResult = nil
+        }
         config.provider = preset.provider
         config.model = preset.modelID
         saveConfig()
@@ -193,6 +260,11 @@ final class AppViewModel {
     }
 
     // MARK: - History & Held Dictation
+
+    func deleteHistoryItem(_ item: DictationHistoryItem) {
+        settingsStore.deleteHistoryItem(id: item.id)
+        history.removeAll { $0.id == item.id }
+    }
 
     func clearHistory() {
         settingsStore.clearHistory()

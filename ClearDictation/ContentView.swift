@@ -2,15 +2,14 @@ import SwiftUI
 
 struct ContentView: View {
     @Bindable var viewModel: AppViewModel
-    @State private var selectedTab: AppTab = .setup
 
     var body: some View {
-        TabView(selection: $selectedTab) {
+        TabView(selection: $viewModel.selectedTab) {
             Tab("Setup", systemImage: "mic.fill", value: AppTab.setup) {
                 SetupAndTestView(
                     viewModel: viewModel,
-                    onOpenSettingsTab: { selectedTab = .settings },
-                    onOpenHistoryTab: { selectedTab = .history }
+                    onOpenSettingsTab: { viewModel.selectedTab = .settings },
+                    onOpenHistoryTab: { viewModel.selectedTab = .history }
                 )
             }
 

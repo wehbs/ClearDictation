@@ -11,6 +11,11 @@ struct SetupAndTestView: View {
     @FocusState private var isPlaygroundFocused: Bool
     @State private var didCopyPlayground = false
     @State private var isRequestingMic = false
+    @State private var isChecklistExpanded = false
+
+    private var shouldShowExpandedChecklist: Bool {
+        !viewModel.isSetupComplete || isChecklistExpanded
+    }
 
     var body: some View {
         NavigationStack {
@@ -26,38 +31,79 @@ struct SetupAndTestView: View {
                 }
 
                 Section {
-                    MicrophoneChecklistRow(
-                        isGranted: viewModel.isMicGranted,
-                        isDenied: viewModel.isMicDenied,
-                        isRequesting: isRequestingMic,
-                        onGrant: {
-                            isRequestingMic = true
-                            Task {
-                                await viewModel.requestMicrophonePermission()
-                                isRequestingMic = false
+                    if shouldShowExpandedChecklist {
+                        MicrophoneChecklistRow(
+                            isGranted: viewModel.isMicGranted,
+                            isDenied: viewModel.isMicDenied,
+                            isRequesting: isRequestingMic,
+                            onGrant: {
+                                isRequestingMic = true
+                                Task {
+                                    await viewModel.requestMicrophonePermission()
+                                    isRequestingMic = false
+                                }
+                            },
+                            onOpenSettings: openAppSettings
+                        )
+
+                        APIKeysChecklistRow(
+                            hasGroqKey: viewModel.hasGroqKey,
+                            hasCleanupKey: viewModel.hasActiveCleanupKey,
+                            providerName: viewModel.config.provider.displayName,
+                            onConfigure: onOpenSettingsTab
+                        )
+
+                        KeyboardChecklistRow(
+                            isEnabled: viewModel.isKeyboardEnabled,
+                            onOpenSettings: openAppSettings
+                        )
+                    } else {
+                        Button {
+                            withAnimation(.snappy) {
+                                isChecklistExpanded = true
                             }
-                        },
-                        onOpenSettings: openAppSettings
-                    )
+                        } label: {
+                            HStack(spacing: 12) {
+                                Image(systemName: "checkmark.seal.fill")
+                                    .font(.title3)
+                                    .foregroundStyle(.green)
 
-                    APIKeysChecklistRow(
-                        hasGroqKey: viewModel.hasGroqKey,
-                        hasCleanupKey: viewModel.hasActiveCleanupKey,
-                        providerName: viewModel.config.provider.displayName,
-                        onConfigure: onOpenSettingsTab
-                    )
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text("Ready to Dictate")
+                                        .font(.headline)
+                                        .foregroundStyle(.primary)
+                                    Text("Mic, \(viewModel.config.provider.displayName) + Groq keys, and keyboard enabled")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                }
 
-                    KeyboardChecklistRow(
-                        isEnabled: viewModel.isKeyboardEnabled,
-                        onOpenSettings: openAppSettings
-                    )
+                                Spacer()
+
+                                Image(systemName: "chevron.down")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(.tertiary)
+                            }
+                            .padding(.vertical, 4)
+                        }
+                        .buttonStyle(.plain)
+                    }
                 } header: {
                     HStack {
                         Text("Setup Checklist")
                         Spacer()
-                        Text("\(viewModel.completedSetupSteps) of 3 ready")
-                            .font(.caption.weight(.medium))
-                            .foregroundStyle(viewModel.isSetupComplete ? .green : .secondary)
+                        if viewModel.isSetupComplete && isChecklistExpanded {
+                            Button("Collapse") {
+                                withAnimation(.snappy) {
+                                    isChecklistExpanded = false
+                                }
+                            }
+                            .font(.caption.weight(.semibold))
+                            .textCase(nil)
+                        } else {
+                            Text("\(viewModel.completedSetupSteps) of 3 ready")
+                                .font(.caption.weight(.medium))
+                                .foregroundStyle(viewModel.isSetupComplete ? .green : .secondary)
+                        }
                     }
                 }
 
@@ -82,7 +128,7 @@ struct SetupAndTestView: View {
                                 )
 
                             if viewModel.playgroundText.isEmpty {
-                                Text("Tap here, switch to Clear Dictation with the Globe key, and hold to talk…")
+                                Text("Tap here, switch to Clear Dictation with the Globe key, and tap or hold to dictate…")
                                     .font(.body)
                                     .foregroundStyle(.tertiary)
                                     .padding(.horizontal, 14)
@@ -128,17 +174,18 @@ struct SetupAndTestView: View {
                 } header: {
                     Text("Live Keyboard Playground")
                 } footer: {
-                    Text("Use this text box to test hold-to-talk dictation immediately after enabling the keyboard.")
+                    Text("Tap the mic button for hands-free dictation, or press and hold for push-to-talk.")
                 }
             }
+            .scrollDismissesKeyboard(.interactively)
             .navigationTitle("Clear Dictation")
             .toolbar {
                 if isPlaygroundFocused {
-                    ToolbarItemGroup(placement: .keyboard) {
-                        Spacer()
+                    ToolbarItem(placement: .topBarTrailing) {
                         Button("Done") {
                             isPlaygroundFocused = false
                         }
+                        .fontWeight(.semibold)
                     }
                 }
             }

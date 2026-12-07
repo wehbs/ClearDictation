@@ -20,6 +20,9 @@ final class KeyboardViewController: UIInputViewController {
             },
             advanceInputMode: { [weak self] in
                 self?.advanceToNextInputMode()
+            },
+            openURL: { [weak self] url in
+                self?.openURLInHostApp(url)
             }
         )
 
@@ -49,6 +52,7 @@ final class KeyboardViewController: UIInputViewController {
     override func textDidChange(_ textInput: (any UITextInput)?) {
         super.textDidChange(textInput)
         viewModel.handleInputModeSwitchKeyChanged(needsInputModeSwitchKey)
+        viewModel.handleTextDidChange()
     }
 
     override func didReceiveMemoryWarning() {
@@ -84,5 +88,9 @@ final class KeyboardViewController: UIInputViewController {
 
         controller.didMove(toParent: self)
         hostingController = controller
+    }
+
+    private func openURLInHostApp(_ url: URL) {
+        extensionContext?.open(url, completionHandler: nil)
     }
 }

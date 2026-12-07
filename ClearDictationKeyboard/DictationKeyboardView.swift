@@ -45,6 +45,21 @@ struct DictationKeyboardView: View {
                 }
                 .buttonStyle(.plain)
                 .transition(.opacity.combined(with: .scale(scale: 0.94)))
+            } else if case .error = viewModel.state, viewModel.canRetryLastCapture {
+                Button(action: viewModel.retryLastDictation) {
+                    HStack(spacing: 4) {
+                        Image(systemName: "arrow.clockwise")
+                            .font(.system(size: 11, weight: .bold))
+                        Text("Retry")
+                            .font(.system(size: 12, weight: .semibold))
+                    }
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 12)
+                    .frame(height: 30)
+                    .background(Color.accentColor, in: Capsule())
+                }
+                .buttonStyle(.plain)
+                .transition(.opacity.combined(with: .scale(scale: 0.94)))
             }
         }
         .animation(.easeInOut(duration: 0.16), value: viewModel.state)
@@ -87,7 +102,7 @@ struct DictationKeyboardView: View {
             }
 
         case .recording(let startedAt, let locked, _):
-            HStack(spacing: 7) {
+            HStack(spacing: 8) {
                 Circle()
                     .fill(Color.red)
                     .frame(width: 8, height: 8)
@@ -97,6 +112,7 @@ struct DictationKeyboardView: View {
                         .foregroundStyle(.primary)
                         .monospacedDigit()
                 }
+                LiveWaveformStrip(levels: viewModel.recentAudioLevels)
                 Text(locked ? "Hands-Free" : "Listening")
                     .font(.system(size: 12, weight: .medium))
                     .foregroundStyle(.secondary)
@@ -215,13 +231,13 @@ struct DictationKeyboardView: View {
     private var leftHeroHint: some View {
         switch viewModel.state {
         case .idle:
-            Text("Hold\nto talk")
+            Text("Tap or hold\nto dictate")
                 .font(.system(size: 11, weight: .medium))
                 .foregroundStyle(.tertiary)
                 .multilineTextAlignment(.center)
                 .allowsHitTesting(false)
         case .recording(_, let locked, _):
-            Text(locked ? "Tap stop\nwhen done" : "Release\nto insert")
+            Text(locked ? "Tap stop\nwhen done" : "Release to send\nor slide →")
                 .font(.system(size: 11, weight: .medium))
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
@@ -367,10 +383,10 @@ struct DictationKeyboardView: View {
     }
 
     private func setupPromptCard(_ issue: KeyboardViewModel.SetupIssue) -> some View {
-        VStack(spacing: 8) {
+        let card = VStack(spacing: 7) {
             HStack(spacing: 8) {
                 Image(systemName: issue == .fullAccessRequired ? "lock.shield.fill" : "key.fill")
-                    .font(.system(size: 18, weight: .semibold))
+                    .font(.system(size: 17, weight: .semibold))
                     .foregroundStyle(.orange)
                 Text(issue.badgeText)
                     .font(.system(size: 15, weight: .semibold))
@@ -382,9 +398,20 @@ struct DictationKeyboardView: View {
                 .multilineTextAlignment(.center)
                 .lineLimit(3)
                 .fixedSize(horizontal: false, vertical: true)
+
+            if case .missingAPIKeys = issue {
+                HStack(spacing: 4) {
+                    Text("Open Clear Dictation")
+                        .font(.system(size: 12, weight: .semibold))
+                    Image(systemName: "arrow.up.right")
+                        .font(.system(size: 10, weight: .bold))
+                }
+                .foregroundStyle(Color.accentColor)
+                .padding(.top, 2)
+            }
         }
         .padding(.horizontal, 18)
-        .padding(.vertical, 14)
+        .padding(.vertical, 13)
         .frame(maxWidth: .infinity)
         .background(
             RoundedRectangle(cornerRadius: 16, style: .continuous)
@@ -395,6 +422,17 @@ struct DictationKeyboardView: View {
                 .strokeBorder(keycapBorder, lineWidth: 1)
         )
         .padding(.horizontal, 8)
+
+        return Group {
+            if case .missingAPIKeys = issue {
+                Button(action: viewModel.openCompanionSettings) {
+                    card
+                }
+                .buttonStyle(.plain)
+            } else {
+                card
+            }
+        }
     }
 
     // MARK: - Bottom Utility Bar
@@ -538,6 +576,23 @@ struct DictationKeyboardView: View {
 }
 
 // MARK: - Utility Key Components
+
+private struct LiveWaveformStrip: View {
+    let levels: [Float]
+
+    var body: some View {
+        HStack(spacing: 2) {
+            ForEach(Array(levels.enumerated()), id: \.offset) { _, level in
+                let normalized = CGFloat(min(max(level, 0.12), 1.0))
+                Capsule(style: .continuous)
+                    .fill(Color.red.opacity(0.88))
+                    .frame(width: 2.5, height: 3 + normalized * 13)
+            }
+        }
+        .frame(height: 16)
+        .animation(.easeOut(duration: 0.1), value: levels)
+    }
+}
 
 private struct UtilityKeyButton: View {
     let systemImage: String
