@@ -208,10 +208,8 @@ struct SettingsView: View {
 
                             ScrollView(.horizontal, showsIndicators: false) {
                                 HStack(spacing: 8) {
-                                    ForEach(ModelPreset.all) { preset in
-                                        let isSelected =
-                                            viewModel.config.provider == preset.provider &&
-                                            viewModel.config.model == preset.modelID
+                                    ForEach(ModelPreset.presets(for: viewModel.config.provider)) { preset in
+                                        let isSelected = viewModel.config.model == preset.modelID
                                         Button {
                                             viewModel.applyPreset(preset)
                                         } label: {
@@ -260,7 +258,7 @@ struct SettingsView: View {
                     } header: {
                         Text("Cleanup Model")
                     } footer: {
-                        Text("Preset chips switch both the cleanup provider and model ID.")
+                        Text("Choose a preset for \(viewModel.config.provider.displayName) or enter any custom model ID.")
                     }
                 } else if viewModel.config.transcriptionEngine == .geminiNativeAudio {
                     Section {

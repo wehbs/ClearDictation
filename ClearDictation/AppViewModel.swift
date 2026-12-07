@@ -30,6 +30,10 @@ struct ModelPreset: Identifiable, Hashable {
         ModelPreset(modelID: "claude-sonnet-5-5", provider: .anthropic),
         ModelPreset(modelID: "gemini-4-hydrogen", provider: .gemini),
     ]
+
+    static func presets(for provider: CleanupProvider) -> [ModelPreset] {
+        all.filter { $0.provider == provider }
+    }
 }
 
 @MainActor
@@ -361,13 +365,10 @@ final class AppViewModel {
         config.provider = newProvider
         cleanupCheckResult = nil
         let currentModel = trimmed(config.model)
-        let matchesAnotherProviderPreset = ModelPreset.all.contains {
-            $0.modelID == currentModel && $0.provider != newProvider
+        let matchesNewProviderPreset = ModelPreset.presets(for: newProvider).contains {
+            $0.modelID == currentModel
         }
-        let matchesAnotherProviderDefault = CleanupProvider.allCases.contains {
-            $0 != newProvider && $0.defaultModel == currentModel
-        }
-        if currentModel.isEmpty || matchesAnotherProviderPreset || matchesAnotherProviderDefault {
+        if !matchesNewProviderPreset {
             config.model = newProvider.defaultModel
         }
         saveConfig()
