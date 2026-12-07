@@ -346,7 +346,7 @@ struct SettingsView: View {
                     .buttonStyle(.bordered)
                     .controlSize(.small)
 
-                case .preparing:
+                case .preparing, .warmingNeuralEngine:
                     ProgressView()
                         .controlSize(.small)
 
@@ -389,10 +389,12 @@ struct SettingsView: View {
             let exp = ByteCountFormatter.string(fromByteCount: total, countStyle: .file)
             return "Downloading \(got) of \(exp)…"
         case .preparing:
-            return "Verifying SHA-256 & compiling Core ML for Neural Engine…"
+            return "Verifying SHA-256 & compiling Core ML…"
+        case .warmingNeuralEngine:
+            return "Optimizing for Apple Neural Engine (one-time)…"
         case .ready(let bytesOnDisk):
             let size = ByteCountFormatter.string(fromByteCount: max(bytesOnDisk, CohereNanoModelStore.release.bytes), countStyle: .file)
-            return "Ready in keyboard (\(size) on device)"
+            return "Ready in keyboard (\(size) · ANE ready)"
         case .failed:
             return "Download incomplete · tap Download to retry"
         }

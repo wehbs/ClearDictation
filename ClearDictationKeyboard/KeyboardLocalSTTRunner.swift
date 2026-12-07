@@ -1,10 +1,14 @@
 import ClearDictationKit
 import Foundation
 
-/// Serializes on-device transcription inside `ClearDictationKeyboard` (Cohere Transcribe 2.0 Nano
-/// on Apple Neural Engine, or iOS 26 Apple Speech `SpeechAnalyzer`), with strict memory guards and
-/// automatic fallback to Apple Speech when Nano is unavailable or memory is tight.
-actor KeyboardLocalSTTRunner {
+/// Non-blocking on-device transcription coordinator inside `ClearDictationKeyboard`.
+///
+/// Key invariant: cold Core ML / Neural Engine loading NEVER blocks `transcribe(...)`.
+/// `warmUpIfNeeded` runs `CohereNanoRuntime(installed:)` in a detached background task; if a
+/// dictation finishes before Nano finishes loading (or if Nano is unavailable / short on memory),
+/// `transcribe(...)` immediately falls back to iOS 26 `AppleOnDeviceTranscriber` with zero wait.
+@MainActor
+final class KeyboardLocalSTTRunner {
     static let shared = KeyboardLocalSTTRunner()
 
     private static let reloadCooldownAfterMemoryWarning: TimeInterval = 300
@@ -13,22 +17,74 @@ actor KeyboardLocalSTTRunner {
     private var notedLaunch = false
     private var cachedDirectory: URL?
     private var cachedRuntime: CohereNanoRuntime?
+    private var loadTask: Task<Void, Never>?
     private var isTranscribing = false
     private var releaseAfterTranscription = false
     private var lastMemoryWarningAt: Date?
 
+    var isNanoLoaded: Bool {
+        cachedRuntime != nil
+    }
+
+    var isNanoLoading: Bool {
+        loadTask != nil
+    }
+
     func warmUpIfNeeded(for engine: TranscriptionEngine) {
         noteLaunchOnce()
         guard engine == .cohereNano else {
-            releaseCachedRuntime()
+            cancelLoadAndRelease()
             return
         }
-        guard cachedRuntime == nil else { return }
-        _ = try? loadNanoRuntimeIfPermitted()
+        guard cachedRuntime == nil, loadTask == nil else { return }
+
+        guard CohereNanoModelStore.isKeyboardEligible(),
+              !loadGuard.lastLoadWasInterrupted,
+              let installed = CohereNanoModelStore.installed() else {
+            return
+        }
+
+        if let warnedAt = lastMemoryWarningAt,
+           Date().timeIntervalSince(warnedAt) < Self.reloadCooldownAfterMemoryWarning {
+            return
+        }
+
+        guard CohereNanoModelStore.hasKeyboardMemoryHeadroom() else {
+            return
+        }
+
+        let startedAt = Date()
+        let guardCopy = loadGuard
+        loadTask = Task { [weak self] in
+            guardCopy.beginLoad()
+            do {
+                let runtime = try await Task.detached(priority: .utility) {
+                    try CohereNanoRuntime(installed: installed)
+                }.value
+                guard let self, !Task.isCancelled else {
+                    guardCopy.finishLoad(succeeded: false)
+                    return
+                }
+                if let warnedAt = self.lastMemoryWarningAt, warnedAt >= startedAt {
+                    guardCopy.finishLoad(succeeded: false)
+                    self.loadTask = nil
+                    return
+                }
+                guardCopy.finishLoad(succeeded: true)
+                self.cachedRuntime = runtime
+                self.cachedDirectory = installed.directory
+                self.loadTask = nil
+            } catch {
+                guardCopy.finishLoad(succeeded: false)
+                self?.loadTask = nil
+            }
+        }
     }
 
     func handleMemoryWarning() {
         lastMemoryWarningAt = Date()
+        loadTask?.cancel()
+        loadTask = nil
         if isTranscribing {
             releaseAfterTranscription = true
         } else {
@@ -39,26 +95,34 @@ actor KeyboardLocalSTTRunner {
     func transcribe(wavURL: URL, config: DictationConfig) async throws -> String {
         noteLaunchOnce()
 
-        if config.transcriptionEngine == .cohereNano,
-           let runtime = try? loadNanoRuntimeIfPermitted() {
-            isTranscribing = true
-            defer {
-                isTranscribing = false
-                if releaseAfterTranscription {
-                    releaseAfterTranscription = false
+        if config.transcriptionEngine == .cohereNano {
+            if let runtime = cachedRuntime,
+               !isTranscribing,
+               CohereNanoModelStore.hasKeyboardMemoryHeadroom() {
+                isTranscribing = true
+                defer {
+                    isTranscribing = false
+                    if releaseAfterTranscription {
+                        releaseAfterTranscription = false
+                        releaseCachedRuntime()
+                    }
+                }
+                let tokenID = CohereNanoModelStore.tokenID(for: config.language)
+                do {
+                    let text = try await Task.detached(priority: .userInitiated) {
+                        try runtime.transcribe(audioURL: wavURL, languageTokenID: tokenID)
+                    }.value
+                    let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !trimmed.isEmpty {
+                        return trimmed
+                    }
+                } catch {
                     releaseCachedRuntime()
                 }
-            }
-            let tokenID = CohereNanoModelStore.tokenID(for: config.language)
-            do {
-                let text = try runtime.transcribe(audioURL: wavURL, languageTokenID: tokenID)
-                let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-                if !trimmed.isEmpty {
-                    return trimmed
-                }
-            } catch {
-                // Fall back to Apple Speech below if Core ML inference fails transiently.
-                releaseCachedRuntime()
+            } else {
+                // Kick off background warm-up if not already loading, and fall back immediately
+                // to Apple Speech for this clip so the user never waits on cold ANE compilation.
+                warmUpIfNeeded(for: .cohereNano)
             }
         }
 
@@ -78,42 +142,18 @@ actor KeyboardLocalSTTRunner {
         loadGuard.noteLaunch()
     }
 
+    private func cancelLoadAndRelease() {
+        loadTask?.cancel()
+        loadTask = nil
+        if isTranscribing {
+            releaseAfterTranscription = true
+        } else {
+            releaseCachedRuntime()
+        }
+    }
+
     private func releaseCachedRuntime() {
         cachedRuntime = nil
         cachedDirectory = nil
-    }
-
-    private func loadNanoRuntimeIfPermitted() throws -> CohereNanoRuntime? {
-        guard CohereNanoModelStore.isKeyboardEligible(),
-              !loadGuard.lastLoadWasInterrupted,
-              let installed = CohereNanoModelStore.installed() else {
-            return nil
-        }
-
-        if let existing = cachedRuntime, cachedDirectory == installed.directory {
-            return existing
-        }
-
-        if let warnedAt = lastMemoryWarningAt,
-           Date().timeIntervalSince(warnedAt) < Self.reloadCooldownAfterMemoryWarning {
-            return nil
-        }
-
-        guard CohereNanoModelStore.hasKeyboardMemoryHeadroom() else {
-            return nil
-        }
-
-        loadGuard.beginLoad()
-        do {
-            let runtime = try CohereNanoRuntime(installed: installed)
-            loadGuard.finishLoad(succeeded: true)
-            cachedRuntime = runtime
-            cachedDirectory = installed.directory
-            return runtime
-        } catch {
-            loadGuard.finishLoad(succeeded: false)
-            releaseCachedRuntime()
-            throw error
-        }
     }
 }

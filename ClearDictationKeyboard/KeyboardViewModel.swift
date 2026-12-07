@@ -201,12 +201,7 @@ final class KeyboardViewModel {
         refreshEnvironment()
         webCapture.attach(to: hostView)
         webCapture.prewarmIfPermitted(hasFullAccess: hasFullAccess)
-        let activeEngine = config.transcriptionEngine
-        if activeEngine == .cohereNano {
-            Task.detached(priority: .utility) {
-                await KeyboardLocalSTTRunner.shared.warmUpIfNeeded(for: activeEngine)
-            }
-        }
+        KeyboardLocalSTTRunner.shared.warmUpIfNeeded(for: config.transcriptionEngine)
     }
 
     func handleInputModeSwitchKeyChanged(_ needsSwitchKey: Bool) {
@@ -232,9 +227,7 @@ final class KeyboardViewModel {
     }
 
     func handleMemoryWarning() {
-        Task {
-            await KeyboardLocalSTTRunner.shared.handleMemoryWarning()
-        }
+        KeyboardLocalSTTRunner.shared.handleMemoryWarning()
         if !state.isActiveCapture {
             webCapture.teardown()
         }

@@ -9,11 +9,13 @@ final class CohereNanoDownloadManager {
         case notInstalled
         case downloading(received: Int64, total: Int64)
         case preparing
+        case warmingNeuralEngine
         case ready(bytesOnDisk: Int64)
         case failed(String)
     }
 
     static let shared = CohereNanoDownloadManager()
+    private static let aneWarmedSHAKey = "cleardictation.cohereNano.aneWarmedSHA"
 
     private(set) var state: State = .notInstalled
     private(set) var appleSpeechPreparing = false
@@ -21,6 +23,10 @@ final class CohereNanoDownloadManager {
 
     @ObservationIgnored private var downloadTask: Task<Void, Never>?
     @ObservationIgnored private var generation: UInt64 = 0
+
+    private var sharedDefaults: UserDefaults {
+        UserDefaults(suiteName: ClearDictationConstants.appGroupID) ?? .standard
+    }
 
     init() {
         refreshStatus()
@@ -33,7 +39,7 @@ final class CohereNanoDownloadManager {
 
     var isBusy: Bool {
         switch state {
-        case .downloading, .preparing:
+        case .downloading, .preparing, .warmingNeuralEngine:
             true
         default:
             false
@@ -50,13 +56,47 @@ final class CohereNanoDownloadManager {
 
     func refreshStatus() {
         guard downloadTask == nil else { return }
-        if CohereNanoModelStore.isInstalled() {
-            let bytes = CohereNanoModelStore.bytesOnDisk(at: CohereNanoModelStore.directory)
-            state = .ready(bytesOnDisk: bytes)
+        if let installed = CohereNanoModelStore.installed() {
+            let warmedSHA = sharedDefaults.string(forKey: Self.aneWarmedSHAKey)
+            if warmedSHA != CohereNanoModelStore.release.sha256 {
+                warmNeuralEngineInApp(installed: installed)
+            } else {
+                let bytes = CohereNanoModelStore.bytesOnDisk(at: CohereNanoModelStore.directory)
+                state = .ready(bytesOnDisk: bytes)
+            }
         } else if case .failed = state {
             // Preserve visible failure message until user retries or dismisses.
         } else {
             state = .notInstalled
+        }
+    }
+
+    private func warmNeuralEngineInApp(installed: CohereNanoModelStore.Installed) {
+        guard downloadTask == nil else { return }
+        generation &+= 1
+        let activeGen = generation
+        state = .warmingNeuralEngine
+
+        downloadTask = Task.detached(priority: .utility) { [weak self] in
+            // Load once in the full companion app to populate Apple's `aned` plan cache, then release.
+            let warmed: Bool
+            do {
+                _ = try CohereNanoRuntime(installed: installed)
+                warmed = true
+            } catch {
+                warmed = false
+            }
+            guard !Task.isCancelled else { return }
+            let bytes = CohereNanoModelStore.bytesOnDisk(at: CohereNanoModelStore.directory)
+            await MainActor.run { [weak self] in
+                guard let self, self.generation == activeGen else { return }
+                if warmed {
+                    self.sharedDefaults.set(CohereNanoModelStore.release.sha256, forKey: Self.aneWarmedSHAKey)
+                }
+                CohereNanoLoadGuard().reset()
+                self.downloadTask = nil
+                self.state = .ready(bytesOnDisk: bytes)
+            }
         }
     }
 
@@ -97,9 +137,29 @@ final class CohereNanoDownloadManager {
                     preparing: onPreparing
                 )
                 guard !Task.isCancelled else { return }
+                if let installed = CohereNanoModelStore.installed() {
+                    await MainActor.run { [weak self] in
+                        guard let self, self.generation == activeGen else { return }
+                        self.state = .warmingNeuralEngine
+                    }
+                    let warmed: Bool
+                    do {
+                        _ = try CohereNanoRuntime(installed: installed)
+                        warmed = true
+                    } catch {
+                        warmed = false
+                    }
+                    if warmed {
+                        await MainActor.run { [weak self] in
+                            self?.sharedDefaults.set(CohereNanoModelStore.release.sha256, forKey: Self.aneWarmedSHAKey)
+                        }
+                    }
+                }
+                guard !Task.isCancelled else { return }
                 let bytes = CohereNanoModelStore.bytesOnDisk(at: CohereNanoModelStore.directory)
                 await MainActor.run { [weak self] in
                     guard let self, self.generation == activeGen else { return }
+                    CohereNanoLoadGuard().reset()
                     self.downloadTask = nil
                     self.state = .ready(bytesOnDisk: bytes)
                 }
@@ -128,6 +188,7 @@ final class CohereNanoDownloadManager {
         downloadTask?.cancel()
         downloadTask = nil
         _ = CohereNanoInstaller.remove()
+        sharedDefaults.removeObject(forKey: Self.aneWarmedSHAKey)
         state = .notInstalled
     }
 

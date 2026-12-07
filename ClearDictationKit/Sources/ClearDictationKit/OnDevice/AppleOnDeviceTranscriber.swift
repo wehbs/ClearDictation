@@ -12,6 +12,7 @@ public enum AppleOnDeviceTranscriberError: LocalizedError, Equatable, Sendable {
     case unavailableOnPlatform
     case unsupportedLanguage(String)
     case assetInstallFailed(String)
+    case timedOut
 
     public var errorDescription: String? {
         switch self {
@@ -21,6 +22,8 @@ public enum AppleOnDeviceTranscriberError: LocalizedError, Equatable, Sendable {
             "Apple Speech does not support '\(language)' on this device."
         case .assetInstallFailed(let detail):
             "Could not prepare Apple Speech asset: \(detail)"
+        case .timedOut:
+            "On-device speech transcription timed out. Please try again."
         }
     }
 }
@@ -191,9 +194,21 @@ public enum AppleOnDeviceTranscriber {
         }
 
         let audioFile = try AVAudioFile(forReading: wavURL)
-        async let collectedText = resolved.collectFinalText()
-        try await analyzer.start(inputAudioFile: audioFile, finishAfterFile: true)
-        return try await collectedText
+        return try await withThrowingTaskGroup(of: String.self) { group in
+            group.addTask {
+                try await analyzer.start(inputAudioFile: audioFile, finishAfterFile: true)
+                return try await resolved.collectFinalText()
+            }
+            group.addTask {
+                try await Task.sleep(for: .seconds(20))
+                throw AppleOnDeviceTranscriberError.timedOut
+            }
+            defer { group.cancelAll() }
+            guard let first = try await group.next() else {
+                throw AppleOnDeviceTranscriberError.timedOut
+            }
+            return first
+        }
     }
     #endif
 }
