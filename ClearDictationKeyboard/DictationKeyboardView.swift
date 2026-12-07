@@ -20,30 +20,54 @@ struct DictationKeyboardView: View {
     }
 
     var body: some View {
-        ZStack {
-            // Matte anodized hardware chassis with top specular bevel
-            palette.chassisGradient
-                .overlay(alignment: .top) {
-                    Rectangle()
-                        .fill(palette.topBevelHighlight)
-                        .frame(height: 1)
-                }
+        // Nest the hardware faceplate concentrically inside iOS 26's rounded Liquid Glass keyboard container
+        // so its corners align cleanly with the system tray and never clip across the bottom Globe/Mic bar.
+        let faceplateShape = RoundedRectangle(cornerRadius: 22, style: .continuous)
 
-            VStack(spacing: 8) {
-                topOLEDRail
-                    .frame(height: 36)
+        VStack(spacing: 7) {
+            topOLEDRail
+                .frame(height: 34)
 
-                centerHardwareDeck
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            centerHardwareDeck
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
 
-                bottomMechanicalRow
-                    .frame(height: 44)
-            }
-            .padding(.horizontal, 10)
-            .padding(.top, 9)
-            .padding(.bottom, 8)
+            bottomMechanicalRow
+                .frame(height: 42)
         }
+        .padding(.horizontal, 10)
+        .padding(.top, 9)
+        .padding(.bottom, 8)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(
+            faceplateShape
+                .fill(palette.chassisGradient)
+                .overlay(
+                    faceplateShape
+                        .strokeBorder(
+                            LinearGradient(
+                                colors: [
+                                    palette.topBevelHighlight,
+                                    palette.cardBorder,
+                                    Color.black.opacity(palette.isLightChassis ? 0.14 : 0.45),
+                                ],
+                                startPoint: .top,
+                                endPoint: .bottom
+                            ),
+                            lineWidth: 1
+                        )
+                )
+        )
+        .clipShape(faceplateShape)
+        .shadow(
+            color: Color.black.opacity(palette.isLightChassis ? 0.12 : 0.34),
+            radius: 6,
+            y: 2
+        )
+        .padding(.horizontal, 6)
+        .padding(.top, 5)
+        .padding(.bottom, 4)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(Color.clear)
     }
 
     // MARK: - Top Recessed OLED Telemetry Strip
@@ -55,21 +79,21 @@ struct DictationKeyboardView: View {
 
             oledTrailingControl
         }
-        .padding(.horizontal, 11)
-        .frame(height: 36)
+        .padding(.horizontal, 10)
+        .frame(height: 34)
         .background(
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
+            RoundedRectangle(cornerRadius: 11, style: .continuous)
                 .fill(palette.oledBackground)
                 .overlay(
-                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    RoundedRectangle(cornerRadius: 11, style: .continuous)
                         .strokeBorder(palette.oledBorder, lineWidth: 1)
                 )
                 .overlay(
-                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    RoundedRectangle(cornerRadius: 11, style: .continuous)
                         .stroke(Color.black.opacity(0.65), lineWidth: 2)
                         .blur(radius: 2)
                         .offset(y: 1.5)
-                        .mask(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        .mask(RoundedRectangle(cornerRadius: 11, style: .continuous))
                 )
         )
         .shadow(color: palette.topBevelHighlight.opacity(palette.isLightChassis ? 0.7 : 0.2), radius: 0.5, y: 1)
@@ -345,8 +369,8 @@ struct DictationKeyboardView: View {
         let isProcessing = viewModel.state.isProcessing
         let audioLevel = CGFloat(currentAudioLevel)
 
-        let wellSize: CGFloat = 108
-        let domeSize: CGFloat = 86
+        let wellSize: CGFloat = 104
+        let domeSize: CGFloat = 82
 
         return ZStack {
             // Concave recessed chassis well
