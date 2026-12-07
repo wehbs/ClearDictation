@@ -120,7 +120,7 @@ final class KeyboardViewModel {
             return trimmed.lowercased().hasPrefix("gemini") && trimmed != "gemini-3.5-transcribe"
                 ? trimmed
                 : CleanupProvider.gemini.defaultModel
-        case .groqWhisper, .openAITranscribe:
+        case .groqWhisper, .openAITranscribe, .appleSpeech, .cohereNano:
             return config.model
         }
     }
@@ -201,6 +201,12 @@ final class KeyboardViewModel {
         refreshEnvironment()
         webCapture.attach(to: hostView)
         webCapture.prewarmIfPermitted(hasFullAccess: hasFullAccess)
+        let activeEngine = config.transcriptionEngine
+        if activeEngine == .cohereNano {
+            Task.detached(priority: .utility) {
+                await KeyboardLocalSTTRunner.shared.warmUpIfNeeded(for: activeEngine)
+            }
+        }
     }
 
     func handleInputModeSwitchKeyChanged(_ needsSwitchKey: Bool) {
@@ -226,6 +232,9 @@ final class KeyboardViewModel {
     }
 
     func handleMemoryWarning() {
+        Task {
+            await KeyboardLocalSTTRunner.shared.handleMemoryWarning()
+        }
         if !state.isActiveCapture {
             webCapture.teardown()
         }
@@ -640,6 +649,9 @@ final class KeyboardViewModel {
                                 self.state = .cleaningUp
                             }
                         }
+                    },
+                    localTranscriber: { url, cfg in
+                        try await KeyboardLocalSTTRunner.shared.transcribe(wavURL: url, config: cfg)
                     }
                 )
 
@@ -677,7 +689,10 @@ final class KeyboardViewModel {
                     let inserted = self.insertFormattedText(cleaned)
                     self.lastInsertedText = inserted
                     self.triggerNotification(.success)
-                    self.showInsertedPreview(cleaned)
+                    let previewText = result.usedOfflineFallback
+                        ? "OFFLINE RAW · \(cleaned)"
+                        : cleaned
+                    self.showInsertedPreview(previewText)
                 } else {
                     // Keyboard dismissed mid-flight: preserve cleaned text for one-tap recovery next time.
                     self.settingsStore.saveHeldDictation(cleaned)

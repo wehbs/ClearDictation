@@ -7,6 +7,7 @@ struct SettingsView: View {
 
     @Environment(\.dismiss) private var dismiss
     @Environment(\.colorScheme) private var colorScheme
+    @State private var localModels = CohereNanoDownloadManager.shared
 
     private var palette: TactilePalette {
         TactilePalette.resolve(viewModel.config.colorway, systemScheme: colorScheme)
@@ -88,6 +89,12 @@ struct SettingsView: View {
                             .textInputAutocapitalization(.never)
                             .autocorrectionDisabled()
                             .frame(maxWidth: 100)
+                    }
+
+                    if viewModel.config.transcriptionEngine == .cohereNano {
+                        cohereNanoModelRow
+                    } else if viewModel.config.transcriptionEngine == .appleSpeech {
+                        appleSpeechAssetRow
                     }
                 } header: {
                     Text("Dictation Engine")
@@ -301,15 +308,136 @@ struct SettingsView: View {
             .onChange(of: viewModel.config) { _, _ in
                 viewModel.saveConfig()
             }
+            .onAppear {
+                localModels.refreshStatus()
+            }
             .onDisappear {
                 viewModel.flushPendingKeySave()
             }
         }
     }
 
+    @ViewBuilder
+    private var cohereNanoModelRow: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Cohere Transcribe 2.0 Nano")
+                        .font(.subheadline.weight(.medium))
+                    Text(cohereNanoStatusSubtitle)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+
+                Spacer()
+
+                switch localModels.state {
+                case .notInstalled, .failed:
+                    Button("Download") {
+                        localModels.startDownload()
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+
+                case .downloading:
+                    Button("Cancel", role: .destructive) {
+                        localModels.cancelDownload()
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+
+                case .preparing:
+                    ProgressView()
+                        .controlSize(.small)
+
+                case .ready:
+                    Button("Remove", role: .destructive) {
+                        localModels.removeModel()
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                }
+            }
+
+            if case .downloading(let received, let total) = localModels.state {
+                let fraction = total > 0 ? min(1.0, Double(received) / Double(total)) : 0
+                ProgressView(value: fraction)
+                    .tint(palette.accent)
+            }
+
+            if case .failed(let message) = localModels.state {
+                Text(message)
+                    .font(.caption)
+                    .foregroundStyle(.red)
+            }
+
+            if !localModels.isKeyboardHardwareEligible {
+                Text("Keyboard ANE runtime requires an 8 GB+ iPhone. This device will automatically fall back to Apple Speech inside the keyboard.")
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+            }
+        }
+        .padding(.vertical, 4)
+    }
+
+    private var cohereNanoStatusSubtitle: String {
+        switch localModels.state {
+        case .notInstalled:
+            return "\(localModels.downloadSizeFormatted) download · 14 languages · Apple Neural Engine"
+        case .downloading(let received, let total):
+            let got = ByteCountFormatter.string(fromByteCount: received, countStyle: .file)
+            let exp = ByteCountFormatter.string(fromByteCount: total, countStyle: .file)
+            return "Downloading \(got) of \(exp)…"
+        case .preparing:
+            return "Verifying SHA-256 & compiling Core ML for Neural Engine…"
+        case .ready(let bytesOnDisk):
+            let size = ByteCountFormatter.string(fromByteCount: max(bytesOnDisk, CohereNanoModelStore.release.bytes), countStyle: .file)
+            return "Ready in keyboard (\(size) on device)"
+        case .failed:
+            return "Download incomplete · tap Download to retry"
+        }
+    }
+
+    @ViewBuilder
+    private var appleSpeechAssetRow: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Apple Speech On-Device")
+                        .font(.subheadline.weight(.medium))
+                    Text(localModels.appleSpeechStatusMessage ?? "System-managed iOS 26 model · 0 MB app download")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+
+                Spacer()
+
+                Button {
+                    Task {
+                        await localModels.prepareAppleSpeech(languageCode: viewModel.config.language)
+                    }
+                } label: {
+                    if localModels.appleSpeechPreparing {
+                        ProgressView()
+                            .controlSize(.small)
+                    } else {
+                        Text("Prepare")
+                    }
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(localModels.appleSpeechPreparing)
+            }
+        }
+        .padding(.vertical, 2)
+    }
+
     private var geminiKeyBadge: String? {
         if viewModel.config.transcriptionEngine.isSingleHop {
             return "1-Key Active"
+        }
+        if viewModel.config.transcriptionEngine.isOnDeviceSTT {
+            return viewModel.config.provider == .gemini ? "1-Key Active" : nil
         }
         return viewModel.config.provider == .gemini ? "Active" : nil
     }
@@ -318,6 +446,8 @@ struct SettingsView: View {
         switch viewModel.config.transcriptionEngine {
         case .openAITranscribe:
             return viewModel.config.provider == .openAI ? "1-Key Active" : "STT Required"
+        case .appleSpeech, .cohereNano:
+            return viewModel.config.provider == .openAI ? "1-Key Active" : nil
         case .groqWhisper:
             return viewModel.config.provider == .openAI ? "Active" : nil
         case .geminiTranscribe, .geminiNativeAudio:
@@ -326,7 +456,10 @@ struct SettingsView: View {
     }
 
     private var anthropicKeyBadge: String? {
-        !viewModel.config.transcriptionEngine.isSingleHop && viewModel.config.provider == .anthropic
+        if viewModel.config.transcriptionEngine.isOnDeviceSTT {
+            return viewModel.config.provider == .anthropic ? "1-Key Active" : nil
+        }
+        return !viewModel.config.transcriptionEngine.isSingleHop && viewModel.config.provider == .anthropic
             ? "Active"
             : nil
     }

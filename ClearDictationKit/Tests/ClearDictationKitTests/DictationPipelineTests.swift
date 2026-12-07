@@ -883,4 +883,162 @@ struct DictationPipelineTests {
         #expect(result.cleanedText == "Tell Sophie hi.")
         #expect(result.cachedInputTokens == 900)
     }
+
+    @Test("On-device STT runs local transcriber then cloud cleanup with 1 cleanup key")
+    func onDeviceSTTWithCloudCleanup() async throws {
+        let sessionID = UUID().uuidString
+        MockURLProtocol.register(id: sessionID) { request in
+            let url = try #require(request.url)
+            #expect(url.path == "/v1/responses")
+            let respJSON = """
+            {
+              "output": [
+                {
+                  "type": "message",
+                  "content": [
+                    { "type": "output_text", "text": "<output>Tell Sophie to walk Oso at 5.</output>" }
+                  ]
+                }
+              ],
+              "usage": { "input_tokens_details": { "cached_tokens": 1100 } }
+            }
+            """
+            let resp = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!
+            return (resp, Data(respJSON.utf8))
+        }
+        defer { MockURLProtocol.unregister(id: sessionID) }
+
+        let tempURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("local-stt-\(UUID().uuidString).wav")
+        defer { try? FileManager.default.removeItem(at: tempURL) }
+        let writer = try AudioWAVWriter(url: tempURL, sampleRate: 16_000)
+        writer.append(pcm16Data: Data(repeating: 0x10, count: 3200))
+        _ = writer.finish()
+
+        var config = DictationConfig.default
+        config.transcriptionEngine = .cohereNano
+        config.provider = .openAI
+        config.model = "gpt-6.2-sol"
+
+        #expect(APIKeys(openAI: "sk_live").isReady(for: config))
+        #expect(!APIKeys(groq: "gsk_only").isReady(for: config))
+
+        let pipeline = DictationPipeline(session: MockURLProtocol.makeSession(id: sessionID))
+        let result = try await pipeline.run(
+            wavURL: tempURL,
+            config: config,
+            keys: APIKeys(openAI: "sk_live"),
+            localTranscriber: { _, _ in "Um tell Sophie to walk Oso at five" }
+        )
+
+        #expect(result.rawTranscript == "Um tell Sophie to walk Oso at five")
+        #expect(result.cleanedText == "Tell Sophie to walk Oso at 5.")
+        #expect(!result.usedOfflineFallback)
+        #expect(result.cachedInputTokens == 1100)
+    }
+
+    @Test("On-device STT falls back to raw transcript when offline")
+    func onDeviceSTTOfflineFallback() async throws {
+        let sessionID = UUID().uuidString
+        MockURLProtocol.register(id: sessionID) { _ in
+            throw URLError(.notConnectedToInternet)
+        }
+        defer { MockURLProtocol.unregister(id: sessionID) }
+
+        let tempURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("local-offline-\(UUID().uuidString).wav")
+        defer { try? FileManager.default.removeItem(at: tempURL) }
+        let writer = try AudioWAVWriter(url: tempURL, sampleRate: 16_000)
+        writer.append(pcm16Data: Data(repeating: 0x10, count: 3200))
+        _ = writer.finish()
+
+        var config = DictationConfig.default
+        config.transcriptionEngine = .appleSpeech
+        config.provider = .openAI
+        config.model = "gpt-6.2-sol"
+
+        let pipeline = DictationPipeline(session: MockURLProtocol.makeSession(id: sessionID))
+        let result = try await pipeline.run(
+            wavURL: tempURL,
+            config: config,
+            keys: APIKeys(openAI: "sk_live"),
+            localTranscriber: { _, _ in "Pick up milk on the way home." }
+        )
+
+        #expect(result.rawTranscript == "Pick up milk on the way home.")
+        #expect(result.cleanedText == "Pick up milk on the way home.")
+        #expect(result.usedOfflineFallback)
+        #expect(result.cleanupMs == 0)
+    }
+
+    @Test("On-device STT surfaces HTTP 401 auth errors instead of silently falling back")
+    func onDeviceSTTSurfacesAuthError() async throws {
+        let sessionID = UUID().uuidString
+        MockURLProtocol.register(id: sessionID) { request in
+            let resp = HTTPURLResponse(url: try #require(request.url), statusCode: 401, httpVersion: nil, headerFields: nil)!
+            return (resp, Data(#"{"error":{"message":"Invalid API key"}}"#.utf8))
+        }
+        defer { MockURLProtocol.unregister(id: sessionID) }
+
+        let tempURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("local-auth-\(UUID().uuidString).wav")
+        defer { try? FileManager.default.removeItem(at: tempURL) }
+        let writer = try AudioWAVWriter(url: tempURL, sampleRate: 16_000)
+        writer.append(pcm16Data: Data(repeating: 0x10, count: 3200))
+        _ = writer.finish()
+
+        var config = DictationConfig.default
+        config.transcriptionEngine = .appleSpeech
+        config.provider = .openAI
+
+        let pipeline = DictationPipeline(session: MockURLProtocol.makeSession(id: sessionID))
+        do {
+            _ = try await pipeline.run(
+                wavURL: tempURL,
+                config: config,
+                keys: APIKeys(openAI: "sk_bad"),
+                localTranscriber: { _, _ in "Hello world" }
+            )
+            Issue.record("Expected HTTP 401 error to be thrown")
+        } catch let error as DictationPipelineError {
+            if case .httpError(_, let statusCode, _) = error {
+                #expect(statusCode == 401)
+            } else {
+                Issue.record("Unexpected error: \(error)")
+            }
+        }
+    }
+
+    @Test("CohereNanoModelStore language token mapping and LoadGuard crash detection")
+    func cohereNanoStoreAndLoadGuard() {
+        #expect(CohereNanoModelStore.tokenID(for: "en") == 62)
+        #expect(CohereNanoModelStore.tokenID(for: "en-US") == 62)
+        #expect(CohereNanoModelStore.tokenID(for: "es-MX") == 169)
+        #expect(CohereNanoModelStore.tokenID(for: "auto") == CohereNanoModelStore.autoLanguageTokenID)
+        #expect(CohereNanoModelStore.tokenID(for: "sv") == CohereNanoModelStore.autoLanguageTokenID)
+
+        let guardPrefix = "test.cohereNano.guard.\(UUID().uuidString)"
+        let loadGuard = CohereNanoLoadGuard(suiteName: nil, keyPrefix: guardPrefix)
+        defer { loadGuard.reset() }
+
+        #expect(!loadGuard.lastLoadWasInterrupted)
+        loadGuard.beginLoad()
+        // Simulate process killed mid-load before finishLoad is called
+        loadGuard.noteLaunch()
+        #expect(loadGuard.lastLoadWasInterrupted)
+        loadGuard.finishLoad(succeeded: true)
+        #expect(!loadGuard.lastLoadWasInterrupted)
+    }
+
+    @Test("CohereNanoFrontend silence check, chunk splitting, and transcript joining")
+    func cohereNanoFrontendHelpers() {
+        let silent = [Float](repeating: 0, count: 1600)
+        #expect(CohereNanoFrontend.isSilent(silent[...]))
+
+        let loud = (0..<1600).map { Float(sin(Double($0) * 0.1)) * 0.2 }
+        #expect(!CohereNanoFrontend.isSilent(loud[...]))
+
+        let joined = CohereNanoFrontend.joinTranscripts(["Hello there,", "how are you?"])
+        #expect(joined == "Hello there, how are you?")
+    }
 }

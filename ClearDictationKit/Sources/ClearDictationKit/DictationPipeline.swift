@@ -129,7 +129,8 @@ public struct DictationPipeline: Sendable {
         wavURL: URL,
         config: DictationConfig,
         keys: APIKeys,
-        onStage: (@Sendable (PipelineStage) -> Void)? = nil
+        onStage: (@Sendable (PipelineStage) -> Void)? = nil,
+        localTranscriber: (@Sendable (URL, DictationConfig) async throws -> String)? = nil
     ) async throws -> DictationResult {
         switch config.transcriptionEngine {
         case .groqWhisper:
@@ -196,6 +197,68 @@ public struct DictationPipeline: Sendable {
                 cachedInputTokens: cachedTokens
             )
 
+        case .appleSpeech, .cohereNano:
+            // Local PCM16 energy gate before invoking on-device STT.
+            _ = try loadAudibleWAV(from: wavURL)
+
+            onStage?(.transcribing)
+            let transcriptionStart = ContinuousClock.now
+            let rawTranscript: String
+            if let localTranscriber {
+                rawTranscript = try await localTranscriber(wavURL, config)
+            } else {
+                rawTranscript = try await Self.defaultLocalTranscribe(wavURL: wavURL, config: config)
+            }
+            let trimmedRaw = rawTranscript.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmedRaw.isEmpty else {
+                throw DictationPipelineError.emptyTranscript
+            }
+            let transcriptionMs = millisecondsElapsed(since: transcriptionStart)
+
+            let cleanupKey = keys.cleanupKey(for: config.provider).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !cleanupKey.isEmpty else {
+                // No cleanup key configured: still insert raw on-device transcript.
+                return DictationResult(
+                    rawTranscript: trimmedRaw,
+                    cleanedText: trimmedRaw,
+                    transcriptionMs: transcriptionMs,
+                    cleanupMs: 0,
+                    cachedInputTokens: nil,
+                    usedOfflineFallback: true
+                )
+            }
+
+            onStage?(.cleaningUp)
+            let cleanupStart = ContinuousClock.now
+            do {
+                let (cleanedText, cachedTokens) = try await cleanupTranscript(
+                    trimmedRaw,
+                    config: config,
+                    apiKey: cleanupKey
+                )
+                let cleanupMs = millisecondsElapsed(since: cleanupStart)
+                return DictationResult(
+                    rawTranscript: trimmedRaw,
+                    cleanedText: cleanedText,
+                    transcriptionMs: transcriptionMs,
+                    cleanupMs: cleanupMs,
+                    cachedInputTokens: cachedTokens,
+                    usedOfflineFallback: false
+                )
+            } catch {
+                if Self.isOfflineConnectivityError(error) {
+                    return DictationResult(
+                        rawTranscript: trimmedRaw,
+                        cleanedText: trimmedRaw,
+                        transcriptionMs: transcriptionMs,
+                        cleanupMs: 0,
+                        cachedInputTokens: nil,
+                        usedOfflineFallback: true
+                    )
+                }
+                throw error
+            }
+
         case .geminiTranscribe:
             let geminiKey = keys.gemini.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !geminiKey.isEmpty else {
@@ -242,6 +305,47 @@ public struct DictationPipeline: Sendable {
                 cachedInputTokens: cachedTokens
             )
         }
+    }
+
+    public static func isOfflineConnectivityError(_ error: Error) -> Bool {
+        if let urlError = error as? URLError {
+            switch urlError.code {
+            case .notConnectedToInternet,
+                 .networkConnectionLost,
+                 .timedOut,
+                 .cannotFindHost,
+                 .cannotConnectToHost,
+                 .dnsLookupFailed,
+                 .dataNotAllowed,
+                 .internationalRoamingOff:
+                return true
+            default:
+                return false
+            }
+        }
+        let nsError = error as NSError
+        if nsError.domain == NSURLErrorDomain {
+            return isOfflineConnectivityError(URLError(URLError.Code(rawValue: nsError.code)))
+        }
+        return false
+    }
+
+    private static func defaultLocalTranscribe(wavURL: URL, config: DictationConfig) async throws -> String {
+        if config.transcriptionEngine == .cohereNano,
+           let installed = CohereNanoModelStore.installed() {
+            let tokenID = CohereNanoModelStore.tokenID(for: config.language)
+            return try await Task.detached(priority: .userInitiated) {
+                let runtime = try CohereNanoRuntime(installed: installed)
+                return try runtime.transcribe(audioURL: wavURL, languageTokenID: tokenID)
+            }.value
+        }
+
+        let vocabTerms = config.vocabulary.keys.sorted()
+        return try await AppleOnDeviceTranscriber.transcribe(
+            wavURL: wavURL,
+            languageCode: config.language,
+            vocabularyTerms: vocabTerms
+        )
     }
 
     public func transcribeWithOpenAI(

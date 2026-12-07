@@ -113,6 +113,8 @@ struct OnboardingSheetView: View {
                                     if viewModel.config.provider != .openAI {
                                         MiniKeyPill(name: viewModel.config.provider.displayName, isSet: viewModel.hasActiveCleanupKey, palette: palette)
                                     }
+                                case .appleSpeech, .cohereNano:
+                                    MiniKeyPill(name: viewModel.config.provider.displayName, isSet: viewModel.hasActiveCleanupKey, palette: palette)
                                 case .geminiTranscribe, .geminiNativeAudio:
                                     MiniKeyPill(name: "Google Gemini", isSet: viewModel.hasGeminiKey, palette: palette)
                                 }
@@ -195,6 +197,10 @@ struct OnboardingSheetView: View {
             return "Bring your own Groq (Whisper STT) + \(viewModel.config.provider.displayName) key. Stored in your device Keychain."
         case .openAITranscribe:
             return "1-Key OpenAI mode (gpt-transcribe + \(viewModel.activeModelDisplay)). Stored in your device Keychain."
+        case .appleSpeech:
+            return "On-device Apple Speech + \(viewModel.config.provider.displayName) cleanup (1 key, with offline fallback)."
+        case .cohereNano:
+            return "On-device Cohere Nano + \(viewModel.config.provider.displayName) cleanup (1 key, with offline fallback)."
         case .geminiTranscribe, .geminiNativeAudio:
             return "1-Key Google Gemini mode (\(viewModel.activeModelDisplay)). Stored in your device Keychain."
         }

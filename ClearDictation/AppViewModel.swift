@@ -126,7 +126,7 @@ final class AppViewModel {
             return trimmedModel.lowercased().hasPrefix("gemini") && trimmedModel != "gemini-3.5-transcribe"
                 ? trimmedModel
                 : CleanupProvider.gemini.defaultModel
-        case .groqWhisper, .openAITranscribe:
+        case .groqWhisper, .openAITranscribe, .appleSpeech, .cohereNano:
             return config.model
         }
     }
@@ -317,6 +317,16 @@ final class AppViewModel {
                 }
             }
 
+        case .appleSpeech, .cohereNano:
+            let cleanupResult = await pipeline.verifyCleanupKey(
+                provider: activeProvider,
+                apiKey: currentKeys.cleanupKey(for: activeProvider)
+            )
+            cleanupCheckResult = cleanupResult
+            if cleanupResult.isValid {
+                showToast("\(activeProvider.displayName) key verified")
+            }
+
         case .geminiTranscribe, .geminiNativeAudio:
             let geminiResult = await pipeline.verifyCleanupKey(provider: .gemini, apiKey: currentKeys.gemini)
             cleanupCheckResult = geminiResult
@@ -348,7 +358,7 @@ final class AppViewModel {
                 config.provider = .openAI
                 config.model = CleanupProvider.openAI.defaultModel
             }
-        case .groqWhisper:
+        case .groqWhisper, .appleSpeech, .cohereNano:
             if config.model == "gemini-3.5-transcribe" {
                 config.provider = .openAI
                 config.model = CleanupProvider.openAI.defaultModel
