@@ -4,67 +4,12 @@ import SwiftUI
 struct DictationKeyboardView: View {
     let viewModel: KeyboardViewModel
 
-    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorScheme) private var systemColorScheme
     @State private var isHoldingHero = false
     @State private var startedPressWhileLocked = false
 
-    private var emeraldAccent: Color {
-        colorScheme == .dark
-            ? Color(red: 0.24, green: 0.86, blue: 0.62)
-            : Color(red: 0.07, green: 0.52, blue: 0.37)
-    }
-
-    private var tealAccent: Color {
-        colorScheme == .dark
-            ? Color(red: 0.16, green: 0.78, blue: 0.84)
-            : Color(red: 0.06, green: 0.56, blue: 0.64)
-    }
-
-    var body: some View {
-        ZStack {
-            // Ambient fluid soundwave ribbon behind the center stage
-            if viewModel.setupIssue == nil || viewModel.state.isActiveCapture || viewModel.state.isProcessing {
-                FluidSoundwaveBackdrop(
-                    mode: waveMode,
-                    audioLevel: currentAudioLevel,
-                    emerald: emeraldAccent,
-                    teal: tealAccent,
-                    colorScheme: colorScheme
-                )
-                .allowsHitTesting(false)
-            }
-
-            VStack(spacing: 6) {
-                topStatusBar
-                    .frame(height: 36)
-
-                centerHeroArea
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-
-                bottomUtilityBar
-                    .frame(height: 44)
-            }
-            .padding(.horizontal, 10)
-            .padding(.top, 8)
-            .padding(.bottom, 8)
-        }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(Color.clear)
-    }
-
-    private var waveMode: SoundwaveMode {
-        switch viewModel.state {
-        case .connecting:
-            return .connecting
-        case .recording:
-            return .recording
-        case .transcribing, .cleaningUp:
-            return .processing
-        case .inserted:
-            return .inserted
-        case .idle, .error:
-            return .idle
-        }
+    private var palette: TactilePalette {
+        TactilePalette.resolve(viewModel.config.colorway, systemScheme: systemColorScheme)
     }
 
     private var currentAudioLevel: Double {
@@ -74,409 +19,436 @@ struct DictationKeyboardView: View {
         return 0
     }
 
-    // MARK: - Top Status Bar
+    var body: some View {
+        ZStack {
+            // Matte anodized hardware chassis with top specular bevel
+            palette.chassisGradient
+                .overlay(alignment: .top) {
+                    Rectangle()
+                        .fill(palette.topBevelHighlight)
+                        .frame(height: 1)
+                }
 
-    @ViewBuilder
-    private var topStatusBar: some View {
+            VStack(spacing: 8) {
+                topOLEDRail
+                    .frame(height: 36)
+
+                centerHardwareDeck
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+                bottomMechanicalRow
+                    .frame(height: 44)
+            }
+            .padding(.horizontal, 10)
+            .padding(.top, 9)
+            .padding(.bottom, 8)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    // MARK: - Top Recessed OLED Telemetry Strip
+
+    private var topOLEDRail: some View {
         HStack(spacing: 8) {
-            statusPill
+            oledStatusContent
                 .frame(maxWidth: .infinity, alignment: .leading)
 
-            if viewModel.state.isActiveCapture || viewModel.state.isProcessing {
-                Button(action: viewModel.cancelActiveOperation) {
-                    Text("Cancel")
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundStyle(.secondary)
-                        .padding(.horizontal, 12)
-                        .frame(height: 30)
-                        .background(pillBackground, in: Capsule())
-                        .overlay(Capsule().strokeBorder(pillBorder, lineWidth: 0.75))
-                }
-                .buttonStyle(.plain)
-                .transition(.opacity.combined(with: .scale(scale: 0.94)))
-            } else if case .error = viewModel.state, viewModel.canRetryLastCapture {
-                Button(action: viewModel.retryLastDictation) {
-                    HStack(spacing: 4) {
-                        Image(systemName: "arrow.clockwise")
-                            .font(.system(size: 11, weight: .bold))
-                        Text("Retry")
-                            .font(.system(size: 12, weight: .semibold))
-                    }
-                    .foregroundStyle(.white)
-                    .padding(.horizontal, 12)
-                    .frame(height: 30)
-                    .background(emeraldAccent, in: Capsule())
-                }
-                .buttonStyle(.plain)
-                .transition(.opacity.combined(with: .scale(scale: 0.94)))
-            } else if viewModel.setupIssue == nil, viewModel.heldDictation == nil {
-                // Quick 1-tap style switcher pill right inside the keyboard
-                Button(action: viewModel.cycleStyle) {
-                    HStack(spacing: 5) {
-                        Image(systemName: "sparkles")
-                            .font(.system(size: 10, weight: .bold))
-                            .foregroundStyle(emeraldAccent)
-                        Text(viewModel.activeStyleName)
-                            .font(.system(size: 12, weight: .semibold))
-                            .foregroundStyle(.primary)
-                            .lineLimit(1)
-                    }
-                    .padding(.horizontal, 11)
-                    .frame(height: 30)
-                    .background(pillBackground, in: Capsule())
-                    .overlay(Capsule().strokeBorder(pillBorder, lineWidth: 0.75))
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("Writing style: \(viewModel.activeStyleName). Tap to switch.")
-            }
+            oledTrailingControl
         }
-        .animation(.easeInOut(duration: 0.18), value: viewModel.state)
-        .animation(.easeInOut(duration: 0.18), value: viewModel.heldDictation != nil)
+        .padding(.horizontal, 11)
+        .frame(height: 36)
+        .background(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .fill(palette.oledBackground)
+                .overlay(
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .strokeBorder(palette.oledBorder, lineWidth: 1)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .stroke(Color.black.opacity(0.65), lineWidth: 2)
+                        .blur(radius: 2)
+                        .offset(y: 1.5)
+                        .mask(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                )
+        )
+        .shadow(color: palette.topBevelHighlight.opacity(palette.isLightChassis ? 0.7 : 0.2), radius: 0.5, y: 1)
+        .animation(.easeInOut(duration: 0.16), value: viewModel.state)
+        .animation(.easeInOut(duration: 0.16), value: viewModel.heldDictation != nil)
     }
 
     @ViewBuilder
-    private var statusPill: some View {
+    private var oledStatusContent: some View {
         switch viewModel.state {
         case .idle:
             if let held = viewModel.heldDictation {
-                heldDictationChip(held)
-            } else if let issue = viewModel.setupIssue {
                 HStack(spacing: 6) {
-                    Image(systemName: "exclamationmark.triangle.fill")
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundStyle(.orange)
-                    Text(issue.badgeText)
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundStyle(.primary)
+                    Button(action: viewModel.insertHeldDictation) {
+                        HStack(spacing: 6) {
+                            KeyboardLED(color: palette.accentHighlight, size: 7)
+                            Text("INSERT LAST DICTATION")
+                                .font(.system(size: 10.5, weight: .bold, design: .monospaced))
+                                .foregroundStyle(.white)
+                                .lineLimit(1)
+                        }
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityHint(held.text)
+
+                    Spacer(minLength: 4)
+
+                    Button(action: viewModel.dismissHeldDictation) {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 10, weight: .bold))
+                            .foregroundStyle(Color.white.opacity(0.6))
+                            .frame(width: 24, height: 24)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Dismiss held dictation")
+                }
+            } else if let issue = viewModel.setupIssue {
+                HStack(spacing: 7) {
+                    KeyboardLED(color: palette.ledAmber, size: 7)
+                    Text(issue.badgeText.uppercased())
+                        .font(.system(size: 10.5, weight: .bold, design: .monospaced))
+                        .foregroundStyle(palette.ledAmber)
                         .lineLimit(1)
                 }
-                .padding(.horizontal, 11)
-                .frame(height: 30)
-                .background(pillBackground, in: Capsule())
-                .overlay(Capsule().strokeBorder(pillBorder, lineWidth: 0.75))
             } else {
-                HStack(spacing: 6) {
-                    Circle()
-                        .fill(emeraldAccent)
-                        .frame(width: 6, height: 6)
-                    Text(viewModel.config.model)
-                        .font(.system(size: 12, weight: .medium))
-                        .foregroundStyle(.secondary)
+                HStack(spacing: 7) {
+                    KeyboardLED(color: palette.ledGreen, size: 7)
+                    Text("READY · \(viewModel.config.model.uppercased())")
+                        .font(.system(size: 10.5, weight: .bold, design: .monospaced))
+                        .foregroundStyle(Color.white.opacity(0.88))
                         .lineLimit(1)
                         .truncationMode(.tail)
                 }
-                .padding(.horizontal, 11)
-                .frame(height: 30)
-                .background(pillBackground, in: Capsule())
-                .overlay(Capsule().strokeBorder(pillBorder, lineWidth: 0.75))
             }
 
         case .connecting(let locked):
             HStack(spacing: 7) {
-                ProgressView()
-                    .controlSize(.mini)
-                    .tint(tealAccent)
-                Text(locked ? "Starting hands-free…" : "Starting mic…")
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(.primary)
+                PulsingKeyboardLED(color: palette.ledAmber, size: 7)
+                Text(locked ? "STARTING HANDS-FREE…" : "STARTING MIC…")
+                    .font(.system(size: 10.5, weight: .bold, design: .monospaced))
+                    .foregroundStyle(palette.ledAmber)
                     .lineLimit(1)
             }
-            .padding(.horizontal, 12)
-            .frame(height: 30)
-            .background(pillBackground, in: Capsule())
-            .overlay(Capsule().strokeBorder(tealAccent.opacity(0.35), lineWidth: 1))
 
         case .recording(let startedAt, let locked, _):
             HStack(spacing: 7) {
-                PulsingRecordDot()
+                PulsingKeyboardLED(color: palette.ledRed, size: 7)
                 TimelineView(.periodic(from: startedAt, by: 0.2)) { context in
-                    Text(Self.formattedElapsed(since: startedAt, now: context.date))
-                        .font(.system(size: 13, weight: .semibold, design: .monospaced))
-                        .foregroundStyle(.primary)
+                    Text("REC \(Self.formattedElapsed(since: startedAt, now: context.date))")
+                        .font(.system(size: 11.5, weight: .bold, design: .monospaced))
+                        .foregroundStyle(.white)
                         .monospacedDigit()
                 }
-                Text(locked ? "Hands-Free" : "Listening")
-                    .font(.system(size: 12, weight: .medium))
-                    .foregroundStyle(emeraldAccent)
+                Text("· \(locked ? "HANDS-FREE" : "LIVE")")
+                    .font(.system(size: 10, weight: .bold, design: .monospaced))
+                    .foregroundStyle(palette.accentHighlight)
                     .lineLimit(1)
             }
-            .padding(.horizontal, 12)
-            .frame(height: 30)
-            .background(pillBackground, in: Capsule())
-            .overlay(Capsule().strokeBorder(emeraldAccent.opacity(0.38), lineWidth: 1))
 
         case .transcribing:
-            processingPill(label: "Transcribing…")
+            HStack(spacing: 7) {
+                PulsingKeyboardLED(color: palette.ledAmber, size: 7)
+                Text("TRANSCRIBING…")
+                    .font(.system(size: 10.5, weight: .bold, design: .monospaced))
+                    .foregroundStyle(.white)
+                    .lineLimit(1)
+            }
 
         case .cleaningUp:
-            processingPill(label: "Polishing…")
+            HStack(spacing: 7) {
+                PulsingKeyboardLED(color: palette.accentHighlight, size: 7)
+                Text("POLISHING…")
+                    .font(.system(size: 10.5, weight: .bold, design: .monospaced))
+                    .foregroundStyle(.white)
+                    .lineLimit(1)
+            }
 
         case .inserted(let preview):
-            HStack(spacing: 6) {
-                Image(systemName: "checkmark.circle.fill")
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(emeraldAccent)
+            HStack(spacing: 7) {
+                KeyboardLED(color: palette.ledGreen, size: 7)
                 Text(preview)
-                    .font(.system(size: 12, weight: .medium))
-                    .foregroundStyle(.primary)
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(.white)
                     .lineLimit(1)
                     .truncationMode(.tail)
             }
-            .padding(.horizontal, 11)
-            .frame(height: 30)
-            .background(pillBackground, in: Capsule())
-            .overlay(Capsule().strokeBorder(emeraldAccent.opacity(0.35), lineWidth: 1))
 
         case .error(let message):
             Button(action: viewModel.dismissError) {
-                HStack(spacing: 6) {
-                    Image(systemName: "exclamationmark.circle.fill")
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(.red)
+                HStack(spacing: 7) {
+                    KeyboardLED(color: palette.ledRed, size: 7)
                     Text(message)
-                        .font(.system(size: 12, weight: .medium))
-                        .foregroundStyle(.primary)
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(.white)
                         .lineLimit(1)
                         .truncationMode(.tail)
                 }
-                .padding(.horizontal, 11)
-                .frame(height: 30)
-                .background(pillBackground, in: Capsule())
-                .overlay(Capsule().strokeBorder(Color.red.opacity(0.35), lineWidth: 1))
             }
             .buttonStyle(.plain)
         }
     }
-
-    private func processingPill(label: String) -> some View {
-        HStack(spacing: 7) {
-            ProgressView()
-                .controlSize(.mini)
-                .tint(emeraldAccent)
-            Text(label)
-                .font(.system(size: 12, weight: .semibold))
-                .foregroundStyle(.primary)
-                .lineLimit(1)
-        }
-        .padding(.horizontal, 12)
-        .frame(height: 30)
-        .background(pillBackground, in: Capsule())
-        .overlay(Capsule().strokeBorder(tealAccent.opacity(0.4), lineWidth: 1))
-    }
-
-    private func heldDictationChip(_ held: HeldDictation) -> some View {
-        HStack(spacing: 4) {
-            Button(action: viewModel.insertHeldDictation) {
-                HStack(spacing: 6) {
-                    Image(systemName: "text.insert")
-                        .font(.system(size: 12, weight: .semibold))
-                    Text("Insert last dictation")
-                        .font(.system(size: 12, weight: .semibold))
-                        .lineLimit(1)
-                }
-                .foregroundStyle(.white)
-                .padding(.leading, 11)
-                .padding(.trailing, 6)
-                .frame(height: 30)
-            }
-            .buttonStyle(.plain)
-
-            Button(action: viewModel.dismissHeldDictation) {
-                Image(systemName: "xmark")
-                    .font(.system(size: 10, weight: .bold))
-                    .foregroundStyle(.white.opacity(0.85))
-                    .frame(width: 24, height: 30)
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel("Dismiss held dictation")
-        }
-        .background(emeraldAccent, in: Capsule())
-        .accessibilityHint(held.text)
-    }
-
-    // MARK: - Center Hero Area
 
     @ViewBuilder
-    private var centerHeroArea: some View {
+    private var oledTrailingControl: some View {
+        if viewModel.state.isActiveCapture || viewModel.state.isProcessing {
+            Button(action: viewModel.cancelActiveOperation) {
+                Text("CANCEL")
+                    .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                    .tracking(0.5)
+                    .foregroundStyle(Color.white.opacity(0.86))
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 5)
+                    .background(Color.white.opacity(0.11), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+            }
+            .buttonStyle(.plain)
+        } else if case .error = viewModel.state, viewModel.canRetryLastCapture {
+            Button(action: viewModel.retryLastDictation) {
+                HStack(spacing: 4) {
+                    Image(systemName: "arrow.clockwise")
+                        .font(.system(size: 9.5, weight: .bold))
+                    Text("RETRY")
+                        .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                }
+                .foregroundStyle(palette.accentForeground)
+                .padding(.horizontal, 9)
+                .padding(.vertical, 5)
+                .background(palette.accent, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+            }
+            .buttonStyle(.plain)
+        } else if viewModel.setupIssue == nil, viewModel.heldDictation == nil {
+            Button(action: viewModel.cycleStyle) {
+                Text(viewModel.activeStyleName.uppercased())
+                    .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                    .tracking(0.4)
+                    .foregroundStyle(palette.accentHighlight)
+                    .lineLimit(1)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 5)
+                    .background(Color.white.opacity(0.09), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Writing style: \(viewModel.activeStyleName). Tap to switch.")
+        }
+    }
+
+    // MARK: - Center Tactile Hardware Deck
+
+    @ViewBuilder
+    private var centerHardwareDeck: some View {
         if let issue = viewModel.setupIssue, !viewModel.state.isActiveCapture, !viewModel.state.isProcessing {
             setupPromptCard(issue)
         } else {
             HStack(spacing: 0) {
-                leftSideStage
+                leftSideModule
                     .frame(maxWidth: .infinity)
 
-                heroMicOrb
+                recessedShutterMic
 
-                rightSideStage
+                rightSideModule
                     .frame(maxWidth: .infinity)
             }
         }
     }
 
     @ViewBuilder
-    private var leftSideStage: some View {
-        if viewModel.state.isConnecting {
-            VStack(spacing: 2) {
-                Text("Warming up")
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(.secondary)
-                Text("microphone")
-                    .font(.system(size: 11, weight: .regular))
-                    .foregroundStyle(.tertiary)
-            }
-            .multilineTextAlignment(.center)
-            .allowsHitTesting(false)
-            .transition(.opacity)
-        } else if viewModel.state.isRecording {
-            SymmetricEqualizerBars(
-                levels: Array(viewModel.recentAudioLevels.prefix(10)),
-                accent: emeraldAccent,
-                secondary: tealAccent,
-                mirrored: true
+    private var leftSideModule: some View {
+        if viewModel.state.isRecording {
+            // Recessed OLED live LED level meter
+            TactileLEDMeter(
+                levels: Array(viewModel.recentAudioLevels.suffix(9)),
+                accent: palette.accent,
+                accentHighlight: palette.accentHighlight,
+                oledBackground: palette.oledBackground,
+                topHighlight: palette.topBevelHighlight,
+                isLightChassis: palette.isLightChassis
             )
-            .padding(.horizontal, 12)
+            .transition(.opacity)
+        } else if viewModel.state.isConnecting {
+            VStack(spacing: 5) {
+                TactileScannerLEDs(
+                    accent: palette.ledAmber,
+                    oledBackground: palette.oledBackground,
+                    topHighlight: palette.topBevelHighlight,
+                    isLightChassis: palette.isLightChassis
+                )
+                Text("WARMING MIC")
+                    .font(.system(size: 8.5, weight: .bold, design: .monospaced))
+                    .tracking(0.7)
+                    .foregroundStyle(palette.inkSecondary)
+            }
+            .allowsHitTesting(false)
             .transition(.opacity)
         } else if viewModel.state.isProcessing {
-            ProcessingDotWave(accent: emeraldAccent, secondary: tealAccent)
-                .transition(.opacity)
-        } else {
-            VStack(spacing: 2) {
-                Text("Tap or hold")
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(.secondary)
-                Text("to dictate")
-                    .font(.system(size: 11, weight: .regular))
-                    .foregroundStyle(.tertiary)
+            VStack(spacing: 5) {
+                TactileScannerLEDs(
+                    accent: palette.accent,
+                    oledBackground: palette.oledBackground,
+                    topHighlight: palette.topBevelHighlight,
+                    isLightChassis: palette.isLightChassis
+                )
+                Text("PROCESSING")
+                    .font(.system(size: 8.5, weight: .bold, design: .monospaced))
+                    .tracking(0.7)
+                    .foregroundStyle(palette.inkSecondary)
             }
-            .multilineTextAlignment(.center)
+            .allowsHitTesting(false)
+            .transition(.opacity)
+        } else {
+            // Iconic Braun / TE perforated dot speaker grille + engraved legend
+            VStack(spacing: 6) {
+                SpeakerGrilleDots(
+                    dotColor: palette.grilleDot,
+                    highlightColor: palette.topBevelHighlight
+                )
+                Text("TAP OR HOLD")
+                    .font(.system(size: 8.5, weight: .bold, design: .monospaced))
+                    .tracking(0.7)
+                    .foregroundStyle(palette.inkSecondary)
+            }
             .allowsHitTesting(false)
             .transition(.opacity)
         }
     }
 
     @ViewBuilder
-    private var rightSideStage: some View {
+    private var rightSideModule: some View {
         if viewModel.state.isRecording && !viewModel.state.isLockedRecording {
             VStack(spacing: 6) {
-                SymmetricEqualizerBars(
-                    levels: Array(viewModel.recentAudioLevels.suffix(10)),
-                    accent: emeraldAccent,
-                    secondary: tealAccent,
-                    mirrored: false
+                TactileLEDMeter(
+                    levels: Array(viewModel.recentAudioLevels.prefix(9)),
+                    accent: palette.accent,
+                    accentHighlight: palette.accentHighlight,
+                    oledBackground: palette.oledBackground,
+                    topHighlight: palette.topBevelHighlight,
+                    isLightChassis: palette.isLightChassis
                 )
-                handsFreeCompactPill
+                lockCompactSwitch
             }
-            .padding(.horizontal, 10)
             .transition(.opacity)
-        } else if viewModel.state.isLockedCapture {
-            handsFreeButton
-                .transition(.opacity)
-        } else if viewModel.state.isProcessing {
-            ProcessingDotWave(accent: tealAccent, secondary: emeraldAccent)
-                .transition(.opacity)
         } else {
-            handsFreeButton
+            handsFreeRockerSwitch
                 .transition(.opacity)
         }
     }
 
-    private var heroMicOrb: some View {
+    // MARK: - Recessed 3D Sculpted Shutter Mic
+
+    private var recessedShutterMic: some View {
         let isConnecting = viewModel.state.isConnecting
         let isRecording = viewModel.state.isRecording
         let isLockedRecording = viewModel.state.isLockedRecording
         let isLockedCapture = viewModel.state.isLockedCapture
         let isProcessing = viewModel.state.isProcessing
         let audioLevel = CGFloat(currentAudioLevel)
-        let orbSize: CGFloat = 88
+
+        let wellSize: CGFloat = 108
+        let domeSize: CGFloat = 86
 
         return ZStack {
-            // Soft outer aura
+            // Concave recessed chassis well
             Circle()
                 .fill(
-                    RadialGradient(
-                        colors: [
-                            (isRecording ? emeraldAccent : ((isConnecting || isProcessing) ? tealAccent : emeraldAccent))
-                                .opacity(isRecording ? 0.34 : (isConnecting ? 0.24 : (isProcessing ? 0.22 : 0.12))),
-                            .clear
-                        ],
-                        center: .center,
-                        startRadius: orbSize * 0.35,
-                        endRadius: orbSize * (isRecording ? (0.85 + audioLevel * 0.45) : 0.72)
+                    LinearGradient(
+                        colors: [palette.wellShadow, palette.wellHighlight],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
                     )
                 )
-                .frame(width: orbSize * 1.75, height: orbSize * 1.75)
-                .animation(.easeOut(duration: 0.12), value: audioLevel)
-
-            // Breathing ring while hardware microphone warms up
-            if isConnecting {
-                ConnectingPulseRing(size: orbSize + 10, accent: tealAccent, secondary: emeraldAccent)
-            }
-
-            // Reactive pulse ring while recording
-            if isRecording {
-                Circle()
-                    .stroke(
-                        LinearGradient(
-                            colors: [emeraldAccent.opacity(0.75), tealAccent.opacity(0.45)],
-                            startPoint: .topLeading,
-                            endPoint: .bottomTrailing
-                        ),
-                        lineWidth: 2
-                    )
-                    .frame(width: orbSize, height: orbSize)
-                    .scaleEffect(1.06 + audioLevel * 0.28)
-                    .animation(.easeOut(duration: 0.1), value: audioLevel)
-            }
-
-            // Rotating aurora ring while transcribing / polishing
-            if isProcessing {
-                RotatingAuroraRing(size: orbSize + 10, emerald: emeraldAccent, teal: tealAccent)
-            }
-
-            // Main sculpted orb
-            Circle()
-                .fill(heroOrbFill(isConnecting: isConnecting, isRecording: isRecording, isProcessing: isProcessing))
-                .frame(width: orbSize, height: orbSize)
+                .frame(width: wellSize, height: wellSize)
                 .overlay(
                     Circle()
-                        .strokeBorder(
-                            heroOrbBorder(isConnecting: isConnecting, isRecording: isRecording, isProcessing: isProcessing),
-                            lineWidth: isConnecting ? 1.5 : 1.2
-                        )
+                        .stroke(Color.black.opacity(palette.isLightChassis ? 0.16 : 0.45), lineWidth: 3)
+                        .blur(radius: 3)
+                        .offset(x: 2, y: 2)
+                        .mask(Circle())
                 )
-                .shadow(
-                    color: isRecording
-                        ? emeraldAccent.opacity(0.42)
-                        : Color.black.opacity(colorScheme == .dark ? 0.45 : 0.16),
-                    radius: isRecording ? 16 : 8,
-                    y: isRecording ? 5 : 3
+                .overlay(
+                    Circle()
+                        .stroke(palette.topBevelHighlight.opacity(palette.isLightChassis ? 0.75 : 0.25), lineWidth: 1)
                 )
 
-            // Center glyph
-            Group {
-                if isProcessing {
-                    Image(systemName: "waveform")
-                        .font(.system(size: 30, weight: .semibold))
-                        .foregroundStyle(emeraldAccent)
-                        .symbolEffect(.variableColor.iterative, isActive: isProcessing)
-                } else if isLockedRecording {
-                    Image(systemName: "stop.fill")
-                        .font(.system(size: 28, weight: .semibold))
-                        .foregroundStyle(.white)
-                } else {
-                    Image(systemName: "mic.fill")
-                        .font(.system(size: 32, weight: .semibold))
-                        .foregroundStyle(heroIconForeground(isConnecting: isConnecting, isRecording: isRecording))
-                        .opacity(isConnecting ? 0.65 : 1.0)
+            // Reactive perimeter ring while recording
+            if isRecording {
+                Circle()
+                    .stroke(palette.accent, lineWidth: 2.2)
+                    .frame(width: wellSize - 8, height: wellSize - 8)
+                    .scaleEffect(1.0 + audioLevel * 0.09)
+                    .shadow(color: palette.accent.opacity(0.65), radius: 8)
+                    .animation(.easeOut(duration: 0.09), value: audioLevel)
+            }
+
+            // Rotating dashed ring while warming up or processing
+            if isConnecting || isProcessing {
+                RotatingHardwareRing(
+                    size: wellSize - 8,
+                    color: isConnecting ? palette.ledAmber : palette.accent
+                )
+            }
+
+            // Physical 3D Shutter Dome
+            ZStack {
+                Circle()
+                    .fill(isRecording ? palette.accentDeep : palette.darkKeyLip)
+                    .frame(width: domeSize, height: domeSize)
+                    .offset(y: (isHoldingHero && !isLockedCapture) || isRecording ? 1.5 : 4)
+
+                Circle()
+                    .fill(isRecording ? palette.accentGradient : palette.darkKeyGradient)
+                    .frame(width: domeSize, height: domeSize)
+                    .overlay(
+                        Circle()
+                            .strokeBorder(
+                                LinearGradient(
+                                    colors: [
+                                        Color.white.opacity(isRecording ? 0.5 : 0.24),
+                                        .clear,
+                                        Color.black.opacity(0.28),
+                                    ],
+                                    startPoint: .top,
+                                    endPoint: .bottom
+                                ),
+                                lineWidth: 1.4
+                            )
+                    )
+                    .shadow(
+                        color: isRecording
+                            ? palette.accent.opacity(0.45)
+                            : Color.black.opacity(palette.isLightChassis ? 0.24 : 0.45),
+                        radius: isRecording ? 14 : 8,
+                        y: isRecording ? 4 : 5
+                    )
+
+                // Center tactile glyph
+                Group {
+                    if isProcessing {
+                        Image(systemName: "waveform")
+                            .font(.system(size: 28, weight: .bold))
+                            .foregroundStyle(palette.accentHighlight)
+                            .symbolEffect(.variableColor.iterative, isActive: isProcessing)
+                    } else if isLockedRecording {
+                        RoundedRectangle(cornerRadius: 4, style: .continuous)
+                            .fill(palette.accentForeground)
+                            .frame(width: 24, height: 24)
+                    } else {
+                        Image(systemName: "mic.fill")
+                            .font(.system(size: 30, weight: .semibold))
+                            .foregroundStyle(isRecording ? palette.accentForeground : palette.darkKeyInk)
+                            .opacity(isConnecting ? 0.55 : 1.0)
+                    }
                 }
             }
+            .offset(y: (isHoldingHero && !isLockedCapture) ? 2.5 : (isRecording ? 1.0 : 0))
+            .scaleEffect((isHoldingHero && !isLockedCapture) ? 0.96 : 1.0)
         }
-        .frame(width: orbSize + 24, height: orbSize + 24)
-        .scaleEffect(isHoldingHero && !isLockedCapture ? 0.93 : 1.0)
-        .animation(.spring(response: 0.22, dampingFraction: 0.7), value: isHoldingHero)
-        .animation(.easeInOut(duration: 0.16), value: isConnecting)
-        .animation(.easeInOut(duration: 0.16), value: isRecording)
-        .animation(.easeInOut(duration: 0.16), value: isLockedCapture)
+        .frame(width: wellSize + 6, height: wellSize + 6)
+        .animation(.spring(response: 0.18, dampingFraction: 0.72), value: isHoldingHero)
+        .animation(.easeInOut(duration: 0.15), value: isConnecting)
+        .animation(.easeInOut(duration: 0.15), value: isRecording)
+        .animation(.easeInOut(duration: 0.15), value: isLockedCapture)
         .contentShape(Circle())
         .gesture(
             DragGesture(minimumDistance: 0)
@@ -516,99 +488,156 @@ struct DictationKeyboardView: View {
         .accessibilityAddTraits(.isButton)
     }
 
-    private var handsFreeCompactPill: some View {
+    // MARK: - Physical Rocker Switch (Hands-Free / Finish)
+
+    private var lockCompactSwitch: some View {
         Button(action: viewModel.toggleHandsFreeLock) {
             HStack(spacing: 4) {
                 Image(systemName: "lock.fill")
-                    .font(.system(size: 10, weight: .semibold))
-                Text("Lock")
-                    .font(.system(size: 11, weight: .semibold))
+                    .font(.system(size: 9.5, weight: .bold))
+                Text("LOCK")
+                    .font(.system(size: 9.5, weight: .bold, design: .monospaced))
             }
-            .foregroundStyle(emeraldAccent)
+            .foregroundStyle(palette.keyInk)
             .padding(.horizontal, 10)
             .padding(.vertical, 5)
-            .background(pillBackground, in: Capsule())
-            .overlay(Capsule().strokeBorder(emeraldAccent.opacity(0.45), lineWidth: 1))
+            .background(
+                ZStack {
+                    Capsule()
+                        .fill(palette.keyLip)
+                        .offset(y: 2)
+                    Capsule()
+                        .fill(palette.keyGradient)
+                        .overlay(Capsule().strokeBorder(palette.cardBorder, lineWidth: 0.75))
+                }
+            )
+            .padding(.bottom, 2)
         }
         .buttonStyle(.plain)
     }
 
-    @ViewBuilder
-    private var handsFreeButton: some View {
+    private var handsFreeRockerSwitch: some View {
         let isConnectingLocked = viewModel.state == .connecting(locked: true)
         let isLockedRecording = viewModel.state.isLockedRecording
-        let isHighlighted = isLockedRecording || isConnectingLocked
         let isProcessing = viewModel.state.isProcessing
 
-        Button(action: viewModel.toggleHandsFreeLock) {
-            VStack(spacing: 4) {
-                Image(systemName: isLockedRecording ? "checkmark.circle.fill" : (isConnectingLocked ? "lock.fill" : "waveform.circle"))
-                    .font(.system(size: 17, weight: .semibold))
-                Text(isLockedRecording ? "Finish" : (isConnectingLocked ? "Locked" : "Hands-Free"))
-                    .font(.system(size: 11, weight: .semibold))
+        let lampColor: Color = {
+            if isLockedRecording { return palette.accentForeground }
+            if isConnectingLocked { return palette.ledAmber }
+            return palette.inkTertiary.opacity(0.45)
+        }()
+
+        let labelText: String = {
+            if isLockedRecording { return "FINISH" }
+            if isConnectingLocked { return "LOCKED" }
+            if isProcessing { return "WORKING" }
+            return "HANDS-FREE"
+        }()
+
+        return Button(action: viewModel.toggleHandsFreeLock) {
+            VStack(spacing: 6) {
+                Capsule(style: .continuous)
+                    .fill(lampColor)
+                    .frame(width: 22, height: 4)
+                    .shadow(
+                        color: (isLockedRecording || isConnectingLocked) ? lampColor.opacity(0.85) : .clear,
+                        radius: 4
+                    )
+
+                Text(labelText)
+                    .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                    .tracking(0.5)
+                    .foregroundStyle(isLockedRecording ? palette.accentForeground : palette.keyInk)
                     .lineLimit(1)
             }
-            .foregroundStyle(isHighlighted ? .white : .primary)
-            .frame(width: 86, height: 52)
+            .frame(width: 84, height: 54)
             .background(
-                RoundedRectangle(cornerRadius: 16, style: .continuous)
-                    .fill(isLockedRecording ? emeraldAccent : (isConnectingLocked ? tealAccent.opacity(0.85) : keycapFill))
+                ZStack {
+                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                        .fill(isLockedRecording ? palette.accentDeep : palette.keyLip)
+                        .offset(y: 3)
+
+                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                        .fill(isLockedRecording ? palette.accentGradient : palette.keyGradient)
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                .strokeBorder(
+                                    LinearGradient(
+                                        colors: [
+                                            Color.white.opacity(isLockedRecording ? 0.45 : (palette.isLightChassis ? 0.85 : 0.2)),
+                                            .clear,
+                                        ],
+                                        startPoint: .top,
+                                        endPoint: .bottom
+                                    ),
+                                    lineWidth: 1
+                                )
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                .strokeBorder(
+                                    isConnectingLocked ? palette.ledAmber.opacity(0.85) : palette.cardBorder,
+                                    lineWidth: isConnectingLocked ? 1.4 : 0.75
+                                )
+                        )
+                }
             )
-            .overlay(
-                RoundedRectangle(cornerRadius: 16, style: .continuous)
-                    .strokeBorder(
-                        isHighlighted ? Color.white.opacity(0.22) : keycapBorder,
-                        lineWidth: 1
-                    )
+            .shadow(
+                color: isLockedRecording
+                    ? palette.accent.opacity(0.35)
+                    : Color.black.opacity(palette.isLightChassis ? 0.12 : 0.30),
+                radius: isLockedRecording ? 10 : 4,
+                y: 3
             )
-            .shadow(color: isHighlighted ? emeraldAccent.opacity(0.32) : keycapShadow, radius: isHighlighted ? 8 : 1.5, y: 1.5)
+            .padding(.bottom, 3)
         }
         .buttonStyle(.plain)
         .disabled(isProcessing)
-        .opacity(isProcessing ? 0.45 : 1.0)
+        .opacity(isProcessing ? 0.5 : 1.0)
         .accessibilityLabel(isLockedRecording ? "Finish hands-free dictation" : (isConnectingLocked ? "Cancel hands-free startup" : "Start hands-free dictation"))
     }
+
+    // MARK: - Setup Prompt Card
 
     private func setupPromptCard(_ issue: KeyboardViewModel.SetupIssue) -> some View {
         let card = VStack(spacing: 7) {
             HStack(spacing: 8) {
-                Image(systemName: issue == .fullAccessRequired ? "lock.shield.fill" : "key.fill")
-                    .font(.system(size: 17, weight: .semibold))
-                    .foregroundStyle(.orange)
-                Text(issue.badgeText)
-                    .font(.system(size: 15, weight: .semibold))
-                    .foregroundStyle(.primary)
+                KeyboardLED(color: palette.ledAmber, size: 8)
+                Text(issue.badgeText.uppercased())
+                    .font(.system(size: 12, weight: .bold, design: .monospaced))
+                    .foregroundStyle(.white)
             }
+
             Text(issue.guidanceText)
                 .font(.system(size: 12, weight: .regular))
-                .foregroundStyle(.secondary)
+                .foregroundStyle(Color.white.opacity(0.76))
                 .multilineTextAlignment(.center)
                 .lineLimit(3)
                 .fixedSize(horizontal: false, vertical: true)
 
             if case .missingAPIKeys = issue {
                 HStack(spacing: 4) {
-                    Text("Open Clear Dictation")
-                        .font(.system(size: 12, weight: .semibold))
+                    Text("OPEN CLEAR DICTATION")
+                        .font(.system(size: 10.5, weight: .bold, design: .monospaced))
                     Image(systemName: "arrow.up.right")
                         .font(.system(size: 10, weight: .bold))
                 }
-                .foregroundStyle(emeraldAccent)
+                .foregroundStyle(palette.accentHighlight)
                 .padding(.top, 2)
             }
         }
-        .padding(.horizontal, 18)
-        .padding(.vertical, 13)
+        .padding(.horizontal, 16)
+        .padding(.vertical, 14)
         .frame(maxWidth: .infinity)
         .background(
-            RoundedRectangle(cornerRadius: 18, style: .continuous)
-                .fill(keycapFill)
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .fill(palette.oledBackground)
+                .overlay(
+                    RoundedRectangle(cornerRadius: 16, style: .continuous)
+                        .strokeBorder(palette.oledBorder, lineWidth: 1)
+                )
         )
-        .overlay(
-            RoundedRectangle(cornerRadius: 18, style: .continuous)
-                .strokeBorder(keycapBorder, lineWidth: 1)
-        )
-        .padding(.horizontal, 8)
+        .padding(.horizontal, 6)
 
         return Group {
             if case .missingAPIKeys = issue {
@@ -622,16 +651,17 @@ struct DictationKeyboardView: View {
         }
     }
 
-    // MARK: - Bottom Utility Bar
+    // MARK: - Bottom Mechanical Keycap Row
 
-    private var bottomUtilityBar: some View {
+    private var bottomMechanicalRow: some View {
         HStack(spacing: 6) {
             if viewModel.needsInputModeSwitchKey {
-                UtilityKeyButton(
+                MechanicalKeyButton(
                     systemImage: "globe",
                     accessibilityLabel: "Next keyboard",
                     width: 44,
-                    isSecondary: true,
+                    isDark: true,
+                    palette: palette,
                     action: viewModel.advanceToNextInputMode
                 )
             }
@@ -640,22 +670,27 @@ struct DictationKeyboardView: View {
                 Button(action: viewModel.undoLastDictation) {
                     HStack(spacing: 4) {
                         Image(systemName: "arrow.uturn.backward")
-                            .font(.system(size: 13, weight: .semibold))
-                        Text("Undo")
-                            .font(.system(size: 13, weight: .semibold))
+                            .font(.system(size: 11.5, weight: .bold))
+                        Text("UNDO")
+                            .font(.system(size: 10.5, weight: .bold, design: .monospaced))
                     }
-                    .foregroundStyle(.primary)
+                    .foregroundStyle(palette.accent)
                     .padding(.horizontal, 11)
-                    .frame(height: 42)
+                    .frame(height: 39)
                     .background(
-                        RoundedRectangle(cornerRadius: 10, style: .continuous)
-                            .fill(secondaryKeycapFill)
+                        ZStack {
+                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                .fill(palette.keyLip)
+                                .offset(y: 3)
+                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                .fill(palette.keyGradient)
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                        .strokeBorder(palette.topBevelHighlight.opacity(palette.isLightChassis ? 0.85 : 0.2), lineWidth: 0.8)
+                                )
+                        }
                     )
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 10, style: .continuous)
-                            .strokeBorder(keycapBorder, lineWidth: 0.75)
-                    )
-                    .shadow(color: keycapShadow, radius: 0.5, y: 1)
+                    .padding(.bottom, 3)
                 }
                 .buttonStyle(.plain)
                 .transition(.opacity.combined(with: .scale(scale: 0.92)))
@@ -664,143 +699,46 @@ struct DictationKeyboardView: View {
 
             Button(action: viewModel.insertSpace) {
                 Text("space")
-                    .font(.system(size: 15, weight: .regular))
-                    .foregroundStyle(.primary)
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(palette.keyInk)
                     .frame(maxWidth: .infinity)
-                    .frame(height: 42)
+                    .frame(height: 39)
                     .background(
-                        RoundedRectangle(cornerRadius: 10, style: .continuous)
-                            .fill(keycapFill)
+                        ZStack {
+                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                .fill(palette.keyLip)
+                                .offset(y: 3)
+                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                .fill(palette.keyGradient)
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                        .strokeBorder(palette.topBevelHighlight.opacity(palette.isLightChassis ? 0.85 : 0.2), lineWidth: 0.8)
+                                )
+                        }
                     )
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 10, style: .continuous)
-                            .strokeBorder(keycapBorder, lineWidth: 0.75)
-                    )
-                    .shadow(color: keycapShadow, radius: 0.5, y: 1)
+                    .padding(.bottom, 3)
             }
             .buttonStyle(.plain)
             .accessibilityLabel("Space")
 
-            UtilityKeyButton(
+            MechanicalKeyButton(
                 systemImage: "return",
                 accessibilityLabel: "Return",
-                width: 52,
-                isSecondary: true,
+                width: 48,
+                isDark: true,
+                palette: palette,
                 action: viewModel.insertReturn
             )
 
-            RepeatingBackspaceKey(
-                fill: secondaryKeycapFill,
-                border: keycapBorder,
-                shadow: keycapShadow,
+            RepeatingMechanicalBackspaceKey(
+                palette: palette,
                 onDelete: { isRepeat in
                     viewModel.deleteBackward(withHaptic: !isRepeat)
                 }
             )
-            .frame(width: 52, height: 42)
+            .frame(width: 50, height: 42)
         }
         .animation(.easeInOut(duration: 0.16), value: viewModel.canUndoLastDictation)
-    }
-
-    // MARK: - Adaptive Styling Helpers
-
-    private var pillBackground: Color {
-        colorScheme == .dark
-            ? Color.white.opacity(0.09)
-            : Color.white.opacity(0.82)
-    }
-
-    private var pillBorder: Color {
-        colorScheme == .dark
-            ? Color.white.opacity(0.11)
-            : Color.black.opacity(0.06)
-    }
-
-    private var keycapFill: Color {
-        colorScheme == .dark
-            ? Color.white.opacity(0.13)
-            : Color.white.opacity(0.92)
-    }
-
-    private var secondaryKeycapFill: Color {
-        colorScheme == .dark
-            ? Color.white.opacity(0.08)
-            : Color(red: 0.72, green: 0.74, blue: 0.77).opacity(0.55)
-    }
-
-    private var keycapBorder: Color {
-        colorScheme == .dark
-            ? Color.white.opacity(0.10)
-            : Color.black.opacity(0.06)
-    }
-
-    private var keycapShadow: Color {
-        colorScheme == .dark
-            ? Color.black.opacity(0.35)
-            : Color.black.opacity(0.14)
-    }
-
-    private func heroOrbFill(isConnecting: Bool, isRecording: Bool, isProcessing: Bool) -> AnyShapeStyle {
-        if isRecording {
-            return AnyShapeStyle(
-                LinearGradient(
-                    colors: [emeraldAccent, tealAccent],
-                    startPoint: .topLeading,
-                    endPoint: .bottomTrailing
-                )
-            )
-        }
-        if isProcessing {
-            return AnyShapeStyle(
-                colorScheme == .dark ? Color(white: 0.15) : Color.white
-            )
-        }
-        if isConnecting {
-            return AnyShapeStyle(
-                LinearGradient(
-                    colors: colorScheme == .dark
-                        ? [Color(red: 0.15, green: 0.21, blue: 0.22), Color(red: 0.10, green: 0.13, blue: 0.15)]
-                        : [Color(red: 0.14, green: 0.19, blue: 0.21), Color(red: 0.09, green: 0.12, blue: 0.14)],
-                    startPoint: .topLeading,
-                    endPoint: .bottomTrailing
-                )
-            )
-        }
-        // Sculpted editorial ink orb in Light Mode, crisp elevated charcoal in Dark Mode
-        return AnyShapeStyle(
-            LinearGradient(
-                colors: colorScheme == .dark
-                    ? [Color(red: 0.18, green: 0.20, blue: 0.20), Color(red: 0.11, green: 0.12, blue: 0.13)]
-                    : [Color(red: 0.16, green: 0.17, blue: 0.19), Color(red: 0.09, green: 0.10, blue: 0.12)],
-                startPoint: .topLeading,
-                endPoint: .bottomTrailing
-            )
-        )
-    }
-
-    private func heroOrbBorder(isConnecting: Bool, isRecording: Bool, isProcessing: Bool) -> Color {
-        if isRecording {
-            return Color.white.opacity(0.32)
-        }
-        if isConnecting {
-            return tealAccent.opacity(0.65)
-        }
-        if isProcessing {
-            return emeraldAccent.opacity(0.45)
-        }
-        return colorScheme == .dark
-            ? emeraldAccent.opacity(0.38)
-            : Color.white.opacity(0.18)
-    }
-
-    private func heroIconForeground(isConnecting: Bool, isRecording: Bool) -> Color {
-        if isRecording {
-            return .white
-        }
-        if isConnecting {
-            return tealAccent
-        }
-        return colorScheme == .dark ? emeraldAccent : .white
     }
 
     private static func formattedElapsed(since start: Date, now: Date) -> String {
@@ -811,196 +749,140 @@ struct DictationKeyboardView: View {
     }
 }
 
-// MARK: - Fluid Soundwave Canvas & Visualizers
+// MARK: - Tactile Hardware Subcomponents
 
-private enum SoundwaveMode {
-    case idle
-    case connecting
-    case recording
-    case processing
-    case inserted
-}
-
-private struct FluidSoundwaveBackdrop: View {
-    let mode: SoundwaveMode
-    let audioLevel: Double
-    let emerald: Color
-    let teal: Color
-    let colorScheme: ColorScheme
+private struct KeyboardLED: View {
+    let color: Color
+    var size: CGFloat = 7
 
     var body: some View {
-        TimelineView(.animation(minimumInterval: 1.0 / 30.0)) { timeline in
-            let t = timeline.date.timeIntervalSinceReferenceDate
-            Canvas { context, size in
-                let midY = size.height * 0.50
-                let width = size.width
-                guard width > 0 else { return }
+        Circle()
+            .fill(color)
+            .frame(width: size, height: size)
+            .shadow(color: color.opacity(0.8), radius: 4)
+    }
+}
 
-                let baseAmplitude: Double
-                let speed: Double
-                let opacityScale: Double
+private struct PulsingKeyboardLED: View {
+    let color: Color
+    var size: CGFloat = 7
 
-                switch mode {
-                case .idle:
-                    baseAmplitude = 6.5
-                    speed = 0.85
-                    opacityScale = colorScheme == .dark ? 0.24 : 0.18
-                case .connecting:
-                    baseAmplitude = 9.0
-                    speed = 1.8
-                    opacityScale = colorScheme == .dark ? 0.34 : 0.25
-                case .recording:
-                    baseAmplitude = 10.0 + audioLevel * 34.0
-                    speed = 3.2
-                    opacityScale = colorScheme == .dark ? 0.55 : 0.42
-                case .processing:
-                    baseAmplitude = 14.0
-                    speed = 2.4
-                    opacityScale = colorScheme == .dark ? 0.45 : 0.34
-                case .inserted:
-                    baseAmplitude = 8.0
-                    speed = 1.2
-                    opacityScale = colorScheme == .dark ? 0.30 : 0.22
-                }
+    var body: some View {
+        TimelineView(.animation(minimumInterval: 1.0 / 15.0)) { timeline in
+            let pulse = (sin(timeline.date.timeIntervalSinceReferenceDate * 5.2) + 1) * 0.5
+            Circle()
+                .fill(color)
+                .frame(width: size, height: size)
+                .opacity(0.45 + pulse * 0.55)
+                .shadow(color: color.opacity(0.4 + pulse * 0.5), radius: 5)
+        }
+    }
+}
 
-                let layers: [(freq: Double, phase: Double, ampMult: Double, lineWidth: CGFloat, color: Color, alpha: Double)] = [
-                    (2.2, 0.0, 1.0, 2.2, emerald, opacityScale),
-                    (3.1, 1.9, 0.72, 1.6, teal, opacityScale * 0.8),
-                    (1.6, 3.6, 0.48, 1.2, emerald, opacityScale * 0.55),
-                ]
+private struct SpeakerGrilleDots: View {
+    let dotColor: Color
+    let highlightColor: Color
 
-                let step: CGFloat = 6
-                for layer in layers {
-                    var path = Path()
-                    var x: CGFloat = 0
-                    var isFirst = true
-                    while x <= width {
-                        let progress = Double(x / width)
-                        // Taper smoothly at the left and right keyboard edges
-                        let edgeEnvelope = sin(progress * .pi)
-                        let envelope = edgeEnvelope * edgeEnvelope
-                        let wave = sin(progress * .pi * 2.0 * layer.freq + t * speed + layer.phase)
-                        let harmonic = cos(progress * .pi * 3.0 - t * speed * 0.7 + layer.phase) * 0.35
-                        let y = midY + CGFloat((wave + harmonic) * baseAmplitude * layer.ampMult * envelope)
-
-                        if isFirst {
-                            path.move(to: CGPoint(x: x, y: y))
-                            isFirst = false
-                        } else {
-                            path.addLine(to: CGPoint(x: x, y: y))
-                        }
-                        x += step
+    var body: some View {
+        VStack(spacing: 5.5) {
+            ForEach(0..<4, id: \.self) { _ in
+                HStack(spacing: 5.5) {
+                    ForEach(0..<5, id: \.self) { _ in
+                        Circle()
+                            .fill(dotColor)
+                            .frame(width: 4.5, height: 4.5)
+                            .shadow(color: highlightColor.opacity(0.75), radius: 0.3, y: 0.6)
                     }
-
-                    context.stroke(
-                        path,
-                        with: .linearGradient(
-                            Gradient(colors: [
-                                layer.color.opacity(0),
-                                layer.color.opacity(layer.alpha),
-                                teal.opacity(layer.alpha),
-                                layer.color.opacity(0),
-                            ]),
-                            startPoint: CGPoint(x: 0, y: midY),
-                            endPoint: CGPoint(x: width, y: midY)
-                        ),
-                        style: StrokeStyle(lineWidth: layer.lineWidth, lineCap: .round, lineJoin: .round)
-                    )
                 }
             }
         }
     }
 }
 
-private struct SymmetricEqualizerBars: View {
+private struct TactileLEDMeter: View {
     let levels: [Float]
     let accent: Color
-    let secondary: Color
-    let mirrored: Bool
+    let accentHighlight: Color
+    let oledBackground: Color
+    let topHighlight: Color
+    let isLightChassis: Bool
 
     var body: some View {
-        let ordered = mirrored ? Array(levels.reversed()) : levels
-        HStack(spacing: 3) {
-            ForEach(Array(ordered.enumerated()), id: \.offset) { index, level in
-                let ratio = Double(index) / Double(max(ordered.count - 1, 1))
-                // Taller near the mic orb, tapering smoothly toward the edges
-                let taper = mirrored ? (0.45 + ratio * 0.55) : (1.0 - ratio * 0.55)
-                let height = 5 + CGFloat(min(max(level, 0.1), 1.0)) * 34 * CGFloat(taper)
-                Capsule(style: .continuous)
+        HStack(spacing: 3.5) {
+            ForEach(Array(levels.enumerated()), id: \.offset) { index, level in
+                let ratio = Double(index) / Double(max(levels.count - 1, 1))
+                let taper = 0.55 + ratio * 0.45
+                let barHeight = 6 + CGFloat(min(max(level, 0.1), 1.0)) * 28 * CGFloat(taper)
+                RoundedRectangle(cornerRadius: 2, style: .continuous)
                     .fill(
                         LinearGradient(
-                            colors: [accent, secondary],
+                            colors: [accentHighlight, accent],
                             startPoint: .top,
                             endPoint: .bottom
                         )
                     )
-                    .frame(width: 3.5, height: height)
+                    .frame(width: 3.5, height: barHeight)
+                    .shadow(color: accent.opacity(0.65), radius: 3)
             }
         }
-        .frame(height: 40)
-        .animation(.easeOut(duration: 0.1), value: levels)
+        .frame(width: 78, height: 44)
+        .background(
+            RoundedRectangle(cornerRadius: 11, style: .continuous)
+                .fill(oledBackground)
+                .overlay(
+                    RoundedRectangle(cornerRadius: 11, style: .continuous)
+                        .strokeBorder(Color.white.opacity(0.08), lineWidth: 0.8)
+                )
+        )
+        .shadow(color: topHighlight.opacity(isLightChassis ? 0.7 : 0.2), radius: 0.5, y: 1)
+        .animation(.easeOut(duration: 0.09), value: levels)
     }
 }
 
-private struct ProcessingDotWave: View {
+private struct TactileScannerLEDs: View {
     let accent: Color
-    let secondary: Color
+    let oledBackground: Color
+    let topHighlight: Color
+    let isLightChassis: Bool
 
     var body: some View {
         TimelineView(.animation(minimumInterval: 1.0 / 24.0)) { timeline in
-            let t = timeline.date.timeIntervalSinceReferenceDate * 4.0
+            let t = timeline.date.timeIntervalSinceReferenceDate * 4.5
             HStack(spacing: 5) {
                 ForEach(0..<5, id: \.self) { index in
-                    let wave = (sin(t + Double(index) * 0.7) + 1) * 0.5
-                    Capsule(style: .continuous)
-                        .fill(index.isMultiple(of: 2) ? accent : secondary)
-                        .opacity(0.45 + wave * 0.55)
-                        .frame(width: 4, height: 8 + CGFloat(wave) * 18)
+                    let wave = (sin(t + Double(index) * 0.75) + 1) * 0.5
+                    RoundedRectangle(cornerRadius: 2, style: .continuous)
+                        .fill(accent)
+                        .opacity(0.28 + wave * 0.72)
+                        .frame(width: 4.5, height: 8 + CGFloat(wave) * 16)
+                        .shadow(color: accent.opacity(wave * 0.65), radius: 4)
                 }
             }
-            .frame(height: 28)
+            .frame(width: 78, height: 34)
+            .background(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .fill(oledBackground)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .strokeBorder(Color.white.opacity(0.08), lineWidth: 0.8)
+                    )
+            )
+            .shadow(color: topHighlight.opacity(isLightChassis ? 0.7 : 0.2), radius: 0.5, y: 1)
         }
     }
 }
 
-private struct ConnectingPulseRing: View {
+private struct RotatingHardwareRing: View {
     let size: CGFloat
-    let accent: Color
-    let secondary: Color
+    let color: Color
 
     var body: some View {
         TimelineView(.animation(minimumInterval: 1.0 / 30.0)) { timeline in
-            let wave = (sin(timeline.date.timeIntervalSinceReferenceDate * 5.2) + 1) * 0.5
+            let angle = timeline.date.timeIntervalSinceReferenceDate.truncatingRemainder(dividingBy: 2.2) / 2.2 * 360.0
             Circle()
                 .stroke(
-                    LinearGradient(
-                        colors: [accent.opacity(0.35 + wave * 0.5), secondary.opacity(0.2 + wave * 0.35)],
-                        startPoint: .topLeading,
-                        endPoint: .bottomTrailing
-                    ),
-                    lineWidth: 2
-                )
-                .frame(width: size, height: size)
-                .scaleEffect(0.96 + CGFloat(wave) * 0.1)
-        }
-    }
-}
-
-private struct RotatingAuroraRing: View {
-    let size: CGFloat
-    let emerald: Color
-    let teal: Color
-
-    var body: some View {
-        TimelineView(.animation(minimumInterval: 1.0 / 30.0)) { timeline in
-            let angle = timeline.date.timeIntervalSinceReferenceDate.truncatingRemainder(dividingBy: 1.4) / 1.4 * 360.0
-            Circle()
-                .stroke(
-                    AngularGradient(
-                        colors: [emerald, teal, emerald.opacity(0.1), emerald],
-                        center: .center
-                    ),
-                    lineWidth: 2.5
+                    color.opacity(0.9),
+                    style: StrokeStyle(lineWidth: 2, lineCap: .round, dash: [8, 6])
                 )
                 .frame(width: size, height: size)
                 .rotationEffect(.degrees(angle))
@@ -1008,71 +890,45 @@ private struct RotatingAuroraRing: View {
     }
 }
 
-private struct PulsingRecordDot: View {
-    var body: some View {
-        TimelineView(.animation(minimumInterval: 1.0 / 15.0)) { timeline in
-            let pulse = (sin(timeline.date.timeIntervalSinceReferenceDate * 5.0) + 1) * 0.5
-            Circle()
-                .fill(Color.red)
-                .frame(width: 8, height: 8)
-                .opacity(0.45 + pulse * 0.55)
-        }
-    }
-}
-
-// MARK: - Utility Key Components
-
-private struct UtilityKeyButton: View {
+private struct MechanicalKeyButton: View {
     let systemImage: String
     let accessibilityLabel: String
     let width: CGFloat
-    let isSecondary: Bool
+    let isDark: Bool
+    let palette: TactilePalette
     let action: () -> Void
-
-    @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
         Button(action: action) {
             Image(systemName: systemImage)
-                .font(.system(size: 16, weight: .medium))
-                .foregroundStyle(.primary)
-                .frame(width: width, height: 42)
+                .font(.system(size: 15, weight: .semibold))
+                .foregroundStyle(isDark ? palette.darkKeyInk : palette.keyInk)
+                .frame(width: width, height: 39)
                 .background(
-                    RoundedRectangle(cornerRadius: 10, style: .continuous)
-                        .fill(fillColor)
+                    ZStack {
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .fill(isDark ? palette.darkKeyLip : palette.keyLip)
+                            .offset(y: 3)
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .fill(isDark ? palette.darkKeyGradient : palette.keyGradient)
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                    .strokeBorder(
+                                        Color.white.opacity(isDark ? 0.14 : (palette.isLightChassis ? 0.8 : 0.18)),
+                                        lineWidth: 0.8
+                                    )
+                            )
+                    }
                 )
-                .overlay(
-                    RoundedRectangle(cornerRadius: 10, style: .continuous)
-                        .strokeBorder(borderColor, lineWidth: 0.75)
-                )
-                .shadow(color: shadowColor, radius: 0.5, y: 1)
+                .padding(.bottom, 3)
         }
         .buttonStyle(.plain)
         .accessibilityLabel(accessibilityLabel)
     }
-
-    private var fillColor: Color {
-        if isSecondary {
-            return colorScheme == .dark
-                ? Color.white.opacity(0.08)
-                : Color(red: 0.72, green: 0.74, blue: 0.77).opacity(0.55)
-        }
-        return colorScheme == .dark ? Color.white.opacity(0.13) : Color.white.opacity(0.92)
-    }
-
-    private var borderColor: Color {
-        colorScheme == .dark ? Color.white.opacity(0.10) : Color.black.opacity(0.06)
-    }
-
-    private var shadowColor: Color {
-        colorScheme == .dark ? Color.black.opacity(0.35) : Color.black.opacity(0.14)
-    }
 }
 
-private struct RepeatingBackspaceKey: View {
-    let fill: Color
-    let border: Color
-    let shadow: Color
+private struct RepeatingMechanicalBackspaceKey: View {
+    let palette: TactilePalette
     let onDelete: (_ isRepeat: Bool) -> Void
 
     @State private var isPressed = false
@@ -1080,19 +936,25 @@ private struct RepeatingBackspaceKey: View {
 
     var body: some View {
         Image(systemName: isPressed ? "delete.left.fill" : "delete.left")
-            .font(.system(size: 17, weight: .medium))
-            .foregroundStyle(.primary)
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .font(.system(size: 16, weight: .semibold))
+            .foregroundStyle(palette.darkKeyInk)
+            .frame(maxWidth: .infinity)
+            .frame(height: 39)
             .background(
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .fill(fill)
-                    .opacity(isPressed ? 0.75 : 1.0)
+                ZStack {
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .fill(palette.darkKeyLip)
+                        .offset(y: isPressed ? 1 : 3)
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .fill(palette.darkKeyGradient)
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                .strokeBorder(Color.white.opacity(0.14), lineWidth: 0.8)
+                        )
+                        .offset(y: isPressed ? 2 : 0)
+                }
             )
-            .overlay(
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .strokeBorder(border, lineWidth: 0.75)
-            )
-            .shadow(color: shadow, radius: 0.5, y: 1)
+            .padding(.bottom, 3)
             .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
             .gesture(
                 DragGesture(minimumDistance: 0)

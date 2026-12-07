@@ -8,6 +8,10 @@ struct SettingsView: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.colorScheme) private var colorScheme
 
+    private var palette: TactilePalette {
+        TactilePalette.resolve(viewModel.config.colorway, systemScheme: colorScheme)
+    }
+
     var body: some View {
         NavigationStack {
             Form {
@@ -19,7 +23,7 @@ struct SettingsView: View {
                         HStack(spacing: 12) {
                             Image(systemName: viewModel.isSetupComplete ? "checkmark.seal.fill" : "checklist")
                                 .font(.title3)
-                                .foregroundStyle(viewModel.isSetupComplete ? CDTheme.emeraldAccent(colorScheme) : .orange)
+                                .foregroundStyle(viewModel.isSetupComplete ? palette.accent : .orange)
 
                             VStack(alignment: .leading, spacing: 2) {
                                 Text("Setup Checklist")
@@ -38,6 +42,28 @@ struct SettingsView: View {
                         }
                     }
                     .buttonStyle(.plain)
+                }
+
+                Section {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 10) {
+                            ForEach(HardwareColorway.allCases) { cw in
+                                ColorwaySwatchChip(
+                                    colorway: cw,
+                                    isSelected: viewModel.config.colorway == cw,
+                                    systemScheme: colorScheme,
+                                    accent: palette.accent,
+                                    onSelect: { viewModel.selectColorway(cw) }
+                                )
+                            }
+                        }
+                        .padding(.vertical, 4)
+                    }
+                    .listRowInsets(EdgeInsets(top: 8, leading: 14, bottom: 8, trailing: 14))
+                } header: {
+                    Text("Hardware Colorway")
+                } footer: {
+                    Text("\(viewModel.config.colorway.displayName): \(viewModel.config.colorway.subtitle). Syncs automatically to your keyboard.")
                 }
 
                 Section {
@@ -323,5 +349,65 @@ private struct ConnectionStatusBadge: View {
                 .lineLimit(1)
         }
         .font(.caption.weight(.medium))
+    }
+}
+
+private struct ColorwaySwatchChip: View {
+    let colorway: HardwareColorway
+    let isSelected: Bool
+    let systemScheme: ColorScheme
+    let accent: Color
+    let onSelect: () -> Void
+
+    var body: some View {
+        Button(action: onSelect) {
+            VStack(spacing: 6) {
+                ZStack {
+                    if colorway == .auto {
+                        HStack(spacing: 0) {
+                            TactilePalette.studioCream.chassisTop
+                            TactilePalette.matteGraphite.chassisTop
+                        }
+                        .frame(width: 34, height: 34)
+                        .clipShape(Circle())
+                    } else {
+                        Circle()
+                            .fill(TactilePalette.swatchColor(for: colorway, systemScheme: systemScheme))
+                            .frame(width: 34, height: 34)
+                    }
+
+                    Circle()
+                        .fill(accentDotColor)
+                        .frame(width: 11, height: 11)
+                        .overlay(Circle().strokeBorder(Color.white.opacity(0.65), lineWidth: 1))
+                }
+                .overlay(
+                    Circle()
+                        .strokeBorder(isSelected ? accent : Color.primary.opacity(0.18), lineWidth: isSelected ? 2.5 : 1)
+                        .padding(-3)
+                )
+
+                Text(colorway.displayName)
+                    .font(.caption2.weight(isSelected ? .bold : .medium))
+                    .foregroundStyle(isSelected ? .primary : .secondary)
+                    .lineLimit(1)
+            }
+            .frame(width: 82)
+            .padding(.vertical, 6)
+        }
+        .buttonStyle(.plain)
+    }
+
+    private var accentDotColor: Color {
+        switch colorway {
+        case .auto:
+            return systemScheme == .dark ? TactilePalette.matteGraphite.accent : TactilePalette.studioCream.accent
+        case .studioCream:
+            return TactilePalette.studioCream.accent
+        case .matteGraphite:
+            return TactilePalette.matteGraphite.accent
+        case .fieldCobalt:
+            return TactilePalette.fieldCobalt.accent
+        }
     }
 }

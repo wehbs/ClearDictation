@@ -1,13 +1,18 @@
+import ClearDictationKit
 import SwiftUI
 
 struct ContentView: View {
     @Bindable var viewModel: AppViewModel
-    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorScheme) private var systemColorScheme
+
+    private var palette: TactilePalette {
+        TactilePalette.resolve(viewModel.config.colorway, systemScheme: systemColorScheme)
+    }
 
     var body: some View {
         ZStack(alignment: .top) {
             TabView(selection: $viewModel.selectedTab) {
-                Tab("Home", systemImage: "house.fill", value: AppTab.home) {
+                Tab("Home", systemImage: "waveform.circle.fill", value: AppTab.home) {
                     HomeView(viewModel: viewModel)
                 }
                 .badge(viewModel.heldDictation != nil ? 1 : 0)
@@ -16,7 +21,7 @@ struct ContentView: View {
                     DictionaryView(viewModel: viewModel)
                 }
 
-                Tab("Style", systemImage: "textformat", value: AppTab.style) {
+                Tab("Style", systemImage: "slider.horizontal.3", value: AppTab.style) {
                     StyleView(viewModel: viewModel)
                 }
 
@@ -24,16 +29,17 @@ struct ContentView: View {
                     ScratchpadView(viewModel: viewModel)
                 }
             }
-            .tint(CDTheme.emeraldAccent(colorScheme))
+            .tint(palette.accent)
 
             if let toast = viewModel.toastMessage {
-                CDToastBanner(message: toast)
+                CDToastBanner(message: toast, palette: palette)
                     .padding(.top, 56)
                     .transition(.move(edge: .top).combined(with: .opacity))
                     .allowsHitTesting(false)
                     .zIndex(10)
             }
         }
+        .preferredColorScheme(viewModel.config.colorway == .auto ? nil : palette.preferredColorScheme)
         .animation(.spring(response: 0.28, dampingFraction: 0.82), value: viewModel.toastMessage)
         .sheet(isPresented: $viewModel.isSettingsPresented) {
             SettingsView(
@@ -45,6 +51,7 @@ struct ContentView: View {
                     }
                 }
             )
+            .preferredColorScheme(viewModel.config.colorway == .auto ? nil : palette.preferredColorScheme)
         }
         .sheet(isPresented: $viewModel.isOnboardingPresented) {
             OnboardingSheetView(
@@ -60,6 +67,7 @@ struct ContentView: View {
                     viewModel.selectedTab = .scratchpad
                 }
             )
+            .preferredColorScheme(viewModel.config.colorway == .auto ? nil : palette.preferredColorScheme)
         }
     }
 }

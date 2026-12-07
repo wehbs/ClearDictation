@@ -15,6 +15,10 @@ struct DictionaryView: View {
     @State private var searchText = ""
     @State private var editTarget: DictionaryEditTarget?
 
+    private var palette: TactilePalette {
+        TactilePalette.resolve(viewModel.config.colorway, systemScheme: colorScheme)
+    }
+
     private var allEntries: [(term: String, rule: String)] {
         viewModel.sortedVocabularyEntries
     }
@@ -40,8 +44,8 @@ struct DictionaryView: View {
                                 if filteredEntries.isEmpty {
                                     Text("No terms match \"\(searchText)\".")
                                         .font(.subheadline)
-                                        .foregroundStyle(.secondary)
-                                        .listRowBackground(CDTheme.cardBackground(colorScheme))
+                                        .foregroundStyle(palette.inkSecondary)
+                                        .listRowBackground(palette.cardTop)
                                 } else {
                                     ForEach(filteredEntries, id: \.term) { entry in
                                         Button {
@@ -52,30 +56,27 @@ struct DictionaryView: View {
                                             )
                                         } label: {
                                             VStack(alignment: .leading, spacing: 4) {
-                                                if entry.rule.isEmpty {
+                                                HStack(spacing: 6) {
                                                     Text(entry.term)
-                                                        .font(.body.weight(.medium))
-                                                        .foregroundStyle(.primary)
-                                                } else {
-                                                    HStack(spacing: 6) {
-                                                        Text(entry.term)
-                                                            .font(.body.weight(.semibold))
-                                                            .foregroundStyle(.primary)
+                                                        .font(.system(.body, design: .monospaced).weight(.bold))
+                                                        .foregroundStyle(palette.inkPrimary)
+
+                                                    if !entry.rule.isEmpty {
                                                         Image(systemName: "arrow.right")
-                                                            .font(.caption2.weight(.semibold))
-                                                            .foregroundStyle(.tertiary)
+                                                            .font(.caption2.weight(.bold))
+                                                            .foregroundStyle(palette.accent)
                                                         Text(entry.rule)
                                                             .font(.subheadline)
-                                                            .foregroundStyle(.secondary)
+                                                            .foregroundStyle(palette.inkSecondary)
                                                             .lineLimit(1)
                                                     }
                                                 }
                                             }
-                                            .padding(.vertical, 4)
+                                            .padding(.vertical, 5)
                                             .frame(maxWidth: .infinity, alignment: .leading)
                                         }
                                         .buttonStyle(.plain)
-                                        .listRowBackground(CDTheme.cardBackground(colorScheme))
+                                        .listRowBackground(palette.cardTop)
                                         .swipeActions(edge: .trailing, allowsFullSwipe: true) {
                                             Button(role: .destructive) {
                                                 viewModel.deleteVocabularyTerm(entry.term)
@@ -86,37 +87,54 @@ struct DictionaryView: View {
                                     }
                                 }
                             } header: {
-                                Text("Your words (\(filteredEntries.count))")
-                                    .font(.subheadline.weight(.medium))
-                                    .foregroundStyle(.secondary)
-                                    .textCase(nil)
+                                Text("CUSTOM LEXICON · \(filteredEntries.count) TERMS")
+                                    .font(.system(size: 10, weight: .bold, design: .monospaced))
+                                    .tracking(0.8)
+                                    .foregroundStyle(palette.inkSecondary)
                             } footer: {
-                                Text("Whisper and the cleanup LLM use these terms to nail names, acronyms, and brand spellings.")
+                                Text("Whisper and the cleanup model use these terms to nail names, acronyms, and brand spellings.")
+                                    .foregroundStyle(palette.inkSecondary)
                             }
                         }
                         .listStyle(.insetGrouped)
                         .scrollContentBackground(.hidden)
-                        .background(CDTheme.canvasBackground(colorScheme))
+                        .background(palette.chassisGradient.ignoresSafeArea())
                         .searchable(text: $searchText, prompt: "Search dictionary")
                     }
                 }
 
-                // Floating + quick-add button (shown once dictionary has terms; empty state has primary CTA)
+                // Tactile physical vermilion + button
                 if !allEntries.isEmpty {
                     Button {
                         editTarget = DictionaryEditTarget(originalTerm: nil, initialTerm: "", initialRule: "")
                     } label: {
                         Image(systemName: "plus")
-                            .font(.system(size: 22, weight: .semibold))
-                            .foregroundStyle(CDTheme.primaryButtonForeground(colorScheme))
-                            .frame(width: 54, height: 54)
+                            .font(.system(size: 22, weight: .bold))
+                            .foregroundStyle(palette.accentForeground)
+                            .frame(width: 56, height: 56)
                             .background(
-                                Circle()
-                                    .fill(CDTheme.primaryButtonFill(colorScheme))
-                                    .shadow(color: .black.opacity(0.22), radius: 10, y: 5)
+                                ZStack {
+                                    Circle()
+                                        .fill(palette.accentDeep)
+                                        .offset(y: 3)
+                                    Circle()
+                                        .fill(palette.accentGradient)
+                                        .overlay(
+                                            Circle()
+                                                .strokeBorder(
+                                                    LinearGradient(
+                                                        colors: [Color.white.opacity(0.45), .clear],
+                                                        startPoint: .top,
+                                                        endPoint: .bottom
+                                                    ),
+                                                    lineWidth: 1.2
+                                                )
+                                        )
+                                }
                             )
+                            .shadow(color: palette.accent.opacity(0.38), radius: 12, y: 6)
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(TactilePressStyle())
                     .padding(.trailing, 20)
                     .padding(.bottom, 18)
                     .accessibilityLabel("Add dictionary term")
@@ -126,7 +144,7 @@ struct DictionaryView: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
-                    CDSettingsGearButton(showIndicator: !viewModel.areKeysConfigured) {
+                    CDSettingsGearButton(showIndicator: !viewModel.areKeysConfigured, palette: palette) {
                         viewModel.isSettingsPresented = true
                     }
                 }
@@ -152,42 +170,38 @@ struct DictionaryView: View {
         VStack(spacing: 18) {
             Spacer()
 
-            Image(systemName: "text.book.closed")
-                .font(.system(size: 38, weight: .light))
-                .foregroundStyle(CDTheme.emeraldAccent(colorScheme))
-
-            VStack(spacing: 8) {
-                Text("Personal Dictionary")
-                    .font(CDTheme.serif(28, weight: .regular))
-                    .foregroundStyle(.primary)
-
-                Text("Add names, acronyms, or domain terms so Clear Dictation spells them right every time.")
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
-                    .multilineTextAlignment(.center)
-                    .padding(.horizontal, 28)
+            TactileOLEDContainer(palette: palette, cornerRadius: 20) {
+                VStack(spacing: 10) {
+                    TactileLED(color: palette.accent, size: 8)
+                    Text("PERSONAL LEXICON")
+                        .font(.system(size: 13, weight: .bold, design: .monospaced))
+                        .tracking(1.0)
+                        .foregroundStyle(.white)
+                    Text("Add names, acronyms, or domain terms so Clear Dictation spells them right every time.")
+                        .font(.footnote)
+                        .foregroundStyle(Color.white.opacity(0.7))
+                        .multilineTextAlignment(.center)
+                }
+                .padding(22)
             }
+            .padding(.horizontal, 24)
 
             Button {
                 editTarget = DictionaryEditTarget(originalTerm: nil, initialTerm: "", initialRule: "")
             } label: {
-                Text("Add your first word")
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(CDTheme.primaryButtonForeground(colorScheme))
-                    .padding(.horizontal, 24)
-                    .padding(.vertical, 13)
-                    .background(
-                        RoundedRectangle(cornerRadius: 14, style: .continuous)
-                            .fill(CDTheme.primaryButtonFill(colorScheme))
-                    )
+                TactileAccentButtonLabel(
+                    title: "Add Your First Word",
+                    trailingIcon: "plus",
+                    palette: palette
+                )
             }
-            .buttonStyle(.plain)
-            .padding(.top, 4)
+            .buttonStyle(TactilePressStyle())
+            .padding(.horizontal, 24)
 
             Spacer()
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(CDTheme.canvasBackground(colorScheme).ignoresSafeArea())
+        .background(palette.chassisGradient.ignoresSafeArea())
     }
 }
 
@@ -220,6 +234,7 @@ private struct DictionaryTermSheet: View {
             Form {
                 Section("Target Spelling") {
                     TextField("e.g. Oso, Supabase, T3 Code", text: $term)
+                        .font(.system(.body, design: .monospaced))
                         .autocorrectionDisabled()
                 }
 

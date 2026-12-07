@@ -6,145 +6,164 @@ struct StyleView: View {
     @Environment(\.colorScheme) private var colorScheme
     @State private var showCorePromptInspector = false
 
+    private var palette: TactilePalette {
+        TactilePalette.resolve(viewModel.config.colorway, systemScheme: colorScheme)
+    }
+
+    private let columns = [
+        GridItem(.flexible(), spacing: 10),
+        GridItem(.flexible(), spacing: 10),
+    ]
+
     var body: some View {
         NavigationStack {
             ScrollView {
-                VStack(alignment: .leading, spacing: 20) {
-                    VStack(spacing: 8) {
-                        HStack(spacing: 6) {
-                            Text("Your")
-                                .foregroundStyle(.primary)
-                            Text("default style")
-                                .foregroundStyle(CDTheme.emeraldAccent(colorScheme))
+                VStack(alignment: .leading, spacing: 18) {
+                    // Recessed OLED active-profile monitor
+                    TactileOLEDContainer(palette: palette, cornerRadius: 18) {
+                        VStack(alignment: .leading, spacing: 8) {
+                            HStack {
+                                HStack(spacing: 6) {
+                                    TactileLED(color: palette.accent, size: 7)
+                                    Text("ACTIVE STYLE PROFILE")
+                                        .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                                        .tracking(0.8)
+                                        .foregroundStyle(palette.accentHighlight)
+                                }
+                                Spacer()
+                                if let idx = DictationStyle.allCases.firstIndex(of: viewModel.config.style) {
+                                    Text("0\(idx + 1) / 0\(DictationStyle.allCases.count)")
+                                        .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                                        .foregroundStyle(Color.white.opacity(0.45))
+                                }
+                            }
+
+                            Text(viewModel.config.style.displayName)
+                                .font(.headline.weight(.bold))
+                                .foregroundStyle(.white)
+
+                            Text(viewModel.config.style.exampleText)
+                                .font(.footnote)
+                                .foregroundStyle(Color.white.opacity(0.76))
+                                .fixedSize(horizontal: false, vertical: true)
                         }
-                        .font(CDTheme.serif(30, weight: .regular))
-
-                        Text("Clear Dictation uses this style to polish every dictation before inserting it.")
-                            .font(.subheadline)
-                            .foregroundStyle(.secondary)
-                            .multilineTextAlignment(.center)
-                            .padding(.horizontal, 16)
+                        .padding(15)
                     }
-                    .frame(maxWidth: .infinity)
-                    .padding(.top, 8)
 
-                    VStack(spacing: 12) {
-                        ForEach(DictationStyle.allCases) { style in
-                            StyleOptionCard(
-                                style: style,
-                                isSelected: viewModel.config.style == style,
-                                onSelect: { viewModel.selectStyle(style) }
-                            )
+                    VStack(alignment: .leading, spacing: 10) {
+                        TactileSectionLabel(title: "HARDWARE PRESETS", detail: "TAP TO ENGAGE", palette: palette)
+
+                        LazyVGrid(columns: columns, spacing: 10) {
+                            ForEach(DictationStyle.allCases) { style in
+                                StyleSwitchCard(
+                                    style: style,
+                                    isSelected: viewModel.config.style == style,
+                                    palette: palette,
+                                    onSelect: { viewModel.selectStyle(style) }
+                                )
+                            }
                         }
                     }
 
                     VStack(alignment: .leading, spacing: 10) {
-                        Text("Customization")
-                            .font(.subheadline.weight(.medium))
-                            .foregroundStyle(.secondary)
-                            .padding(.horizontal, 4)
+                        TactileSectionLabel(title: "CUSTOMIZATION", palette: palette)
 
                         NavigationLink {
                             CustomInstructionsEditorView(viewModel: viewModel)
                         } label: {
-                            HStack(spacing: 12) {
-                                Image(systemName: "slider.horizontal.below.square.and.square.filled")
-                                    .font(.body.weight(.medium))
-                                    .foregroundStyle(CDTheme.emeraldAccent(colorScheme))
-                                    .frame(width: 34, height: 34)
-                                    .background(
+                            TactileRaisedCard(palette: palette, cornerRadius: 16, isSelected: viewModel.hasCustomInstructions) {
+                                HStack(spacing: 12) {
+                                    ZStack {
                                         RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                            .fill(CDTheme.emeraldAccent(colorScheme).opacity(0.12))
-                                    )
-
-                                VStack(alignment: .leading, spacing: 3) {
-                                    HStack(spacing: 6) {
-                                        Text("Custom Instructions")
-                                            .font(.subheadline.weight(.semibold))
-                                            .foregroundStyle(.primary)
-
-                                        if viewModel.hasCustomInstructions {
-                                            CDStatusPill(text: "Active", color: CDTheme.emeraldAccent(colorScheme))
-                                        }
+                                            .fill(palette.oledBackground)
+                                            .frame(width: 36, height: 36)
+                                        Image(systemName: "slider.horizontal.3")
+                                            .font(.system(size: 14, weight: .bold))
+                                            .foregroundStyle(palette.accentHighlight)
                                     }
 
-                                    Text(
-                                        viewModel.hasCustomInstructions
-                                            ? viewModel.config.customInstructions.trimmingCharacters(in: .whitespacesAndNewlines)
-                                            : "Add rules like \"No em-dashes\" or \"Use UK spelling\""
-                                    )
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                                    .lineLimit(2)
+                                    VStack(alignment: .leading, spacing: 3) {
+                                        HStack(spacing: 6) {
+                                            Text("Custom Instructions")
+                                                .font(.subheadline.weight(.bold))
+                                                .foregroundStyle(palette.inkPrimary)
+
+                                            if viewModel.hasCustomInstructions {
+                                                CDStatusPill(text: "Active", color: palette.accent)
+                                            }
+                                        }
+
+                                        Text(
+                                            viewModel.hasCustomInstructions
+                                                ? viewModel.config.customInstructions.trimmingCharacters(in: .whitespacesAndNewlines)
+                                                : "Add rules like \"No em-dashes\" or \"Use UK spelling\""
+                                        )
+                                        .font(.caption)
+                                        .foregroundStyle(palette.inkSecondary)
+                                        .lineLimit(2)
+                                    }
+
+                                    Spacer()
+
+                                    Image(systemName: "chevron.right")
+                                        .font(.caption.weight(.bold))
+                                        .foregroundStyle(palette.inkTertiary)
                                 }
-
-                                Spacer()
-
-                                Image(systemName: "chevron.right")
-                                    .font(.caption.weight(.semibold))
-                                    .foregroundStyle(.tertiary)
+                                .padding(14)
                             }
-                            .padding(14)
-                            .background(
-                                RoundedRectangle(cornerRadius: 18, style: .continuous)
-                                    .fill(CDTheme.cardBackground(colorScheme))
-                            )
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 18, style: .continuous)
-                                    .strokeBorder(CDTheme.cardBorder(colorScheme), lineWidth: 1)
-                            )
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(TactilePressStyle(travel: 1.5))
 
                         Button {
                             showCorePromptInspector = true
                         } label: {
                             HStack(spacing: 10) {
-                                Image(systemName: "lock.shield")
-                                    .font(.subheadline.weight(.medium))
-                                    .foregroundStyle(.secondary)
+                                Image(systemName: "lock.shield.fill")
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(palette.inkSecondary)
 
                                 VStack(alignment: .leading, spacing: 2) {
                                     Text("Inspect Core Engine Prompt")
-                                        .font(.footnote.weight(.medium))
-                                        .foregroundStyle(.secondary)
-                                    Text("Read-only · App-managed rules & output formatting")
+                                        .font(.footnote.weight(.semibold))
+                                        .foregroundStyle(palette.inkPrimary)
+                                    Text("Read-only · App-managed rules & <output> contract")
                                         .font(.caption2)
-                                        .foregroundStyle(.tertiary)
+                                        .foregroundStyle(palette.inkSecondary)
                                 }
 
                                 Spacer()
 
                                 Image(systemName: "chevron.right")
-                                    .font(.caption2.weight(.semibold))
-                                    .foregroundStyle(.tertiary)
+                                    .font(.caption2.weight(.bold))
+                                    .foregroundStyle(palette.inkTertiary)
                             }
                             .padding(.horizontal, 14)
-                            .padding(.vertical, 11)
+                            .padding(.vertical, 12)
                             .background(
                                 RoundedRectangle(cornerRadius: 14, style: .continuous)
-                                    .fill(CDTheme.subtleSurface(colorScheme))
+                                    .fill(palette.subtleRecess)
                             )
                         }
                         .buttonStyle(.plain)
                     }
-                    .padding(.top, 4)
                 }
-                .padding(.horizontal, 18)
+                .padding(.horizontal, 16)
+                .padding(.top, 10)
                 .padding(.bottom, 28)
             }
-            .background(CDTheme.canvasBackground(colorScheme).ignoresSafeArea())
+            .background(palette.chassisGradient.ignoresSafeArea())
             .navigationTitle("Style")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
-                    CDSettingsGearButton(showIndicator: !viewModel.areKeysConfigured) {
+                    CDSettingsGearButton(showIndicator: !viewModel.areKeysConfigured, palette: palette) {
                         viewModel.isSettingsPresented = true
                     }
                 }
             }
             .sheet(isPresented: $showCorePromptInspector) {
                 CorePromptInspectorSheet(
+                    palette: palette,
                     onCopy: {
                         viewModel.copyToClipboard(
                             ClearDictationConstants.defaultSystemPrompt,
@@ -157,69 +176,88 @@ struct StyleView: View {
     }
 }
 
-private struct StyleOptionCard: View {
+private struct StyleSwitchCard: View {
     let style: DictationStyle
     let isSelected: Bool
+    let palette: TactilePalette
     let onSelect: () -> Void
-
-    @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
         Button(action: onSelect) {
-            VStack(alignment: .leading, spacing: 12) {
-                HStack(alignment: .top) {
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text(style.displayName)
-                            .font(.headline)
-                            .foregroundStyle(.primary)
-                        Text(style.subtitle)
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
+            VStack(alignment: .leading, spacing: 8) {
+                HStack {
+                    TactileLED(
+                        color: isSelected ? palette.accent : palette.inkTertiary.opacity(0.4),
+                        size: 8,
+                        glowing: isSelected
+                    )
+                    Spacer()
+                    if isSelected {
+                        Text("ON")
+                            .font(.system(size: 9, weight: .bold, design: .monospaced))
+                            .foregroundStyle(palette.accent)
+                    }
+                }
+
+                Text(style.displayName)
+                    .font(.subheadline.weight(.bold))
+                    .foregroundStyle(palette.keyInk)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.85)
+
+                Text(style.subtitle)
+                    .font(.caption2)
+                    .foregroundStyle(palette.inkSecondary)
+                    .multilineTextAlignment(.leading)
+                    .lineLimit(3)
+                    .fixedSize(horizontal: false, vertical: true)
+
+                Spacer(minLength: 0)
+            }
+            .frame(maxWidth: .infinity, minHeight: 112, alignment: .topLeading)
+            .padding(13)
+            .background(
+                ZStack {
+                    if !isSelected {
+                        RoundedRectangle(cornerRadius: 16, style: .continuous)
+                            .fill(palette.keyLip)
+                            .offset(y: 3)
                     }
 
-                    Spacer()
-
-                    Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
-                        .font(.title3)
-                        .foregroundStyle(isSelected ? CDTheme.emeraldAccent(colorScheme) : Color.secondary.opacity(0.35))
-                }
-
-                HStack(alignment: .top, spacing: 10) {
-                    Circle()
-                        .fill(CDTheme.emeraldAccent(colorScheme).opacity(0.18))
-                        .frame(width: 24, height: 24)
+                    RoundedRectangle(cornerRadius: 16, style: .continuous)
+                        .fill(isSelected ? palette.cardGradient : palette.keyGradient)
                         .overlay(
-                            Image(systemName: "waveform")
-                                .font(.system(size: 10, weight: .bold))
-                                .foregroundStyle(CDTheme.emeraldAccent(colorScheme))
+                            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                                .strokeBorder(
+                                    isSelected ? palette.accent : palette.cardBorder,
+                                    lineWidth: isSelected ? 1.8 : 1
+                                )
                         )
-
-                    Text(style.exampleText)
-                        .font(.footnote)
-                        .foregroundStyle(.primary.opacity(0.88))
-                        .multilineTextAlignment(.leading)
-                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                                .strokeBorder(
+                                    LinearGradient(
+                                        colors: [palette.topBevelHighlight, .clear],
+                                        startPoint: .top,
+                                        endPoint: .bottom
+                                    ),
+                                    lineWidth: 1
+                                )
+                                .allowsHitTesting(false)
+                        )
                 }
-                .padding(11)
-                .background(
-                    RoundedRectangle(cornerRadius: 12, style: .continuous)
-                        .fill(CDTheme.subtleSurface(colorScheme))
-                )
-            }
-            .padding(16)
-            .background(
-                RoundedRectangle(cornerRadius: 20, style: .continuous)
-                    .fill(CDTheme.cardBackground(colorScheme))
             )
-            .overlay(
-                RoundedRectangle(cornerRadius: 20, style: .continuous)
-                    .strokeBorder(
-                        isSelected ? CDTheme.emeraldAccent(colorScheme) : CDTheme.cardBorder(colorScheme),
-                        lineWidth: isSelected ? 1.5 : 1
-                    )
+            .shadow(
+                color: isSelected
+                    ? palette.accent.opacity(0.18)
+                    : Color.black.opacity(palette.isLightChassis ? 0.10 : 0.28),
+                radius: isSelected ? 6 : 4,
+                y: isSelected ? 2 : 3
             )
+            .offset(y: isSelected ? 2 : 0)
+            .padding(.bottom, 3)
         }
-        .buttonStyle(.plain)
+        .buttonStyle(TactilePressStyle(travel: 1.5))
     }
 }
 
@@ -227,6 +265,10 @@ struct CustomInstructionsEditorView: View {
     @Bindable var viewModel: AppViewModel
     @FocusState private var isEditorFocused: Bool
     @Environment(\.colorScheme) private var colorScheme
+
+    private var palette: TactilePalette {
+        TactilePalette.resolve(viewModel.config.colorway, systemScheme: colorScheme)
+    }
 
     private let quickSuggestions: [String] = [
         "Never use em-dashes.",
@@ -249,32 +291,32 @@ struct CustomInstructionsEditorView: View {
                                 Image(systemName: isIncluded ? "checkmark" : "plus")
                                     .font(.caption2.weight(.bold))
                                 Text(suggestion)
-                                    .font(.caption.weight(.medium))
+                                    .font(.caption.weight(.semibold))
                             }
                             .padding(.horizontal, 11)
                             .padding(.vertical, 7)
                             .background(
                                 isIncluded
-                                    ? CDTheme.emeraldAccent(colorScheme)
-                                    : CDTheme.cardBackground(colorScheme),
+                                    ? AnyShapeStyle(palette.accent)
+                                    : AnyShapeStyle(palette.keyGradient),
                                 in: Capsule()
                             )
                             .overlay(
                                 Capsule()
                                     .strokeBorder(
-                                        isIncluded ? Color.clear : CDTheme.cardBorder(colorScheme),
+                                        isIncluded ? Color.clear : palette.cardBorder,
                                         lineWidth: 1
                                     )
                             )
-                            .foregroundStyle(isIncluded ? .white : .primary)
+                            .foregroundStyle(isIncluded ? palette.accentForeground : palette.keyInk)
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(TactilePressStyle(travel: 1))
                     }
                 }
                 .padding(.horizontal, 16)
                 .padding(.vertical, 12)
             }
-            .background(CDTheme.canvasBackground(colorScheme))
+            .background(palette.chassisTop)
 
             Divider()
 
@@ -282,6 +324,8 @@ struct CustomInstructionsEditorView: View {
                 TextEditor(text: $viewModel.config.customInstructions)
                     .focused($isEditorFocused)
                     .font(.body)
+                    .foregroundStyle(.white)
+                    .tint(palette.accentHighlight)
                     .scrollContentBackground(.hidden)
                     .padding(.horizontal, 14)
                     .padding(.vertical, 10)
@@ -289,30 +333,30 @@ struct CustomInstructionsEditorView: View {
                 if viewModel.config.customInstructions.isEmpty {
                     Text("Write plain-English style preferences (e.g. \"Never use em-dashes. Keep tone friendly and direct.\").\n\nClear Dictation safely wraps your instructions so output formatting and self-corrections never break.")
                         .font(.body)
-                        .foregroundStyle(.tertiary)
+                        .foregroundStyle(Color.white.opacity(0.35))
                         .padding(.horizontal, 19)
                         .padding(.vertical, 18)
                         .allowsHitTesting(false)
                 }
             }
-            .background(CDTheme.cardBackground(colorScheme))
+            .background(palette.oledBackground)
 
             Divider()
 
             HStack {
-                Text("\(viewModel.config.customInstructions.count.formatted()) characters")
-                    .font(.caption.monospacedDigit())
-                    .foregroundStyle(.secondary)
+                Text("\(viewModel.config.customInstructions.count.formatted()) CHARS")
+                    .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                    .foregroundStyle(palette.inkSecondary)
                 Spacer()
                 Button("Clear", role: .destructive) {
                     viewModel.clearCustomInstructions()
                 }
-                .font(.caption.weight(.semibold))
+                .font(.caption.weight(.bold))
                 .disabled(!viewModel.hasCustomInstructions)
             }
             .padding(.horizontal, 16)
             .padding(.vertical, 12)
-            .background(CDTheme.canvasBackground(colorScheme))
+            .background(palette.chassisBottom)
         }
         .navigationTitle("Custom Instructions")
         .navigationBarTitleDisplayMode(.inline)
@@ -352,46 +396,38 @@ struct CustomInstructionsEditorView: View {
 }
 
 private struct CorePromptInspectorSheet: View {
+    let palette: TactilePalette
     let onCopy: () -> Void
     @Environment(\.dismiss) private var dismiss
-    @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
         NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: 12) {
-                    HStack(spacing: 8) {
-                        Image(systemName: "lock.shield.fill")
-                            .foregroundStyle(CDTheme.emeraldAccent(colorScheme))
-                        Text("Managed by Clear Dictation to guarantee self-corrections, prompt-injection safety, and clean <output> tag extraction.")
-                            .font(.footnote)
-                            .foregroundStyle(.secondary)
-                    }
-                    .padding(12)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(
-                        RoundedRectangle(cornerRadius: 12, style: .continuous)
-                            .fill(CDTheme.subtleSurface(colorScheme))
-                    )
-
-                    Text(ClearDictationConstants.defaultSystemPrompt)
-                        .font(.system(.caption, design: .monospaced))
-                        .foregroundStyle(.primary)
-                        .textSelection(.enabled)
-                        .padding(14)
+                    TactileRaisedCard(palette: palette, cornerRadius: 14) {
+                        HStack(spacing: 8) {
+                            Image(systemName: "lock.shield.fill")
+                                .foregroundStyle(palette.accent)
+                            Text("Managed by Clear Dictation to guarantee self-corrections, prompt-injection safety, and clean <output> tag extraction.")
+                                .font(.footnote)
+                                .foregroundStyle(palette.inkSecondary)
+                        }
+                        .padding(12)
                         .frame(maxWidth: .infinity, alignment: .leading)
-                        .background(
-                            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                                .fill(CDTheme.cardBackground(colorScheme))
-                        )
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                                .strokeBorder(CDTheme.cardBorder(colorScheme), lineWidth: 1)
-                        )
+                    }
+
+                    TactileOLEDContainer(palette: palette, cornerRadius: 16) {
+                        Text(ClearDictationConstants.defaultSystemPrompt)
+                            .font(.system(.caption, design: .monospaced))
+                            .foregroundStyle(.white.opacity(0.92))
+                            .textSelection(.enabled)
+                            .padding(14)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
                 }
                 .padding(16)
             }
-            .background(CDTheme.canvasBackground(colorScheme).ignoresSafeArea())
+            .background(palette.chassisGradient.ignoresSafeArea())
             .navigationTitle("Core Engine Prompt")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {

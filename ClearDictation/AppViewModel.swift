@@ -117,10 +117,15 @@ final class AppViewModel {
         }
     }
 
-    var averageLatencySeconds: Double? {
+    var averageLatencyMs: Int? {
         guard !history.isEmpty else { return nil }
         let totalMs = history.reduce(0) { $0 + $1.transcriptionMs + $1.cleanupMs }
-        return Double(totalMs) / Double(history.count) / 1000.0
+        return totalMs / history.count
+    }
+
+    var averageLatencySeconds: Double? {
+        guard let ms = averageLatencyMs else { return nil }
+        return Double(ms) / 1000.0
     }
 
     var activeStyleLabel: String {
@@ -291,7 +296,23 @@ final class AppViewModel {
         config.style = style
         config.systemPrompt = ClearDictationConstants.defaultSystemPrompt
         saveConfig()
-        showToast("Style set to \(style.displayName)")
+        triggerLightHaptic()
+        showToast("Style: \(style.displayName)")
+    }
+
+    func selectColorway(_ colorway: HardwareColorway) {
+        guard config.colorway != colorway else { return }
+        config.colorway = colorway
+        saveConfig()
+        triggerLightHaptic()
+        showToast("Colorway: \(colorway.displayName)")
+    }
+
+    private func triggerLightHaptic() {
+        guard config.hapticsEnabled else { return }
+        let generator = UIImpactFeedbackGenerator(style: .light)
+        generator.prepare()
+        generator.impactOccurred()
     }
 
     func clearCustomInstructions() {

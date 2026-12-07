@@ -1,3 +1,4 @@
+import ClearDictationKit
 import SwiftUI
 import UIKit
 
@@ -11,38 +12,44 @@ struct OnboardingSheetView: View {
     @Environment(\.colorScheme) private var colorScheme
     @State private var isRequestingMic = false
 
+    private var palette: TactilePalette {
+        TactilePalette.resolve(viewModel.config.colorway, systemScheme: colorScheme)
+    }
+
     var body: some View {
         NavigationStack {
             ScrollView {
-                VStack(alignment: .leading, spacing: 20) {
-                    VStack(spacing: 12) {
-                        HStack(spacing: 6) {
-                            ForEach(0..<3, id: \.self) { index in
-                                Capsule(style: .continuous)
-                                    .fill(
-                                        index < viewModel.completedSetupSteps
-                                            ? CDTheme.emeraldAccent(colorScheme)
-                                            : Color.primary.opacity(0.12)
-                                    )
-                                    .frame(height: 5)
+                VStack(alignment: .leading, spacing: 18) {
+                    TactileOLEDContainer(palette: palette, cornerRadius: 20) {
+                        VStack(spacing: 12) {
+                            HStack(spacing: 6) {
+                                ForEach(0..<3, id: \.self) { index in
+                                    Capsule(style: .continuous)
+                                        .fill(
+                                            index < viewModel.completedSetupSteps
+                                                ? palette.accent
+                                                : Color.white.opacity(0.14)
+                                        )
+                                        .frame(height: 5)
+                                }
                             }
+
+                            Text(viewModel.isSetupComplete ? "READY TO RECORD" : "SETUP CHECKLIST")
+                                .font(.system(size: 16, weight: .bold, design: .monospaced))
+                                .tracking(1.0)
+                                .foregroundStyle(.white)
+
+                            Text(
+                                viewModel.isSetupComplete
+                                    ? "Switch to Clear Dictation with the Globe key in any app — no app switching required."
+                                    : "Three quick steps to enable in-keyboard voice dictation across iOS."
+                            )
+                            .font(.footnote)
+                            .foregroundStyle(Color.white.opacity(0.72))
+                            .multilineTextAlignment(.center)
                         }
-
-                        Text(viewModel.isSetupComplete ? "You're all set" : "Set up Clear Dictation")
-                            .font(CDTheme.serif(30, weight: .regular))
-                            .foregroundStyle(.primary)
-
-                        Text(
-                            viewModel.isSetupComplete
-                                ? "Switch to Clear Dictation with the Globe key in any app — no app switching required."
-                                : "Three quick steps to enable in-keyboard voice dictation across iOS."
-                        )
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
-                        .multilineTextAlignment(.center)
+                        .padding(18)
                     }
-                    .frame(maxWidth: .infinity)
-                    .padding(.top, 4)
 
                     VStack(spacing: 12) {
                         SetupStepCard(
@@ -54,8 +61,9 @@ struct OnboardingSheetView: View {
                                     ? "Microphone permission was denied. Enable it in iOS Settings."
                                     : "Allow Clear Dictation to record your voice."),
                             statusText: viewModel.isMicGranted ? "Granted" : (viewModel.isMicDenied ? "Denied" : "Needed"),
-                            statusColor: viewModel.isMicGranted ? CDTheme.emeraldAccent(colorScheme) : (viewModel.isMicDenied ? .orange : .secondary),
-                            isDone: viewModel.isMicGranted
+                            statusColor: viewModel.isMicGranted ? palette.ledGreen : (viewModel.isMicDenied ? palette.ledAmber : palette.inkSecondary),
+                            isDone: viewModel.isMicGranted,
+                            palette: palette
                         ) {
                             if !viewModel.isMicGranted {
                                 Button {
@@ -69,24 +77,19 @@ struct OnboardingSheetView: View {
                                         }
                                     }
                                 } label: {
-                                    HStack(spacing: 6) {
-                                        if isRequestingMic {
-                                            ProgressView().controlSize(.small)
-                                        } else {
-                                            Image(systemName: viewModel.isMicDenied ? "gear" : "mic.fill")
-                                            Text(viewModel.isMicDenied ? "Open Settings" : "Grant Microphone Access")
-                                        }
+                                    if isRequestingMic {
+                                        ProgressView()
+                                            .frame(maxWidth: .infinity)
+                                            .padding(.vertical, 10)
+                                    } else {
+                                        TactileAccentButtonLabel(
+                                            title: viewModel.isMicDenied ? "Open Settings" : "Grant Microphone Access",
+                                            trailingIcon: viewModel.isMicDenied ? "gear" : "mic.fill",
+                                            palette: palette
+                                        )
                                     }
-                                    .font(.subheadline.weight(.semibold))
-                                    .foregroundStyle(CDTheme.primaryButtonForeground(colorScheme))
-                                    .frame(maxWidth: .infinity)
-                                    .padding(.vertical, 11)
-                                    .background(
-                                        RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                            .fill(CDTheme.primaryButtonFill(colorScheme))
-                                    )
                                 }
-                                .buttonStyle(.plain)
+                                .buttonStyle(TactilePressStyle())
                                 .disabled(isRequestingMic)
                             }
                         }
@@ -96,32 +99,27 @@ struct OnboardingSheetView: View {
                             title: "API Keys",
                             subtitle: "Bring your own Groq (Whisper STT) + \(viewModel.config.provider.displayName) key. Stored in your device Keychain.",
                             statusText: viewModel.areKeysConfigured ? "Ready" : "Missing",
-                            statusColor: viewModel.areKeysConfigured ? CDTheme.emeraldAccent(colorScheme) : .orange,
-                            isDone: viewModel.areKeysConfigured
+                            statusColor: viewModel.areKeysConfigured ? palette.ledGreen : palette.ledAmber,
+                            isDone: viewModel.areKeysConfigured,
+                            palette: palette
                         ) {
                             HStack(spacing: 12) {
-                                MiniKeyPill(name: "Groq STT", isSet: viewModel.hasGroqKey)
-                                MiniKeyPill(name: viewModel.config.provider.displayName, isSet: viewModel.hasActiveCleanupKey)
+                                MiniKeyPill(name: "Groq STT", isSet: viewModel.hasGroqKey, palette: palette)
+                                MiniKeyPill(name: viewModel.config.provider.displayName, isSet: viewModel.hasActiveCleanupKey, palette: palette)
                             }
 
                             if !viewModel.areKeysConfigured {
                                 Button {
                                     onOpenSettings()
                                 } label: {
-                                    HStack(spacing: 6) {
-                                        Image(systemName: "key.fill")
-                                        Text("Add API Keys")
-                                    }
-                                    .font(.subheadline.weight(.semibold))
-                                    .foregroundStyle(.primary)
-                                    .frame(maxWidth: .infinity)
-                                    .padding(.vertical, 11)
-                                    .background(
-                                        RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                            .fill(CDTheme.subtleSurface(colorScheme))
+                                    TactileKeycapButtonLabel(
+                                        title: "Add API Keys",
+                                        icon: "key.fill",
+                                        palette: palette,
+                                        isDark: true
                                     )
                                 }
-                                .buttonStyle(.plain)
+                                .buttonStyle(TactilePressStyle())
                             }
                         }
 
@@ -130,26 +128,21 @@ struct OnboardingSheetView: View {
                             title: "Enable Keyboard",
                             subtitle: "Settings → General → Keyboard → Keyboards → Add New Keyboard → Clear Dictation → Allow Full Access",
                             statusText: viewModel.isKeyboardEnabled ? "Enabled" : "Setup",
-                            statusColor: viewModel.isKeyboardEnabled ? CDTheme.emeraldAccent(colorScheme) : .secondary,
-                            isDone: viewModel.isKeyboardEnabled
+                            statusColor: viewModel.isKeyboardEnabled ? palette.ledGreen : palette.inkSecondary,
+                            isDone: viewModel.isKeyboardEnabled,
+                            palette: palette
                         ) {
                             Button {
                                 openAppSettings()
                             } label: {
-                                HStack(spacing: 6) {
-                                    Image(systemName: "arrow.up.forward.app")
-                                    Text("Open iOS Settings")
-                                }
-                                .font(.subheadline.weight(.semibold))
-                                .foregroundStyle(.primary)
-                                .frame(maxWidth: .infinity)
-                                .padding(.vertical, 11)
-                                .background(
-                                    RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                        .fill(CDTheme.subtleSurface(colorScheme))
+                                TactileKeycapButtonLabel(
+                                    title: "Open iOS Settings",
+                                    icon: "arrow.up.forward.app",
+                                    palette: palette,
+                                    isDark: false
                                 )
                             }
-                            .buttonStyle(.plain)
+                            .buttonStyle(TactilePressStyle())
                         }
                     }
 
@@ -158,32 +151,26 @@ struct OnboardingSheetView: View {
                             dismiss()
                             onOpenScratchpad()
                         } label: {
-                            HStack(spacing: 6) {
-                                Image(systemName: "mic.fill")
-                                Text("Try Your First Dictation")
-                            }
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(CDTheme.primaryButtonForeground(colorScheme))
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 13)
-                            .background(
-                                RoundedRectangle(cornerRadius: 14, style: .continuous)
-                                    .fill(CDTheme.primaryButtonFill(colorScheme))
+                            TactileAccentButtonLabel(
+                                title: "Try Your First Dictation",
+                                trailingIcon: "mic.fill",
+                                palette: palette
                             )
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(TactilePressStyle())
                     }
                 }
-                .padding(.horizontal, 18)
+                .padding(.horizontal, 16)
                 .padding(.vertical, 14)
             }
-            .background(CDTheme.canvasBackground(colorScheme).ignoresSafeArea())
+            .background(palette.chassisGradient.ignoresSafeArea())
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Done") {
                         dismiss()
                     }
+                    .fontWeight(.semibold)
                 }
             }
             .onAppear {
@@ -206,69 +193,61 @@ private struct SetupStepCard<Content: View>: View {
     let statusText: String
     let statusColor: Color
     let isDone: Bool
+    let palette: TactilePalette
     @ViewBuilder let content: Content
 
-    @Environment(\.colorScheme) private var colorScheme
-
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack(alignment: .top, spacing: 12) {
-                ZStack {
-                    Circle()
-                        .fill(isDone ? CDTheme.emeraldAccent(colorScheme) : CDTheme.subtleSurface(colorScheme))
-                        .frame(width: 28, height: 28)
+        TactileRaisedCard(palette: palette, cornerRadius: 18) {
+            VStack(alignment: .leading, spacing: 12) {
+                HStack(alignment: .top, spacing: 12) {
+                    ZStack {
+                        Circle()
+                            .fill(isDone ? palette.oledBackground : palette.subtleRecess)
+                            .frame(width: 28, height: 28)
 
-                    if isDone {
-                        Image(systemName: "checkmark")
-                            .font(.system(size: 12, weight: .bold))
-                            .foregroundStyle(.white)
-                    } else {
-                        Text("\(number)")
-                            .font(.caption.weight(.bold))
-                            .foregroundStyle(.secondary)
+                        if isDone {
+                            TactileLED(color: palette.ledGreen, size: 9)
+                        } else {
+                            Text("\(number)")
+                                .font(.system(size: 12, weight: .bold, design: .monospaced))
+                                .foregroundStyle(palette.inkSecondary)
+                        }
+                    }
+
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack {
+                            Text(title)
+                                .font(.subheadline.weight(.bold))
+                                .foregroundStyle(palette.inkPrimary)
+                            Spacer()
+                            CDStatusPill(text: statusText, color: statusColor)
+                        }
+
+                        Text(subtitle)
+                            .font(.footnote)
+                            .foregroundStyle(palette.inkSecondary)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
                 }
 
-                VStack(alignment: .leading, spacing: 4) {
-                    HStack {
-                        Text(title)
-                            .font(.headline)
-                            .foregroundStyle(.primary)
-                        Spacer()
-                        CDStatusPill(text: statusText, color: statusColor)
-                    }
-
-                    Text(subtitle)
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
+                content
             }
-
-            content
+            .padding(14)
         }
-        .padding(16)
-        .background(
-            RoundedRectangle(cornerRadius: 20, style: .continuous)
-                .fill(CDTheme.cardBackground(colorScheme))
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 20, style: .continuous)
-                .strokeBorder(CDTheme.cardBorder(colorScheme), lineWidth: 1)
-        )
     }
 }
 
 private struct MiniKeyPill: View {
     let name: String
     let isSet: Bool
+    let palette: TactilePalette
 
     var body: some View {
-        HStack(spacing: 4) {
-            Image(systemName: isSet ? "checkmark.circle.fill" : "circle.dashed")
+        HStack(spacing: 5) {
+            TactileLED(color: isSet ? palette.ledGreen : palette.inkTertiary.opacity(0.45), size: 6, glowing: isSet)
             Text(name)
+                .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                .foregroundStyle(isSet ? palette.inkPrimary : palette.inkSecondary)
         }
-        .font(.caption)
-        .foregroundStyle(isSet ? .green : .secondary)
     }
 }

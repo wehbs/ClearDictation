@@ -107,6 +107,33 @@ public enum DictationStyle: String, Codable, CaseIterable, Sendable, Identifiabl
     }
 }
 
+public enum HardwareColorway: String, Codable, CaseIterable, Sendable, Identifiable {
+    case auto
+    case studioCream
+    case matteGraphite
+    case fieldCobalt
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .auto: "Auto"
+        case .studioCream: "Studio Cream"
+        case .matteGraphite: "Matte Graphite"
+        case .fieldCobalt: "Field Cobalt"
+        }
+    }
+
+    public var subtitle: String {
+        switch self {
+        case .auto: "Cream in Light, Graphite in Dark"
+        case .studioCream: "Warm Braun matte & vermilion"
+        case .matteGraphite: "Anodized dark slate & vermilion"
+        case .fieldCobalt: "Industrial cobalt & studio amber"
+        }
+    }
+}
+
 public struct DictationConfig: Codable, Equatable, Sendable {
     public var provider: CleanupProvider
     public var model: String
@@ -118,6 +145,7 @@ public struct DictationConfig: Codable, Equatable, Sendable {
     public var systemPrompt: String
     public var style: DictationStyle
     public var customInstructions: String
+    public var colorway: HardwareColorway
     public var voiceIsolation: Bool
     public var hapticsEnabled: Bool
     public var saveHistory: Bool
@@ -133,6 +161,7 @@ public struct DictationConfig: Codable, Equatable, Sendable {
         systemPrompt: String = ClearDictationConstants.defaultSystemPrompt,
         style: DictationStyle = .naturalClean,
         customInstructions: String = "",
+        colorway: HardwareColorway = .auto,
         voiceIsolation: Bool = true,
         hapticsEnabled: Bool = true,
         saveHistory: Bool = true
@@ -147,6 +176,7 @@ public struct DictationConfig: Codable, Equatable, Sendable {
         self.systemPrompt = systemPrompt
         self.style = style
         self.customInstructions = customInstructions
+        self.colorway = colorway
         self.voiceIsolation = voiceIsolation
         self.hapticsEnabled = hapticsEnabled
         self.saveHistory = saveHistory
@@ -167,6 +197,7 @@ public struct DictationConfig: Codable, Equatable, Sendable {
         self.systemPrompt = try container.decodeIfPresent(String.self, forKey: .systemPrompt) ?? defaults.systemPrompt
         self.style = try container.decodeIfPresent(DictationStyle.self, forKey: .style) ?? defaults.style
         self.customInstructions = try container.decodeIfPresent(String.self, forKey: .customInstructions) ?? defaults.customInstructions
+        self.colorway = try container.decodeIfPresent(HardwareColorway.self, forKey: .colorway) ?? defaults.colorway
         self.voiceIsolation = try container.decodeIfPresent(Bool.self, forKey: .voiceIsolation) ?? defaults.voiceIsolation
         self.hapticsEnabled = try container.decodeIfPresent(Bool.self, forKey: .hapticsEnabled) ?? defaults.hapticsEnabled
         self.saveHistory = try container.decodeIfPresent(Bool.self, forKey: .saveHistory) ?? defaults.saveHistory
