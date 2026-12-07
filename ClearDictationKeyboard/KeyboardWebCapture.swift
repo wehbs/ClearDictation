@@ -130,7 +130,7 @@ final class KeyboardWebCapture: NSObject {
         onErrorCallback = onError
         isCapturing = true
 
-        let jsCommand = "window.clearDictationStart({ voiceIsolation: \(voiceIsolation ? "true" : "false") });"
+        let jsCommand = "void window.clearDictationStart({ voiceIsolation: \(voiceIsolation ? "true" : "false") }); true;"
 
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
             startContinuation = continuation
@@ -173,7 +173,7 @@ final class KeyboardWebCapture: NSObject {
                     self.finishStop()
                 }
 
-                webView.evaluateJavaScript("window.clearDictationStop();") { [weak self] _, error in
+                webView.evaluateJavaScript("void window.clearDictationStop(); true;") { [weak self] _, error in
                     if error != nil {
                         Task { @MainActor [weak self] in
                             self?.finishStop()
@@ -215,7 +215,7 @@ final class KeyboardWebCapture: NSObject {
         finishStop()
 
         if let webView, isPageLoaded {
-            webView.evaluateJavaScript("window.clearDictationStop(true);", completionHandler: nil)
+            webView.evaluateJavaScript("void window.clearDictationStop(true); true;", completionHandler: nil)
         }
 
         if let writer = wavWriter {
@@ -741,7 +741,7 @@ private extension KeyboardWebCapture {
         }
       }
 
-      window.clearDictationStart = async function (options) {
+      async function startCaptureAsync(options) {
         const sessionId = ++activeSessionId;
         isRecording = false;
         await teardownAudio();
@@ -888,9 +888,17 @@ private extension KeyboardWebCapture {
             : ((err && err.message) ? err.message : 'Could not start microphone.');
           post({ type: 'error', message: msg });
         }
+      }
+
+      window.clearDictationStart = function (options) {
+        startCaptureAsync(options).catch((err) => {
+          const msg = (err && err.message) ? err.message : 'Could not start microphone.';
+          post({ type: 'error', message: msg });
+        });
+        return true;
       };
 
-      window.clearDictationStop = async function (immediate) {
+      async function stopCaptureAsync(immediate) {
         const sessionId = activeSessionId;
         const wasRecording = isRecording;
         isRecording = false;
@@ -940,6 +948,15 @@ private extension KeyboardWebCapture {
         if (!immediate) {
           post({ type: 'stopped' });
         }
+      }
+
+      window.clearDictationStop = function (immediate) {
+        stopCaptureAsync(immediate).catch(() => {
+          if (!immediate) {
+            post({ type: 'stopped' });
+          }
+        });
+        return true;
       };
     })();
     </script>
