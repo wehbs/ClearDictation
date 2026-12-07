@@ -10,18 +10,21 @@
 		0F957A34A6E1C382D88EF1E1 /* ClearDictationKit in Frameworks */ = {isa = PBXBuildFile; productRef = 6F5E42F2FAC0E3F54170EAB2 /* ClearDictationKit */; };
 		1512D7B10073A96163DE1FD4 /* ClearDictationKit in Frameworks */ = {isa = PBXBuildFile; productRef = 659435B8F11D5F657B898AC5 /* ClearDictationKit */; };
 		1844E7DC3ECF4EE7F57E985A /* ClearDictationApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = 298A21FEB154EE9D86BDDA9D /* ClearDictationApp.swift */; };
-		20A7C9E4C667F22B51C9CA3B /* HistoryView.swift in Sources */ = {isa = PBXBuildFile; fileRef = CADCD0C39BAF01083FE79ED5 /* HistoryView.swift */; };
 		21500C4F7A9C409F7DB2FEE0 /* DictationKeyboardView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 935007DDF1803DD8D425AF69 /* DictationKeyboardView.swift */; };
 		34306842B61ED33D1BA3AACE /* KeyboardViewModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = F83398C899F69E0166A396B5 /* KeyboardViewModel.swift */; };
 		48A2522815C1194FFAE48DF9 /* SettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2045EF7D9D5AA65FC18FF8C5 /* SettingsView.swift */; };
-		4CE2291C8D93146E2819BAD9 /* VocabularyAndPromptView.swift in Sources */ = {isa = PBXBuildFile; fileRef = EC1B94BBCACE37C06C5AC78D /* VocabularyAndPromptView.swift */; };
 		633C8C636CE0242104A6DFB0 /* AppViewModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4FF2A961AB5EC266ED4BEDFF /* AppViewModel.swift */; };
 		69392A7F7D2018D131554A9A /* ContentView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6B95BD9A6D7FF744AB27751A /* ContentView.swift */; };
+		696342662AA73EF90AB5270E /* StyleView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 996D493760040866D7592F3E /* StyleView.swift */; };
+		743E0FAA9E8922CDB50F8D59 /* DictionaryView.swift in Sources */ = {isa = PBXBuildFile; fileRef = AC92545C3E83B3E990A8039C /* DictionaryView.swift */; };
+		7609C8ACC30207994E5EC63A /* HomeView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 49C2D4FF34CF5632F983AF1B /* HomeView.swift */; };
+		8E9CF672F3A827F83F164802 /* ScratchpadView.swift in Sources */ = {isa = PBXBuildFile; fileRef = FAA9160597E860572230C438 /* ScratchpadView.swift */; };
+		ABAB475038AEFE8DDBE365AF /* OnboardingSheetView.swift in Sources */ = {isa = PBXBuildFile; fileRef = BD1A398BB062A70D42D32894 /* OnboardingSheetView.swift */; };
 		BCA47A5EE343972A1BBE2D92 /* KeyboardWebCapture.swift in Sources */ = {isa = PBXBuildFile; fileRef = 424312026314D94C0B44C22B /* KeyboardWebCapture.swift */; };
 		DE1D5B8FF6D324F12E45683B /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 1E9978E716679662E442C8CE /* Assets.xcassets */; };
 		DF03BE920CF31171999DF68C /* KeyboardViewController.swift in Sources */ = {isa = PBXBuildFile; fileRef = D19BBB3B9AB013E5160FE0BC /* KeyboardViewController.swift */; };
 		E3144F93799AB57E0B85B399 /* ClearDictationKeyboard.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = D598E7AA85B66B411133C81C /* ClearDictationKeyboard.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
-		E8999C1C5AC59E95D348E05F /* SetupAndTestView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 722EB006F3AF36EF9577CE69 /* SetupAndTestView.swift */; };
+		F296A8336AF38CDE834805DA /* DesignSystem.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1A53D720B305B1D01B69E275 /* DesignSystem.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -49,25 +52,28 @@
 /* End PBXCopyFilesBuildPhase section */
 
 /* Begin PBXFileReference section */
+		1A53D720B305B1D01B69E275 /* DesignSystem.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DesignSystem.swift; sourceTree = "<group>"; };
 		1E9978E716679662E442C8CE /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
 		2045EF7D9D5AA65FC18FF8C5 /* SettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SettingsView.swift; sourceTree = "<group>"; };
 		298A21FEB154EE9D86BDDA9D /* ClearDictationApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ClearDictationApp.swift; sourceTree = "<group>"; };
 		424312026314D94C0B44C22B /* KeyboardWebCapture.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KeyboardWebCapture.swift; sourceTree = "<group>"; };
+		49C2D4FF34CF5632F983AF1B /* HomeView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HomeView.swift; sourceTree = "<group>"; };
 		4BDD13041B4F3D4F93FE8E5E /* ClearDictationKit */ = {isa = PBXFileReference; lastKnownFileType = folder; name = ClearDictationKit; path = ClearDictationKit; sourceTree = SOURCE_ROOT; };
 		4FF2A961AB5EC266ED4BEDFF /* AppViewModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppViewModel.swift; sourceTree = "<group>"; };
 		6B95BD9A6D7FF744AB27751A /* ContentView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ContentView.swift; sourceTree = "<group>"; };
 		6C32CA55A2339963D520FDC0 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist; path = Info.plist; sourceTree = "<group>"; };
-		722EB006F3AF36EF9577CE69 /* SetupAndTestView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SetupAndTestView.swift; sourceTree = "<group>"; };
 		850E9875EAB45B02CE76FDDC /* ClearDictation.app */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.application; path = ClearDictation.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		8A308B629D332C1E6BA7D79B /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist; path = Info.plist; sourceTree = "<group>"; };
 		935007DDF1803DD8D425AF69 /* DictationKeyboardView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DictationKeyboardView.swift; sourceTree = "<group>"; };
+		996D493760040866D7592F3E /* StyleView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StyleView.swift; sourceTree = "<group>"; };
+		AC92545C3E83B3E990A8039C /* DictionaryView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DictionaryView.swift; sourceTree = "<group>"; };
+		BD1A398BB062A70D42D32894 /* OnboardingSheetView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OnboardingSheetView.swift; sourceTree = "<group>"; };
 		C72545A96BCD43E634F64C69 /* ClearDictation.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = ClearDictation.entitlements; sourceTree = "<group>"; };
-		CADCD0C39BAF01083FE79ED5 /* HistoryView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HistoryView.swift; sourceTree = "<group>"; };
 		D19BBB3B9AB013E5160FE0BC /* KeyboardViewController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KeyboardViewController.swift; sourceTree = "<group>"; };
 		D598E7AA85B66B411133C81C /* ClearDictationKeyboard.appex */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = "wrapper.app-extension"; path = ClearDictationKeyboard.appex; sourceTree = BUILT_PRODUCTS_DIR; };
-		EC1B94BBCACE37C06C5AC78D /* VocabularyAndPromptView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VocabularyAndPromptView.swift; sourceTree = "<group>"; };
 		F83398C899F69E0166A396B5 /* KeyboardViewModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KeyboardViewModel.swift; sourceTree = "<group>"; };
 		F96D15604A8CF63055C82BCF /* ClearDictationKeyboard.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = ClearDictationKeyboard.entitlements; sourceTree = "<group>"; };
+		FAA9160597E860572230C438 /* ScratchpadView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ScratchpadView.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -108,11 +114,14 @@
 				C72545A96BCD43E634F64C69 /* ClearDictation.entitlements */,
 				298A21FEB154EE9D86BDDA9D /* ClearDictationApp.swift */,
 				6B95BD9A6D7FF744AB27751A /* ContentView.swift */,
-				CADCD0C39BAF01083FE79ED5 /* HistoryView.swift */,
+				1A53D720B305B1D01B69E275 /* DesignSystem.swift */,
+				AC92545C3E83B3E990A8039C /* DictionaryView.swift */,
+				49C2D4FF34CF5632F983AF1B /* HomeView.swift */,
 				8A308B629D332C1E6BA7D79B /* Info.plist */,
+				BD1A398BB062A70D42D32894 /* OnboardingSheetView.swift */,
+				FAA9160597E860572230C438 /* ScratchpadView.swift */,
 				2045EF7D9D5AA65FC18FF8C5 /* SettingsView.swift */,
-				722EB006F3AF36EF9577CE69 /* SetupAndTestView.swift */,
-				EC1B94BBCACE37C06C5AC78D /* VocabularyAndPromptView.swift */,
+				996D493760040866D7592F3E /* StyleView.swift */,
 			);
 			path = ClearDictation;
 			sourceTree = "<group>";
@@ -263,10 +272,13 @@
 				633C8C636CE0242104A6DFB0 /* AppViewModel.swift in Sources */,
 				1844E7DC3ECF4EE7F57E985A /* ClearDictationApp.swift in Sources */,
 				69392A7F7D2018D131554A9A /* ContentView.swift in Sources */,
-				20A7C9E4C667F22B51C9CA3B /* HistoryView.swift in Sources */,
+				F296A8336AF38CDE834805DA /* DesignSystem.swift in Sources */,
+				743E0FAA9E8922CDB50F8D59 /* DictionaryView.swift in Sources */,
+				7609C8ACC30207994E5EC63A /* HomeView.swift in Sources */,
+				ABAB475038AEFE8DDBE365AF /* OnboardingSheetView.swift in Sources */,
+				8E9CF672F3A827F83F164802 /* ScratchpadView.swift in Sources */,
 				48A2522815C1194FFAE48DF9 /* SettingsView.swift in Sources */,
-				E8999C1C5AC59E95D348E05F /* SetupAndTestView.swift in Sources */,
-				4CE2291C8D93146E2819BAD9 /* VocabularyAndPromptView.swift in Sources */,
+				696342662AA73EF90AB5270E /* StyleView.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

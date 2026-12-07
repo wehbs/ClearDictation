@@ -5,10 +5,10 @@ import Observation
 import UIKit
 
 enum AppTab: Hashable {
-    case setup
-    case settings
-    case promptAndVocab
-    case history
+    case home
+    case dictionary
+    case style
+    case scratchpad
 }
 
 struct ModelPreset: Identifiable, Hashable {
@@ -30,6 +30,48 @@ struct ModelPreset: Identifiable, Hashable {
     ]
 }
 
+struct DictationStylePreset: Identifiable, Equatable {
+    let id: String
+    let title: String
+    let subtitle: String
+    let exampleText: String
+    let prompt: String
+
+    static let all: [DictationStylePreset] = [
+        DictationStylePreset(
+            id: "default",
+            title: "Natural Clean",
+            subtitle: "Self-corrections, filler removal & clean punctuation",
+            exampleText: "Tell Sophie I'm leaving in 5 minutes and picking up coffee on the way.",
+            prompt: ClearDictationConstants.defaultSystemPrompt
+        ),
+        DictationStylePreset(
+            id: "concise",
+            title: "Concise Chat",
+            subtitle: "Tight, conversational phrasing for Messages & Slack",
+            exampleText: "Leaving in 5, grabbing coffee on the way",
+            prompt: ClearDictationConstants.defaultSystemPrompt
+                + "\nADDITIONAL STYLE:\nKeep phrasing tight and conversational for chat apps (Messages, Slack, WhatsApp). Preserve the speaker's exact intent while trimming rambling phrasing and avoiding overly stiff punctuation."
+        ),
+        DictationStylePreset(
+            id: "formal",
+            title: "Polished Email",
+            subtitle: "Clear structure, grammar & professional tone",
+            exampleText: "Hi team, I'll send over the updated deck by 3:00 PM today. Let me know if you have any feedback.",
+            prompt: ClearDictationConstants.defaultSystemPrompt
+                + "\nADDITIONAL STYLE:\nUse clear paragraph breaks, crisp grammar, and polished punctuation suited for professional email or notes while keeping the speaker's natural voice."
+        ),
+        DictationStylePreset(
+            id: "casual",
+            title: "very casual",
+            subtitle: "lowercase, relaxed punctuation",
+            exampleText: "hey are you free for lunch tomorrow? let's do 12 if that works for you",
+            prompt: ClearDictationConstants.defaultSystemPrompt
+                + "\nADDITIONAL STYLE:\nWrite in a very casual texting style: use lowercase at the start of sentences unless it is a proper noun or 'I', keep question marks, and omit trailing periods."
+        ),
+    ]
+}
+
 @MainActor
 @Observable
 final class AppViewModel {
@@ -37,8 +79,11 @@ final class AppViewModel {
     private let keychain: SharedKeychain
     private let pipeline: DictationPipeline
     private var keySaveTask: Task<Void, Never>?
+    private var toastTask: Task<Void, Never>?
 
-    var selectedTab: AppTab = .setup
+    var selectedTab: AppTab = .home
+    var isSettingsPresented = false
+    var isOnboardingPresented = false
     var config: DictationConfig
     var keys: APIKeys
     private(set) var savedKeysSnapshot: APIKeys
@@ -50,6 +95,7 @@ final class AppViewModel {
     private(set) var isTestingConnections = false
     private(set) var groqCheckResult: KeyCheckResult?
     private(set) var cleanupCheckResult: KeyCheckResult?
+    private(set) var toastMessage: String?
 
     var playgroundText: String = ""
 
@@ -72,7 +118,7 @@ final class AppViewModel {
         self.isKeyboardEnabled = Self.detectKeyboardEnabled()
     }
 
-    // MARK: - Derived Status
+    // MARK: - Derived Status & Stats
 
     var isMicGranted: Bool {
         micPermission == .granted
@@ -102,6 +148,26 @@ final class AppViewModel {
         completedSetupSteps == 3
     }
 
+    var totalWordsDictated: Int {
+        history.reduce(0) { partial, item in
+            partial + item.cleanedText.split(whereSeparator: \.isWhitespace).count
+        }
+    }
+
+    var averageLatencySeconds: Double? {
+        guard !history.isEmpty else { return nil }
+        let totalMs = history.reduce(0) { $0 + $1.transcriptionMs + $1.cleanupMs }
+        return Double(totalMs) / Double(history.count) / 1000.0
+    }
+
+    var activeStylePreset: DictationStylePreset? {
+        DictationStylePreset.all.first { $0.prompt == config.systemPrompt }
+    }
+
+    var activeStyleLabel: String {
+        activeStylePreset?.title ?? "Custom"
+    }
+
     var sortedVocabularyEntries: [(term: String, rule: String)] {
         config.vocabulary
             .map { (term: $0.key, rule: $0.value) }
@@ -113,7 +179,19 @@ final class AppViewModel {
         return !cleaned.isEmpty && cleaned == trimmed(savedValue) && keychainSaveError == nil
     }
 
-    // MARK: - Live Refresh
+    // MARK: - Toast Feedback
+
+    func showToast(_ message: String) {
+        toastTask?.cancel()
+        toastMessage = message
+        toastTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(2.0))
+            guard let self, !Task.isCancelled else { return }
+            self.toastMessage = nil
+        }
+    }
+
+    // MARK: - Live Refresh & Deep Links
 
     func refreshLiveState() {
         micPermission = AVAudioApplication.shared.recordPermission
@@ -124,6 +202,31 @@ final class AppViewModel {
     func refreshHistory() {
         history = settingsStore.loadHistory()
         heldDictation = settingsStore.loadHeldDictation()
+    }
+
+    func handleDeepLink(_ url: URL) {
+        guard url.scheme?.lowercased() == "cleardictation" else { return }
+        let target = (url.host ?? url.path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))).lowercased()
+        switch target {
+        case "settings", "keys":
+            isOnboardingPresented = false
+            isSettingsPresented = true
+        case "setup", "onboarding":
+            isSettingsPresented = false
+            isOnboardingPresented = true
+        case "dictionary", "vocab", "vocabulary":
+            isSettingsPresented = false
+            selectedTab = .dictionary
+        case "style", "prompt":
+            isSettingsPresented = false
+            selectedTab = .style
+        case "scratchpad", "playground":
+            isSettingsPresented = false
+            selectedTab = .scratchpad
+        default:
+            isSettingsPresented = false
+            selectedTab = .home
+        }
     }
 
     // MARK: - Permissions
@@ -188,20 +291,9 @@ final class AppViewModel {
         groqCheckResult = groqResult
         cleanupCheckResult = cleanupResult
         isTestingConnections = false
-    }
 
-    func handleDeepLink(_ url: URL) {
-        guard url.scheme?.lowercased() == "cleardictation" else { return }
-        let target = (url.host ?? url.path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))).lowercased()
-        switch target {
-        case "settings", "keys":
-            selectedTab = .settings
-        case "prompt", "vocab", "vocabulary":
-            selectedTab = .promptAndVocab
-        case "history":
-            selectedTab = .history
-        default:
-            selectedTab = .setup
+        if groqResult.isValid && cleanupResult.isValid {
+            showToast("API keys verified")
         }
     }
 
@@ -231,6 +323,12 @@ final class AppViewModel {
         saveConfig()
     }
 
+    func applyStylePreset(_ preset: DictationStylePreset) {
+        config.systemPrompt = preset.prompt
+        saveConfig()
+        showToast("Style set to \(preset.title)")
+    }
+
     // MARK: - Vocabulary & Prompt
 
     func upsertVocabularyTerm(originalTerm: String? = nil, term: String, rule: String) {
@@ -242,6 +340,7 @@ final class AppViewModel {
         }
         config.vocabulary[cleanedTerm] = cleanedRule
         saveConfig()
+        showToast(originalTerm == nil ? "Added to dictionary" : "Updated dictionary term")
     }
 
     func deleteVocabularyTerm(_ term: String) {
@@ -252,11 +351,13 @@ final class AppViewModel {
     func resetVocabularyToDefaults() {
         config.vocabulary = ClearDictationConstants.defaultVocabulary
         saveConfig()
+        showToast("Dictionary reset")
     }
 
     func resetSystemPromptToDefault() {
         config.systemPrompt = ClearDictationConstants.defaultSystemPrompt
         saveConfig()
+        showToast("Prompt reset to default")
     }
 
     // MARK: - History & Held Dictation
@@ -269,6 +370,7 @@ final class AppViewModel {
     func clearHistory() {
         settingsStore.clearHistory()
         history = []
+        showToast("History cleared")
     }
 
     func clearHeldDictation() {
@@ -276,8 +378,9 @@ final class AppViewModel {
         heldDictation = nil
     }
 
-    func copyToClipboard(_ text: String) {
+    func copyToClipboard(_ text: String, toast: String = "Copied to clipboard") {
         UIPasteboard.general.string = text
+        showToast(toast)
     }
 
     // MARK: - Helpers

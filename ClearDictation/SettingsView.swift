@@ -3,10 +3,43 @@ import SwiftUI
 
 struct SettingsView: View {
     @Bindable var viewModel: AppViewModel
+    let onOpenSetupChecklist: () -> Void
+
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
         NavigationStack {
             Form {
+                Section {
+                    Button {
+                        dismiss()
+                        onOpenSetupChecklist()
+                    } label: {
+                        HStack(spacing: 12) {
+                            Image(systemName: viewModel.isSetupComplete ? "checkmark.seal.fill" : "checklist")
+                                .font(.title3)
+                                .foregroundStyle(viewModel.isSetupComplete ? CDTheme.emeraldAccent(colorScheme) : .orange)
+
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("Setup Checklist")
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(.primary)
+                                Text(viewModel.isSetupComplete ? "All 3 steps complete" : "\(viewModel.completedSetupSteps) of 3 ready")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+
+                            Spacer()
+
+                            Image(systemName: "chevron.right")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.tertiary)
+                        }
+                    }
+                    .buttonStyle(.plain)
+                }
+
                 Section {
                     APIKeyFieldRow(
                         title: "Groq (Whisper STT)",
@@ -190,6 +223,16 @@ struct SettingsView: View {
             }
             .scrollDismissesKeyboard(.interactively)
             .navigationTitle("Settings")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Done") {
+                        viewModel.flushPendingKeySave()
+                        dismiss()
+                    }
+                    .fontWeight(.semibold)
+                }
+            }
             .onChange(of: viewModel.keys) { _, _ in
                 viewModel.scheduleSaveKeys()
             }
