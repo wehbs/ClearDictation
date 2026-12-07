@@ -70,6 +70,11 @@ public struct DictationPipeline: Sendable {
             throw DictationPipelineError.emptyAudio
         }
 
+        let energy = AudioWAVWriter.analyzeEnergy(wavData: wavData)
+        guard energy.hasAudibleAudio else {
+            throw DictationPipelineError.emptyTranscript
+        }
+
         let filename = wavURL.lastPathComponent.isEmpty ? "audio.wav" : wavURL.lastPathComponent
         let request = makeGroqRequest(
             wavData: wavData,
@@ -81,18 +86,16 @@ public struct DictationPipeline: Sendable {
         let (data, response) = try await session.data(for: request)
         try validateHTTPResponse(response, data: data, stage: "Transcription")
 
-        guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let rawText = json["text"] as? String
-        else {
+        guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             throw DictationPipelineError.invalidResponse(stage: "Transcription")
         }
 
-        let trimmedText = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmedText.isEmpty else {
+        let filteredText = try extractFilteredTranscript(from: json, audioEnergy: energy)
+        guard !filteredText.isEmpty else {
             throw DictationPipelineError.emptyTranscript
         }
 
-        return trimmedText
+        return filteredText
     }
 
     public func cleanupTranscript(
@@ -301,7 +304,7 @@ public struct DictationPipeline: Sendable {
         let language = config.language.trimmingCharacters(in: .whitespacesAndNewlines)
         appendField(name: "language", value: language.isEmpty ? "en" : language)
         appendField(name: "temperature", value: "0")
-        appendField(name: "response_format", value: "json")
+        appendField(name: "response_format", value: "verbose_json")
 
         if !config.vocabulary.isEmpty {
             let sortedTerms = config.vocabulary.keys.sorted().joined(separator: ", ")
@@ -640,6 +643,107 @@ public struct DictationPipeline: Sendable {
         let cachedTokens = usageMetadata?["cachedContentTokenCount"] as? Int
 
         return (text: OutputExtractor.extract(from: rawText), cachedTokens: cachedTokens)
+    }
+
+    // MARK: - Whisper Hallucination Filtering
+
+    /// Well-known YouTube/TED subtitle hallucinations Whisper emits on silent or near-silent audio.
+    private static let unconditionalHallucinations: Set<String> = [
+        "subtitles by the amara.org community",
+        "subtitles by amara.org",
+        "subtitles by the amara org community",
+        "amara.org",
+        "mbc 뉴스 이덕영입니다",
+        "시청해주셔서 감사합니다",
+        "ご視聴ありがとうございました",
+    ]
+
+    /// Phrases Whisper frequently hallucinates on quiet noise, rejected only when Whisper's own
+    /// no_speech_prob is elevated or the recorded audio energy is very quiet.
+    private static let lowConfidenceHallucinations: Set<String> = [
+        "thank you",
+        "thank you.",
+        "thank you very much",
+        "thank you for watching",
+        "thanks for watching",
+        "thank you for listening",
+        "thanks for listening",
+        "please subscribe",
+        "like and subscribe",
+        "subscribe to my channel",
+        "bye",
+        "bye-bye",
+        "you",
+    ]
+
+    private func extractFilteredTranscript(
+        from json: [String: Any],
+        audioEnergy: AudioEnergyMetrics
+    ) throws -> String {
+        let isVeryQuietAudio = audioEnergy.maxWindowRMS < 0.012 && audioEnergy.peak < 0.04
+
+        if let segments = json["segments"] as? [[String: Any]], !segments.isEmpty {
+            var keptSegments: [String] = []
+            for segment in segments {
+                let rawSegmentText = (segment["text"] as? String)?
+                    .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                guard !rawSegmentText.isEmpty else { continue }
+
+                let noSpeechProb = (segment["no_speech_prob"] as? Double) ?? 0
+                let avgLogProb = (segment["avg_logprob"] as? Double) ?? 0
+
+                // Drop segments Whisper itself marks as non-speech / silence.
+                if noSpeechProb >= 0.6 {
+                    continue
+                }
+                if noSpeechProb >= 0.4 && avgLogProb <= -0.8 {
+                    continue
+                }
+                if Self.isHallucination(
+                    rawSegmentText,
+                    elevatedNoSpeech: noSpeechProb >= 0.25 || avgLogProb <= -0.9 || isVeryQuietAudio
+                ) {
+                    continue
+                }
+
+                keptSegments.append(rawSegmentText)
+            }
+            return keptSegments.joined(separator: " ").trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+
+        guard let rawText = json["text"] as? String else {
+            throw DictationPipelineError.invalidResponse(stage: "Transcription")
+        }
+
+        let trimmed = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty || Self.isHallucination(trimmed, elevatedNoSpeech: isVeryQuietAudio) {
+            return ""
+        }
+        return trimmed
+    }
+
+    private static func isHallucination(_ text: String, elevatedNoSpeech: Bool) -> Bool {
+        let normalized = normalizeForHallucinationCheck(text)
+        if normalized.isEmpty {
+            return true
+        }
+        if unconditionalHallucinations.contains(normalized) {
+            return true
+        }
+        if elevatedNoSpeech && lowConfidenceHallucinations.contains(normalized) {
+            return true
+        }
+        return false
+    }
+
+    private static func normalizeForHallucinationCheck(_ text: String) -> String {
+        let trimmed = text
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+            .trimmingCharacters(in: CharacterSet.punctuationCharacters.union(.whitespacesAndNewlines))
+        return trimmed
+            .split(whereSeparator: { $0.isWhitespace })
+            .joined(separator: " ")
     }
 
     // MARK: - Utilities

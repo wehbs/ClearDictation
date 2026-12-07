@@ -14,6 +14,18 @@ public enum AudioWAVWriterError: LocalizedError, Equatable, Sendable {
     }
 }
 
+public struct AudioEnergyMetrics: Equatable, Sendable {
+    public let peak: Float
+    public let maxWindowRMS: Float
+    public let sampleCount: Int
+
+    public var hasAudibleAudio: Bool {
+        // Pure digital silence or noise-suppressed room floor sits well below these thresholds,
+        // while even quiet whispered speech on an iPhone mic exceeds them comfortably.
+        sampleCount > 0 && (peak >= 0.012 || maxWindowRMS >= 0.003)
+    }
+}
+
 public final class AudioWAVWriter: @unchecked Sendable {
     public let url: URL
     public let sampleRate: Double
@@ -123,6 +135,62 @@ public final class AudioWAVWriter: @unchecked Sendable {
             finalStats = (0, 0)
             try? FileManager.default.removeItem(at: url)
         }
+    }
+
+    // MARK: - Audio Energy Analysis
+
+    /// Analyzes 16-bit mono PCM WAV bytes (after the 44-byte RIFF/WAVE header) to detect pure silence.
+    public static func analyzeEnergy(wavData: Data) -> AudioEnergyMetrics {
+        guard wavData.count > headerSize else {
+            return AudioEnergyMetrics(peak: 0, maxWindowRMS: 0, sampleCount: 0)
+        }
+
+        let pcmByteCount = wavData.count - headerSize
+        let sampleCount = pcmByteCount / 2
+        guard sampleCount > 0 else {
+            return AudioEnergyMetrics(peak: 0, maxWindowRMS: 0, sampleCount: 0)
+        }
+
+        // 100ms window at 16 kHz = 1600 samples.
+        let windowSize = min(sampleCount, 1600)
+        var peak: Float = 0
+        var maxWindowRMS: Float = 0
+        var windowSumSquares: Double = 0
+        var windowFrames = 0
+
+        wavData.withUnsafeBytes { rawBuffer in
+            let bytes = rawBuffer.bindMemory(to: UInt8.self)
+            var offset = headerSize
+            for _ in 0..<sampleCount {
+                let lo = UInt16(bytes[offset])
+                let hi = UInt16(bytes[offset + 1])
+                let sampleInt = Int16(bitPattern: lo | (hi << 8))
+                let normalized = abs(Float(sampleInt)) / 32768.0
+                if normalized > peak {
+                    peak = normalized
+                }
+                windowSumSquares += Double(normalized * normalized)
+                windowFrames += 1
+                if windowFrames >= windowSize {
+                    let rms = Float(sqrt(windowSumSquares / Double(windowFrames)))
+                    if rms > maxWindowRMS {
+                        maxWindowRMS = rms
+                    }
+                    windowSumSquares = 0
+                    windowFrames = 0
+                }
+                offset += 2
+            }
+        }
+
+        if windowFrames > 0 {
+            let rms = Float(sqrt(windowSumSquares / Double(windowFrames)))
+            if rms > maxWindowRMS {
+                maxWindowRMS = rms
+            }
+        }
+
+        return AudioEnergyMetrics(peak: peak, maxWindowRMS: maxWindowRMS, sampleCount: sampleCount)
     }
 
     // MARK: - RIFF/WAVE Header

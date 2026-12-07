@@ -111,7 +111,7 @@ struct DictationPipelineTests {
         #expect(bodyString.contains("name=\"model\"\r\n\r\nwhisper-large-v3"))
         #expect(bodyString.contains("name=\"language\"\r\n\r\nen"))
         #expect(bodyString.contains("name=\"temperature\"\r\n\r\n0"))
-        #expect(bodyString.contains("name=\"response_format\"\r\n\r\njson"))
+        #expect(bodyString.contains("name=\"response_format\"\r\n\r\nverbose_json"))
         #expect(bodyString.contains("name=\"prompt\"\r\n\r\nNames and spellings: Astrid, Oso, Sophie."))
     }
 
@@ -579,5 +579,110 @@ struct DictationPipelineTests {
         #expect(styleRange!.lowerBound < outputFormatRange!.lowerBound)
         #expect(styledPrefix.contains("Never use em-dashes. Use UK spelling."))
         #expect(styledPrefix.contains("chat apps"))
+    }
+
+    // MARK: - Silence Gate & Whisper Hallucination Filtering
+
+    @Test("Rejects silent WAV locally before sending any network request to Groq")
+    func rejectsSilentAudioLocally() async throws {
+        let sessionID = UUID().uuidString
+        let networkCalled = OSAllocatedUnfairLock<Bool>(initialState: false)
+
+        MockURLProtocol.register(id: sessionID) { request in
+            networkCalled.withLock { $0 = true }
+            let url = try #require(request.url)
+            let resp = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!
+            return (resp, Data(#"{"text":"Subtitles by the Amara.org community"}"#.utf8))
+        }
+        defer { MockURLProtocol.unregister(id: sessionID) }
+
+        let tempURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("silence-\(UUID().uuidString).wav")
+        defer { try? FileManager.default.removeItem(at: tempURL) }
+
+        let writer = try AudioWAVWriter(url: tempURL, sampleRate: 16_000)
+        // 1 second of near-zero room silence (amplitude ~0.001)
+        writer.append(pcm16Data: Data(repeating: 0x00, count: 32_000))
+        _ = writer.finish()
+
+        let pipeline = DictationPipeline(session: MockURLProtocol.makeSession(id: sessionID))
+        await #expect(throws: DictationPipelineError.emptyTranscript) {
+            _ = try await pipeline.transcribeAudio(wavURL: tempURL, config: .default, groqAPIKey: "gsk_live")
+        }
+        #expect(networkCalled.withLock { $0 } == false)
+    }
+
+    @Test("Filters out Whisper verbose_json hallucinations and high no_speech_prob segments")
+    func filtersWhisperHallucinations() async throws {
+        let sessionID = UUID().uuidString
+        let callIndex = OSAllocatedUnfairLock<Int>(initialState: 0)
+
+        MockURLProtocol.register(id: sessionID) { request in
+            let url = try #require(request.url)
+            let current = callIndex.withLock { value -> Int in
+                value += 1
+                return value
+            }
+
+            let responseJSON: String
+            switch current {
+            case 1:
+                // Classic silent Amara hallucination with high no_speech_prob
+                responseJSON = """
+                {
+                  "text": " Subtitles by the Amara.org community",
+                  "segments": [
+                    { "text": " Subtitles by the Amara.org community", "no_speech_prob": 0.91, "avg_logprob": -0.85 }
+                  ]
+                }
+                """
+            case 2:
+                // Real speech followed by trailing silent hallucination segment
+                responseJSON = """
+                {
+                  "text": "Meet me at five. Subtitles by the Amara.org community",
+                  "segments": [
+                    { "text": "Meet me at five.", "no_speech_prob": 0.04, "avg_logprob": -0.18 },
+                    { "text": "Subtitles by the Amara.org community", "no_speech_prob": 0.78, "avg_logprob": -0.95 }
+                  ]
+                }
+                """
+            default:
+                // Genuine loud speech saying "Thank you for watching." with low no_speech_prob should pass!
+                responseJSON = """
+                {
+                  "text": "Thank you for watching.",
+                  "segments": [
+                    { "text": "Thank you for watching.", "no_speech_prob": 0.03, "avg_logprob": -0.15 }
+                  ]
+                }
+                """
+            }
+
+            let resp = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!
+            return (resp, Data(responseJSON.utf8))
+        }
+        defer { MockURLProtocol.unregister(id: sessionID) }
+
+        let tempURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("audible-\(UUID().uuidString).wav")
+        defer { try? FileManager.default.removeItem(at: tempURL) }
+
+        // Audible audio (0x1010 = 4112 -> ~0.125 amplitude)
+        let writer = try AudioWAVWriter(url: tempURL, sampleRate: 16_000)
+        writer.append(pcm16Data: Data(repeating: 0x10, count: 6400))
+        _ = writer.finish()
+
+        let pipeline = DictationPipeline(session: MockURLProtocol.makeSession(id: sessionID))
+
+        await #expect(throws: DictationPipelineError.emptyTranscript) {
+            _ = try await pipeline.transcribeAudio(wavURL: tempURL, config: .default, groqAPIKey: "gsk_live")
+        }
+
+        let strippedTrailing = try await pipeline.transcribeAudio(wavURL: tempURL, config: .default, groqAPIKey: "gsk_live")
+        #expect(strippedTrailing == "Meet me at five.")
+
+        let keptGenuine = try await pipeline.transcribeAudio(wavURL: tempURL, config: .default, groqAPIKey: "gsk_live")
+        #expect(keptGenuine == "Thank you for watching.")
     }
 }
