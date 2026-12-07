@@ -8,20 +8,41 @@ import UIKit
 final class KeyboardViewModel {
     enum DictationState: Equatable {
         case idle
+        case connecting(locked: Bool)
         case recording(startedAt: Date, locked: Bool, level: Float)
         case transcribing
         case cleaningUp
         case inserted(preview: String)
         case error(String)
 
+        var isConnecting: Bool {
+            if case .connecting = self { return true }
+            return false
+        }
+
         var isRecording: Bool {
             if case .recording = self { return true }
             return false
         }
 
+        var isActiveCapture: Bool {
+            isConnecting || isRecording
+        }
+
         var isLockedRecording: Bool {
             if case .recording(_, let locked, _) = self { return locked }
             return false
+        }
+
+        var isLockedCapture: Bool {
+            switch self {
+            case .connecting(let locked):
+                return locked
+            case .recording(_, let locked, _):
+                return locked
+            default:
+                return false
+            }
         }
 
         var isProcessing: Bool {
@@ -182,15 +203,15 @@ final class KeyboardViewModel {
 
     func handleDisappear() {
         isKeyboardVisible = false
-        // If actively recording when keyboard dismisses, release the mic cleanly.
+        // If actively connecting or recording when keyboard dismisses, release the mic cleanly.
         // If already transcribing/cleaning up, let pipelineTask finish so it saves HeldDictation!
-        if state.isRecording {
+        if state.isActiveCapture {
             cancelActiveRecording()
         }
     }
 
     func handleMemoryWarning() {
-        if !state.isRecording {
+        if !state.isActiveCapture {
             webCapture.teardown()
         }
     }
@@ -222,33 +243,62 @@ final class KeyboardViewModel {
         switch state {
         case .idle, .inserted, .error:
             startRecording(locked: false)
-        case .recording, .transcribing, .cleaningUp:
+        case .connecting, .recording, .transcribing, .cleaningUp:
             break
         }
     }
 
     func endHoldToTalk() {
-        guard case .recording(let startedAt, let locked, let level) = state, !locked else { return }
-
         let elapsed = activeRecordingStartedAt.map { Date().timeIntervalSince($0) } ?? 0
-        if elapsed < Self.quickTapLockThreshold {
-            // Quick tap seamlessly transitions into Hands-Free recording instead of erroring.
-            pendingReleaseWhileStarting = false
-            state = .recording(startedAt: startedAt, locked: true, level: level)
-            triggerImpact(.medium)
-            return
-        }
 
-        if isStartingCapture {
-            pendingReleaseWhileStarting = true
-            return
-        }
+        switch state {
+        case .connecting(let locked):
+            guard !locked else { return }
+            if elapsed < Self.quickTapLockThreshold {
+                // Quick tap seamlessly transitions into Hands-Free mode while mic warms up.
+                pendingReleaseWhileStarting = false
+                state = .connecting(locked: true)
+                triggerImpact(.medium)
+            } else {
+                // User held and released before hardware mic went live; cancel cleanly instead of sending silence.
+                cancelActiveRecording()
+                showTransientError("Hold until mic is ready", duration: 2.0)
+            }
 
-        stopAndTranscribe()
+        case .recording(let startedAt, let locked, let level):
+            guard !locked else { return }
+            if elapsed < Self.quickTapLockThreshold {
+                // Quick tap seamlessly transitions into Hands-Free recording instead of erroring.
+                pendingReleaseWhileStarting = false
+                state = .recording(startedAt: startedAt, locked: true, level: level)
+                triggerImpact(.medium)
+                return
+            }
+
+            if isStartingCapture {
+                pendingReleaseWhileStarting = true
+                return
+            }
+
+            stopAndTranscribe()
+
+        default:
+            break
+        }
     }
 
     func toggleHandsFreeLock() {
         switch state {
+        case .connecting(let locked):
+            if locked {
+                cancelActiveRecording()
+                triggerImpact(.light)
+            } else {
+                pendingReleaseWhileStarting = false
+                state = .connecting(locked: true)
+                triggerImpact(.medium)
+            }
+
         case .recording(let startedAt, let locked, let level):
             if locked {
                 if isStartingCapture {
@@ -277,7 +327,7 @@ final class KeyboardViewModel {
         statusResetTask = nil
         clearRetryableAudio()
 
-        if state.isRecording {
+        if state.isActiveCapture {
             cancelActiveRecording()
             triggerImpact(.light)
         } else if state.isProcessing {
@@ -424,13 +474,12 @@ final class KeyboardViewModel {
 
         sessionID &+= 1
         let currentSession = sessionID
-        let startedAt = Date()
-        activeRecordingStartedAt = startedAt
+        activeRecordingStartedAt = Date()
         isStartingCapture = true
         pendingReleaseWhileStarting = false
 
-        state = .recording(startedAt: startedAt, locked: locked, level: 0)
-        triggerImpact(locked ? .medium : .light)
+        state = .connecting(locked: locked)
+        triggerImpact(.soft)
 
         let voiceIsolation = config.voiceIsolation
 
@@ -439,6 +488,13 @@ final class KeyboardViewModel {
             do {
                 try await self.webCapture.startCapture(
                     voiceIsolation: voiceIsolation,
+                    onLive: { [weak self] in
+                        guard let self, self.sessionID == currentSession else { return }
+                        guard case .connecting(let currentLocked) = self.state else { return }
+                        self.state = .recording(startedAt: Date(), locked: currentLocked, level: 0)
+                        // Crisp tactile "Go!" cue the instant CoreAudio begins delivering real frames.
+                        self.triggerImpact(.rigid)
+                    },
                     onLevel: { [weak self] peak in
                         guard let self, self.sessionID == currentSession else { return }
                         if case .recording(let started, let isLocked, let previousLevel) = self.state {

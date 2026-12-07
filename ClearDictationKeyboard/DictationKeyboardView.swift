@@ -23,7 +23,7 @@ struct DictationKeyboardView: View {
     var body: some View {
         ZStack {
             // Ambient fluid soundwave ribbon behind the center stage
-            if viewModel.setupIssue == nil || viewModel.state.isRecording || viewModel.state.isProcessing {
+            if viewModel.setupIssue == nil || viewModel.state.isActiveCapture || viewModel.state.isProcessing {
                 FluidSoundwaveBackdrop(
                     mode: waveMode,
                     audioLevel: currentAudioLevel,
@@ -54,6 +54,8 @@ struct DictationKeyboardView: View {
 
     private var waveMode: SoundwaveMode {
         switch viewModel.state {
+        case .connecting:
+            return .connecting
         case .recording:
             return .recording
         case .transcribing, .cleaningUp:
@@ -80,7 +82,7 @@ struct DictationKeyboardView: View {
             statusPill
                 .frame(maxWidth: .infinity, alignment: .leading)
 
-            if viewModel.state.isRecording || viewModel.state.isProcessing {
+            if viewModel.state.isActiveCapture || viewModel.state.isProcessing {
                 Button(action: viewModel.cancelActiveOperation) {
                     Text("Cancel")
                         .font(.system(size: 12, weight: .semibold))
@@ -168,6 +170,21 @@ struct DictationKeyboardView: View {
                 .background(pillBackground, in: Capsule())
                 .overlay(Capsule().strokeBorder(pillBorder, lineWidth: 0.75))
             }
+
+        case .connecting(let locked):
+            HStack(spacing: 7) {
+                ProgressView()
+                    .controlSize(.mini)
+                    .tint(tealAccent)
+                Text(locked ? "Starting hands-free…" : "Starting mic…")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+            }
+            .padding(.horizontal, 12)
+            .frame(height: 30)
+            .background(pillBackground, in: Capsule())
+            .overlay(Capsule().strokeBorder(tealAccent.opacity(0.35), lineWidth: 1))
 
         case .recording(let startedAt, let locked, _):
             HStack(spacing: 7) {
@@ -281,7 +298,7 @@ struct DictationKeyboardView: View {
 
     @ViewBuilder
     private var centerHeroArea: some View {
-        if let issue = viewModel.setupIssue, !viewModel.state.isRecording, !viewModel.state.isProcessing {
+        if let issue = viewModel.setupIssue, !viewModel.state.isActiveCapture, !viewModel.state.isProcessing {
             setupPromptCard(issue)
         } else {
             HStack(spacing: 0) {
@@ -298,7 +315,19 @@ struct DictationKeyboardView: View {
 
     @ViewBuilder
     private var leftSideStage: some View {
-        if viewModel.state.isRecording {
+        if viewModel.state.isConnecting {
+            VStack(spacing: 2) {
+                Text("Warming up")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(.secondary)
+                Text("microphone")
+                    .font(.system(size: 11, weight: .regular))
+                    .foregroundStyle(.tertiary)
+            }
+            .multilineTextAlignment(.center)
+            .allowsHitTesting(false)
+            .transition(.opacity)
+        } else if viewModel.state.isRecording {
             SymmetricEqualizerBars(
                 levels: Array(viewModel.recentAudioLevels.prefix(10)),
                 accent: emeraldAccent,
@@ -339,7 +368,7 @@ struct DictationKeyboardView: View {
             }
             .padding(.horizontal, 10)
             .transition(.opacity)
-        } else if viewModel.state.isLockedRecording {
+        } else if viewModel.state.isLockedCapture {
             handsFreeButton
                 .transition(.opacity)
         } else if viewModel.state.isProcessing {
@@ -352,8 +381,10 @@ struct DictationKeyboardView: View {
     }
 
     private var heroMicOrb: some View {
+        let isConnecting = viewModel.state.isConnecting
         let isRecording = viewModel.state.isRecording
-        let isLocked = viewModel.state.isLockedRecording
+        let isLockedRecording = viewModel.state.isLockedRecording
+        let isLockedCapture = viewModel.state.isLockedCapture
         let isProcessing = viewModel.state.isProcessing
         let audioLevel = CGFloat(currentAudioLevel)
         let orbSize: CGFloat = 88
@@ -364,8 +395,8 @@ struct DictationKeyboardView: View {
                 .fill(
                     RadialGradient(
                         colors: [
-                            (isRecording ? emeraldAccent : (isProcessing ? tealAccent : emeraldAccent))
-                                .opacity(isRecording ? 0.34 : (isProcessing ? 0.22 : 0.12)),
+                            (isRecording ? emeraldAccent : ((isConnecting || isProcessing) ? tealAccent : emeraldAccent))
+                                .opacity(isRecording ? 0.34 : (isConnecting ? 0.24 : (isProcessing ? 0.22 : 0.12))),
                             .clear
                         ],
                         center: .center,
@@ -375,6 +406,11 @@ struct DictationKeyboardView: View {
                 )
                 .frame(width: orbSize * 1.75, height: orbSize * 1.75)
                 .animation(.easeOut(duration: 0.12), value: audioLevel)
+
+            // Breathing ring while hardware microphone warms up
+            if isConnecting {
+                ConnectingPulseRing(size: orbSize + 10, accent: tealAccent, secondary: emeraldAccent)
+            }
 
             // Reactive pulse ring while recording
             if isRecording {
@@ -399,11 +435,14 @@ struct DictationKeyboardView: View {
 
             // Main sculpted orb
             Circle()
-                .fill(heroOrbFill(isRecording: isRecording, isProcessing: isProcessing))
+                .fill(heroOrbFill(isConnecting: isConnecting, isRecording: isRecording, isProcessing: isProcessing))
                 .frame(width: orbSize, height: orbSize)
                 .overlay(
                     Circle()
-                        .strokeBorder(heroOrbBorder(isRecording: isRecording, isProcessing: isProcessing), lineWidth: 1.2)
+                        .strokeBorder(
+                            heroOrbBorder(isConnecting: isConnecting, isRecording: isRecording, isProcessing: isProcessing),
+                            lineWidth: isConnecting ? 1.5 : 1.2
+                        )
                 )
                 .shadow(
                     color: isRecording
@@ -420,37 +459,39 @@ struct DictationKeyboardView: View {
                         .font(.system(size: 30, weight: .semibold))
                         .foregroundStyle(emeraldAccent)
                         .symbolEffect(.variableColor.iterative, isActive: isProcessing)
-                } else if isLocked {
+                } else if isLockedRecording {
                     Image(systemName: "stop.fill")
                         .font(.system(size: 28, weight: .semibold))
                         .foregroundStyle(.white)
                 } else {
                     Image(systemName: "mic.fill")
                         .font(.system(size: 32, weight: .semibold))
-                        .foregroundStyle(heroIconForeground(isRecording: isRecording))
+                        .foregroundStyle(heroIconForeground(isConnecting: isConnecting, isRecording: isRecording))
+                        .opacity(isConnecting ? 0.65 : 1.0)
                 }
             }
         }
         .frame(width: orbSize + 24, height: orbSize + 24)
-        .scaleEffect(isHoldingHero && !isLocked ? 0.93 : 1.0)
+        .scaleEffect(isHoldingHero && !isLockedCapture ? 0.93 : 1.0)
         .animation(.spring(response: 0.22, dampingFraction: 0.7), value: isHoldingHero)
-        .animation(.easeInOut(duration: 0.18), value: isRecording)
-        .animation(.easeInOut(duration: 0.18), value: isLocked)
+        .animation(.easeInOut(duration: 0.16), value: isConnecting)
+        .animation(.easeInOut(duration: 0.16), value: isRecording)
+        .animation(.easeInOut(duration: 0.16), value: isLockedCapture)
         .contentShape(Circle())
         .gesture(
             DragGesture(minimumDistance: 0)
                 .onChanged { value in
                     if !isHoldingHero {
                         isHoldingHero = true
-                        if viewModel.state.isLockedRecording {
+                        if viewModel.state.isLockedCapture {
                             startedPressWhileLocked = true
                         } else if !viewModel.state.isProcessing {
                             startedPressWhileLocked = false
                             viewModel.beginHoldToTalk()
                         }
                     } else if !startedPressWhileLocked,
-                              viewModel.state.isRecording,
-                              !viewModel.state.isLockedRecording,
+                              viewModel.state.isActiveCapture,
+                              !viewModel.state.isLockedCapture,
                               value.translation.width > 56 {
                         viewModel.toggleHandsFreeLock()
                     }
@@ -467,7 +508,11 @@ struct DictationKeyboardView: View {
         )
         .allowsHitTesting(!isProcessing)
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel(isLocked ? "Stop recording" : (isRecording ? "Recording" : "Tap or hold to dictate"))
+        .accessibilityLabel(
+            isConnecting
+                ? "Starting microphone"
+                : (isLockedRecording ? "Stop recording" : (isRecording ? "Recording" : "Tap or hold to dictate"))
+        )
         .accessibilityAddTraits(.isButton)
     }
 
@@ -490,36 +535,38 @@ struct DictationKeyboardView: View {
 
     @ViewBuilder
     private var handsFreeButton: some View {
-        let isLocked = viewModel.state.isLockedRecording
+        let isConnectingLocked = viewModel.state == .connecting(locked: true)
+        let isLockedRecording = viewModel.state.isLockedRecording
+        let isHighlighted = isLockedRecording || isConnectingLocked
         let isProcessing = viewModel.state.isProcessing
 
         Button(action: viewModel.toggleHandsFreeLock) {
             VStack(spacing: 4) {
-                Image(systemName: isLocked ? "checkmark.circle.fill" : "waveform.circle")
+                Image(systemName: isLockedRecording ? "checkmark.circle.fill" : (isConnectingLocked ? "lock.fill" : "waveform.circle"))
                     .font(.system(size: 17, weight: .semibold))
-                Text(isLocked ? "Finish" : "Hands-Free")
+                Text(isLockedRecording ? "Finish" : (isConnectingLocked ? "Locked" : "Hands-Free"))
                     .font(.system(size: 11, weight: .semibold))
                     .lineLimit(1)
             }
-            .foregroundStyle(isLocked ? .white : .primary)
+            .foregroundStyle(isHighlighted ? .white : .primary)
             .frame(width: 86, height: 52)
             .background(
                 RoundedRectangle(cornerRadius: 16, style: .continuous)
-                    .fill(isLocked ? emeraldAccent : keycapFill)
+                    .fill(isLockedRecording ? emeraldAccent : (isConnectingLocked ? tealAccent.opacity(0.85) : keycapFill))
             )
             .overlay(
                 RoundedRectangle(cornerRadius: 16, style: .continuous)
                     .strokeBorder(
-                        isLocked ? Color.white.opacity(0.22) : keycapBorder,
+                        isHighlighted ? Color.white.opacity(0.22) : keycapBorder,
                         lineWidth: 1
                     )
             )
-            .shadow(color: isLocked ? emeraldAccent.opacity(0.32) : keycapShadow, radius: isLocked ? 8 : 1.5, y: 1.5)
+            .shadow(color: isHighlighted ? emeraldAccent.opacity(0.32) : keycapShadow, radius: isHighlighted ? 8 : 1.5, y: 1.5)
         }
         .buttonStyle(.plain)
         .disabled(isProcessing)
         .opacity(isProcessing ? 0.45 : 1.0)
-        .accessibilityLabel(isLocked ? "Finish hands-free dictation" : "Start hands-free dictation")
+        .accessibilityLabel(isLockedRecording ? "Finish hands-free dictation" : (isConnectingLocked ? "Cancel hands-free startup" : "Start hands-free dictation"))
     }
 
     private func setupPromptCard(_ issue: KeyboardViewModel.SetupIssue) -> some View {
@@ -693,7 +740,7 @@ struct DictationKeyboardView: View {
             : Color.black.opacity(0.14)
     }
 
-    private func heroOrbFill(isRecording: Bool, isProcessing: Bool) -> AnyShapeStyle {
+    private func heroOrbFill(isConnecting: Bool, isRecording: Bool, isProcessing: Bool) -> AnyShapeStyle {
         if isRecording {
             return AnyShapeStyle(
                 LinearGradient(
@@ -708,6 +755,17 @@ struct DictationKeyboardView: View {
                 colorScheme == .dark ? Color(white: 0.15) : Color.white
             )
         }
+        if isConnecting {
+            return AnyShapeStyle(
+                LinearGradient(
+                    colors: colorScheme == .dark
+                        ? [Color(red: 0.15, green: 0.21, blue: 0.22), Color(red: 0.10, green: 0.13, blue: 0.15)]
+                        : [Color(red: 0.14, green: 0.19, blue: 0.21), Color(red: 0.09, green: 0.12, blue: 0.14)],
+                    startPoint: .topLeading,
+                    endPoint: .bottomTrailing
+                )
+            )
+        }
         // Sculpted editorial ink orb in Light Mode, crisp elevated charcoal in Dark Mode
         return AnyShapeStyle(
             LinearGradient(
@@ -720,9 +778,12 @@ struct DictationKeyboardView: View {
         )
     }
 
-    private func heroOrbBorder(isRecording: Bool, isProcessing: Bool) -> Color {
+    private func heroOrbBorder(isConnecting: Bool, isRecording: Bool, isProcessing: Bool) -> Color {
         if isRecording {
             return Color.white.opacity(0.32)
+        }
+        if isConnecting {
+            return tealAccent.opacity(0.65)
         }
         if isProcessing {
             return emeraldAccent.opacity(0.45)
@@ -732,9 +793,12 @@ struct DictationKeyboardView: View {
             : Color.white.opacity(0.18)
     }
 
-    private func heroIconForeground(isRecording: Bool) -> Color {
+    private func heroIconForeground(isConnecting: Bool, isRecording: Bool) -> Color {
         if isRecording {
             return .white
+        }
+        if isConnecting {
+            return tealAccent
         }
         return colorScheme == .dark ? emeraldAccent : .white
     }
@@ -751,6 +815,7 @@ struct DictationKeyboardView: View {
 
 private enum SoundwaveMode {
     case idle
+    case connecting
     case recording
     case processing
     case inserted
@@ -780,6 +845,10 @@ private struct FluidSoundwaveBackdrop: View {
                     baseAmplitude = 6.5
                     speed = 0.85
                     opacityScale = colorScheme == .dark ? 0.24 : 0.18
+                case .connecting:
+                    baseAmplitude = 9.0
+                    speed = 1.8
+                    opacityScale = colorScheme == .dark ? 0.34 : 0.25
                 case .recording:
                     baseAmplitude = 10.0 + audioLevel * 34.0
                     speed = 3.2
@@ -890,6 +959,29 @@ private struct ProcessingDotWave: View {
                 }
             }
             .frame(height: 28)
+        }
+    }
+}
+
+private struct ConnectingPulseRing: View {
+    let size: CGFloat
+    let accent: Color
+    let secondary: Color
+
+    var body: some View {
+        TimelineView(.animation(minimumInterval: 1.0 / 30.0)) { timeline in
+            let wave = (sin(timeline.date.timeIntervalSinceReferenceDate * 5.2) + 1) * 0.5
+            Circle()
+                .stroke(
+                    LinearGradient(
+                        colors: [accent.opacity(0.35 + wave * 0.5), secondary.opacity(0.2 + wave * 0.35)],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
+                    ),
+                    lineWidth: 2
+                )
+                .frame(width: size, height: size)
+                .scaleEffect(0.96 + CGFloat(wave) * 0.1)
         }
     }
 }
