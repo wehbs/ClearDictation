@@ -1,11 +1,11 @@
 import Foundation
 
 public enum CleanupProvider: String, Codable, CaseIterable, Sendable, Identifiable {
+    case applePrivateCloud
+    case appleIntelligence
     case openAI
     case anthropic
     case gemini
-    case applePrivateCloud
-    case appleIntelligence
 
     public var id: String { rawValue }
 
@@ -270,8 +270,8 @@ public struct DictationConfig: Codable, Equatable, Sendable {
 
     public init(
         transcriptionEngine: TranscriptionEngine = .cohereNano,
-        provider: CleanupProvider = .openAI,
-        model: String = CleanupProvider.openAI.defaultModel,
+        provider: CleanupProvider = .applePrivateCloud,
+        model: String = CleanupProvider.applePrivateCloud.defaultModel,
         openAIServiceTier: OpenAIServiceTier = .fast,
         reasoningEffort: ReasoningEffort = .low,
         enablePromptCache: Bool = true,

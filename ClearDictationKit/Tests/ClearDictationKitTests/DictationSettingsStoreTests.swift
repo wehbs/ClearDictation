@@ -19,6 +19,10 @@ struct DictationSettingsStoreTests {
         defer { cleanupSuite(suiteName) }
 
         #expect(store.loadConfig() == .default)
+        #expect(DictationConfig.default.transcriptionEngine == .cohereNano)
+        #expect(DictationConfig.default.provider == .applePrivateCloud)
+        #expect(DictationConfig.default.model == CleanupProvider.applePrivateCloud.defaultModel)
+        #expect(APIKeys().isReady(for: .default) == true)
 
         let workDict = CustomDictionary(
             name: "Work",

@@ -12,24 +12,36 @@ struct DictationSettingsPage: View {
             PlainSectionHeader(title: "On-Device Speech")
 
             PlainCard {
-                VStack(alignment: .leading, spacing: 10) {
+                HStack(spacing: 12) {
                     Text("Speech Model")
-                        .font(.subheadline)
-                        .foregroundStyle(AppTheme.textMuted)
-                    Picker(
-                        "Speech Model",
-                        selection: Binding(
-                            get: { viewModel.config.transcriptionEngine },
-                            set: { viewModel.selectTranscriptionEngine($0) }
-                        )
-                    ) {
+                        .foregroundStyle(AppTheme.textBase)
+                    Spacer(minLength: 12)
+                    Menu {
                         ForEach(TranscriptionEngine.allCases) { engine in
-                            Text(engine.shortName).tag(engine)
+                            Button {
+                                viewModel.selectTranscriptionEngine(engine)
+                            } label: {
+                                if viewModel.config.transcriptionEngine == engine {
+                                    Label(engine.shortName, systemImage: "checkmark")
+                                } else {
+                                    Text(engine.shortName)
+                                }
+                            }
                         }
+                    } label: {
+                        HStack(spacing: 5) {
+                            Text(viewModel.config.transcriptionEngine.shortName)
+                                .font(.body)
+                                .lineLimit(1)
+                            Image(systemName: "chevron.up.chevron.down")
+                                .font(.system(size: 11, weight: .semibold))
+                        }
+                        .foregroundStyle(AppTheme.textMuted)
                     }
-                    .pickerStyle(.segmented)
+                    .accessibilityLabel("Speech Model: \(viewModel.config.transcriptionEngine.shortName)")
                 }
-                .padding(16)
+                .padding(.horizontal, 16)
+                .padding(.vertical, 12)
 
                 PlainDivider()
 

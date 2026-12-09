@@ -135,6 +135,8 @@ struct DictationPipelineTests {
     func openAIRequestStandardUncached() throws {
         let pipeline = DictationPipeline()
         var config = DictationConfig.default
+        config.provider = .openAI
+        config.model = CleanupProvider.openAI.defaultModel
         config.openAIServiceTier = .standard
         config.enablePromptCache = false
         config.reasoningEffort = .medium
@@ -392,8 +394,10 @@ struct DictationPipelineTests {
             _ = try await pipeline.run(wavURL: missingFile, config: .default, keys: APIKeys(openAI: "sk"))
         }
 
+        var openAIConfig = DictationConfig.default
+        openAIConfig.provider = .openAI
         await #expect(throws: DictationPipelineError.missingCleanupKey(.openAI)) {
-            _ = try await pipeline.cleanupTranscript("hello", config: .default, apiKey: "  ")
+            _ = try await pipeline.cleanupTranscript("hello", config: openAIConfig, apiKey: "  ")
         }
     }
 
