@@ -4,15 +4,38 @@ import SwiftUI
 struct DictionaryView: View {
     @Bindable var viewModel: AppViewModel
 
+    @State private var selection: DictionarySelection = .general
     @State private var searchText = ""
     @State private var isAddingWord = false
     @State private var editingEntry: DictionaryEntryItem?
-    @State private var showResetConfirmation = false
+    @State private var isCreatingDictionary = false
+    @State private var editingDictionary: CustomDictionary?
+    @State private var showClearConfirmation = false
 
-    private var filteredEntries: [DictionaryEntryItem] {
-        let entries = viewModel.sortedVocabularyEntries.map {
+    private var selectedCustomDictionary: CustomDictionary? {
+        guard case .custom(let id) = selection else { return nil }
+        return viewModel.customDictionary(for: id)
+    }
+
+    private var effectiveSelection: DictionarySelection {
+        if case .custom(let id) = selection, viewModel.customDictionary(for: id) == nil {
+            return .general
+        }
+        return selection
+    }
+
+    private var activeDictionaryName: String {
+        selectedCustomDictionary?.name ?? "General"
+    }
+
+    private var allEntriesInSelection: [DictionaryEntryItem] {
+        viewModel.sortedVocabularyEntries(for: effectiveSelection).map {
             DictionaryEntryItem(term: $0.term, rule: $0.rule)
         }
+    }
+
+    private var filteredEntries: [DictionaryEntryItem] {
+        let entries = allEntriesInSelection
         let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !query.isEmpty else { return entries }
         return entries.filter {
@@ -20,8 +43,62 @@ struct DictionaryView: View {
         }
     }
 
+    private var moveDestinations: [(selection: DictionarySelection, name: String)] {
+        var destinations: [(DictionarySelection, String)] = []
+        if effectiveSelection != .general {
+            destinations.append((.general, "General"))
+        }
+        for dictionary in viewModel.config.customDictionaries {
+            let dest = DictionarySelection.custom(dictionary.id)
+            if dest != effectiveSelection {
+                destinations.append((dest, dictionary.name))
+            }
+        }
+        return destinations
+    }
+
     var body: some View {
         PlainPageScaffold(title: "Dictionary") {
+            dictionarySelectorBar
+
+            if let custom = selectedCustomDictionary {
+                PlainCard {
+                    Button {
+                        editingDictionary = custom
+                    } label: {
+                        HStack(spacing: 12) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("Linked Styles")
+                                    .font(.subheadline.weight(.medium))
+                                    .foregroundStyle(AppTheme.textBase)
+                                Text(custom.linkedStylesSummary)
+                                    .font(.footnote)
+                                    .foregroundStyle(custom.linkedStyles.isEmpty ? AppTheme.warning : AppTheme.textMuted)
+                                    .lineLimit(2)
+                                    .multilineTextAlignment(.leading)
+                            }
+                            Spacer(minLength: 8)
+                            Text("Edit")
+                                .font(.footnote.weight(.medium))
+                                .foregroundStyle(AppTheme.textMuted)
+                            Image(systemName: "chevron.right")
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundStyle(AppTheme.textFaint)
+                        }
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 12)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                }
+
+                PlainSectionFooter(
+                    text: custom.linkedStyles.isEmpty
+                        ? "Link at least one writing style so \(custom.name) terms activate automatically."
+                        : "Added on top of General whenever you dictate using \(custom.linkedStylesSummary)."
+                )
+            }
+
             PlainCard {
                 HStack(spacing: 8) {
                     Image(systemName: "magnifyingglass")
@@ -31,7 +108,7 @@ struct DictionaryView: View {
                     TextField(
                         "",
                         text: $searchText,
-                        prompt: Text("Search terms or context…").foregroundStyle(AppTheme.textFaint)
+                        prompt: Text("Search \(activeDictionaryName.lowercased()) terms…").foregroundStyle(AppTheme.textFaint)
                     )
                     .font(.subheadline)
                     .foregroundStyle(AppTheme.textBase)
@@ -51,15 +128,17 @@ struct DictionaryView: View {
                 .padding(.vertical, 11)
             }
 
-            PlainSectionFooter(text: "Names, spellings, emails, and context notes injected into cleanup and speech biasing.")
+            if selectedCustomDictionary == nil {
+                PlainSectionFooter(text: "Always active across every writing style. Add names, spellings, and personal terms.")
+            }
 
             if filteredEntries.isEmpty {
                 PlainCard {
                     VStack(alignment: .leading, spacing: 6) {
-                        Text(viewModel.config.vocabulary.isEmpty ? "No dictionary terms yet" : "No matching terms")
+                        Text(allEntriesInSelection.isEmpty ? "No terms in \(activeDictionaryName) yet" : "No matching terms")
                             .font(.subheadline.weight(.medium))
                             .foregroundStyle(AppTheme.textBase)
-                        Text("Tap + to add names, abbreviations, or phonetic hints.")
+                        Text(emptyStateSubtitle)
                             .font(.footnote)
                             .foregroundStyle(AppTheme.textMuted)
                     }
@@ -99,8 +178,22 @@ struct DictionaryView: View {
                         }
                         .buttonStyle(.plain)
                         .contextMenu {
+                            if !moveDestinations.isEmpty {
+                                ForEach(moveDestinations, id: \.selection) { dest in
+                                    Button {
+                                        viewModel.moveVocabularyTerm(
+                                            entry.term,
+                                            rule: entry.rule,
+                                            from: effectiveSelection,
+                                            to: dest.selection
+                                        )
+                                    } label: {
+                                        Label("Move to \(dest.name)", systemImage: "arrow.right.doc.on.clipboard")
+                                    }
+                                }
+                            }
                             Button(role: .destructive) {
-                                viewModel.deleteVocabularyTerm(entry.term)
+                                viewModel.deleteVocabularyTerm(entry.term, in: effectiveSelection)
                             } label: {
                                 Label("Delete", systemImage: "trash")
                             }
@@ -109,11 +202,11 @@ struct DictionaryView: View {
                 }
             }
 
-            if !viewModel.config.vocabulary.isEmpty {
+            if !allEntriesInSelection.isEmpty {
                 Button {
-                    showResetConfirmation = true
+                    showClearConfirmation = true
                 } label: {
-                    Text("Reset to defaults")
+                    Text("Clear \(activeDictionaryName) terms")
                         .font(.footnote.weight(.medium))
                         .foregroundStyle(AppTheme.textMuted)
                         .padding(.horizontal, 16)
@@ -130,16 +223,24 @@ struct DictionaryView: View {
                     Image(systemName: "plus")
                         .font(.system(size: 16, weight: .semibold))
                 }
-                .accessibilityLabel("Add word")
+                .accessibilityLabel("Add word to \(activeDictionaryName)")
             }
         }
         .sheet(isPresented: $isAddingWord) {
             DictionaryEditorSheet(
-                title: "Add Word",
+                title: "Add to \(activeDictionaryName)",
+                termPlaceholder: selectedCustomDictionary == nil
+                    ? "e.g. Oso, Shamir Wehbe, OpenClaw"
+                    : "e.g. ARR, QBR, OKR, Asana",
                 initialTerm: "",
                 initialRule: "",
                 onSave: { term, rule in
-                    viewModel.upsertVocabularyTerm(originalTerm: nil, term: term, rule: rule)
+                    viewModel.upsertVocabularyTerm(
+                        in: effectiveSelection,
+                        originalTerm: nil,
+                        term: term,
+                        rule: rule
+                    )
                 },
                 onDelete: nil
             )
@@ -148,23 +249,145 @@ struct DictionaryView: View {
         .sheet(item: $editingEntry) { item in
             DictionaryEditorSheet(
                 title: "Edit Word",
+                termPlaceholder: "Target spelling",
                 initialTerm: item.term,
                 initialRule: item.rule,
                 onSave: { term, rule in
-                    viewModel.upsertVocabularyTerm(originalTerm: item.term, term: term, rule: rule)
+                    viewModel.upsertVocabularyTerm(
+                        in: effectiveSelection,
+                        originalTerm: item.term,
+                        term: term,
+                        rule: rule
+                    )
                 },
                 onDelete: {
-                    viewModel.deleteVocabularyTerm(item.term)
+                    viewModel.deleteVocabularyTerm(item.term, in: effectiveSelection)
                 }
             )
             .preferredColorScheme(.dark)
         }
-        .confirmationDialog("Reset Dictionary?", isPresented: $showResetConfirmation, titleVisibility: .visible) {
-            Button("Reset to Defaults", role: .destructive) {
-                viewModel.resetVocabularyToDefaults()
+        .sheet(isPresented: $isCreatingDictionary) {
+            CustomDictionaryConfigSheet(
+                title: "New Dictionary",
+                initialName: "",
+                initialLinkedStyles: [],
+                onSave: { name, styles in
+                    let created = viewModel.createCustomDictionary(name: name, linkedStyles: styles)
+                    selection = .custom(created.id)
+                },
+                onDelete: nil
+            )
+            .preferredColorScheme(.dark)
+        }
+        .sheet(item: $editingDictionary) { dictionary in
+            CustomDictionaryConfigSheet(
+                title: "Dictionary Settings",
+                initialName: dictionary.name,
+                initialLinkedStyles: dictionary.linkedStyles,
+                onSave: { name, styles in
+                    viewModel.updateCustomDictionary(id: dictionary.id, name: name, linkedStyles: styles)
+                },
+                onDelete: {
+                    viewModel.deleteCustomDictionary(id: dictionary.id)
+                    selection = .general
+                }
+            )
+            .preferredColorScheme(.dark)
+        }
+        .confirmationDialog(
+            "Clear \(activeDictionaryName) Terms?",
+            isPresented: $showClearConfirmation,
+            titleVisibility: .visible
+        ) {
+            Button("Clear Terms", role: .destructive) {
+                viewModel.resetVocabularyToDefaults(in: effectiveSelection)
             }
             Button("Cancel", role: .cancel) {}
         }
+    }
+
+    // MARK: - Dictionary Selector Pills
+
+    private var dictionarySelectorBar: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                dictionaryPill(
+                    title: "General",
+                    count: viewModel.config.vocabulary.count,
+                    isSelected: effectiveSelection == .general
+                ) {
+                    selection = .general
+                }
+
+                ForEach(viewModel.config.customDictionaries) { dictionary in
+                    let isSelected = effectiveSelection == .custom(dictionary.id)
+                    dictionaryPill(
+                        title: dictionary.name,
+                        count: dictionary.entries.count,
+                        isSelected: isSelected
+                    ) {
+                        selection = .custom(dictionary.id)
+                    }
+                }
+
+                Button {
+                    isCreatingDictionary = true
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: "plus")
+                            .font(.system(size: 12, weight: .semibold))
+                        Text("New")
+                            .font(.subheadline.weight(.medium))
+                    }
+                    .foregroundStyle(AppTheme.textMuted)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 8)
+                    .background(AppTheme.layer01, in: Capsule())
+                    .overlay(
+                        Capsule()
+                            .strokeBorder(AppTheme.borderStrong, lineWidth: 1)
+                    )
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("New dictionary")
+            }
+            .padding(.vertical, 2)
+        }
+    }
+
+    private func dictionaryPill(
+        title: String,
+        count: Int,
+        isSelected: Bool,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            HStack(spacing: 6) {
+                Text(title)
+                    .font(.subheadline.weight(isSelected ? .semibold : .medium))
+                    .lineLimit(1)
+                if count > 0 {
+                    Text("\(count)")
+                        .font(.caption.monospacedDigit().weight(.medium))
+                        .foregroundStyle(isSelected ? AppTheme.textContrast.opacity(0.75) : AppTheme.textMuted)
+                }
+            }
+            .foregroundStyle(isSelected ? AppTheme.textContrast : AppTheme.textBase)
+            .padding(.horizontal, 14)
+            .padding(.vertical, 8)
+            .background(isSelected ? AppTheme.bgContrast : AppTheme.layer01, in: Capsule())
+        }
+        .buttonStyle(.plain)
+    }
+
+    private var emptyStateSubtitle: String {
+        if !allEntriesInSelection.isEmpty {
+            return "Try a different search term or tap + to add a new word."
+        }
+        if let custom = selectedCustomDictionary {
+            return "Tap + to add acronyms, project names, or jargon specific to \(custom.name)."
+        }
+        return "Tap + to add names, abbreviations, or phonetic hints."
     }
 }
 
@@ -176,6 +399,7 @@ private struct DictionaryEntryItem: Identifiable {
 
 private struct DictionaryEditorSheet: View {
     let title: String
+    let termPlaceholder: String
     let initialTerm: String
     let initialRule: String
     let onSave: (String, String) -> Void
@@ -187,12 +411,14 @@ private struct DictionaryEditorSheet: View {
 
     init(
         title: String,
+        termPlaceholder: String,
         initialTerm: String,
         initialRule: String,
         onSave: @escaping (String, String) -> Void,
         onDelete: (() -> Void)?
     ) {
         self.title = title
+        self.termPlaceholder = termPlaceholder
         self.initialTerm = initialTerm
         self.initialRule = initialRule
         self.onSave = onSave
@@ -213,7 +439,7 @@ private struct DictionaryEditorSheet: View {
                     TextField(
                         "",
                         text: $term,
-                        prompt: Text("e.g. Oso, Shamir Wehbe, OpenClaw").foregroundStyle(AppTheme.textFaint)
+                        prompt: Text(termPlaceholder).foregroundStyle(AppTheme.textFaint)
                     )
                     .font(.body)
                     .foregroundStyle(AppTheme.textBase)
@@ -235,7 +461,7 @@ private struct DictionaryEditorSheet: View {
                     .padding(16)
                 }
 
-                PlainSectionFooter(text: "Example: \"My dog's name (sounds like 'also')\" helps the cleanup model pick the right spelling from context.")
+                PlainSectionFooter(text: "Example: \"My dog's name (sounds like 'also')\" or \"Quarterly Business Review acronym\" helps cleanup pick the right spelling from context.")
 
                 if let onDelete {
                     Button {
@@ -265,6 +491,137 @@ private struct DictionaryEditorSheet: View {
                     .fontWeight(.semibold)
                     .disabled(!canSave)
                 }
+            }
+        }
+    }
+}
+
+private struct CustomDictionaryConfigSheet: View {
+    let title: String
+    let initialName: String
+    let initialLinkedStyles: [DictationStyle]
+    let onSave: (String, [DictationStyle]) -> Void
+    let onDelete: (() -> Void)?
+
+    @Environment(\.dismiss) private var dismiss
+    @State private var name: String
+    @State private var selectedStyles: Set<DictationStyle>
+    @State private var showDeleteConfirmation = false
+
+    init(
+        title: String,
+        initialName: String,
+        initialLinkedStyles: [DictationStyle],
+        onSave: @escaping (String, [DictationStyle]) -> Void,
+        onDelete: (() -> Void)?
+    ) {
+        self.title = title
+        self.initialName = initialName
+        self.initialLinkedStyles = initialLinkedStyles
+        self.onSave = onSave
+        self.onDelete = onDelete
+        _name = State(initialValue: initialName)
+        _selectedStyles = State(initialValue: Set(initialLinkedStyles))
+    }
+
+    private var canSave: Bool {
+        !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    var body: some View {
+        NavigationStack {
+            PlainPageScaffold(title: title) {
+                PlainSectionHeader(title: "Dictionary Name")
+                PlainCard {
+                    TextField(
+                        "",
+                        text: $name,
+                        prompt: Text("e.g. Work, Medical, Clients").foregroundStyle(AppTheme.textFaint)
+                    )
+                    .font(.body)
+                    .foregroundStyle(AppTheme.textBase)
+                    .padding(16)
+                }
+
+                PlainSectionHeader(title: "Linked Writing Styles")
+                PlainCard {
+                    ForEach(Array(DictationStyle.allCases.enumerated()), id: \.element.id) { index, style in
+                        if index > 0 {
+                            PlainDivider()
+                        }
+                        let isLinked = selectedStyles.contains(style)
+                        Button {
+                            if isLinked {
+                                selectedStyles.remove(style)
+                            } else {
+                                selectedStyles.insert(style)
+                            }
+                        } label: {
+                            HStack(spacing: 12) {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(style.displayName)
+                                        .font(.body)
+                                        .foregroundStyle(AppTheme.textBase)
+                                    Text(style.subtitle)
+                                        .font(.footnote)
+                                        .foregroundStyle(AppTheme.textMuted)
+                                }
+                                Spacer(minLength: 8)
+                                Image(systemName: isLinked ? "checkmark.circle.fill" : "circle")
+                                    .font(.system(size: 19, weight: .medium))
+                                    .foregroundStyle(isLinked ? AppTheme.success : AppTheme.textFaint)
+                            }
+                            .padding(.horizontal, 16)
+                            .padding(.vertical, 12)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+
+                PlainSectionFooter(text: "Terms in this dictionary merge on top of your General dictionary whenever any checked writing style is active.")
+
+                if onDelete != nil {
+                    Button {
+                        showDeleteConfirmation = true
+                    } label: {
+                        Text("Delete Dictionary")
+                            .font(.subheadline.weight(.medium))
+                            .foregroundStyle(AppTheme.danger)
+                            .frame(maxWidth: .infinity)
+                            .frame(height: 44)
+                            .background(AppTheme.dangerSurface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                    .padding(.top, 8)
+                }
+            }
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Cancel") { dismiss() }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Save") {
+                        let ordered = CustomDictionary.normalizedStyles(Array(selectedStyles))
+                        onSave(name, ordered)
+                        dismiss()
+                    }
+                    .fontWeight(.semibold)
+                    .disabled(!canSave)
+                }
+            }
+            .confirmationDialog(
+                "Delete Dictionary?",
+                isPresented: $showDeleteConfirmation,
+                titleVisibility: .visible
+            ) {
+                Button("Delete Dictionary", role: .destructive) {
+                    onDelete?()
+                    dismiss()
+                }
+                Button("Cancel", role: .cancel) {}
+            } message: {
+                Text("This permanently deletes all terms inside \(name.isEmpty ? "this dictionary" : name).")
             }
         }
     }

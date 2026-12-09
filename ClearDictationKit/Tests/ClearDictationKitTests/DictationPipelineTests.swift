@@ -840,4 +840,50 @@ struct DictationPipelineTests {
         let joined = CohereNanoFrontend.joinTranscripts(["Hello there,", "how are you?"])
         #expect(joined == "Hello there, how are you?")
     }
+
+    @Test("Cloud, Apple Private Cloud, and Apple On-Device prompts inject style-linked dictionaries only when that style is active")
+    func styleLinkedDictionaryInjectionAcrossAllCleaners() {
+        let pipeline = DictationPipeline()
+
+        var config = DictationConfig.default
+        config.vocabulary = ["Oso": "My dog"]
+        config.customDictionaries = [
+            CustomDictionary(
+                name: "Work",
+                entries: ["QBR": "Quarterly Business Review", "ARR": "Annual Recurring Revenue"],
+                linkedStyles: [.work]
+            ),
+        ]
+
+        // Natural Clean: General only, no Work terms.
+        config.style = .naturalClean
+        let cloudPersonal = pipeline.buildStaticPrefix(config: config)
+        let pccPersonal = ApplePrivateCloudCleaner.buildInstructions(config: config)
+        let onDevicePersonal = AppleOnDeviceCleaner.buildInstructions(config: config, for: "Review QBR and ARR with Oso")
+
+        #expect(cloudPersonal.contains("\"Oso\":\"My dog\""))
+        #expect(!cloudPersonal.contains("QBR"))
+        #expect(pccPersonal.contains("\"Oso\":\"My dog\""))
+        #expect(!pccPersonal.contains("QBR"))
+        #expect(onDevicePersonal.contains("- Oso: My dog"))
+        #expect(!onDevicePersonal.contains("QBR"))
+
+        // Work style: includes Work style instructions + General + Work dictionary terms across all 3 builders.
+        config.style = .work
+        let cloudWork = pipeline.buildStaticPrefix(config: config)
+        let pccWork = ApplePrivateCloudCleaner.buildInstructions(config: config)
+        let onDeviceWork = AppleOnDeviceCleaner.buildInstructions(config: config, for: "Review QBR and ARR with Oso")
+
+        #expect(cloudWork.contains("workplace communication"))
+        #expect(cloudWork.contains("\"QBR\":\"Quarterly Business Review\""))
+        #expect(cloudWork.contains("\"Oso\":\"My dog\""))
+
+        #expect(pccWork.contains("workplace communication"))
+        #expect(pccWork.contains("\"ARR\":\"Annual Recurring Revenue\""))
+        #expect(pccWork.contains("\"Oso\":\"My dog\""))
+
+        #expect(onDeviceWork.contains("workplace communication"))
+        #expect(onDeviceWork.contains("- QBR: Quarterly Business Review"))
+        #expect(onDeviceWork.contains("- Oso: My dog"))
+    }
 }

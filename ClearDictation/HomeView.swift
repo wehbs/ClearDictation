@@ -342,8 +342,13 @@ struct HomeView: View {
     }
 
     private var dictionarySummary: String {
-        let count = viewModel.config.vocabulary.count
-        return count == 1 ? "1 term" : "\(count) terms"
+        let total = viewModel.config.totalVocabularyCount
+        let dictCount = 1 + viewModel.config.customDictionaries.count
+        let termLabel = total == 1 ? "1 term" : "\(total) terms"
+        if dictCount > 1 {
+            return "\(termLabel) · \(dictCount) dictionaries"
+        }
+        return termLabel
     }
 
     private var apiSummary: String {

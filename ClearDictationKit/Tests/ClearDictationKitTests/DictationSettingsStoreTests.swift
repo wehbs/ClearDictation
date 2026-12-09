@@ -20,6 +20,12 @@ struct DictationSettingsStoreTests {
 
         #expect(store.loadConfig() == .default)
 
+        let workDict = CustomDictionary(
+            name: "Work",
+            entries: ["ARR": "Annual Recurring Revenue", "QBR": "Quarterly Business Review"],
+            linkedStyles: [.work, .polishedEmail]
+        )
+
         let custom = DictationConfig(
             transcriptionEngine: .appleSpeech,
             provider: .anthropic,
@@ -29,7 +35,9 @@ struct DictationSettingsStoreTests {
             enablePromptCache: false,
             language: "es",
             vocabulary: ["Oso": "My dog", "Shamir": "My first name"],
+            customDictionaries: [workDict],
             systemPrompt: "Custom prompt",
+            style: .work,
             voiceIsolation: false,
             hapticsEnabled: false,
             autoStartOnOpen: true,
@@ -54,7 +62,71 @@ struct DictationSettingsStoreTests {
         #expect(decoded.saveHistory == true)
         #expect(decoded.autoStartOnOpen == false)
         #expect(decoded.fallbackToAppleOnDeviceCleanup == false)
+        #expect(decoded.customDictionaries == [.defaultWork])
         #expect(decoded.systemPrompt == ClearDictationConstants.defaultSystemPrompt)
+    }
+
+    @Test("Style-linked dictionaries merge on top of General only for linked styles and preserve empty custom list")
+    func styleLinkedDictionariesMergeAndPersist() throws {
+        var config = DictationConfig.default
+        config.vocabulary = [
+            "Oso": "My dog",
+            "PM": "Afternoon time",
+        ]
+        config.customDictionaries = [
+            CustomDictionary(
+                name: "Work",
+                entries: [
+                    "ARR": "Annual Recurring Revenue",
+                    "PM": "Product Manager",
+                ],
+                linkedStyles: [.polishedEmail, .work]
+            ),
+            CustomDictionary(
+                name: "Dev",
+                entries: [
+                    "gRPC": "RPC framework",
+                ],
+                linkedStyles: [.work]
+            ),
+        ]
+
+        // Style normalization keeps canonical DictationStyle order.
+        #expect(config.customDictionaries[0].linkedStyles == [.work, .polishedEmail])
+        #expect(config.customDictionaries[0].linkedStylesSummary == "Work, Polished Email")
+
+        // Unlinked style gets General only (no work jargon).
+        let naturalVocab = config.effectiveVocabulary(for: .naturalClean)
+        #expect(naturalVocab == ["Oso": "My dog", "PM": "Afternoon time"])
+
+        // Work style merges General + Work + Dev, with Work overriding PM.
+        let workVocab = config.effectiveVocabulary(for: .work)
+        #expect(workVocab == [
+            "Oso": "My dog",
+            "PM": "Product Manager",
+            "ARR": "Annual Recurring Revenue",
+            "gRPC": "RPC framework",
+        ])
+
+        // Polished Email gets General + Work, without Dev.
+        let emailVocab = config.effectiveVocabulary(for: .polishedEmail)
+        #expect(emailVocab == [
+            "Oso": "My dog",
+            "PM": "Product Manager",
+            "ARR": "Annual Recurring Revenue",
+        ])
+
+        #expect(config.linkedDictionaries(for: .work).map(\.name) == ["Work", "Dev"])
+        #expect(config.linkedDictionaries(for: .veryCasual).isEmpty)
+        #expect(config.totalVocabularyCount == 5)
+
+        // Explicitly deleted customDictionaries ([]) stays empty after round-trip (does not resurrect defaultWork).
+        let (store, suiteName) = makeIsolatedStore()
+        defer { cleanupSuite(suiteName) }
+        var emptyCustom = DictationConfig.default
+        emptyCustom.customDictionaries = []
+        store.saveConfig(emptyCustom)
+        #expect(store.loadConfig().customDictionaries.isEmpty)
     }
 
     @Test("Legacy cloud STT engine rawValues migrate cleanly to Cohere Nano")

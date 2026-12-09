@@ -21,6 +21,11 @@ enum AppTab: Hashable {
     case scratchpad
 }
 
+enum DictionarySelection: Hashable {
+    case general
+    case custom(UUID)
+}
+
 struct ModelPreset: Identifiable, Hashable {
     let id: String
     let modelID: String
@@ -175,9 +180,24 @@ final class AppViewModel {
     }
 
     var sortedVocabularyEntries: [(term: String, rule: String)] {
-        config.vocabulary
+        sortedVocabularyEntries(for: .general)
+    }
+
+    func sortedVocabularyEntries(for selection: DictionarySelection) -> [(term: String, rule: String)] {
+        let map: [String: String]
+        switch selection {
+        case .general:
+            map = config.vocabulary
+        case .custom(let id):
+            map = customDictionary(for: id)?.entries ?? [:]
+        }
+        return map
             .map { (term: $0.key, rule: $0.value) }
             .sorted { $0.term.localizedCaseInsensitiveCompare($1.term) == .orderedAscending }
+    }
+
+    func customDictionary(for id: UUID) -> CustomDictionary? {
+        config.customDictionaries.first { $0.id == id }
     }
 
     func isKeySaved(_ value: String, comparedTo savedValue: String) -> Bool {
@@ -202,6 +222,10 @@ final class AppViewModel {
     func refreshLiveState() {
         micPermission = AVAudioApplication.shared.recordPermission
         isKeyboardEnabled = Self.detectKeyboardEnabled()
+        let latestConfig = settingsStore.loadConfig()
+        if latestConfig != config {
+            config = latestConfig
+        }
         refreshHistory()
     }
 
@@ -358,29 +382,118 @@ final class AppViewModel {
         showToast("Custom instructions cleared")
     }
 
-    // MARK: - Vocabulary & Prompt
+    // MARK: - Vocabulary & Custom Dictionaries
 
-    func upsertVocabularyTerm(originalTerm: String? = nil, term: String, rule: String) {
+    func upsertVocabularyTerm(
+        in selection: DictionarySelection = .general,
+        originalTerm: String? = nil,
+        term: String,
+        rule: String
+    ) {
         let cleanedTerm = trimmed(term)
         guard !cleanedTerm.isEmpty else { return }
         let cleanedRule = trimmed(rule)
-        if let originalTerm, originalTerm != cleanedTerm {
-            config.vocabulary.removeValue(forKey: originalTerm)
+
+        switch selection {
+        case .general:
+            if let originalTerm, originalTerm != cleanedTerm {
+                config.vocabulary.removeValue(forKey: originalTerm)
+            }
+            config.vocabulary[cleanedTerm] = cleanedRule
+        case .custom(let id):
+            guard let index = config.customDictionaries.firstIndex(where: { $0.id == id }) else { return }
+            if let originalTerm, originalTerm != cleanedTerm {
+                config.customDictionaries[index].entries.removeValue(forKey: originalTerm)
+            }
+            config.customDictionaries[index].entries[cleanedTerm] = cleanedRule
         }
-        config.vocabulary[cleanedTerm] = cleanedRule
+
         saveConfig()
         showToast(originalTerm == nil ? "Added to dictionary" : "Updated dictionary term")
     }
 
-    func deleteVocabularyTerm(_ term: String) {
-        config.vocabulary.removeValue(forKey: term)
+    func deleteVocabularyTerm(_ term: String, in selection: DictionarySelection = .general) {
+        switch selection {
+        case .general:
+            config.vocabulary.removeValue(forKey: term)
+        case .custom(let id):
+            guard let index = config.customDictionaries.firstIndex(where: { $0.id == id }) else { return }
+            config.customDictionaries[index].entries.removeValue(forKey: term)
+        }
         saveConfig()
     }
 
-    func resetVocabularyToDefaults() {
-        config.vocabulary = ClearDictationConstants.defaultVocabulary
+    func moveVocabularyTerm(
+        _ term: String,
+        rule: String,
+        from source: DictionarySelection,
+        to destination: DictionarySelection
+    ) {
+        guard source != destination else { return }
+        deleteVocabularyTerm(term, in: source)
+        switch destination {
+        case .general:
+            config.vocabulary[term] = rule
+            saveConfig()
+            showToast("Moved to General")
+        case .custom(let id):
+            guard let index = config.customDictionaries.firstIndex(where: { $0.id == id }) else { return }
+            let destName = config.customDictionaries[index].name
+            config.customDictionaries[index].entries[term] = rule
+            saveConfig()
+            showToast("Moved to \(destName)")
+        }
+    }
+
+    func resetVocabularyToDefaults(in selection: DictionarySelection = .general) {
+        switch selection {
+        case .general:
+            config.vocabulary = ClearDictationConstants.defaultVocabulary
+            saveConfig()
+            showToast("General dictionary cleared")
+        case .custom(let id):
+            guard let index = config.customDictionaries.firstIndex(where: { $0.id == id }) else { return }
+            let name = config.customDictionaries[index].name
+            config.customDictionaries[index].entries = [:]
+            saveConfig()
+            showToast("Cleared \(name) terms")
+        }
+    }
+
+    @discardableResult
+    func createCustomDictionary(name: String, linkedStyles: [DictationStyle]) -> CustomDictionary {
+        let cleanedName = trimmed(name)
+        let finalName = cleanedName.isEmpty ? "Custom" : cleanedName
+        let dictionary = CustomDictionary(
+            name: finalName,
+            entries: [:],
+            linkedStyles: linkedStyles
+        )
+        config.customDictionaries.append(dictionary)
         saveConfig()
-        showToast("Dictionary reset")
+        triggerLightHaptic()
+        showToast("Created \(finalName)")
+        return dictionary
+    }
+
+    func updateCustomDictionary(id: UUID, name: String, linkedStyles: [DictationStyle]) {
+        guard let index = config.customDictionaries.firstIndex(where: { $0.id == id }) else { return }
+        let cleanedName = trimmed(name)
+        if !cleanedName.isEmpty {
+            config.customDictionaries[index].name = cleanedName
+        }
+        config.customDictionaries[index].linkedStyles = CustomDictionary.normalizedStyles(linkedStyles)
+        saveConfig()
+        triggerLightHaptic()
+        showToast("Updated \(config.customDictionaries[index].name)")
+    }
+
+    func deleteCustomDictionary(id: UUID) {
+        guard let index = config.customDictionaries.firstIndex(where: { $0.id == id }) else { return }
+        let name = config.customDictionaries[index].name
+        config.customDictionaries.remove(at: index)
+        saveConfig()
+        showToast("Deleted \(name)")
     }
 
     // MARK: - History & Held Dictation

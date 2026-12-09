@@ -116,6 +116,7 @@ public enum OpenAIServiceTier: String, Codable, CaseIterable, Sendable, Identifi
 public enum DictationStyle: String, Codable, CaseIterable, Sendable, Identifiable {
     case naturalClean
     case conciseChat
+    case work
     case polishedEmail
     case veryCasual
 
@@ -125,6 +126,7 @@ public enum DictationStyle: String, Codable, CaseIterable, Sendable, Identifiabl
         switch self {
         case .naturalClean: "Natural Clean"
         case .conciseChat: "Concise Chat"
+        case .work: "Work"
         case .polishedEmail: "Polished Email"
         case .veryCasual: "very casual"
         }
@@ -134,6 +136,7 @@ public enum DictationStyle: String, Codable, CaseIterable, Sendable, Identifiabl
         switch self {
         case .naturalClean: "Self-corrections, filler removal & clean punctuation"
         case .conciseChat: "Tight, conversational phrasing for Messages & Slack"
+        case .work: "Clear, professional phrasing for work emails, Slack & meetings"
         case .polishedEmail: "Clear structure, grammar & professional tone"
         case .veryCasual: "lowercase, relaxed punctuation"
         }
@@ -145,6 +148,8 @@ public enum DictationStyle: String, Codable, CaseIterable, Sendable, Identifiabl
             "Tell Sophie I'm leaving in 5 minutes and picking up coffee on the way."
         case .conciseChat:
             "Leaving in 5, grabbing coffee on the way"
+        case .work:
+            "Following up on the Q3 roadmap—let's align with the team before Friday's review."
         case .polishedEmail:
             "Hi team, I'll send over the updated deck by 3:00 PM today. Let me know if you have any feedback."
         case .veryCasual:
@@ -158,11 +163,61 @@ public enum DictationStyle: String, Codable, CaseIterable, Sendable, Identifiabl
             nil
         case .conciseChat:
             "Keep phrasing tight and conversational for chat apps (Messages, Slack, WhatsApp). Preserve the speaker's exact intent while trimming rambling phrasing and avoiding overly stiff punctuation."
+        case .work:
+            "Use crisp, professional phrasing suited for workplace communication (emails, Slack, Teams, and meeting follow-ups). Keep the speaker's natural voice while accurately preserving technical terms, acronyms, and workplace vocabulary."
         case .polishedEmail:
             "Use clear paragraph breaks, crisp grammar, and polished punctuation suited for professional email or notes while keeping the speaker's natural voice."
         case .veryCasual:
             "Write in a very casual texting style: use lowercase at the start of sentences unless it is a proper noun or 'I', keep question marks, and omit trailing periods."
         }
+    }
+}
+
+public struct CustomDictionary: Codable, Identifiable, Equatable, Sendable {
+    public static let defaultWorkID = UUID(uuidString: "00000000-0000-0000-0000-000000000001")!
+
+    public static let defaultWork = CustomDictionary(
+        id: defaultWorkID,
+        name: "Work",
+        entries: [:],
+        linkedStyles: [.work]
+    )
+
+    public let id: UUID
+    public var name: String
+    public var entries: [String: String]
+    public var linkedStyles: [DictationStyle]
+
+    public init(
+        id: UUID = UUID(),
+        name: String,
+        entries: [String: String] = [:],
+        linkedStyles: [DictationStyle] = []
+    ) {
+        self.id = id
+        self.name = name
+        self.entries = entries
+        self.linkedStyles = Self.normalizedStyles(linkedStyles)
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try container.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
+        self.name = try container.decodeIfPresent(String.self, forKey: .name) ?? "Untitled"
+        self.entries = try container.decodeIfPresent([String: String].self, forKey: .entries) ?? [:]
+        let rawStyles = try container.decodeIfPresent([DictationStyle].self, forKey: .linkedStyles) ?? []
+        self.linkedStyles = Self.normalizedStyles(rawStyles)
+    }
+
+    public var linkedStylesSummary: String {
+        let normalized = Self.normalizedStyles(linkedStyles)
+        guard !normalized.isEmpty else { return "Not linked to any style" }
+        return normalized.map(\.displayName).joined(separator: ", ")
+    }
+
+    public static func normalizedStyles(_ styles: [DictationStyle]) -> [DictationStyle] {
+        let set = Set(styles)
+        return DictationStyle.allCases.filter { set.contains($0) }
     }
 }
 
@@ -202,6 +257,7 @@ public struct DictationConfig: Codable, Equatable, Sendable {
     public var enablePromptCache: Bool
     public var language: String
     public var vocabulary: [String: String]
+    public var customDictionaries: [CustomDictionary]
     public var systemPrompt: String
     public var style: DictationStyle
     public var customInstructions: String
@@ -221,6 +277,7 @@ public struct DictationConfig: Codable, Equatable, Sendable {
         enablePromptCache: Bool = true,
         language: String = "en",
         vocabulary: [String: String] = ClearDictationConstants.defaultVocabulary,
+        customDictionaries: [CustomDictionary] = [.defaultWork],
         systemPrompt: String = ClearDictationConstants.defaultSystemPrompt,
         style: DictationStyle = .naturalClean,
         customInstructions: String = "",
@@ -239,6 +296,7 @@ public struct DictationConfig: Codable, Equatable, Sendable {
         self.enablePromptCache = enablePromptCache
         self.language = language
         self.vocabulary = vocabulary
+        self.customDictionaries = customDictionaries
         self.systemPrompt = systemPrompt
         self.style = style
         self.customInstructions = customInstructions
@@ -263,6 +321,7 @@ public struct DictationConfig: Codable, Equatable, Sendable {
         self.enablePromptCache = try container.decodeIfPresent(Bool.self, forKey: .enablePromptCache) ?? defaults.enablePromptCache
         self.language = try container.decodeIfPresent(String.self, forKey: .language) ?? defaults.language
         self.vocabulary = try container.decodeIfPresent([String: String].self, forKey: .vocabulary) ?? defaults.vocabulary
+        self.customDictionaries = try container.decodeIfPresent([CustomDictionary].self, forKey: .customDictionaries) ?? defaults.customDictionaries
         self.systemPrompt = try container.decodeIfPresent(String.self, forKey: .systemPrompt) ?? defaults.systemPrompt
         self.style = try container.decodeIfPresent(DictationStyle.self, forKey: .style) ?? defaults.style
         self.customInstructions = try container.decodeIfPresent(String.self, forKey: .customInstructions) ?? defaults.customInstructions
@@ -272,6 +331,33 @@ public struct DictationConfig: Codable, Equatable, Sendable {
         self.saveHistory = try container.decodeIfPresent(Bool.self, forKey: .saveHistory) ?? defaults.saveHistory
         self.autoStartOnOpen = try container.decodeIfPresent(Bool.self, forKey: .autoStartOnOpen) ?? defaults.autoStartOnOpen
         self.fallbackToAppleOnDeviceCleanup = try container.decodeIfPresent(Bool.self, forKey: .fallbackToAppleOnDeviceCleanup) ?? defaults.fallbackToAppleOnDeviceCleanup
+    }
+
+    /// Returns the General dictionary merged with every custom dictionary linked to `targetStyle`.
+    /// Linked style-specific dictionary entries override General entries on key collision.
+    public func effectiveVocabulary(for targetStyle: DictationStyle) -> [String: String] {
+        var merged = vocabulary
+        for dictionary in customDictionaries where dictionary.linkedStyles.contains(targetStyle) {
+            for (term, rule) in dictionary.entries {
+                merged[term] = rule
+            }
+        }
+        return merged
+    }
+
+    /// The combined active vocabulary for the currently selected `style`.
+    public var effectiveVocabulary: [String: String] {
+        effectiveVocabulary(for: style)
+    }
+
+    /// Custom dictionaries linked to `targetStyle`.
+    public func linkedDictionaries(for targetStyle: DictationStyle) -> [CustomDictionary] {
+        customDictionaries.filter { $0.linkedStyles.contains(targetStyle) }
+    }
+
+    /// Total number of terms across the General dictionary and all custom dictionaries.
+    public var totalVocabularyCount: Int {
+        vocabulary.count + customDictionaries.reduce(0) { $0 + $1.entries.count }
     }
 }
 

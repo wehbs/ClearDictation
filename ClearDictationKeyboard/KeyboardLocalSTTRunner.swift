@@ -126,7 +126,7 @@ final class KeyboardLocalSTTRunner {
             }
         }
 
-        let vocabTerms = config.vocabulary.keys.sorted()
+        let vocabTerms = config.effectiveVocabulary.keys.sorted()
         return try await AppleOnDeviceTranscriber.transcribe(
             wavURL: wavURL,
             languageCode: config.language,

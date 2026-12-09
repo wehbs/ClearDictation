@@ -118,7 +118,7 @@ public enum AppleOnDeviceCleaner {
         }
 
         let dictionaryBlock = formatBudgetedDictionary(
-            config.vocabulary,
+            config.effectiveVocabulary,
             transcript: rawTranscript,
             maxCharacters: maxDictionaryCharacters
         )

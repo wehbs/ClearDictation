@@ -309,7 +309,7 @@ public struct DictationPipeline: Sendable {
             }.value
         }
 
-        let vocabTerms = config.vocabulary.keys.sorted()
+        let vocabTerms = config.effectiveVocabulary.keys.sorted()
         return try await AppleOnDeviceTranscriber.transcribe(
             wavURL: wavURL,
             languageCode: config.language,
@@ -438,7 +438,7 @@ public struct DictationPipeline: Sendable {
             }
         }
 
-        let vocabJSON = Self.encodeVocabularyJSON(config.vocabulary)
+        let vocabJSON = Self.encodeVocabularyJSON(config.effectiveVocabulary)
         return "\(assembledPrompt)\n\n<vocabulary>\n\(vocabJSON)\n</vocabulary>"
     }
 

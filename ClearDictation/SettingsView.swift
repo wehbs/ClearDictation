@@ -79,14 +79,30 @@ struct DictationSettingsPage: View {
                         PlainDivider()
                     }
                     let isSelected = viewModel.config.style == style
+                    let linkedDictionaries = viewModel.config.linkedDictionaries(for: style)
                     Button {
                         viewModel.selectStyle(style)
                     } label: {
                         HStack(spacing: 12) {
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(style.displayName)
-                                    .font(.body)
-                                    .foregroundStyle(AppTheme.textBase)
+                            VStack(alignment: .leading, spacing: 3) {
+                                HStack(spacing: 6) {
+                                    Text(style.displayName)
+                                        .font(.body)
+                                        .foregroundStyle(AppTheme.textBase)
+                                    if !linkedDictionaries.isEmpty {
+                                        HStack(spacing: 4) {
+                                            Image(systemName: "text.book.closed")
+                                                .font(.system(size: 10, weight: .medium))
+                                            Text(linkedDictionaries.map(\.name).joined(separator: ", "))
+                                                .font(.caption2.weight(.medium))
+                                                .lineLimit(1)
+                                        }
+                                        .foregroundStyle(AppTheme.textMuted)
+                                        .padding(.horizontal, 7)
+                                        .padding(.vertical, 2)
+                                        .background(AppTheme.layer02, in: Capsule())
+                                    }
+                                }
                                 Text(style.subtitle)
                                     .font(.footnote)
                                     .foregroundStyle(AppTheme.textMuted)
@@ -105,6 +121,8 @@ struct DictationSettingsPage: View {
                     .buttonStyle(.plain)
                 }
             }
+
+            PlainSectionFooter(text: "Switch styles anytime from the keyboard bar. Link style-specific dictionaries in Dictionary.")
 
             PlainSectionHeader(title: "Custom Instructions")
 

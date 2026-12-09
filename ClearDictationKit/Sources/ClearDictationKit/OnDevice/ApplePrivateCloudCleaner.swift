@@ -136,7 +136,7 @@ public enum ApplePrivateCloudCleaner {
             )
         }
 
-        let vocabJSON = encodeVocabularyJSON(config.vocabulary)
+        let vocabJSON = encodeVocabularyJSON(config.effectiveVocabulary)
         sections.append("<vocabulary>\n\(vocabJSON)\n</vocabulary>")
 
         return sections.joined(separator: "\n\n")
