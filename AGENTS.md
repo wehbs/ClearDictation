@@ -240,3 +240,13 @@ xcodegen generate
 swift test --package-path ClearDictationKit
 xcodebuild -project ClearDictation.xcodeproj -scheme ClearDictation -destination 'platform=iOS Simulator,name=iPhone 17 Pro' -quiet build
 ```
+
+## Xcode Cloud & TestFlight CI
+- **Product:** `ClearDictation` (`ciProduct` `3d7cce86-3586-4be0-9ef9-da2640758e01`, App Store Connect ID `6843825770`, repo `wehbs/ClearDictation`).
+- **Workflows (mirrors Span):**
+  - **`Default`** (`main` pushes/merges, auto-cancel, clean build, Latest Release Xcode & macOS): runs `ClearDictation - iOS` (`ClearDictation` test plan on `iPhone 18 Pro`, required to pass) → `Archive - iOS` (`APP_STORE_ELIGIBLE`, required to pass) → **TestFlight Internal Testing** (`Internal Testers`).
+  - **`Pull Requests`** (PRs into `main`, auto-cancel, clean build): runs `ClearDictation - iOS` (`ClearDictation` test plan, required to pass) only — no archive or TestFlight upload.
+- **Release Notes Script:** `ci_scripts/ci_post_xcodebuild.sh` writes the last 3 non-merge commit subjects into `TestFlight/WhatToTest.en-US.txt` on App Store-signed archive runs.
+- **Build Numbers:** Managed automatically by Xcode Cloud (resumed at `23` after manual Build `22`).
+- **Generated Project:** Because Xcode Cloud builds `ClearDictation.xcodeproj` directly (no `ci_post_clone.sh` / XcodeGen install), regenerate and commit `ClearDictation.xcodeproj` whenever `project.yml` changes.
+
