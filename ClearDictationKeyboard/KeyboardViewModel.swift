@@ -136,9 +136,12 @@ final class KeyboardViewModel {
     func cycleStyle() {
         let styles = DictationStyle.allCases
         guard let idx = styles.firstIndex(of: config.style) else { return }
-        let next = styles[(idx + 1) % styles.count]
+        selectStyle(styles[(idx + 1) % styles.count])
+    }
+
+    func selectStyle(_ style: DictationStyle) {
         var updated = settingsStore.loadConfig()
-        updated.style = next
+        updated.style = style
         settingsStore.saveConfig(updated)
         config = updated
         triggerImpact(.light)

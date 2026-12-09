@@ -4,6 +4,16 @@ import Foundation
 import Observation
 import UIKit
 
+enum AppRoute: String, Hashable, CaseIterable, Identifiable {
+    case dictation
+    case dictionary
+    case apiKeys
+    case history
+    case scratchpad
+
+    var id: String { rawValue }
+}
+
 enum AppTab: Hashable {
     case home
     case dictionary
@@ -46,6 +56,7 @@ final class AppViewModel {
     private var toastTask: Task<Void, Never>?
 
     var selectedTab: AppTab = .home
+    var navigationPath: [AppRoute] = []
     var isSettingsPresented = false
     var isOnboardingPresented = false
     var config: DictationConfig
@@ -210,22 +221,24 @@ final class AppViewModel {
         switch target {
         case "settings", "keys":
             isOnboardingPresented = false
-            isSettingsPresented = true
+            navigationPath = [.apiKeys]
         case "setup", "onboarding":
-            isSettingsPresented = false
             isOnboardingPresented = true
         case "dictionary", "vocab", "vocabulary":
-            isSettingsPresented = false
-            selectedTab = .dictionary
-        case "style", "prompt":
-            isSettingsPresented = false
-            selectedTab = .style
+            isOnboardingPresented = false
+            navigationPath = [.dictionary]
+        case "style", "prompt", "dictation":
+            isOnboardingPresented = false
+            navigationPath = [.dictation]
+        case "history", "privacy":
+            isOnboardingPresented = false
+            navigationPath = [.history]
         case "scratchpad", "playground":
-            isSettingsPresented = false
-            selectedTab = .scratchpad
+            isOnboardingPresented = false
+            navigationPath = [.scratchpad]
         default:
-            isSettingsPresented = false
-            selectedTab = .home
+            isOnboardingPresented = false
+            navigationPath = []
         }
     }
 

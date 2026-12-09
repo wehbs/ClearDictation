@@ -2,7 +2,7 @@ import SwiftUI
 import UIKit
 
 final class KeyboardViewController: UIInputViewController {
-    private static let keyboardHeight: CGFloat = 252
+    private static let keyboardHeight: CGFloat = 154
 
     private let viewModel = KeyboardViewModel()
     private var hostingController: UIHostingController<DictationKeyboardView>?

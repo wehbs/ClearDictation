@@ -4,600 +4,370 @@ import SwiftUI
 struct HomeView: View {
     @Bindable var viewModel: AppViewModel
 
-    @Environment(\.colorScheme) private var colorScheme
-    @State private var searchText = ""
-    @State private var selectedItem: DictationHistoryItem?
-    @State private var showClearHistoryConfirmation = false
-
-    private var palette: TactilePalette {
-        TactilePalette.resolve(viewModel.config.colorway, systemScheme: colorScheme)
-    }
-
-    private var filteredHistory: [DictationHistoryItem] {
-        let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !query.isEmpty else { return viewModel.history }
-        return viewModel.history.filter {
-            $0.cleanedText.localizedCaseInsensitiveContains(query)
-                || $0.rawTranscript.localizedCaseInsensitiveContains(query)
-        }
-    }
-
-    private var groupedHistory: [(title: String, items: [DictationHistoryItem])] {
-        let calendar = Calendar.current
-        var buckets: [(key: Date, title: String, items: [DictationHistoryItem])] = []
-        var indexByDay: [Date: Int] = [:]
-
-        for item in filteredHistory {
-            let dayStart = calendar.startOfDay(for: item.createdAt)
-            if let idx = indexByDay[dayStart] {
-                buckets[idx].items.append(item)
-            } else {
-                let title: String
-                if calendar.isDateInToday(item.createdAt) {
-                    title = "Today"
-                } else if calendar.isDateInYesterday(item.createdAt) {
-                    title = "Yesterday"
-                } else {
-                    title = item.createdAt.formatted(.dateTime.month(.abbreviated).day())
-                }
-                indexByDay[dayStart] = buckets.count
-                buckets.append((key: dayStart, title: title, items: [item]))
-            }
-        }
-        return buckets.map { ($0.title, $0.items) }
-    }
+    @Environment(\.openURL) private var openURL
+    @State private var localModels = CohereNanoDownloadManager.shared
+    @FocusState private var isQuickFieldFocused: Bool
 
     var body: some View {
-        NavigationStack {
-            ScrollView {
-                LazyVStack(alignment: .leading, spacing: 16) {
-                    oledHeroModule
+        ScrollView {
+            VStack(alignment: .leading, spacing: 16) {
+                headerRow
 
-                    if !viewModel.isSetupComplete {
-                        setupActionCard
-                    } else {
-                        Button {
-                            viewModel.selectedTab = .scratchpad
-                        } label: {
-                            TactileAccentButtonLabel(
-                                title: "Try in Voice Scratchpad",
-                                trailingIcon: "arrow.right",
-                                palette: palette
-                            )
-                        }
-                        .buttonStyle(TactilePressStyle())
-                    }
+                quickTestCard
 
-                    if let held = viewModel.heldDictation {
-                        heldDictationCard(held)
-                    }
-
-                    if !viewModel.history.isEmpty {
-                        if groupedHistory.isEmpty {
-                            Text("No recordings match \"\(searchText)\".")
-                                .font(.subheadline)
-                                .foregroundStyle(palette.inkSecondary)
-                                .frame(maxWidth: .infinity, alignment: .center)
-                                .padding(.vertical, 28)
-                        } else {
-                            ForEach(groupedHistory, id: \.title) { group in
-                                VStack(alignment: .leading, spacing: 10) {
-                                    TactileSectionLabel(
-                                        title: group.title,
-                                        detail: "\(group.items.count) \(group.items.count == 1 ? "CLIP" : "CLIPS")",
-                                        palette: palette
-                                    )
-
-                                    VStack(spacing: 9) {
-                                        ForEach(group.items) { item in
-                                            DictationTapeCard(
-                                                item: item,
-                                                palette: palette,
-                                                onTap: { selectedItem = item },
-                                                onCopy: { viewModel.copyToClipboard(item.cleanedText) }
-                                            )
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    } else if viewModel.isSetupComplete {
-                        emptyFeedPlaceholder
-                    }
-                }
-                .padding(.horizontal, 16)
-                .padding(.top, 10)
-                .padding(.bottom, 28)
-            }
-            .background(palette.chassisGradient.ignoresSafeArea())
-            .refreshable {
-                viewModel.refreshLiveState()
-            }
-            .modifier(ConditionalSearchableModifier(isEnabled: !viewModel.history.isEmpty, text: $searchText, prompt: "Search recordings"))
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .principal) {
-                    HStack(spacing: 8) {
-                        TactileLED(color: palette.accent, size: 8)
-                        VStack(alignment: .leading, spacing: 0) {
-                            Text("Clear Dictation")
-                                .font(.system(size: 16, weight: .bold))
-                                .foregroundStyle(palette.inkPrimary)
-                            Text("CD-01 · FIELD RECORDER")
-                                .font(.system(size: 8.5, weight: .bold, design: .monospaced))
-                                .tracking(0.8)
-                                .foregroundStyle(palette.inkSecondary)
-                        }
-                    }
+                if let held = viewModel.heldDictation {
+                    heldDictationCard(held)
                 }
 
-                ToolbarItem(placement: .topBarLeading) {
-                    Menu {
-                        Button {
-                            viewModel.isOnboardingPresented = true
-                        } label: {
-                            Label("Setup Checklist", systemImage: "checklist")
-                        }
+                if localModels.isBusy || (viewModel.config.transcriptionEngine == .cohereNano && !localModels.isInstalled) {
+                    modelStatusCard
+                }
 
-                        Menu {
-                            ForEach(HardwareColorway.allCases) { cw in
-                                Button {
-                                    viewModel.selectColorway(cw)
-                                } label: {
-                                    if viewModel.config.colorway == cw {
-                                        Label(cw.displayName, systemImage: "checkmark")
-                                    } else {
-                                        Text(cw.displayName)
-                                    }
-                                }
-                            }
-                        } label: {
-                            Label("Hardware Colorway", systemImage: "paintpalette")
-                        }
+                // Main 4 navigation pages (mirroring Hex's 4-row home list).
+                PlainCard {
+                    NavigationLink(value: AppRoute.dictation) {
+                        PlainLinkRow(
+                            title: "Dictation",
+                            subtitle: dictationSummary,
+                            icon: "waveform"
+                        )
+                    }
+                    .buttonStyle(.plain)
 
-                        if !viewModel.history.isEmpty {
-                            Divider()
-                            Button(role: .destructive) {
-                                showClearHistoryConfirmation = true
-                            } label: {
-                                Label("Clear History", systemImage: "trash")
-                            }
+                    PlainDivider(leading: 52)
+
+                    NavigationLink(value: AppRoute.dictionary) {
+                        PlainLinkRow(
+                            title: "Dictionary",
+                            subtitle: dictionarySummary,
+                            icon: "text.book.closed"
+                        )
+                    }
+                    .buttonStyle(.plain)
+
+                    PlainDivider(leading: 52)
+
+                    NavigationLink(value: AppRoute.apiKeys) {
+                        PlainLinkRow(
+                            title: "API Keys & Cleanup",
+                            subtitle: apiSummary,
+                            subtitleColor: viewModel.areKeysConfigured ? AppTheme.textMuted : AppTheme.warning,
+                            icon: "key"
+                        )
+                    }
+                    .buttonStyle(.plain)
+
+                    PlainDivider(leading: 52)
+
+                    NavigationLink(value: AppRoute.history) {
+                        PlainLinkRow(
+                            title: "History & Privacy",
+                            subtitle: historySummary,
+                            icon: "clock"
+                        )
+                    }
+                    .buttonStyle(.plain)
+                }
+
+                // Utility rows matching Hex's secondary card.
+                PlainCard {
+                    NavigationLink(value: AppRoute.scratchpad) {
+                        PlainLinkRow(
+                            title: "Voice Scratchpad",
+                            icon: "square.and.pencil"
+                        )
+                    }
+                    .buttonStyle(.plain)
+
+                    PlainDivider(leading: 52)
+
+                    Button {
+                        if let url = URL(string: UIApplication.openSettingsURLString) {
+                            openURL(url)
                         }
                     } label: {
-                        Image(systemName: "ellipsis.circle.fill")
-                            .font(.system(size: 16, weight: .semibold))
-                            .foregroundStyle(palette.inkPrimary)
+                        PlainLinkRow(
+                            title: "iOS Settings",
+                            icon: "gearshape",
+                            trailingIcon: "arrow.up.right"
+                        )
                     }
-                    .accessibilityLabel("More options")
-                }
+                    .buttonStyle(.plain)
 
-                ToolbarItem(placement: .topBarTrailing) {
-                    CDSettingsGearButton(showIndicator: !viewModel.areKeysConfigured, palette: palette) {
-                        viewModel.isSettingsPresented = true
+                    PlainDivider(leading: 52)
+
+                    Button {
+                        viewModel.isOnboardingPresented = true
+                    } label: {
+                        PlainLinkRow(
+                            title: "Run setup again",
+                            icon: "arrow.counterclockwise"
+                        )
                     }
+                    .buttonStyle(.plain)
                 }
             }
-            .sheet(item: $selectedItem) { item in
-                DictationDetailSheet(
-                    item: item,
-                    palette: palette,
-                    onCopyCleaned: { viewModel.copyToClipboard(item.cleanedText) },
-                    onCopyRaw: { viewModel.copyToClipboard(item.rawTranscript, toast: "Raw transcript copied") },
-                    onDelete: {
-                        viewModel.deleteHistoryItem(item)
-                        selectedItem = nil
-                    }
-                )
-            }
-            .confirmationDialog(
-                "Clear Recording History?",
-                isPresented: $showClearHistoryConfirmation,
-                titleVisibility: .visible
-            ) {
-                Button("Clear All History", role: .destructive) {
-                    viewModel.clearHistory()
-                }
-                Button("Cancel", role: .cancel) {}
-            } message: {
-                Text("This permanently deletes all saved dictation transcripts and timing metrics.")
-            }
-            .onAppear {
-                viewModel.refreshLiveState()
-            }
+            .frame(maxWidth: AppTheme.maxColumnWidth, alignment: .leading)
+            .padding(.horizontal, AppTheme.pageMargin)
+            .padding(.top, 14)
+            .padding(.bottom, 28)
+            .frame(maxWidth: .infinity)
+        }
+        .scrollBounceBehavior(.basedOnSize)
+        .scrollDismissesKeyboard(.interactively)
+        .background(AppTheme.bgDeep.ignoresSafeArea())
+        .toolbar(.hidden, for: .navigationBar)
+        .onAppear {
+            viewModel.refreshLiveState()
+            localModels.refreshStatus()
         }
     }
 
-    // MARK: - Recessed OLED Hero Module
+    // MARK: - Header Row (Hex-style brand mark + right status pill)
 
-    private var oledHeroModule: some View {
-        TactileOLEDContainer(palette: palette, cornerRadius: 20) {
-            VStack(alignment: .leading, spacing: 14) {
-                HStack {
-                    HStack(spacing: 6) {
-                        TactileLED(
-                            color: viewModel.isSetupComplete ? palette.ledGreen : palette.ledAmber,
-                            size: 7
-                        )
-                        Text(viewModel.isSetupComplete ? "KEYBOARD READY" : "SETUP \(viewModel.completedSetupSteps)/3")
-                            .font(.system(size: 10, weight: .bold, design: .monospaced))
-                            .tracking(0.8)
-                            .foregroundStyle(viewModel.isSetupComplete ? palette.ledGreen : palette.ledAmber)
-                    }
+    private var headerRow: some View {
+        HStack(alignment: .center, spacing: 9) {
+            ClearDictationMark(size: 20, color: AppTheme.textBase)
 
-                    Spacer()
+            Text("Clear Dictation")
+                .font(.title3.weight(.semibold))
+                .tracking(-0.2)
+                .foregroundStyle(AppTheme.textBase)
 
-                    Text("16KHZ · \(viewModel.config.transcriptionEngine.shortBadge)")
-                        .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
-                        .tracking(0.7)
-                        .foregroundStyle(Color.white.opacity(0.45))
-                }
+            Spacer()
 
-                HStack(alignment: .bottom) {
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text(viewModel.totalWordsDictated.formatted())
-                            .font(.system(size: 38, weight: .bold, design: .monospaced))
-                            .foregroundStyle(.white)
-                            .monospacedDigit()
-                            .contentTransition(.numericText())
-
-                        Text(
-                            viewModel.history.isEmpty
-                                ? "WORDS DICTATED · STANDBY"
-                                : "WORDS ACROSS \(viewModel.history.count) \(viewModel.history.count == 1 ? "SESSION" : "SESSIONS")"
-                        )
-                        .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
-                        .tracking(0.8)
-                        .foregroundStyle(Color.white.opacity(0.5))
-                    }
-
-                    Spacer()
-
-                    // Signature miniature LED VU meter bars
-                    MiniHardwareVUMeter(
-                        litCount: viewModel.isSetupComplete ? (viewModel.history.isEmpty ? 3 : 5) : 1,
-                        accent: palette.accent
+            Button {
+                viewModel.isOnboardingPresented = true
+            } label: {
+                HStack(spacing: 6) {
+                    PlainStatusDot(
+                        color: viewModel.isSetupComplete ? AppTheme.success : AppTheme.warning,
+                        size: 7
                     )
+                    Text(viewModel.isSetupComplete ? "Ready" : "Finish setup")
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(viewModel.isSetupComplete ? AppTheme.textMuted : AppTheme.textBase)
+                    if !viewModel.isSetupComplete {
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(AppTheme.textFaint)
+                    }
                 }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .background(
+                    viewModel.isSetupComplete ? Color.clear : AppTheme.layer01,
+                    in: Capsule()
+                )
+            }
+            .buttonStyle(.plain)
+        }
+    }
 
-                Rectangle()
-                    .fill(Color.white.opacity(0.09))
-                    .frame(height: 1)
+    // MARK: - Inline Quick Dictation Test Area
 
-                HStack(spacing: 10) {
-                    oledSpecCell(label: "MODEL", value: compactOLEDModel, highlight: false)
-                    oledSpecCell(label: "STYLE", value: viewModel.activeStyleDisplay, highlight: false)
-                    oledSpecCell(
-                        label: "SPEED",
-                        value: viewModel.averageLatencyMs.map { "\($0)ms" } ?? "READY",
-                        highlight: true
-                    )
+    private var quickTestCard: some View {
+        PlainCard {
+            VStack(alignment: .leading, spacing: 10) {
+                TextField(
+                    "",
+                    text: $viewModel.playgroundText,
+                    prompt: Text("Tap here and switch to Clear Dictation to test…")
+                        .foregroundStyle(AppTheme.textFaint),
+                    axis: .vertical
+                )
+                .font(.body)
+                .foregroundStyle(AppTheme.textBase)
+                .lineLimit(2...6)
+                .focused($isQuickFieldFocused)
+
+                if !viewModel.playgroundText.isEmpty || isQuickFieldFocused {
+                    HStack(spacing: 12) {
+                        if !viewModel.playgroundText.isEmpty {
+                            Button {
+                                viewModel.copyToClipboard(viewModel.playgroundText, toast: "Copied")
+                            } label: {
+                                Text("Copy")
+                                    .font(.footnote.weight(.medium))
+                                    .foregroundStyle(AppTheme.textBase)
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 5)
+                                    .background(AppTheme.layer02, in: Capsule())
+                            }
+                            .buttonStyle(.plain)
+
+                            Button {
+                                viewModel.playgroundText = ""
+                            } label: {
+                                Text("Clear")
+                                    .font(.footnote.weight(.medium))
+                                    .foregroundStyle(AppTheme.textMuted)
+                            }
+                            .buttonStyle(.plain)
+                        }
+
+                        Spacer()
+
+                        if isQuickFieldFocused {
+                            Button {
+                                isQuickFieldFocused = false
+                            } label: {
+                                Text("Done")
+                                    .font(.footnote.weight(.semibold))
+                                    .foregroundStyle(AppTheme.textBase)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
                 }
             }
             .padding(16)
         }
     }
 
-    private var compactOLEDModel: String {
-        let model = viewModel.activeModelDisplay
-        if model == "gemini-3.5-transcribe" {
-            return "gemini-3.5-stt"
-        }
-        return model
-    }
-
-    private func oledSpecCell(label: String, value: String, highlight: Bool) -> some View {
-        VStack(alignment: .leading, spacing: 3) {
-            Text(label)
-                .font(.system(size: 8.5, weight: .bold, design: .monospaced))
-                .tracking(0.8)
-                .foregroundStyle(Color.white.opacity(0.42))
-            Text(value)
-                .font(.system(size: 11.5, weight: .bold, design: .monospaced))
-                .foregroundStyle(highlight ? palette.accentHighlight : .white)
-                .lineLimit(1)
-                .minimumScaleFactor(0.72)
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-    }
-
-    private var setupActionCard: some View {
-        Button {
-            viewModel.isOnboardingPresented = true
-        } label: {
-            TactileAccentButtonLabel(
-                title: "Finish Setup (\(viewModel.completedSetupSteps) of 3)",
-                trailingIcon: "arrow.right",
-                palette: palette
-            )
-        }
-        .buttonStyle(TactilePressStyle())
-    }
+    // MARK: - Held Dictation Recovery Card
 
     private func heldDictationCard(_ held: HeldDictation) -> some View {
-        TactileRaisedCard(palette: palette, cornerRadius: 18, isSelected: true) {
+        PlainCard {
             VStack(alignment: .leading, spacing: 10) {
-                HStack {
-                    HStack(spacing: 6) {
-                        TactileLED(color: palette.accent, size: 7)
-                        Text("HELD RECORDING")
-                            .font(.system(size: 10, weight: .bold, design: .monospaced))
-                            .tracking(0.8)
-                            .foregroundStyle(palette.accent)
-                    }
-
+                HStack(spacing: 6) {
+                    PlainStatusDot(color: AppTheme.warning, size: 7)
+                    Text("Held dictation")
+                        .font(.footnote.weight(.semibold))
+                        .foregroundStyle(AppTheme.textBase)
                     Spacer()
-
                     Text(held.createdAt, style: .relative)
-                        .font(.system(size: 10, weight: .medium, design: .monospaced))
-                        .foregroundStyle(palette.inkSecondary)
+                        .font(.caption)
+                        .foregroundStyle(AppTheme.textFaint)
                 }
 
                 Text(held.text)
-                    .font(.body)
-                    .foregroundStyle(palette.inkPrimary)
-                    .textSelection(.enabled)
+                    .font(.subheadline)
+                    .foregroundStyle(AppTheme.textBase)
+                    .lineLimit(4)
 
-                HStack(spacing: 10) {
+                HStack(spacing: 12) {
                     Button {
-                        viewModel.copyToClipboard(held.text)
+                        viewModel.copyToClipboard(held.text, toast: "Copied")
+                        viewModel.clearHeldDictation()
                     } label: {
-                        TactileKeycapButtonLabel(title: "Copy", icon: "doc.on.doc", palette: palette, isDark: true)
+                        Text("Copy & dismiss")
+                            .font(.footnote.weight(.semibold))
+                            .foregroundStyle(AppTheme.textContrast)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 6)
+                            .background(AppTheme.bgContrast, in: Capsule())
                     }
-                    .buttonStyle(TactilePressStyle())
+                    .buttonStyle(.plain)
 
                     Button {
                         viewModel.clearHeldDictation()
                     } label: {
-                        TactileKeycapButtonLabel(title: "Dismiss", icon: nil, palette: palette, isDark: false)
+                        Text("Dismiss")
+                            .font(.footnote.weight(.medium))
+                            .foregroundStyle(AppTheme.textMuted)
                     }
-                    .buttonStyle(TactilePressStyle())
+                    .buttonStyle(.plain)
                 }
             }
-            .padding(14)
+            .padding(16)
         }
     }
 
-    private var emptyFeedPlaceholder: some View {
-        TactileRaisedCard(palette: palette, cornerRadius: 18) {
-            VStack(spacing: 8) {
-                HStack(spacing: 5) {
-                    ForEach(0..<10, id: \.self) { _ in
-                        Circle()
-                            .fill(palette.grilleDot)
-                            .frame(width: 4, height: 4)
-                    }
-                }
-                .padding(.bottom, 4)
+    // MARK: - On-Device Model Progress Banner
 
-                Text("No recordings yet")
-                    .font(.subheadline.weight(.bold))
-                    .foregroundStyle(palette.inkPrimary)
-
-                Text("Switch to Clear Dictation with the Globe key in any app, then tap or hold the shutter mic.")
-                    .font(.caption)
-                    .foregroundStyle(palette.inkSecondary)
-                    .multilineTextAlignment(.center)
-            }
-            .frame(maxWidth: .infinity)
-            .padding(.vertical, 22)
-            .padding(.horizontal, 16)
-        }
-    }
-}
-
-private struct MiniHardwareVUMeter: View {
-    let litCount: Int
-    let accent: Color
-    private let heights: [CGFloat] = [9, 14, 20, 26, 18, 23, 15]
-
-    var body: some View {
-        HStack(alignment: .bottom, spacing: 3) {
-            ForEach(Array(heights.enumerated()), id: \.offset) { index, height in
-                let isLit = index < litCount
-                RoundedRectangle(cornerRadius: 1.5, style: .continuous)
-                    .fill(isLit ? accent : Color.white.opacity(0.14))
-                    .frame(width: 4.5, height: height)
-                    .shadow(color: isLit ? accent.opacity(0.6) : .clear, radius: 4)
-            }
-        }
-        .frame(height: 28, alignment: .bottom)
-    }
-}
-
-private struct DictationTapeCard: View {
-    let item: DictationHistoryItem
-    let palette: TactilePalette
-    let onTap: () -> Void
-    let onCopy: () -> Void
-
-    private var wordCount: Int {
-        item.cleanedText.split(whereSeparator: \.isWhitespace).count
-    }
-
-    var body: some View {
-        TactileRaisedCard(palette: palette, cornerRadius: 16) {
-            HStack(alignment: .top, spacing: 10) {
-                Button(action: onTap) {
-                    VStack(alignment: .leading, spacing: 8) {
-                        Text(item.cleanedText)
-                            .font(.subheadline)
-                            .foregroundStyle(palette.inkPrimary)
-                            .multilineTextAlignment(.leading)
-                            .lineLimit(4)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-
-                        HStack(spacing: 6) {
-                            Text(item.createdAt.formatted(date: .omitted, time: .shortened))
-                            Text("·")
-                            Text("\(wordCount) \(wordCount == 1 ? "word" : "words")")
-                            Spacer()
-                            Text("\(item.transcriptionMs + item.cleanupMs)ms")
-                                .foregroundStyle(palette.accent)
-                            if let cached = item.cachedInputTokens, cached > 0 {
-                                Text("· CACHED")
-                                    .foregroundStyle(palette.accent)
-                            }
+    private var modelStatusCard: some View {
+        NavigationLink(value: AppRoute.dictation) {
+            PlainCard {
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(spacing: 8) {
+                        if localModels.isBusy {
+                            ProgressView()
+                                .controlSize(.small)
+                        } else {
+                            Image(systemName: "arrow.down.circle")
+                                .font(.system(size: 14, weight: .medium))
+                                .foregroundStyle(AppTheme.textMuted)
                         }
-                        .font(.system(size: 10, weight: .semibold, design: .monospaced))
-                        .foregroundStyle(palette.inkSecondary)
-                    }
-                }
-                .buttonStyle(.plain)
 
-                Button(action: onCopy) {
-                    Image(systemName: "doc.on.doc")
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(palette.inkSecondary)
-                        .frame(width: 30, height: 30)
-                        .background(palette.subtleRecess, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                }
-                .buttonStyle(TactilePressStyle(travel: 1))
-                .accessibilityLabel("Copy dictation")
-            }
-            .padding(13)
-        }
-    }
-}
+                        Text("Cohere Transcribe 2.0 Nano")
+                            .font(.subheadline.weight(.medium))
+                            .foregroundStyle(AppTheme.textBase)
 
-private struct ConditionalSearchableModifier: ViewModifier {
-    let isEnabled: Bool
-    @Binding var text: String
-    let prompt: String
+                        Spacer()
 
-    @ViewBuilder
-    func body(content: Content) -> some View {
-        if isEnabled {
-            content.searchable(text: $text, prompt: prompt)
-        } else {
-            content
-        }
-    }
-}
-
-private struct DictationDetailSheet: View {
-    let item: DictationHistoryItem
-    let palette: TactilePalette
-    let onCopyCleaned: () -> Void
-    let onCopyRaw: () -> Void
-    let onDelete: () -> Void
-
-    @Environment(\.dismiss) private var dismiss
-
-    var body: some View {
-        NavigationStack {
-            ScrollView {
-                VStack(alignment: .leading, spacing: 16) {
-                    TactileOLEDContainer(palette: palette, cornerRadius: 18) {
-                        VStack(alignment: .leading, spacing: 10) {
-                            HStack {
-                                HStack(spacing: 6) {
-                                    TactileLED(color: palette.ledGreen, size: 6)
-                                    Text("CLEANED OUTPUT")
-                                        .font(.system(size: 10, weight: .bold, design: .monospaced))
-                                        .tracking(0.8)
-                                        .foregroundStyle(palette.ledGreen)
-                                }
-                                Spacer()
-                                Text(item.createdAt.formatted(date: .abbreviated, time: .shortened))
-                                    .font(.system(size: 10, design: .monospaced))
-                                    .foregroundStyle(Color.white.opacity(0.45))
-                            }
-
-                            Text(item.cleanedText)
-                                .font(.body)
-                                .foregroundStyle(.white)
-                                .textSelection(.enabled)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                        }
-                        .padding(16)
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(AppTheme.textFaint)
                     }
 
-                    Button {
-                        onCopyCleaned()
-                        dismiss()
-                    } label: {
-                        TactileAccentButtonLabel(
-                            title: "Copy Cleaned Text",
-                            trailingIcon: "doc.on.doc",
-                            palette: palette
-                        )
-                    }
-                    .buttonStyle(TactilePressStyle())
+                    Text(modelCardSubtitle)
+                        .font(.footnote)
+                        .foregroundStyle(AppTheme.textMuted)
 
-                    TactileRaisedCard(palette: palette, cornerRadius: 16) {
-                        VStack(alignment: .leading, spacing: 8) {
-                            HStack {
-                                Text("RAW WHISPER TRANSCRIPT")
-                                    .font(.system(size: 10, weight: .bold, design: .monospaced))
-                                    .tracking(0.8)
-                                    .foregroundStyle(palette.inkSecondary)
-                                Spacer()
-                                Button("Copy Raw") {
-                                    onCopyRaw()
-                                }
-                                .font(.caption.weight(.bold))
-                                .foregroundStyle(palette.accent)
-                            }
-
-                            Text(item.rawTranscript)
-                                .font(.subheadline)
-                                .foregroundStyle(palette.inkSecondary)
-                                .textSelection(.enabled)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                        }
-                        .padding(14)
-                    }
-
-                    TactileRaisedCard(palette: palette, cornerRadius: 16) {
-                        VStack(alignment: .leading, spacing: 8) {
-                            Text("TELEMETRY")
-                                .font(.system(size: 10, weight: .bold, design: .monospaced))
-                                .tracking(0.8)
-                                .foregroundStyle(palette.inkSecondary)
-
-                            metricRow("Model", "\(item.provider.displayName) · \(item.model)")
-                            metricRow("Whisper STT", "\(item.transcriptionMs) ms")
-                            metricRow("LLM Cleanup", "\(item.cleanupMs) ms")
-                            if let cached = item.cachedInputTokens, cached > 0 {
-                                metricRow("Prompt Cache", "\(cached) tokens hit")
-                            }
-                        }
-                        .padding(14)
+                    if case .downloading(let received, let total) = localModels.state, total > 0 {
+                        ProgressView(value: min(1.0, Double(received) / Double(total)))
+                            .tint(AppTheme.bgContrast)
                     }
                 }
                 .padding(16)
             }
-            .background(palette.chassisGradient.ignoresSafeArea())
-            .navigationTitle("Recording")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .topBarLeading) {
-                    Button(role: .destructive) {
-                        onDelete()
-                    } label: {
-                        Image(systemName: "trash")
-                    }
-                }
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("Done") {
-                        dismiss()
-                    }
-                    .fontWeight(.semibold)
-                }
-            }
         }
-        .presentationDetents([.medium, .large])
+        .buttonStyle(.plain)
     }
 
-    private func metricRow(_ label: String, _ value: String) -> some View {
-        HStack {
-            Text(label)
-                .font(.caption.weight(.medium))
-                .foregroundStyle(palette.inkSecondary)
-            Spacer()
-            Text(value)
-                .font(.system(size: 12, weight: .semibold, design: .monospaced))
-                .foregroundStyle(palette.inkPrimary)
+    private var modelCardSubtitle: String {
+        switch localModels.state {
+        case .notInstalled:
+            return "Download 418 MB in Dictation settings to run locally on Neural Engine."
+        case .downloading(let received, let total):
+            let got = ByteCountFormatter.string(fromByteCount: received, countStyle: .file)
+            let exp = ByteCountFormatter.string(fromByteCount: total, countStyle: .file)
+            return "Downloading \(got) of \(exp)…"
+        case .preparing:
+            return "Verifying SHA-256 & compiling Core ML…"
+        case .warmingNeuralEngine:
+            return "Optimizing for Apple Neural Engine (one-time)…"
+        case .ready:
+            return "Ready in keyboard."
+        case .failed(let message):
+            return message
         }
+    }
+
+    // MARK: - Row Summaries
+
+    private var dictationSummary: String {
+        let engineLabel: String
+        switch viewModel.config.transcriptionEngine {
+        case .groqWhisper: engineLabel = "Groq Whisper"
+        case .openAITranscribe: engineLabel = "OpenAI 1-Key"
+        case .appleSpeech: engineLabel = "Apple Speech"
+        case .cohereNano: engineLabel = "Cohere Nano"
+        case .geminiTranscribe: engineLabel = "Gemini 3.5 Smart"
+        case .geminiNativeAudio: engineLabel = "Gemini 4 Audio"
+        }
+        return "\(engineLabel) · \(viewModel.activeStyleDisplay)"
+    }
+
+    private var dictionarySummary: String {
+        let count = viewModel.config.vocabulary.count
+        return count == 1 ? "1 term" : "\(count) terms"
+    }
+
+    private var apiSummary: String {
+        if !viewModel.areKeysConfigured {
+            return "Add API key"
+        }
+        if viewModel.config.transcriptionEngine.isSingleHop {
+            return viewModel.activeModelDisplay
+        }
+        return "\(viewModel.config.provider.displayName) · \(viewModel.activeModelDisplay)"
+    }
+
+    private var historySummary: String {
+        let count = viewModel.history.count
+        if count == 0 { return "No recordings yet" }
+        return count == 1 ? "1 recording" : "\(count) recordings"
     }
 }

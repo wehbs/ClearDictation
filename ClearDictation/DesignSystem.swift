@@ -1,267 +1,226 @@
-import ClearDictationKit
+// Minimal dark theme & card primitives adapted from Hex's plain iOS aesthetic
+// (https://github.com/anomalyco/hex — MIT License).
+
 import SwiftUI
 
-/// Physical downward press-travel button style inspired by Braun / Teenage Engineering hardware switches.
-struct TactilePressStyle: ButtonStyle {
-    var travel: CGFloat = 2.0
+enum AppTheme {
+    // Cool-neutral dark palette matching Hex iOS.
+    static let bgDeep = Color(red: 0x0A / 255.0, green: 0x0B / 255.0, blue: 0x0D / 255.0)
+    static let bgBase = Color(red: 0x11 / 255.0, green: 0x13 / 255.0, blue: 0x16 / 255.0)
+    static let layer01 = Color(red: 0x17 / 255.0, green: 0x19 / 255.0, blue: 0x1D / 255.0)
+    static let layer02 = Color(red: 0x20 / 255.0, green: 0x23 / 255.0, blue: 0x29 / 255.0)
 
-    func makeBody(configuration: Configuration) -> some View {
-        configuration.label
-            .offset(y: configuration.isPressed ? travel : 0)
-            .scaleEffect(configuration.isPressed ? 0.985 : 1.0)
-            .animation(.spring(response: 0.16, dampingFraction: 0.72), value: configuration.isPressed)
-    }
+    static let textBase = Color.white.opacity(0.94)
+    static let textMuted = Color.white.opacity(0.56)
+    static let textFaint = Color.white.opacity(0.36)
+
+    static let borderWeak = Color.white.opacity(0.06)
+    static let borderStrong = Color.white.opacity(0.11)
+
+    static let bgContrast = Color.white.opacity(0.96)
+    static let textContrast = Color(red: 0x0A / 255.0, green: 0x0B / 255.0, blue: 0x0D / 255.0)
+
+    static let danger = Color(red: 0xE5 / 255.0, green: 0x4D / 255.0, blue: 0x42 / 255.0)
+    static let dangerSurface = Color(red: 0xE5 / 255.0, green: 0x4D / 255.0, blue: 0x42 / 255.0).opacity(0.14)
+    static let warning = Color(red: 0xFF / 255.0, green: 0x95 / 255.0, blue: 0x00 / 255.0)
+    static let success = Color(red: 0x34 / 255.0, green: 0xC7 / 255.0, blue: 0x59 / 255.0)
+
+    static let cardRadius: CGFloat = 18
+    static let controlRadius: CGFloat = 10
+    static let pageMargin: CGFloat = 16
+    static let maxColumnWidth: CGFloat = 500
 }
 
-/// Recessed OLED display module with subtle inner bezel depth.
-struct TactileOLEDContainer<Content: View>: View {
-    let palette: TactilePalette
-    var cornerRadius: CGFloat = 18
-    @ViewBuilder let content: Content
+enum AppMotion {
+    static let settle = Animation.spring(duration: 0.28, bounce: 0.0)
+    static let subtle = Animation.easeInOut(duration: 0.18)
+}
+
+/// Simple geometric waveform glyph for Clear Dictation (monochrome, no neon accents).
+struct ClearDictationMark: View {
+    var size: CGFloat = 20
+    var color: Color = AppTheme.textBase
 
     var body: some View {
-        content
-            .background(
-                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                    .fill(palette.oledBackground)
-                    .overlay(
-                        RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                            .strokeBorder(palette.oledBorder, lineWidth: 1)
-                    )
-                    .overlay(
-                        // Inner recessed bezel shadow at top
-                        RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                            .stroke(Color.black.opacity(0.65), lineWidth: 2.5)
-                            .blur(radius: 2.5)
-                            .offset(y: 1.5)
-                            .mask(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
-                    )
-            )
-            .shadow(color: palette.topBevelHighlight.opacity(palette.isLightChassis ? 0.7 : 0.25), radius: 0.5, y: 1)
+        Image(systemName: "waveform")
+            .font(.system(size: size * 0.88, weight: .semibold))
+            .foregroundStyle(color)
+            .frame(width: size, height: size)
+            .accessibilityHidden(true)
     }
 }
 
-/// Raised matte hardware card with top highlight bevel and soft depth.
-struct TactileRaisedCard<Content: View>: View {
-    let palette: TactilePalette
-    var cornerRadius: CGFloat = 18
-    var isSelected: Bool = false
-    @ViewBuilder let content: Content
-
-    var body: some View {
-        content
-            .background(
-                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                    .fill(palette.cardGradient)
-                    .overlay(
-                        RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                            .strokeBorder(
-                                isSelected ? palette.accent : palette.cardBorder,
-                                lineWidth: isSelected ? 1.75 : 1
-                            )
-                    )
-                    .overlay(
-                        // Top specular bevel edge
-                        RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                            .strokeBorder(
-                                LinearGradient(
-                                    colors: [palette.topBevelHighlight, .clear, .clear],
-                                    startPoint: .top,
-                                    endPoint: .bottom
-                                ),
-                                lineWidth: 1
-                            )
-                            .allowsHitTesting(false)
-                    )
-            )
-            .shadow(
-                color: Color.black.opacity(palette.isLightChassis ? 0.08 : 0.28),
-                radius: 6,
-                y: 3
-            )
-    }
-}
-
-/// Raised physical accent hardware CTA button (e.g. Vermilion / Studio Amber).
-struct TactileAccentButtonLabel: View {
-    let title: String
-    let trailingIcon: String
-    let palette: TactilePalette
-
-    var body: some View {
-        HStack(spacing: 8) {
-            Text(title)
-                .font(.subheadline.weight(.bold))
-            Spacer()
-            Image(systemName: trailingIcon)
-                .font(.caption.weight(.bold))
-        }
-        .foregroundStyle(palette.accentForeground)
-        .padding(.horizontal, 16)
-        .padding(.vertical, 13)
-        .background(
-            ZStack {
-                RoundedRectangle(cornerRadius: 14, style: .continuous)
-                    .fill(palette.accentDeep)
-                    .offset(y: 3)
-
-                RoundedRectangle(cornerRadius: 14, style: .continuous)
-                    .fill(palette.accentGradient)
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 14, style: .continuous)
-                            .strokeBorder(
-                                LinearGradient(
-                                    colors: [Color.white.opacity(0.42), .clear],
-                                    startPoint: .top,
-                                    endPoint: .bottom
-                                ),
-                                lineWidth: 1
-                            )
-                    )
-            }
-        )
-        .shadow(color: palette.accent.opacity(0.32), radius: 10, y: 5)
-        .padding(.bottom, 3)
-    }
-}
-
-/// Tactile secondary mechanical keycap button.
-struct TactileKeycapButtonLabel: View {
-    let title: String
-    let icon: String?
-    let palette: TactilePalette
-    var isDark: Bool = false
-
-    var body: some View {
-        HStack(spacing: 6) {
-            if let icon {
-                Image(systemName: icon)
-                    .font(.caption.weight(.semibold))
-            }
-            Text(title)
-                .font(.subheadline.weight(.semibold))
-        }
-        .foregroundStyle(isDark ? palette.darkKeyInk : palette.keyInk)
-        .frame(maxWidth: .infinity)
-        .padding(.vertical, 11)
-        .background(
-            ZStack {
-                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .fill(isDark ? palette.darkKeyLip : palette.keyLip)
-                    .offset(y: 3)
-
-                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .fill(isDark ? palette.darkKeyGradient : palette.keyGradient)
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 12, style: .continuous)
-                            .strokeBorder(
-                                LinearGradient(
-                                    colors: [palette.topBevelHighlight.opacity(isDark ? 0.25 : 0.85), .clear],
-                                    startPoint: .top,
-                                    endPoint: .bottom
-                                ),
-                                lineWidth: 1
-                            )
-                    )
-            }
-        )
-        .shadow(color: Color.black.opacity(palette.isLightChassis ? 0.10 : 0.25), radius: 4, y: 3)
-        .padding(.bottom, 3)
-    }
-}
-
-/// Miniature glowing hardware status LED.
-struct TactileLED: View {
+struct PlainStatusDot: View {
     let color: Color
     var size: CGFloat = 7
-    var glowing: Bool = true
 
     var body: some View {
         Circle()
             .fill(color)
             .frame(width: size, height: size)
-            .shadow(color: glowing ? color.opacity(0.75) : .clear, radius: glowing ? 5 : 0)
     }
 }
 
-/// Crisp monospaced section header matching Dieter Rams / TE equipment markings.
-struct TactileSectionLabel: View {
-    let title: String
-    var detail: String? = nil
-    let palette: TactilePalette
+/// Plain dark rounded card (`bgBase`, 18 pt continuous corners).
+struct PlainCard<Content: View>: View {
+    @ViewBuilder var content: Content
 
     var body: some View {
-        HStack {
-            Text(title)
-            Spacer()
-            if let detail {
-                Text(detail)
-            }
+        VStack(alignment: .leading, spacing: 0) {
+            content
         }
-        .font(.system(size: 10, weight: .bold, design: .monospaced))
-        .tracking(0.8)
-        .textCase(.uppercase)
-        .foregroundStyle(palette.inkSecondary)
-        .padding(.horizontal, 4)
-    }
-}
-
-struct CDStatusPill: View {
-    let text: String
-    let color: Color
-
-    var body: some View {
-        Text(text)
-            .font(.system(size: 10, weight: .bold, design: .monospaced))
-            .textCase(.uppercase)
-            .padding(.horizontal, 8)
-            .padding(.vertical, 3.5)
-            .background(color.opacity(0.16), in: Capsule())
-            .foregroundStyle(color)
-    }
-}
-
-struct CDToastBanner: View {
-    let message: String
-    let palette: TactilePalette
-
-    var body: some View {
-        HStack(spacing: 8) {
-            TactileLED(color: palette.ledGreen, size: 7)
-            Text(message)
-                .font(.system(size: 13, weight: .semibold, design: .monospaced))
-                .foregroundStyle(.white)
-                .lineLimit(1)
-        }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 11)
+        .frame(maxWidth: .infinity, alignment: .leading)
         .background(
-            Capsule(style: .continuous)
-                .fill(palette.oledBackground)
-                .overlay(Capsule().strokeBorder(Color.white.opacity(0.14), lineWidth: 1))
-                .shadow(color: .black.opacity(0.32), radius: 14, y: 6)
+            AppTheme.bgBase,
+            in: RoundedRectangle(cornerRadius: AppTheme.cardRadius, style: .continuous)
         )
     }
 }
 
-struct CDSettingsGearButton: View {
-    let showIndicator: Bool
-    let palette: TactilePalette
-    let action: () -> Void
+struct PlainDivider: View {
+    var leading: CGFloat = 16
 
     var body: some View {
-        Button(action: action) {
-            ZStack(alignment: .topTrailing) {
-                Image(systemName: "gearshape.fill")
-                    .font(.system(size: 15, weight: .semibold))
-                    .foregroundStyle(palette.inkPrimary)
+        Rectangle()
+            .fill(AppTheme.borderWeak)
+            .frame(height: 1)
+            .padding(.leading, leading)
+    }
+}
 
-                if showIndicator {
-                    TactileLED(color: palette.accent, size: 7)
-                        .offset(x: 3, y: -3)
+struct PlainSectionHeader: View {
+    let title: String
+
+    var body: some View {
+        Text(title)
+            .font(.subheadline.weight(.medium))
+            .foregroundStyle(AppTheme.textMuted)
+            .padding(.leading, 16)
+            .padding(.top, 10)
+            .padding(.bottom, 2)
+    }
+}
+
+struct PlainSectionFooter: View {
+    let text: String
+
+    var body: some View {
+        Text(text)
+            .font(.footnote)
+            .foregroundStyle(AppTheme.textFaint)
+            .padding(.horizontal, 16)
+            .padding(.top, 2)
+    }
+}
+
+/// Single clean navigation or action row inside a `PlainCard`.
+struct PlainLinkRow: View {
+    let title: String
+    var subtitle: String? = nil
+    var subtitleColor: Color = AppTheme.textMuted
+    let icon: String
+    var trailingIcon: String = "chevron.right"
+
+    var body: some View {
+        HStack(spacing: 12) {
+            Image(systemName: icon)
+                .font(.system(size: 15, weight: .medium))
+                .foregroundStyle(AppTheme.textMuted)
+                .frame(width: 24, alignment: .center)
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title)
+                    .font(.body)
+                    .foregroundStyle(AppTheme.textBase)
+
+                if let subtitle, !subtitle.isEmpty {
+                    Text(subtitle)
+                        .font(.footnote)
+                        .foregroundStyle(subtitleColor)
+                        .lineLimit(1)
                 }
             }
+
+            Spacer(minLength: 8)
+
+            Image(systemName: trailingIcon)
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(AppTheme.textFaint)
         }
-        .accessibilityLabel("Settings")
+        .padding(.horizontal, 16)
+        .padding(.vertical, 13)
+        .contentShape(Rectangle())
+    }
+}
+
+/// Standard single-column settings/subpage scaffold matching Hex's `SettingsPageScaffold`.
+struct PlainPageScaffold<Content: View>: View {
+    let title: String
+    @ViewBuilder var content: Content
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 12) {
+                content
+            }
+            .frame(maxWidth: AppTheme.maxColumnWidth, alignment: .leading)
+            .padding(.horizontal, AppTheme.pageMargin)
+            .padding(.top, 8)
+            .padding(.bottom, 32)
+            .frame(maxWidth: .infinity)
+        }
+        .scrollBounceBehavior(.basedOnSize)
+        .scrollDismissesKeyboard(.interactively)
+        .background(AppTheme.bgDeep.ignoresSafeArea())
+        .navigationTitle(title)
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbarBackground(AppTheme.bgDeep, for: .navigationBar)
+    }
+}
+
+struct PlainPrimaryButtonLabel: View {
+    let title: String
+    var icon: String? = nil
+
+    var body: some View {
+        HStack(spacing: 8) {
+            if let icon {
+                Image(systemName: icon)
+                    .font(.system(size: 14, weight: .semibold))
+            }
+            Text(title)
+                .font(.subheadline.weight(.semibold))
+        }
+        .foregroundStyle(AppTheme.textContrast)
+        .frame(maxWidth: .infinity)
+        .frame(height: 46)
+        .background(
+            AppTheme.bgContrast,
+            in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+        )
+    }
+}
+
+struct PlainToastBanner: View {
+    let message: String
+
+    var body: some View {
+        HStack(spacing: 8) {
+            PlainStatusDot(color: AppTheme.success, size: 6)
+            Text(message)
+                .font(.subheadline.weight(.medium))
+                .foregroundStyle(AppTheme.textBase)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+        .background(
+            AppTheme.layer02,
+            in: Capsule()
+        )
+        .overlay(
+            Capsule()
+                .strokeBorder(AppTheme.borderStrong, lineWidth: 1)
+        )
+        .shadow(color: Color.black.opacity(0.35), radius: 12, y: 6)
     }
 }
