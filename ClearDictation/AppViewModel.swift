@@ -2,22 +2,14 @@ import AVFAudio
 import ClearDictationKit
 import Foundation
 import Observation
+import SwiftUI
 import UIKit
 
-enum AppRoute: String, Hashable, CaseIterable, Identifiable {
+enum AppRoute: String, Hashable {
     case dictation
     case dictionary
     case apiKeys
     case history
-    case scratchpad
-
-    var id: String { rawValue }
-}
-
-enum AppTab: Hashable {
-    case home
-    case dictionary
-    case style
     case scratchpad
 }
 
@@ -57,12 +49,14 @@ final class AppViewModel {
     private let settingsStore: DictationSettingsStore
     private let keychain: SharedKeychain
     private let pipeline: DictationPipeline
-    private var keySaveTask: Task<Void, Never>?
-    private var toastTask: Task<Void, Never>?
+    @ObservationIgnored private var keySaveTask: Task<Void, Never>?
+    @ObservationIgnored private var configSaveTask: Task<Void, Never>?
+    @ObservationIgnored private var toastTask: Task<Void, Never>?
+    @ObservationIgnored private var keyCheckTask: Task<KeyCheckResult, Never>?
+    @ObservationIgnored private var keyCheckGeneration: UInt64 = 0
+    @ObservationIgnored private var lastPersistedConfig: DictationConfig
 
-    var selectedTab: AppTab = .home
     var navigationPath: [AppRoute] = []
-    var isSettingsPresented = false
     var isOnboardingPresented = false
     var config: DictationConfig
     var keys: APIKeys
@@ -71,6 +65,8 @@ final class AppViewModel {
     private(set) var heldDictation: HeldDictation?
     private(set) var micPermission: AVAudioApplication.recordPermission
     private(set) var isKeyboardEnabled: Bool
+    private(set) var appleAvailability: AppleOnDeviceAvailability
+    private(set) var pccAvailability: ApplePrivateCloudAvailability
     private(set) var keychainSaveError: String?
     private(set) var isTestingConnections = false
     private(set) var cleanupCheckResult: KeyCheckResult?
@@ -86,20 +82,18 @@ final class AppViewModel {
         self.settingsStore = settingsStore
         self.keychain = keychain
         self.pipeline = pipeline
-        var loadedConfig = settingsStore.loadConfig()
-        // Keep the core engine prompt app-managed so protocol tags & safety rules stay intact.
-        if loadedConfig.systemPrompt != ClearDictationConstants.defaultSystemPrompt {
-            loadedConfig.systemPrompt = ClearDictationConstants.defaultSystemPrompt
-            settingsStore.saveConfig(loadedConfig)
-        }
+        let loadedConfig = settingsStore.loadConfig()
         let loadedKeys = keychain.loadKeys()
         self.config = loadedConfig
+        self.lastPersistedConfig = loadedConfig
         self.keys = loadedKeys
         self.savedKeysSnapshot = loadedKeys
         self.history = settingsStore.loadHistory()
         self.heldDictation = settingsStore.loadHeldDictation()
         self.micPermission = AVAudioApplication.shared.recordPermission
         self.isKeyboardEnabled = Self.detectKeyboardEnabled()
+        self.appleAvailability = AppleOnDeviceCleaner.availability()
+        self.pccAvailability = ApplePrivateCloudCleaner.availability()
     }
 
     // MARK: - Derived Status & Stats
@@ -112,23 +106,20 @@ final class AppViewModel {
         micPermission == .denied
     }
 
-    var hasOpenAIKey: Bool {
-        !trimmed(keys.openAI).isEmpty
-    }
-
-    var hasGeminiKey: Bool {
-        !trimmed(keys.gemini).isEmpty
-    }
-
-    var hasActiveCleanupKey: Bool {
-        if !config.provider.requiresAPIKey {
-            return true
-        }
-        return !trimmed(keys.cleanupKey(for: config.provider)).isEmpty
-    }
-
     var areKeysConfigured: Bool {
         sanitizedKeys(keys).isReady(for: config)
+    }
+
+    /// True when the active cleanup provider is both configured (if BYOK) and available on this device.
+    var isCleanupReady: Bool {
+        switch config.provider {
+        case .applePrivateCloud:
+            pccAvailability.isAvailable
+        case .appleIntelligence:
+            appleAvailability.isAvailable
+        case .openAI, .anthropic, .gemini:
+            areKeysConfigured
+        }
     }
 
     var activeModelDisplay: String {
@@ -147,40 +138,11 @@ final class AppViewModel {
     }
 
     var completedSetupSteps: Int {
-        (isMicGranted ? 1 : 0) + (areKeysConfigured ? 1 : 0) + (isKeyboardEnabled ? 1 : 0)
+        (isMicGranted ? 1 : 0) + (isCleanupReady ? 1 : 0) + (isKeyboardEnabled ? 1 : 0)
     }
 
     var isSetupComplete: Bool {
         completedSetupSteps == 3
-    }
-
-    var totalWordsDictated: Int {
-        history.reduce(0) { partial, item in
-            partial + item.cleanedText.split(whereSeparator: \.isWhitespace).count
-        }
-    }
-
-    var averageLatencyMs: Int? {
-        guard !history.isEmpty else { return nil }
-        let totalMs = history.reduce(0) { $0 + $1.transcriptionMs + $1.cleanupMs }
-        return totalMs / history.count
-    }
-
-    var averageLatencySeconds: Double? {
-        guard let ms = averageLatencyMs else { return nil }
-        return Double(ms) / 1000.0
-    }
-
-    var activeStyleLabel: String {
-        config.style.displayName
-    }
-
-    var hasCustomInstructions: Bool {
-        !trimmed(config.customInstructions).isEmpty
-    }
-
-    var sortedVocabularyEntries: [(term: String, rule: String)] {
-        sortedVocabularyEntries(for: .general)
     }
 
     func sortedVocabularyEntries(for selection: DictionarySelection) -> [(term: String, rule: String)] {
@@ -210,6 +172,7 @@ final class AppViewModel {
     func showToast(_ message: String) {
         toastTask?.cancel()
         toastMessage = message
+        AccessibilityNotification.Announcement(message).post()
         toastTask = Task { @MainActor [weak self] in
             try? await Task.sleep(for: .seconds(2.0))
             guard let self, !Task.isCancelled else { return }
@@ -220,23 +183,52 @@ final class AppViewModel {
     // MARK: - Live Refresh & Deep Links
 
     func refreshLiveState() {
-        micPermission = AVAudioApplication.shared.recordPermission
-        isKeyboardEnabled = Self.detectKeyboardEnabled()
+        let latestMic = AVAudioApplication.shared.recordPermission
+        if micPermission != latestMic {
+            micPermission = latestMic
+        }
+        let latestKB = Self.detectKeyboardEnabled()
+        if isKeyboardEnabled != latestKB {
+            isKeyboardEnabled = latestKB
+        }
+        let latestApple = AppleOnDeviceCleaner.availability()
+        if appleAvailability != latestApple {
+            appleAvailability = latestApple
+        }
+        let latestPCC = ApplePrivateCloudCleaner.availability()
+        if pccAvailability != latestPCC {
+            pccAvailability = latestPCC
+        }
+        flushPendingConfigSave()
         let latestConfig = settingsStore.loadConfig()
         if latestConfig != config {
+            lastPersistedConfig = latestConfig
             config = latestConfig
         }
         refreshHistory()
     }
 
     func refreshHistory() {
-        history = settingsStore.loadHistory()
-        heldDictation = settingsStore.loadHeldDictation()
+        let latestHistory = settingsStore.loadHistory()
+        if history != latestHistory {
+            history = latestHistory
+        }
+        let latestHeld = settingsStore.loadHeldDictation()
+        if heldDictation != latestHeld {
+            heldDictation = latestHeld
+        }
     }
 
     func handleDeepLink(_ url: URL) {
         guard url.scheme?.lowercased() == "cleardictation" else { return }
-        let target = (url.host ?? url.path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))).lowercased()
+        let host = url.host?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let rawTarget: String
+        if let host, !host.isEmpty {
+            rawTarget = host
+        } else {
+            rawTarget = url.path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        }
+        let target = rawTarget.lowercased()
         switch target {
         case "settings", "keys":
             isOnboardingPresented = false
@@ -271,7 +263,26 @@ final class AppViewModel {
     // MARK: - Persistence
 
     func saveConfig() {
+        configSaveTask?.cancel()
+        configSaveTask = nil
+        guard config != lastPersistedConfig else { return }
+        lastPersistedConfig = config
         settingsStore.saveConfig(config)
+    }
+
+    func scheduleSaveConfig() {
+        guard config != lastPersistedConfig else { return }
+        configSaveTask?.cancel()
+        configSaveTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(300))
+            guard let self, !Task.isCancelled else { return }
+            self.saveConfig()
+        }
+    }
+
+    func flushPendingConfigSave() {
+        guard configSaveTask != nil else { return }
+        saveConfig()
     }
 
     func saveKeys() {
@@ -288,6 +299,7 @@ final class AppViewModel {
     }
 
     func scheduleSaveKeys() {
+        cancelConnectionTest()
         cleanupCheckResult = nil
         keySaveTask?.cancel()
         keySaveTask = Task { @MainActor [weak self] in
@@ -302,22 +314,45 @@ final class AppViewModel {
         saveKeys()
     }
 
+    func cancelConnectionTest() {
+        keyCheckGeneration &+= 1
+        keyCheckTask?.cancel()
+        keyCheckTask = nil
+        if isTestingConnections {
+            isTestingConnections = false
+        }
+    }
+
     func testConnections() async {
+        guard !isTestingConnections else { return }
         saveKeys()
+        keyCheckGeneration &+= 1
+        let gen = keyCheckGeneration
         isTestingConnections = true
         cleanupCheckResult = nil
 
-        let currentKeys = sanitizedKeys(keys)
         let activeProvider = config.provider
-        let cleanupResult = await pipeline.verifyCleanupKey(
-            provider: activeProvider,
-            apiKey: currentKeys.cleanupKey(for: activeProvider)
-        )
+        let testedKey = sanitizedKeys(keys).cleanupKey(for: activeProvider)
+        let pipeline = self.pipeline
+
+        let task = Task {
+            await pipeline.verifyCleanupKey(provider: activeProvider, apiKey: testedKey)
+        }
+        keyCheckTask = task
+        let cleanupResult = await task.value
+
+        guard !Task.isCancelled,
+              keyCheckGeneration == gen,
+              config.provider == activeProvider,
+              sanitizedKeys(keys).cleanupKey(for: activeProvider) == testedKey else {
+            return
+        }
+
+        keyCheckTask = nil
         cleanupCheckResult = cleanupResult
         if cleanupResult.isValid {
             showToast("\(activeProvider.displayName) key verified")
         }
-
         isTestingConnections = false
     }
 
@@ -331,6 +366,7 @@ final class AppViewModel {
 
     func selectProvider(_ newProvider: CleanupProvider) {
         guard config.provider != newProvider else { return }
+        cancelConnectionTest()
         config.provider = newProvider
         cleanupCheckResult = nil
         let currentModel = trimmed(config.model)
@@ -345,6 +381,7 @@ final class AppViewModel {
 
     func applyPreset(_ preset: ModelPreset) {
         if config.provider != preset.provider {
+            cancelConnectionTest()
             cleanupCheckResult = nil
         }
         config.provider = preset.provider
@@ -355,18 +392,9 @@ final class AppViewModel {
     func selectStyle(_ style: DictationStyle) {
         guard config.style != style else { return }
         config.style = style
-        config.systemPrompt = ClearDictationConstants.defaultSystemPrompt
         saveConfig()
         triggerLightHaptic()
         showToast("Style: \(style.displayName)")
-    }
-
-    func selectColorway(_ colorway: HardwareColorway) {
-        guard config.colorway != colorway else { return }
-        config.colorway = colorway
-        saveConfig()
-        triggerLightHaptic()
-        showToast("Colorway: \(colorway.displayName)")
     }
 
     private func triggerLightHaptic() {
@@ -430,25 +458,42 @@ final class AppViewModel {
         to destination: DictionarySelection
     ) {
         guard source != destination else { return }
-        deleteVocabularyTerm(term, in: source)
+
+        // Validate destination exists BEFORE mutating source so a missing dictionary never causes data loss.
+        let destinationIndex: Int?
+        let destinationName: String
         switch destination {
         case .general:
-            config.vocabulary[term] = rule
-            saveConfig()
-            showToast("Moved to General")
+            destinationIndex = nil
+            destinationName = "General"
         case .custom(let id):
-            guard let index = config.customDictionaries.firstIndex(where: { $0.id == id }) else { return }
-            let destName = config.customDictionaries[index].name
-            config.customDictionaries[index].entries[term] = rule
-            saveConfig()
-            showToast("Moved to \(destName)")
+            guard let idx = config.customDictionaries.firstIndex(where: { $0.id == id }) else { return }
+            destinationIndex = idx
+            destinationName = config.customDictionaries[idx].name
         }
+
+        switch source {
+        case .general:
+            config.vocabulary.removeValue(forKey: term)
+        case .custom(let id):
+            guard let sourceIdx = config.customDictionaries.firstIndex(where: { $0.id == id }) else { return }
+            config.customDictionaries[sourceIdx].entries.removeValue(forKey: term)
+        }
+
+        if let destIdx = destinationIndex {
+            config.customDictionaries[destIdx].entries[term] = rule
+        } else {
+            config.vocabulary[term] = rule
+        }
+
+        saveConfig()
+        showToast("Moved to \(destinationName)")
     }
 
-    func resetVocabularyToDefaults(in selection: DictionarySelection = .general) {
+    func clearVocabulary(in selection: DictionarySelection = .general) {
         switch selection {
         case .general:
-            config.vocabulary = ClearDictationConstants.defaultVocabulary
+            config.vocabulary = [:]
             saveConfig()
             showToast("General dictionary cleared")
         case .custom(let id):

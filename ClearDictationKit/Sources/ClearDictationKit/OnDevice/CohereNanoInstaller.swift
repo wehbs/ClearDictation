@@ -65,23 +65,35 @@ public enum CohereNanoInstaller {
             return target
         }
 
-        if let free = CohereNanoModelStore.freeDiskSpaceBytes(at: root), free < freeSpaceNeeded {
-            throw InstallError.insufficientDiskSpace(needed: freeSpaceNeeded, available: free)
-        }
-
         let partial = partialURL(for: release, in: root)
         if let size = CohereNanoModelStore.fileSize(of: partial), size > release.bytes {
             try? fm.removeItem(at: partial)
         }
-        try await fetch(partial)
+        let existingPartial = CohereNanoModelStore.fileSize(of: partial) ?? 0
+        if let free = CohereNanoModelStore.freeDiskSpaceBytes(at: root),
+           free + existingPartial < freeSpaceNeeded {
+            throw InstallError.insufficientDiskSpace(needed: freeSpaceNeeded, available: free)
+        }
+
+        do {
+            try await fetch(partial)
+        } catch let installError as InstallError {
+            switch installError {
+            case .badStatus(416), .sizeMismatch:
+                try? fm.removeItem(at: partial)
+            default:
+                break
+            }
+            throw installError
+        }
         try Task.checkCancellation()
+        preparing()
         do {
             try verify(partial, release: release)
         } catch {
             try? fm.removeItem(at: partial)
             throw error
         }
-        preparing()
 
         let staging = stagingURL(in: root)
         try? fm.removeItem(at: staging)
@@ -119,25 +131,41 @@ public enum CohereNanoInstaller {
             )
             try Task.checkCancellation()
 
-            if fm.fileExists(atPath: target.path) {
-                try? fm.removeItem(at: target.appendingPathComponent(CohereNanoModelStore.completeMarker))
-                try fm.removeItem(at: target)
-            }
-            try fm.moveItem(at: staging, to: target)
+            // Write `.complete` inside staging before atomically replacing target.
             try Data(release.sha256.utf8).write(
-                to: target.appendingPathComponent(CohereNanoModelStore.completeMarker),
+                to: staging.appendingPathComponent(CohereNanoModelStore.completeMarker),
                 options: .atomic
             )
+            if fm.fileExists(atPath: target.path) {
+                _ = try fm.replaceItemAt(target, withItemAt: staging)
+            } else {
+                try fm.moveItem(at: staging, to: target)
+            }
             try? fm.removeItem(at: partial)
             CohereNanoLoadGuard().reset()
             return target
         } catch {
             try? fm.removeItem(at: staging)
-            if !(error is CancellationError) {
+            if Self.shouldDiscardPartial(after: error) {
                 try? fm.removeItem(at: partial)
             }
             throw error
         }
+    }
+
+    private static func shouldDiscardPartial(after error: Error) -> Bool {
+        if error is CohereNanoArchive.ArchiveError {
+            return true
+        }
+        if let installError = error as? InstallError {
+            switch installError {
+            case .invalidBundle, .checksumMismatch, .sizeMismatch:
+                return true
+            case .badStatus, .insufficientDiskSpace, .compileFailed:
+                return false
+            }
+        }
+        return false
     }
 
     private static func compileAndReplace(
@@ -214,6 +242,7 @@ public enum CohereNanoInstaller {
             return
         }
         var request = URLRequest(url: release.downloadURL)
+        request.cachePolicy = .reloadIgnoringLocalCacheData
         if offset > 0 {
             request.setValue("bytes=\(offset)-", forHTTPHeaderField: "Range")
         }
@@ -238,6 +267,7 @@ private final class CohereNanoArchiveWriter: NSObject, URLSessionDataDelegate, @
     private var lastReported: Int64 = -1
     private var failure: Error?
     private var continuation: CheckedContinuation<Void, Error>?
+    private var isCancelled = false
 
     init(url: URL, offset: Int64, expected: Int64, progress: @escaping @Sendable (Int64, Int64) -> Void) {
         self.url = url
@@ -245,7 +275,7 @@ private final class CohereNanoArchiveWriter: NSObject, URLSessionDataDelegate, @
         self.expected = expected
         self.progress = progress
         if !FileManager.default.fileExists(atPath: url.path) {
-            FileManager.default.createFile(atPath: url.path, contents: nil)
+            _ = FileManager.default.createFile(atPath: url.path, contents: nil)
         }
     }
 
@@ -254,10 +284,21 @@ private final class CohereNanoArchiveWriter: NSObject, URLSessionDataDelegate, @
         task.delegate = self
         try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-                lock.withLock { self.continuation = continuation }
-                task.resume()
+                let shouldResumeTask: Bool = lock.withLock {
+                    if isCancelled {
+                        return false
+                    }
+                    self.continuation = continuation
+                    return true
+                }
+                if shouldResumeTask {
+                    task.resume()
+                } else {
+                    continuation.resume(throwing: CancellationError())
+                }
             }
         } onCancel: {
+            lock.withLock { isCancelled = true }
             task.cancel()
         }
     }
@@ -268,19 +309,36 @@ private final class CohereNanoArchiveWriter: NSObject, URLSessionDataDelegate, @
         didReceive response: URLResponse,
         completionHandler: @escaping @Sendable (URLSession.ResponseDisposition) -> Void
     ) {
-        let status = (response as? HTTPURLResponse)?.statusCode ?? (response.url?.isFileURL == true ? 200 : 0)
+        let httpResponse = response as? HTTPURLResponse
+        let status = httpResponse?.statusCode ?? (response.url?.isFileURL == true ? 200 : 0)
+        let contentRange = httpResponse?.value(forHTTPHeaderField: "Content-Range")
         let opened: (Bool, Int64) = lock.withLock {
-            guard status == 200 || status == 206, let handle = try? FileHandle(forWritingTo: url) else {
+            guard status == 200 || status == 206 else {
                 failure = CohereNanoInstaller.InstallError.badStatus(status)
                 return (false, 0)
             }
-            let start = status == 206 ? offset : 0
-            try? handle.truncate(atOffset: UInt64(start))
-            _ = try? handle.seekToEnd()
-            written = start
-            lastReported = start
-            self.handle = handle
-            return (true, start)
+            let start: Int64
+            if status == 206 {
+                guard offset > 0, let contentRange, contentRange.hasPrefix("bytes \(offset)-") else {
+                    failure = CohereNanoInstaller.InstallError.badStatus(416)
+                    return (false, 0)
+                }
+                start = offset
+            } else {
+                start = 0
+            }
+            do {
+                let handle = try FileHandle(forWritingTo: url)
+                try handle.truncate(atOffset: UInt64(start))
+                _ = try handle.seekToEnd()
+                written = start
+                lastReported = start
+                self.handle = handle
+                return (true, start)
+            } catch {
+                failure = error
+                return (false, 0)
+            }
         }
         if opened.0 && opened.1 > 0 {
             progress(opened.1, expected)
@@ -289,28 +347,28 @@ private final class CohereNanoArchiveWriter: NSObject, URLSessionDataDelegate, @
     }
 
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
-        let report: Int64? = lock.withLock {
-            guard let handle else { return nil }
+        let (report, shouldCancel): (Int64?, Bool) = lock.withLock {
+            guard let handle else { return (nil, false) }
             let next = written + Int64(data.count)
             guard next <= expected else {
                 failure = CohereNanoInstaller.InstallError.sizeMismatch(got: next, expected: expected)
-                dataTask.cancel()
-                return nil
+                return (nil, true)
             }
             do {
                 try handle.write(contentsOf: data)
             } catch {
                 failure = error
-                dataTask.cancel()
-                return nil
+                return (nil, true)
             }
             written = next
             let step = max(Int64(1), expected / 200)
-            guard written - lastReported >= step || written == expected else { return nil }
+            guard written - lastReported >= step || written == expected else { return (nil, false) }
             lastReported = written
-            return written
+            return (written, false)
         }
-        if let report {
+        if shouldCancel {
+            dataTask.cancel()
+        } else if let report {
             progress(report, expected)
         }
     }

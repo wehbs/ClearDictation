@@ -34,11 +34,10 @@ struct DictionaryView: View {
         }
     }
 
-    private var filteredEntries: [DictionaryEntryItem] {
-        let entries = allEntriesInSelection
+    private func filteredEntries(from allEntries: [DictionaryEntryItem]) -> [DictionaryEntryItem] {
         let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !query.isEmpty else { return entries }
-        return entries.filter {
+        guard !query.isEmpty else { return allEntries }
+        return allEntries.filter {
             $0.term.localizedCaseInsensitiveContains(query) || $0.rule.localizedCaseInsensitiveContains(query)
         }
     }
@@ -112,6 +111,7 @@ struct DictionaryView: View {
                     )
                     .font(.subheadline)
                     .foregroundStyle(AppTheme.textBase)
+                    .accessibilityLabel("Search \(activeDictionaryName) terms")
 
                     if !searchText.isEmpty {
                         Button {
@@ -120,8 +120,11 @@ struct DictionaryView: View {
                             Image(systemName: "xmark.circle.fill")
                                 .font(.system(size: 14))
                                 .foregroundStyle(AppTheme.textFaint)
+                                .frame(width: 32, height: 32)
+                                .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
+                        .accessibilityLabel("Clear search")
                     }
                 }
                 .padding(.horizontal, 14)
@@ -132,20 +135,23 @@ struct DictionaryView: View {
                 PlainSectionFooter(text: "Always active across every writing style. Add names, spellings, and personal terms.")
             }
 
-            if filteredEntries.isEmpty {
+            let allEntries = allEntriesInSelection
+            let entries = filteredEntries(from: allEntries)
+            let destinations = moveDestinations
+
+            if entries.isEmpty {
                 PlainCard {
                     VStack(alignment: .leading, spacing: 6) {
-                        Text(allEntriesInSelection.isEmpty ? "No terms in \(activeDictionaryName) yet" : "No matching terms")
+                        Text(allEntries.isEmpty ? "No terms in \(activeDictionaryName) yet" : "No matching terms")
                             .font(.subheadline.weight(.medium))
                             .foregroundStyle(AppTheme.textBase)
-                        Text(emptyStateSubtitle)
+                        Text(emptyStateSubtitle(hasAnyEntries: !allEntries.isEmpty))
                             .font(.footnote)
                             .foregroundStyle(AppTheme.textMuted)
                     }
                     .padding(16)
                 }
             } else {
-                let entries = filteredEntries
                 PlainCard {
                     ForEach(entries) { entry in
                         if entry.id != entries.first?.id {
@@ -178,8 +184,8 @@ struct DictionaryView: View {
                         }
                         .buttonStyle(.plain)
                         .contextMenu {
-                            if !moveDestinations.isEmpty {
-                                ForEach(moveDestinations, id: \.selection) { dest in
+                            if !destinations.isEmpty {
+                                ForEach(destinations, id: \.selection) { dest in
                                     Button {
                                         viewModel.moveVocabularyTerm(
                                             entry.term,
@@ -202,13 +208,13 @@ struct DictionaryView: View {
                 }
             }
 
-            if !allEntriesInSelection.isEmpty {
+            if !allEntries.isEmpty {
                 Button {
                     showClearConfirmation = true
                 } label: {
                     Text("Clear \(activeDictionaryName) terms")
                         .font(.footnote.weight(.medium))
-                        .foregroundStyle(AppTheme.textMuted)
+                        .foregroundStyle(AppTheme.danger)
                         .padding(.horizontal, 16)
                         .padding(.top, 4)
                 }
@@ -230,7 +236,7 @@ struct DictionaryView: View {
             DictionaryEditorSheet(
                 title: "Add to \(activeDictionaryName)",
                 termPlaceholder: selectedCustomDictionary == nil
-                    ? "e.g. Oso, Shamir Wehbe, OpenClaw"
+                    ? "e.g. Oso, Katerina, OpenClaw"
                     : "e.g. ARR, QBR, OKR, Asana",
                 initialTerm: "",
                 initialRule: "",
@@ -245,6 +251,7 @@ struct DictionaryView: View {
                 onDelete: nil
             )
             .preferredColorScheme(.dark)
+            .tint(AppTheme.textBase)
         }
         .sheet(item: $editingEntry) { item in
             DictionaryEditorSheet(
@@ -265,6 +272,7 @@ struct DictionaryView: View {
                 }
             )
             .preferredColorScheme(.dark)
+            .tint(AppTheme.textBase)
         }
         .sheet(isPresented: $isCreatingDictionary) {
             CustomDictionaryConfigSheet(
@@ -278,6 +286,7 @@ struct DictionaryView: View {
                 onDelete: nil
             )
             .preferredColorScheme(.dark)
+            .tint(AppTheme.textBase)
         }
         .sheet(item: $editingDictionary) { dictionary in
             CustomDictionaryConfigSheet(
@@ -293,6 +302,7 @@ struct DictionaryView: View {
                 }
             )
             .preferredColorScheme(.dark)
+            .tint(AppTheme.textBase)
         }
         .confirmationDialog(
             "Clear \(activeDictionaryName) Terms?",
@@ -300,7 +310,7 @@ struct DictionaryView: View {
             titleVisibility: .visible
         ) {
             Button("Clear Terms", role: .destructive) {
-                viewModel.resetVocabularyToDefaults(in: effectiveSelection)
+                viewModel.clearVocabulary(in: effectiveSelection)
             }
             Button("Cancel", role: .cancel) {}
         }
@@ -378,10 +388,11 @@ struct DictionaryView: View {
             .background(isSelected ? AppTheme.bgContrast : AppTheme.layer01, in: Capsule())
         }
         .buttonStyle(.plain)
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
     }
 
-    private var emptyStateSubtitle: String {
-        if !allEntriesInSelection.isEmpty {
+    private func emptyStateSubtitle(hasAnyEntries: Bool) -> String {
+        if hasAnyEntries {
             return "Try a different search term or tap + to add a new word."
         }
         if let custom = selectedCustomDictionary {
@@ -400,8 +411,6 @@ private struct DictionaryEntryItem: Identifiable {
 private struct DictionaryEditorSheet: View {
     let title: String
     let termPlaceholder: String
-    let initialTerm: String
-    let initialRule: String
     let onSave: (String, String) -> Void
     let onDelete: (() -> Void)?
 
@@ -419,8 +428,6 @@ private struct DictionaryEditorSheet: View {
     ) {
         self.title = title
         self.termPlaceholder = termPlaceholder
-        self.initialTerm = initialTerm
-        self.initialRule = initialRule
         self.onSave = onSave
         self.onDelete = onDelete
         _term = State(initialValue: initialTerm)
@@ -445,6 +452,7 @@ private struct DictionaryEditorSheet: View {
                     .foregroundStyle(AppTheme.textBase)
                     .autocorrectionDisabled()
                     .padding(16)
+                    .accessibilityLabel("Target spelling")
                 }
 
                 PlainSectionHeader(title: "Context / Rule")
@@ -459,6 +467,7 @@ private struct DictionaryEditorSheet: View {
                     .foregroundStyle(AppTheme.textBase)
                     .lineLimit(3...6)
                     .padding(16)
+                    .accessibilityLabel("Context or rule")
                 }
 
                 PlainSectionFooter(text: "Example: \"My dog's name (sounds like 'also')\" or \"Quarterly Business Review acronym\" helps cleanup pick the right spelling from context.")
@@ -498,8 +507,6 @@ private struct DictionaryEditorSheet: View {
 
 private struct CustomDictionaryConfigSheet: View {
     let title: String
-    let initialName: String
-    let initialLinkedStyles: [DictationStyle]
     let onSave: (String, [DictationStyle]) -> Void
     let onDelete: (() -> Void)?
 
@@ -516,8 +523,6 @@ private struct CustomDictionaryConfigSheet: View {
         onDelete: (() -> Void)?
     ) {
         self.title = title
-        self.initialName = initialName
-        self.initialLinkedStyles = initialLinkedStyles
         self.onSave = onSave
         self.onDelete = onDelete
         _name = State(initialValue: initialName)
@@ -541,12 +546,13 @@ private struct CustomDictionaryConfigSheet: View {
                     .font(.body)
                     .foregroundStyle(AppTheme.textBase)
                     .padding(16)
+                    .accessibilityLabel("Dictionary name")
                 }
 
                 PlainSectionHeader(title: "Linked Writing Styles")
                 PlainCard {
-                    ForEach(Array(DictationStyle.allCases.enumerated()), id: \.element.id) { index, style in
-                        if index > 0 {
+                    ForEach(DictationStyle.allCases) { style in
+                        if style != DictationStyle.allCases.first {
                             PlainDivider()
                         }
                         let isLinked = selectedStyles.contains(style)
@@ -576,6 +582,7 @@ private struct CustomDictionaryConfigSheet: View {
                             .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
+                        .accessibilityAddTraits(isLinked ? .isSelected : [])
                     }
                 }
 
@@ -621,7 +628,8 @@ private struct CustomDictionaryConfigSheet: View {
                 }
                 Button("Cancel", role: .cancel) {}
             } message: {
-                Text("This permanently deletes all terms inside \(name.isEmpty ? "this dictionary" : name).")
+                let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+                Text("This permanently deletes all terms inside \(trimmedName.isEmpty ? "this dictionary" : trimmedName).")
             }
         }
     }

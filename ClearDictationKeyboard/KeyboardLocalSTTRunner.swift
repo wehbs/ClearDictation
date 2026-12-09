@@ -15,20 +15,12 @@ final class KeyboardLocalSTTRunner {
 
     private let loadGuard = CohereNanoLoadGuard()
     private var notedLaunch = false
-    private var cachedDirectory: URL?
+    private var loadGeneration: UInt64 = 0
     private var cachedRuntime: CohereNanoRuntime?
     private var loadTask: Task<Void, Never>?
     private var isTranscribing = false
     private var releaseAfterTranscription = false
     private var lastMemoryWarningAt: Date?
-
-    var isNanoLoaded: Bool {
-        cachedRuntime != nil
-    }
-
-    var isNanoLoading: Bool {
-        loadTask != nil
-    }
 
     func warmUpIfNeeded(for engine: TranscriptionEngine) {
         noteLaunchOnce()
@@ -39,8 +31,7 @@ final class KeyboardLocalSTTRunner {
         guard cachedRuntime == nil, loadTask == nil else { return }
 
         guard CohereNanoModelStore.isKeyboardEligible(),
-              !loadGuard.lastLoadWasInterrupted,
-              let installed = CohereNanoModelStore.installed() else {
+              !loadGuard.lastLoadWasInterrupted else {
             return
         }
 
@@ -53,42 +44,68 @@ final class KeyboardLocalSTTRunner {
             return
         }
 
+        loadGeneration &+= 1
+        let activeGen = loadGeneration
         let startedAt = Date()
         let guardCopy = loadGuard
         loadTask = Task { [weak self] in
-            guardCopy.beginLoad()
+            // Perform filesystem check + Core ML load off @MainActor with explicit cancellation propagation.
+            let work = Task.detached(priority: .utility) { () throws -> CohereNanoRuntime? in
+                try Task.checkCancellation()
+                guard let installed = CohereNanoModelStore.installed() else { return nil }
+                guardCopy.beginLoad()
+                do {
+                    return try CohereNanoRuntime(installed: installed)
+                } catch {
+                    guardCopy.finishLoad(succeeded: false)
+                    throw error
+                }
+            }
             do {
-                let runtime = try await Task.detached(priority: .utility) {
-                    try CohereNanoRuntime(installed: installed)
-                }.value
-                guard let self, !Task.isCancelled else {
+                let runtime = try await withTaskCancellationHandler {
+                    try await work.value
+                } onCancel: {
+                    work.cancel()
+                }
+                guard let self, self.loadGeneration == activeGen else { return }
+                self.loadTask = nil
+                guard let runtime else { return }
+                guard !Task.isCancelled else {
                     guardCopy.finishLoad(succeeded: false)
                     return
                 }
                 if let warnedAt = self.lastMemoryWarningAt, warnedAt >= startedAt {
                     guardCopy.finishLoad(succeeded: false)
-                    self.loadTask = nil
                     return
                 }
                 guardCopy.finishLoad(succeeded: true)
                 self.cachedRuntime = runtime
-                self.cachedDirectory = installed.directory
-                self.loadTask = nil
             } catch {
-                guardCopy.finishLoad(succeeded: false)
-                self?.loadTask = nil
+                guard let self, self.loadGeneration == activeGen else { return }
+                self.loadTask = nil
             }
         }
     }
 
+    func cancelWarmUp() {
+        guard loadTask != nil else { return }
+        loadGeneration &+= 1
+        loadTask?.cancel()
+        loadTask = nil
+    }
+
     func handleMemoryWarning() {
         lastMemoryWarningAt = Date()
+        loadGeneration &+= 1
         loadTask?.cancel()
         loadTask = nil
         if isTranscribing {
             releaseAfterTranscription = true
         } else {
             releaseCachedRuntime()
+        }
+        Task {
+            await AppleOnDeviceTranscriber.releaseRetainedModels()
         }
     }
 
@@ -109,15 +126,23 @@ final class KeyboardLocalSTTRunner {
                     }
                 }
                 let tokenID = CohereNanoModelStore.tokenID(for: languageCode)
+                let work = Task.detached(priority: .userInitiated) {
+                    try runtime.transcribe(audioURL: wavURL, languageTokenID: tokenID)
+                }
                 do {
-                    let text = try await Task.detached(priority: .userInitiated) {
-                        try runtime.transcribe(audioURL: wavURL, languageTokenID: tokenID)
-                    }.value
-                    let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-                    if !trimmed.isEmpty {
-                        return trimmed
+                    let text = try await withTaskCancellationHandler {
+                        try await work.value
+                    } onCancel: {
+                        work.cancel()
                     }
+                    // Cohere Nano succeeded cleanly; do not double-run Apple Speech on silence/empty output.
+                    return text.trimmingCharacters(in: .whitespacesAndNewlines)
+                } catch is CancellationError {
+                    throw CancellationError()
                 } catch {
+                    if Task.isCancelled {
+                        throw CancellationError()
+                    }
                     releaseCachedRuntime()
                 }
             } else {
@@ -127,6 +152,7 @@ final class KeyboardLocalSTTRunner {
             }
         }
 
+        try Task.checkCancellation()
         let vocabTerms = config.effectiveVocabulary.keys.sorted()
         return try await AppleOnDeviceTranscriber.transcribe(
             wavURL: wavURL,
@@ -144,6 +170,7 @@ final class KeyboardLocalSTTRunner {
     }
 
     private func cancelLoadAndRelease() {
+        loadGeneration &+= 1
         loadTask?.cancel()
         loadTask = nil
         if isTranscribing {
@@ -155,6 +182,5 @@ final class KeyboardLocalSTTRunner {
 
     private func releaseCachedRuntime() {
         cachedRuntime = nil
-        cachedDirectory = nil
     }
 }

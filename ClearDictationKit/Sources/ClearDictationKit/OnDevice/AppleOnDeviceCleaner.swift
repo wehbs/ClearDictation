@@ -25,7 +25,11 @@ public enum AppleOnDeviceAvailability: Equatable, Sendable {
         case .modelNotReady:
             "Downloading Apple model…"
         case .unsupportedPlatform:
-            "Requires iOS 26+"
+            #if os(macOS)
+            "Requires macOS 26+"
+            #else
+            "Requires iOS 27+"
+            #endif
         }
     }
 
@@ -40,7 +44,11 @@ public enum AppleOnDeviceAvailability: Equatable, Sendable {
         case .modelNotReady:
             "iOS is still preparing the on-device Apple model. Connect to Wi-Fi and try again shortly."
         case .unsupportedPlatform:
-            "Apple On-Device cleanup requires iOS 26 or later."
+            #if os(macOS)
+            "Apple On-Device cleanup requires macOS 26 or later."
+            #else
+            "Apple On-Device cleanup requires iOS 27 or later."
+            #endif
         }
     }
 }
@@ -80,22 +88,29 @@ public enum AppleOnDeviceCleaner {
                 useCase: .general,
                 guardrails: .permissiveContentTransformations
             )
-            switch model.availability {
-            case .available:
-                return .available
-            case .unavailable(.deviceNotEligible):
-                return .deviceNotEligible
-            case .unavailable(.appleIntelligenceNotEnabled):
-                return .appleIntelligenceNotEnabled
-            case .unavailable(.modelNotReady):
-                return .modelNotReady
-            @unknown default:
-                return .modelNotReady
-            }
+            return availability(for: model)
         }
         #endif
         return .unsupportedPlatform
     }
+
+    #if canImport(FoundationModels)
+    @available(iOS 26.0, macOS 26.0, *)
+    private static func availability(for model: SystemLanguageModel) -> AppleOnDeviceAvailability {
+        switch model.availability {
+        case .available:
+            return .available
+        case .unavailable(.deviceNotEligible):
+            return .deviceNotEligible
+        case .unavailable(.appleIntelligenceNotEnabled):
+            return .appleIntelligenceNotEnabled
+        case .unavailable(.modelNotReady):
+            return .modelNotReady
+        @unknown default:
+            return .modelNotReady
+        }
+    }
+    #endif
 
     /// Builds compact instructions optimized for Apple's ~3B on-device model, injecting Style,
     /// Custom Instructions, and a token-budgeted Dictionary sorted by relevance to `rawTranscript`.
@@ -103,13 +118,16 @@ public enum AppleOnDeviceCleaner {
         config: DictationConfig,
         for rawTranscript: String = ""
     ) -> String {
-        var sections: [String] = [ClearDictationConstants.appleOnDeviceSystemPrompt]
+        var sections: [String] = [ClearDictationConstants.systemPrompt(for: .appleIntelligence)]
 
         var styleLines: [String] = []
         if let styleInstruction = config.style.instruction {
             styleLines.append(styleInstruction)
         }
-        let custom = config.customInstructions.trimmingCharacters(in: .whitespacesAndNewlines)
+        let custom = ClearDictationConstants.escapeDelimiterTags(
+            config.customInstructions.trimmingCharacters(in: .whitespacesAndNewlines),
+            tags: ["transcript", "style_instructions", "vocabulary"]
+        )
         if !custom.isEmpty {
             styleLines.append(custom)
         }
@@ -138,39 +156,70 @@ public enum AppleOnDeviceCleaner {
             throw DictationPipelineError.emptyTranscript
         }
 
-        let currentAvailability = availability()
-        guard currentAvailability.isAvailable else {
-            throw AppleOnDeviceCleanupError.unavailable(currentAvailability)
-        }
-
         #if canImport(FoundationModels)
         if #available(iOS 26.0, macOS 26.0, *) {
-            let instructions = buildInstructions(config: config, for: trimmed)
-            let prompt = "Edit this spoken dictation into the final message:\n\n\(trimmed)"
             let model = SystemLanguageModel(
                 useCase: .general,
                 guardrails: .permissiveContentTransformations
             )
-            let session = LanguageModelSession(
-                model: model,
-                instructions: Instructions(instructions)
-            )
-            let options = GenerationOptions(samplingMode: .greedy)
+            let currentAvailability = availability(for: model)
+            guard currentAvailability.isAvailable else {
+                throw AppleOnDeviceCleanupError.unavailable(currentAvailability)
+            }
 
-            do {
+            let escapedTranscript = ClearDictationConstants.escapeDelimiterTags(trimmed, tags: ["transcript"])
+            let prompt = "<transcript>\n\(escapedTranscript)\n</transcript>"
+            let maxResponseTokens = max(512, trimmed.count + 256)
+            let options = GenerationOptions(
+                samplingMode: .greedy,
+                maximumResponseTokens: maxResponseTokens
+            )
+
+            func execute(instructions: String) async throws -> String {
+                let session = LanguageModelSession(
+                    model: model,
+                    instructions: Instructions(instructions)
+                )
                 let response = try await session.respond(
                     to: Prompt(prompt),
                     generating: AppleCleanedDictation.self,
                     options: options
                 )
-                let cleaned = normalizeOutput(response.content.cleanedText, rawTranscript: trimmed)
+                let cleaned = ClearDictationConstants.normalizeAppleCleanupOutput(
+                    response.content.cleanedText,
+                    rawTranscript: trimmed
+                )
                 guard !cleaned.isEmpty else {
                     throw AppleOnDeviceCleanupError.recoverableFallback("On-device model returned empty text.")
                 }
                 return cleaned
+            }
+
+            let instructions = buildInstructions(config: config, for: trimmed)
+            do {
+                return try await execute(instructions: instructions)
+            } catch is CancellationError {
+                throw CancellationError()
             } catch let error as AppleOnDeviceCleanupError {
                 throw error
             } catch {
+                if isAssetsUnavailable(error) {
+                    throw AppleOnDeviceCleanupError.unavailable(.modelNotReady)
+                }
+                if isContextWindowExceeded(error), !config.effectiveVocabulary.isEmpty {
+                    var trimmedConfig = config
+                    trimmedConfig.vocabulary = [:]
+                    trimmedConfig.customDictionaries = []
+                    do {
+                        return try await execute(instructions: buildInstructions(config: trimmedConfig, for: trimmed))
+                    } catch is CancellationError {
+                        throw CancellationError()
+                    } catch let retryError as AppleOnDeviceCleanupError {
+                        throw retryError
+                    } catch {
+                        throw AppleOnDeviceCleanupError.recoverableFallback(error.localizedDescription)
+                    }
+                }
                 // Guardrail violations, context window overflow, or decoding snags fall back cleanly
                 // so the user never loses their dictated text.
                 throw AppleOnDeviceCleanupError.recoverableFallback(error.localizedDescription)
@@ -181,6 +230,44 @@ public enum AppleOnDeviceCleaner {
         throw AppleOnDeviceCleanupError.unavailable(.unsupportedPlatform)
     }
 
+    #if canImport(FoundationModels)
+    @available(iOS 26.0, macOS 26.0, *)
+    private static func isAssetsUnavailable(_ error: Error) -> Bool {
+        if #available(iOS 27.0, macOS 27.0, *),
+           let modelError = error as? SystemLanguageModel.Error,
+           case .assetsUnavailable = modelError
+        {
+            return true
+        }
+        #if os(macOS)
+        if let genError = error as? LanguageModelSession.GenerationError,
+           case .assetsUnavailable = genError
+        {
+            return true
+        }
+        #endif
+        return false
+    }
+
+    @available(iOS 26.0, macOS 26.0, *)
+    private static func isContextWindowExceeded(_ error: Error) -> Bool {
+        if #available(iOS 27.0, macOS 27.0, *),
+           let lmError = error as? LanguageModelError,
+           case .contextSizeExceeded = lmError
+        {
+            return true
+        }
+        #if os(macOS)
+        if let genError = error as? LanguageModelSession.GenerationError,
+           case .exceededContextWindowSize = genError
+        {
+            return true
+        }
+        #endif
+        return false
+    }
+    #endif
+
     // MARK: - Helpers
 
     /// Formats dictionary entries compactly within `maxCharacters`, prioritizing entries that share
@@ -190,7 +277,7 @@ public enum AppleOnDeviceCleaner {
         transcript: String,
         maxCharacters: Int
     ) -> String {
-        guard !vocabulary.isEmpty else { return "" }
+        guard !vocabulary.isEmpty, maxCharacters > 0 else { return "" }
 
         let loweredTranscript = transcript.lowercased()
         let transcriptWords = Set(
@@ -199,26 +286,43 @@ public enum AppleOnDeviceCleaner {
                 .map(String.init)
                 .filter { $0.count >= 2 }
         )
+        let transcriptPrefixes3 = Set(
+            transcriptWords.filter { $0.count >= 3 }.map { String($0.prefix(3)) }
+        )
 
-        let prioritized = vocabulary.sorted { lhs, rhs in
-            let lhsScore = relevanceScore(term: lhs.key, rule: lhs.value, loweredTranscript: loweredTranscript, words: transcriptWords)
-            let rhsScore = relevanceScore(term: rhs.key, rule: rhs.value, loweredTranscript: loweredTranscript, words: transcriptWords)
-            if lhsScore != rhsScore {
-                return lhsScore > rhsScore
+        let scored: [(term: String, rule: String, score: Int)] = vocabulary.map { term, rule in
+            (
+                term: term,
+                rule: rule,
+                score: relevanceScore(
+                    term: term,
+                    rule: rule,
+                    loweredTranscript: loweredTranscript,
+                    words: transcriptWords,
+                    prefixes3: transcriptPrefixes3
+                )
+            )
+        }
+        let prioritized = scored.sorted { lhs, rhs in
+            if lhs.score != rhs.score {
+                return lhs.score > rhs.score
             }
-            return lhs.key.localizedCaseInsensitiveCompare(rhs.key) == .orderedAscending
+            return lhs.term.localizedCaseInsensitiveCompare(rhs.term) == .orderedAscending
         }
 
         var lines: [String] = []
         var usedChars = 0
 
-        for (term, rule) in prioritized {
-            let trimmedTerm = term.trimmingCharacters(in: .whitespacesAndNewlines)
+        for entry in prioritized {
+            let trimmedTerm = entry.term.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !trimmedTerm.isEmpty else { continue }
-            let trimmedRule = rule.trimmingCharacters(in: .whitespacesAndNewlines)
-            let line = trimmedRule.isEmpty ? "- \(trimmedTerm)" : "- \(trimmedTerm): \(trimmedRule)"
+            let trimmedRule = entry.rule.trimmingCharacters(in: .whitespacesAndNewlines)
+            var line = trimmedRule.isEmpty ? "- \(trimmedTerm)" : "- \(trimmedTerm): \(trimmedRule)"
+            if lines.isEmpty && line.count > maxCharacters {
+                line = String(line.prefix(maxCharacters))
+            }
             let added = line.count + (lines.isEmpty ? 0 : 1)
-            if usedChars + added > maxCharacters, !lines.isEmpty {
+            if usedChars + added > maxCharacters {
                 break
             }
             lines.append(line)
@@ -232,7 +336,8 @@ public enum AppleOnDeviceCleaner {
         term: String,
         rule: String,
         loweredTranscript: String,
-        words: Set<String>
+        words: Set<String>,
+        prefixes3: Set<String>
     ) -> Int {
         guard !loweredTranscript.isEmpty else { return 0 }
         var score = 0
@@ -240,10 +345,10 @@ public enum AppleOnDeviceCleaner {
         if loweredTranscript.contains(loweredTerm) {
             score += 4
         }
-        let termParts = loweredTerm.split { !$0.isLetter && !$0.isNumber }.map(String.init)
+        let termParts = loweredTerm.split { !$0.isLetter && !$0.isNumber }
         for part in termParts where part.count >= 3 {
             let prefix = String(part.prefix(3))
-            if words.contains(where: { $0.hasPrefix(prefix) }) {
+            if prefixes3.contains(prefix) {
                 score += 2
             }
         }
@@ -255,17 +360,5 @@ public enum AppleOnDeviceCleaner {
             score += 2
         }
         return score
-    }
-
-    private static func normalizeOutput(_ candidate: String, rawTranscript: String) -> String {
-        var text = OutputExtractor.extract(from: candidate).trimmingCharacters(in: .whitespacesAndNewlines)
-        // Strip accidental surrounding double quotes added by a small model if the raw text wasn't quoted.
-        if text.count >= 2,
-           text.hasPrefix("\""),
-           text.hasSuffix("\""),
-           !rawTranscript.hasPrefix("\"") {
-            text = String(text.dropFirst().dropLast()).trimmingCharacters(in: .whitespacesAndNewlines)
-        }
-        return text
     }
 }

@@ -1,29 +1,36 @@
 // Minimal dark theme & card primitives adapted from Hex's plain iOS aesthetic
 // (https://github.com/anomalyco/hex — MIT License).
 
+import ClearDictationKit
 import SwiftUI
 
+private extension Color {
+    init(token: ClearDictationPalette.RGBA) {
+        self.init(red: token.r, green: token.g, blue: token.b, opacity: token.a)
+    }
+}
+
 enum AppTheme {
-    // Cool-neutral dark palette matching Hex iOS.
-    static let bgDeep = Color(red: 0x0A / 255.0, green: 0x0B / 255.0, blue: 0x0D / 255.0)
-    static let bgBase = Color(red: 0x11 / 255.0, green: 0x13 / 255.0, blue: 0x16 / 255.0)
-    static let layer01 = Color(red: 0x17 / 255.0, green: 0x19 / 255.0, blue: 0x1D / 255.0)
-    static let layer02 = Color(red: 0x20 / 255.0, green: 0x23 / 255.0, blue: 0x29 / 255.0)
+    // Cool-neutral dark palette matching Hex iOS, sourced from ClearDictationPalette.
+    static let bgDeep = Color(token: ClearDictationPalette.bgDeep)
+    static let bgBase = Color(token: ClearDictationPalette.bgBase)
+    static let layer01 = Color(token: ClearDictationPalette.layer01)
+    static let layer02 = Color(token: ClearDictationPalette.layer02)
 
-    static let textBase = Color.white.opacity(0.94)
-    static let textMuted = Color.white.opacity(0.56)
-    static let textFaint = Color.white.opacity(0.36)
+    static let textBase = Color(token: ClearDictationPalette.textBaseDark)
+    static let textMuted = Color(token: ClearDictationPalette.textMutedDark)
+    static let textFaint = Color(token: ClearDictationPalette.textFaintDark)
 
-    static let borderWeak = Color.white.opacity(0.06)
-    static let borderStrong = Color.white.opacity(0.11)
+    static let borderWeak = Color(token: ClearDictationPalette.borderWeakDark)
+    static let borderStrong = Color(token: ClearDictationPalette.borderStrongDark)
 
-    static let bgContrast = Color.white.opacity(0.96)
-    static let textContrast = Color(red: 0x0A / 255.0, green: 0x0B / 255.0, blue: 0x0D / 255.0)
+    static let bgContrast = Color(token: ClearDictationPalette.bgContrastDark)
+    static let textContrast = Color(token: ClearDictationPalette.textContrastDark)
 
-    static let danger = Color(red: 0xE5 / 255.0, green: 0x4D / 255.0, blue: 0x42 / 255.0)
-    static let dangerSurface = Color(red: 0xE5 / 255.0, green: 0x4D / 255.0, blue: 0x42 / 255.0).opacity(0.14)
-    static let warning = Color(red: 0xFF / 255.0, green: 0x95 / 255.0, blue: 0x00 / 255.0)
-    static let success = Color(red: 0x34 / 255.0, green: 0xC7 / 255.0, blue: 0x59 / 255.0)
+    static let danger = Color(token: ClearDictationPalette.danger)
+    static let dangerSurface = Color(token: ClearDictationPalette.dangerSurface)
+    static let warning = Color(token: ClearDictationPalette.warning)
+    static let success = Color(token: ClearDictationPalette.success)
 
     static let cardRadius: CGFloat = 18
     static let controlRadius: CGFloat = 10
@@ -33,7 +40,6 @@ enum AppTheme {
 
 enum AppMotion {
     static let settle = Animation.spring(duration: 0.28, bounce: 0.0)
-    static let subtle = Animation.easeInOut(duration: 0.18)
 }
 
 /// Simple geometric waveform glyph for Clear Dictation (monochrome, no neon accents).
@@ -58,6 +64,7 @@ struct PlainStatusDot: View {
         Circle()
             .fill(color)
             .frame(width: size, height: size)
+            .accessibilityHidden(true)
     }
 }
 
@@ -98,6 +105,7 @@ struct PlainSectionHeader: View {
             .padding(.leading, 16)
             .padding(.top, 10)
             .padding(.bottom, 2)
+            .accessibilityAddTraits(.isHeader)
     }
 }
 

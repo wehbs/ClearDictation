@@ -6,13 +6,19 @@ import UIKit
 @MainActor
 @Observable
 final class KeyboardViewModel {
+    enum InsertionStatus: Equatable {
+        case cleaned
+        case onDeviceFallback
+        case rawFallback
+    }
+
     enum DictationState: Equatable {
         case idle
         case connecting(locked: Bool)
-        case recording(startedAt: Date, locked: Bool, level: Float)
+        case recording(startedAt: Date, locked: Bool)
         case transcribing
         case cleaningUp
-        case inserted(preview: String)
+        case inserted(InsertionStatus)
         case error(String)
 
         var isConnecting: Bool {
@@ -29,22 +35,6 @@ final class KeyboardViewModel {
             isConnecting || isRecording
         }
 
-        var isLockedRecording: Bool {
-            if case .recording(_, let locked, _) = self { return locked }
-            return false
-        }
-
-        var isLockedCapture: Bool {
-            switch self {
-            case .connecting(let locked):
-                return locked
-            case .recording(_, let locked, _):
-                return locked
-            default:
-                return false
-            }
-        }
-
         var isProcessing: Bool {
             switch self {
             case .transcribing, .cleaningUp:
@@ -57,34 +47,50 @@ final class KeyboardViewModel {
 
     enum SetupIssue: Equatable {
         case fullAccessRequired
-        case missingAPIKeys(requiredKeys: String)
+        case missingAPIKey(providerName: String)
+        case cleanupUnavailable(detail: String)
 
         var badgeText: String {
             switch self {
             case .fullAccessRequired:
                 return "Allow Full Access"
-            case .missingAPIKeys:
-                return "API Keys Needed"
+            case .missingAPIKey(let providerName):
+                return "Add \(providerName) Key"
+            case .cleanupUnavailable(let detail):
+                return detail
             }
         }
 
         var guidanceText: String {
             switch self {
             case .fullAccessRequired:
-                return "Enable Allow Full Access in Settings → Keyboards → Clear Dictation for mic & network."
-            case .missingAPIKeys(let requiredKeys):
-                return "Tap to open Clear Dictation and add your \(requiredKeys) API key."
+                return "Settings → Clear Dictation → Keyboards → Allow Full Access"
+            case .missingAPIKey(let providerName):
+                return "Open Clear Dictation and add your \(providerName) API key."
+            case .cleanupUnavailable(let detail):
+                return "\(detail) — change provider in Clear Dictation."
+            }
+        }
+
+        var deepLinkURL: URL? {
+            switch self {
+            case .fullAccessRequired:
+                URL(string: "cleardictation://setup")
+            case .missingAPIKey, .cleanupUnavailable:
+                URL(string: "cleardictation://settings")
             }
         }
     }
 
     private static let quickTapLockThreshold: TimeInterval = 0.35
     private static let waveformBarCount = 24
+    private static let staleTempAudioAge: TimeInterval = 300
 
     private(set) var state: DictationState = .idle
     private(set) var config: DictationConfig
     private(set) var hasFullAccess: Bool = false
     private(set) var isAPIReady: Bool = false
+    private(set) var appleCleanupUnavailableReason: String?
     private(set) var heldDictation: HeldDictation?
     private(set) var needsInputModeSwitchKey: Bool = true
     private(set) var lastInsertedText: String?
@@ -101,17 +107,18 @@ final class KeyboardViewModel {
             return .fullAccessRequired
         }
         if !isAPIReady {
-            let needed = APIKeys().missingKeyDescription(for: config) ?? config.provider.displayName
-            return .missingAPIKeys(requiredKeys: needed)
+            return .missingAPIKey(providerName: config.provider.displayName)
+        }
+        if let reason = appleCleanupUnavailableReason {
+            return .cleanupUnavailable(detail: reason)
         }
         return nil
     }
 
-    var isReadyToDictate: Bool {
-        setupIssue == nil
-    }
-
-    var activeModelDisplay: String {
+    private static func modelLabel(for config: DictationConfig, usedOfflineFallback: Bool = false, cleanupMs: Int = 0) -> String {
+        if usedOfflineFallback {
+            return cleanupMs > 0 ? "Apple On-Device (Fallback)" : "Raw (On-Device)"
+        }
         if config.provider == .applePrivateCloud {
             return "Apple Private Cloud"
         }
@@ -122,27 +129,9 @@ final class KeyboardViewModel {
         return configured.isEmpty ? config.provider.defaultModel : configured
     }
 
-    var providerBadgeText: String {
-        if config.provider == .applePrivateCloud {
-            return "Apple Private Cloud"
-        }
-        if config.provider == .appleIntelligence {
-            return "Apple On-Device"
-        }
-        return "\(config.provider.displayName) · \(activeModelDisplay)"
-    }
-
-    var activeStyleName: String {
-        config.style.displayName
-    }
-
-    func cycleStyle() {
-        let styles = DictationStyle.allCases
-        guard let idx = styles.firstIndex(of: config.style) else { return }
-        selectStyle(styles[(idx + 1) % styles.count])
-    }
-
     func selectStyle(_ style: DictationStyle) {
+        cancelAutoStart()
+        guard config.style != style else { return }
         var updated = settingsStore.loadConfig()
         updated.style = style
         settingsStore.saveConfig(updated)
@@ -155,22 +144,27 @@ final class KeyboardViewModel {
     private let pipeline: DictationPipeline
     private let webCapture: KeyboardWebCapture
 
-    private var proxyProvider: (() -> UITextDocumentProxy?)?
-    private var advanceInputModeHandler: (() -> Void)?
-    private var openURLHandler: ((URL) -> Void)?
+    @ObservationIgnored private var proxyProvider: (() -> UITextDocumentProxy?)?
+    @ObservationIgnored private var advanceInputModeHandler: (() -> Void)?
+    @ObservationIgnored private var handleInputModeListHandler: ((UIView, UIEvent) -> Void)?
+    @ObservationIgnored private var openURLHandler: ((URL) -> Void)?
 
-    private var isKeyboardVisible = false
-    private var hasAutoStartedThisAppearance = false
-    private var sessionID: UInt64 = 0
-    private var isStartingCapture = false
-    private var pendingReleaseWhileStarting = false
-    private var activeRecordingStartedAt: Date?
-    private var retryableWavURL: URL?
+    @ObservationIgnored private var isKeyboardVisible = false
+    @ObservationIgnored private var hasAutoStartedThisAppearance = false
+    @ObservationIgnored private var didSweepOrphanedAudio = false
+    @ObservationIgnored private var sessionID: UInt64 = 0
+    @ObservationIgnored private var isStartingCapture = false
+    @ObservationIgnored private var pendingReleaseWhileStarting = false
+    @ObservationIgnored private var activeRecordingStartedAt: Date?
+    @ObservationIgnored private var retryableWavURL: URL?
 
-    private var autoStartTask: Task<Void, Never>?
-    private var startTask: Task<Void, Never>?
-    private var pipelineTask: Task<Void, Never>?
-    private var statusResetTask: Task<Void, Never>?
+    @ObservationIgnored private var autoStartTask: Task<Void, Never>?
+    @ObservationIgnored private var startTask: Task<Void, Never>?
+    @ObservationIgnored private var pipelineTask: Task<Void, Never>?
+    @ObservationIgnored private var statusResetTask: Task<Void, Never>?
+
+    @ObservationIgnored private var impactGenerators: [UIImpactFeedbackGenerator.FeedbackStyle: UIImpactFeedbackGenerator] = [:]
+    @ObservationIgnored private lazy var notificationGenerator = UINotificationFeedbackGenerator()
 
     init(
         settingsStore: DictationSettingsStore = .shared,
@@ -191,10 +185,12 @@ final class KeyboardViewModel {
     func bind(
         proxyProvider: @escaping () -> UITextDocumentProxy?,
         advanceInputMode: @escaping () -> Void,
+        handleInputModeList: @escaping (UIView, UIEvent) -> Void,
         openURL: @escaping (URL) -> Void
     ) {
         self.proxyProvider = proxyProvider
         self.advanceInputModeHandler = advanceInputMode
+        self.handleInputModeListHandler = handleInputModeList
         self.openURLHandler = openURL
     }
 
@@ -207,18 +203,27 @@ final class KeyboardViewModel {
         hasAutoStartedThisAppearance = false
         autoStartTask?.cancel()
         autoStartTask = nil
-        self.hasFullAccess = hasFullAccess
-        self.needsInputModeSwitchKey = needsInputModeSwitchKey
-        refreshEnvironment()
+        if self.hasFullAccess != hasFullAccess {
+            self.hasFullAccess = hasFullAccess
+        }
+        if self.needsInputModeSwitchKey != needsInputModeSwitchKey {
+            self.needsInputModeSwitchKey = needsInputModeSwitchKey
+        }
+        _ = refreshEnvironment()
         webCapture.attach(to: hostView)
-        webCapture.prewarmIfPermitted(hasFullAccess: hasFullAccess)
-        KeyboardLocalSTTRunner.shared.warmUpIfNeeded(for: config.transcriptionEngine)
+        // Sequence warmups so WKWebView settles before Cohere Nano checks memory headroom.
+        let engine = config.transcriptionEngine
+        webCapture.prewarmIfPermitted(hasFullAccess: hasFullAccess) { [weak self] in
+            guard let self, self.isKeyboardVisible, self.hasFullAccess else { return }
+            KeyboardLocalSTTRunner.shared.warmUpIfNeeded(for: engine)
+        }
+        sweepOrphanedTempAudioOnce()
     }
 
     func handleDidAppear() {
         guard isKeyboardVisible, !hasAutoStartedThisAppearance else { return }
-        refreshEnvironment()
-        guard config.autoStartOnOpen, setupIssue == nil else { return }
+        // Don't hijack the screen if a held dictation is waiting for one-tap paste.
+        guard config.autoStartOnOpen, setupIssue == nil, heldDictation == nil else { return }
         switch state {
         case .idle, .inserted:
             break
@@ -234,7 +239,8 @@ final class KeyboardViewModel {
             guard self.isKeyboardVisible,
                   !self.hasAutoStartedThisAppearance,
                   self.config.autoStartOnOpen,
-                  self.setupIssue == nil else { return }
+                  self.setupIssue == nil,
+                  self.heldDictation == nil else { return }
             switch self.state {
             case .idle, .inserted:
                 self.hasAutoStartedThisAppearance = true
@@ -246,15 +252,18 @@ final class KeyboardViewModel {
     }
 
     func handleInputModeSwitchKeyChanged(_ needsSwitchKey: Bool) {
-        needsInputModeSwitchKey = needsSwitchKey
+        if needsInputModeSwitchKey != needsSwitchKey {
+            needsInputModeSwitchKey = needsSwitchKey
+        }
     }
 
     func handleTextDidChange() {
         guard let expected = lastInsertedText else { return }
-        guard let before = proxyProvider?()?.documentContextBeforeInput,
-              before.hasSuffix(expected) else {
-            lastInsertedText = nil
+        guard let before = proxyProvider?()?.documentContextBeforeInput else {
             return
+        }
+        if !Self.contextMatchesInsertedTail(before: before, inserted: expected) {
+            lastInsertedText = nil
         }
     }
 
@@ -263,6 +272,7 @@ final class KeyboardViewModel {
         hasAutoStartedThisAppearance = false
         autoStartTask?.cancel()
         autoStartTask = nil
+        KeyboardLocalSTTRunner.shared.cancelWarmUp()
         // If actively connecting or recording when keyboard dismisses, release the mic cleanly.
         // If already transcribing/cleaning up, let pipelineTask finish so it saves HeldDictation!
         if state.isActiveCapture {
@@ -272,7 +282,7 @@ final class KeyboardViewModel {
 
     func handleMemoryWarning() {
         KeyboardLocalSTTRunner.shared.handleMemoryWarning()
-        if !state.isActiveCapture {
+        if !state.isActiveCapture && !webCapture.isBusy {
             webCapture.teardown()
         }
     }
@@ -284,27 +294,97 @@ final class KeyboardViewModel {
         autoStartTask = nil
         startTask?.cancel()
         startTask = nil
+        pipelineTask?.cancel()
+        pipelineTask = nil
         statusResetTask?.cancel()
         statusResetTask = nil
         clearRetryableAudio()
         webCapture.teardown()
     }
 
-    func refreshEnvironment() {
+    @discardableResult
+    func refreshEnvironment() -> APIKeys {
         let latestConfig = settingsStore.loadConfig()
-        config = latestConfig
-        let keys = keychain.loadKeys()
-        isAPIReady = keys.isReady(for: latestConfig)
-        heldDictation = settingsStore.loadHeldDictation()
+        if config != latestConfig {
+            config = latestConfig
+        }
+        let keys: APIKeys
+        let ready: Bool
+        var appleUnavailable: String? = nil
+        if latestConfig.provider.requiresAPIKey {
+            keys = keychain.loadKeys()
+            ready = keys.isReady(for: latestConfig)
+        } else {
+            keys = APIKeys()
+            ready = true
+            switch latestConfig.provider {
+            case .applePrivateCloud:
+                let status = ApplePrivateCloudCleaner.availability()
+                // Only block on permanent eligibility/OS issues; offline or quota falls back cleanly.
+                if case .deviceNotEligible = status {
+                    appleUnavailable = status.shortStatus
+                } else if case .requiresIOS27 = status {
+                    appleUnavailable = status.shortStatus
+                }
+            case .appleIntelligence:
+                let status = AppleOnDeviceCleaner.availability()
+                if !status.isAvailable {
+                    appleUnavailable = status.shortStatus
+                }
+            case .openAI, .anthropic, .gemini:
+                break
+            }
+        }
+        if isAPIReady != ready {
+            isAPIReady = ready
+        }
+        if appleCleanupUnavailableReason != appleUnavailable {
+            appleCleanupUnavailableReason = appleUnavailable
+        }
+        let latestHeld = settingsStore.loadHeldDictation()
+        if heldDictation != latestHeld {
+            heldDictation = latestHeld
+        }
+        return keys
+    }
+
+    private func cancelAutoStart() {
+        autoStartTask?.cancel()
+        autoStartTask = nil
+        hasAutoStartedThisAppearance = true
+    }
+
+    private func sweepOrphanedTempAudioOnce() {
+        guard !didSweepOrphanedAudio else { return }
+        didSweepOrphanedAudio = true
+        let maxAge = Self.staleTempAudioAge
+        let activeRetryURL = retryableWavURL
+        Task.detached(priority: .utility) {
+            let fm = FileManager.default
+            let tmpDir = fm.temporaryDirectory
+            guard let files = try? fm.contentsOfDirectory(
+                at: tmpDir,
+                includingPropertiesForKeys: [.contentModificationDateKey],
+                options: [.skipsHiddenFiles]
+            ) else { return }
+            let cutoff = Date().addingTimeInterval(-maxAge)
+            for file in files {
+                let name = file.lastPathComponent
+                guard name.hasPrefix("cleardictation-"), name.hasSuffix(".wav") else { continue }
+                if file == activeRetryURL { continue }
+                let modDate = (try? file.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+                if modDate < cutoff {
+                    try? fm.removeItem(at: file)
+                }
+            }
+        }
     }
 
     // MARK: - Dictation Controls
 
     func beginHoldToTalk() {
-        autoStartTask?.cancel()
-        autoStartTask = nil
-        hasAutoStartedThisAppearance = true
-        refreshEnvironment()
+        cancelAutoStart()
+        _ = refreshEnvironment()
         guard ensureReadyForDictation() else { return }
 
         switch state {
@@ -332,12 +412,12 @@ final class KeyboardViewModel {
                 showTransientError("Hold until mic is ready", duration: 2.0)
             }
 
-        case .recording(let startedAt, let locked, let level):
+        case .recording(let startedAt, let locked):
             guard !locked else { return }
             if elapsed < Self.quickTapLockThreshold {
                 // Quick tap seamlessly transitions into Hands-Free recording instead of erroring.
                 pendingReleaseWhileStarting = false
-                state = .recording(startedAt: startedAt, locked: true, level: level)
+                state = .recording(startedAt: startedAt, locked: true)
                 triggerImpact(.medium)
                 return
             }
@@ -354,10 +434,26 @@ final class KeyboardViewModel {
         }
     }
 
+    /// Explicitly stops an active recording (whether locked or unlocked) and starts transcription.
+    func finishRecording() {
+        cancelAutoStart()
+        switch state {
+        case .connecting:
+            cancelActiveRecording()
+            triggerImpact(.light)
+        case .recording:
+            if isStartingCapture {
+                cancelActiveRecording()
+            } else {
+                stopAndTranscribe()
+            }
+        default:
+            break
+        }
+    }
+
     func toggleHandsFreeLock() {
-        autoStartTask?.cancel()
-        autoStartTask = nil
-        hasAutoStartedThisAppearance = true
+        cancelAutoStart()
         switch state {
         case .connecting(let locked):
             if locked {
@@ -369,7 +465,7 @@ final class KeyboardViewModel {
                 triggerImpact(.medium)
             }
 
-        case .recording(let startedAt, let locked, let level):
+        case .recording(let startedAt, let locked):
             if locked {
                 if isStartingCapture {
                     cancelActiveRecording()
@@ -378,12 +474,12 @@ final class KeyboardViewModel {
                 }
             } else {
                 pendingReleaseWhileStarting = false
-                state = .recording(startedAt: startedAt, locked: true, level: level)
+                state = .recording(startedAt: startedAt, locked: true)
                 triggerImpact(.medium)
             }
 
         case .idle, .inserted, .error:
-            refreshEnvironment()
+            _ = refreshEnvironment()
             guard ensureReadyForDictation() else { return }
             startRecording(locked: true)
 
@@ -393,9 +489,7 @@ final class KeyboardViewModel {
     }
 
     func cancelActiveOperation() {
-        autoStartTask?.cancel()
-        autoStartTask = nil
-        hasAutoStartedThisAppearance = true
+        cancelAutoStart()
         statusResetTask?.cancel()
         statusResetTask = nil
         clearRetryableAudio()
@@ -407,6 +501,9 @@ final class KeyboardViewModel {
             sessionID &+= 1
             pipelineTask?.cancel()
             pipelineTask = nil
+            if webCapture.isBusy {
+                webCapture.cancelCapture()
+            }
             state = .idle
             triggerImpact(.light)
         }
@@ -416,6 +513,7 @@ final class KeyboardViewModel {
         if case .error = state {
             statusResetTask?.cancel()
             statusResetTask = nil
+            clearRetryableAudio()
             state = .idle
         }
     }
@@ -428,7 +526,7 @@ final class KeyboardViewModel {
             return
         }
 
-        refreshEnvironment()
+        let keys = refreshEnvironment()
         guard ensureReadyForDictation() else { return }
 
         statusResetTask?.cancel()
@@ -439,11 +537,23 @@ final class KeyboardViewModel {
         triggerImpact(.light)
 
         let activeConfig = config
-        let keys = keychain.loadKeys()
         runPipeline(wavURL: wavURL, config: activeConfig, keys: keys, sessionID: currentSession)
     }
 
     func openCompanionSettings() {
+        if let issue = setupIssue {
+            if !hasFullAccess {
+                // iOS blocks extensionContext.open(_:) when Allow Full Access is off;
+                // show inline Settings instructions so tapping still gives clear guidance.
+                triggerNotification(.warning)
+                showTransientError(issue.guidanceText, duration: 5.5)
+                return
+            }
+            if let url = issue.deepLinkURL {
+                openURLHandler?(url)
+                return
+            }
+        }
         guard let url = URL(string: "cleardictation://settings") else { return }
         openURLHandler?(url)
     }
@@ -451,18 +561,24 @@ final class KeyboardViewModel {
     // MARK: - Held Dictation Recovery
 
     func insertHeldDictation() {
+        cancelAutoStart()
         guard let held = heldDictation else { return }
-        let inserted = insertFormattedText(held.text)
+        let trimmed = held.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            settingsStore.clearHeldDictation()
+            heldDictation = nil
+            return
+        }
+        guard let inserted = insertFormattedText(trimmed) else { return }
         settingsStore.clearHeldDictation()
         heldDictation = nil
-
-        guard let inserted else { return }
         lastInsertedText = inserted
         triggerNotification(.success)
-        showInsertedPreview(held.text)
+        showInsertedStatus(.cleaned)
     }
 
     func dismissHeldDictation() {
+        cancelAutoStart()
         settingsStore.clearHeldDictation()
         heldDictation = nil
         triggerImpact(.light)
@@ -471,11 +587,14 @@ final class KeyboardViewModel {
     // MARK: - Utility Keys
 
     func undoLastDictation() {
+        cancelAutoStart()
         guard let inserted = lastInsertedText, !inserted.isEmpty, let proxy = proxyProvider?() else { return }
         lastInsertedText = nil
 
-        // Only delete if the cursor is still immediately after the inserted dictation.
-        guard let before = proxy.documentContextBeforeInput, before.hasSuffix(inserted) else {
+        // Match against trailing line/suffix because iOS `documentContextBeforeInput` stops at `\n`
+        // and truncates long contexts.
+        guard let before = proxy.documentContextBeforeInput,
+              Self.contextMatchesInsertedTail(before: before, inserted: inserted) else {
             return
         }
 
@@ -491,18 +610,21 @@ final class KeyboardViewModel {
     }
 
     func insertSpace() {
+        cancelAutoStart()
         lastInsertedText = nil
         proxyProvider?()?.insertText(" ")
         triggerImpact(.light)
     }
 
     func insertReturn() {
+        cancelAutoStart()
         lastInsertedText = nil
         proxyProvider?()?.insertText("\n")
         triggerImpact(.light)
     }
 
     func deleteBackward(withHaptic: Bool = true) {
+        cancelAutoStart()
         lastInsertedText = nil
         proxyProvider?()?.deleteBackward()
         if withHaptic {
@@ -510,10 +632,36 @@ final class KeyboardViewModel {
         }
     }
 
+    private static func contextMatchesInsertedTail(before: String, inserted: String) -> Bool {
+        let expectedTail = inserted.split(separator: "\n", omittingEmptySubsequences: false)
+            .last
+            .map(String.init) ?? inserted
+        if expectedTail.isEmpty {
+            return before.isEmpty
+        }
+        if before.hasSuffix(expectedTail) {
+            return true
+        }
+        // Host fields may truncate long contexts to a shorter suffix of the current line.
+        if !before.isEmpty && before.count < expectedTail.count && expectedTail.hasSuffix(before) {
+            return true
+        }
+        return false
+    }
+
     func advanceToNextInputMode() {
         autoStartTask?.cancel()
         autoStartTask = nil
         advanceInputModeHandler?()
+    }
+
+    func handleInputModeList(from view: UIView, with event: UIEvent) {
+        cancelAutoStart()
+        if let handler = handleInputModeListHandler {
+            handler(view, event)
+        } else {
+            advanceInputModeHandler?()
+        }
     }
 
     // MARK: - Smart Spacing
@@ -566,19 +714,20 @@ final class KeyboardViewModel {
                     onLive: { [weak self] in
                         guard let self, self.sessionID == currentSession else { return }
                         guard case .connecting(let currentLocked) = self.state else { return }
-                        self.state = .recording(startedAt: Date(), locked: currentLocked, level: 0)
+                        self.state = .recording(startedAt: Date(), locked: currentLocked)
                         // Crisp tactile "Go!" cue the instant CoreAudio begins delivering real frames.
                         self.triggerImpact(.rigid)
                     },
                     onLevel: { [weak self] peak in
                         guard let self, self.sessionID == currentSession else { return }
-                        if case .recording(let started, let isLocked, let previousLevel) = self.state {
-                            // Smooth level slightly for fluid visual rings and rolling waveform bars.
-                            let smoothed = max(peak, previousLevel * 0.65)
-                            self.state = .recording(startedAt: started, locked: isLocked, level: smoothed)
+                        if case .recording = self.state {
                             let barHeight = min(1.0, max(0.08, pow(peak, 0.65)))
-                            self.recentAudioLevels.removeFirst()
-                            self.recentAudioLevels.append(barHeight)
+                            var updated = self.recentAudioLevels
+                            if !updated.isEmpty {
+                                updated.removeFirst()
+                            }
+                            updated.append(barHeight)
+                            self.recentAudioLevels = updated
                         }
                     },
                     onError: { [weak self] message in
@@ -595,7 +744,7 @@ final class KeyboardViewModel {
                 self.isStartingCapture = false
 
                 if self.pendingReleaseWhileStarting,
-                   case .recording(_, let isLocked, _) = self.state,
+                   case .recording(_, let isLocked) = self.state,
                    !isLocked {
                     self.pendingReleaseWhileStarting = false
                     self.stopAndTranscribe()
@@ -638,10 +787,8 @@ final class KeyboardViewModel {
         state = .transcribing
         triggerImpact(.light)
 
-        let activeConfig = settingsStore.loadConfig()
-        config = activeConfig
-        let keys = keychain.loadKeys()
-        isAPIReady = keys.isReady(for: activeConfig)
+        let keys = refreshEnvironment()
+        let activeConfig = config
 
         pipelineTask?.cancel()
         pipelineTask = Task { @MainActor [weak self] in
@@ -692,7 +839,9 @@ final class KeyboardViewModel {
                     keys: keys,
                     onStage: { [weak self] stage in
                         Task { @MainActor [weak self] in
-                            guard let self, self.sessionID == currentSession else { return }
+                            guard let self,
+                                  self.sessionID == currentSession,
+                                  self.state.isProcessing else { return }
                             switch stage {
                             case .transcribing:
                                 self.state = .transcribing
@@ -707,24 +856,10 @@ final class KeyboardViewModel {
                 )
 
                 guard self.sessionID == currentSession, !Task.isCancelled else { return }
+                self.pipelineTask = nil
 
                 // Audio succeeded — remove temp WAV file now.
                 self.clearRetryableAudio()
-
-                if activeConfig.saveHistory {
-                    let historyItem = DictationHistoryItem(
-                        id: UUID(),
-                        createdAt: Date(),
-                        rawTranscript: result.rawTranscript,
-                        cleanedText: result.cleanedText,
-                        provider: activeConfig.provider,
-                        model: self.activeModelDisplay,
-                        transcriptionMs: result.transcriptionMs,
-                        cleanupMs: result.cleanupMs,
-                        cachedInputTokens: result.cachedInputTokens
-                    )
-                    self.settingsStore.appendHistory(historyItem)
-                }
 
                 let cleaned = result.cleanedText.trimmingCharacters(in: .whitespacesAndNewlines)
                 guard !cleaned.isEmpty else {
@@ -732,29 +867,52 @@ final class KeyboardViewModel {
                     return
                 }
 
+                if activeConfig.saveHistory {
+                    let historyItem = DictationHistoryItem(
+                        id: UUID(),
+                        createdAt: Date(),
+                        rawTranscript: result.rawTranscript,
+                        cleanedText: cleaned,
+                        provider: activeConfig.provider,
+                        model: Self.modelLabel(
+                            for: activeConfig,
+                            usedOfflineFallback: result.usedOfflineFallback,
+                            cleanupMs: result.cleanupMs
+                        ),
+                        transcriptionMs: result.transcriptionMs,
+                        cleanupMs: result.cleanupMs,
+                        cachedInputTokens: result.cachedInputTokens
+                    )
+                    self.settingsStore.appendHistory(historyItem)
+                }
+
                 if self.isKeyboardVisible, self.proxyProvider?() != nil {
                     let inserted = self.insertFormattedText(cleaned)
                     self.lastInsertedText = inserted
                     self.triggerNotification(.success)
-                    let previewText: String
+                    let status: InsertionStatus
                     if result.usedOfflineFallback {
                         if result.cleanupMs == 0 || result.cleanedText == result.rawTranscript {
-                            previewText = "RAW FALLBACK · \(cleaned)"
+                            status = .rawFallback
                         } else {
-                            previewText = "ON-DEVICE FALLBACK · \(cleaned)"
+                            status = .onDeviceFallback
                         }
                     } else {
-                        previewText = cleaned
+                        status = .cleaned
                     }
-                    self.showInsertedPreview(previewText)
+                    self.showInsertedStatus(status)
                 } else {
                     // Keyboard dismissed mid-flight: preserve cleaned text for one-tap recovery next time.
-                    self.settingsStore.saveHeldDictation(cleaned)
-                    self.heldDictation = self.settingsStore.loadHeldDictation()
+                    self.heldDictation = self.settingsStore.saveHeldDictation(cleaned)
                     self.state = .idle
+                }
+            } catch is CancellationError {
+                if self.sessionID == currentSession {
+                    self.pipelineTask = nil
                 }
             } catch {
                 guard self.sessionID == currentSession, !Task.isCancelled else { return }
+                self.pipelineTask = nil
                 self.triggerNotification(.error)
                 // Keep retryableWavURL on network/API errors so user can tap Retry without re-speaking.
                 let isRetryable = Self.isRetryableError(error)
@@ -774,7 +932,9 @@ final class KeyboardViewModel {
             try? FileManager.default.removeItem(at: url)
             retryableWavURL = nil
         }
-        canRetryLastCapture = false
+        if canRetryLastCapture {
+            canRetryLastCapture = false
+        }
     }
 
     @discardableResult
@@ -786,9 +946,9 @@ final class KeyboardViewModel {
         return formatted
     }
 
-    private func showInsertedPreview(_ preview: String) {
+    private func showInsertedStatus(_ status: InsertionStatus) {
         statusResetTask?.cancel()
-        state = .inserted(preview: preview)
+        state = .inserted(status)
         statusResetTask = Task { @MainActor [weak self] in
             try? await Task.sleep(for: .seconds(2.4))
             guard let self, !Task.isCancelled else { return }
@@ -805,12 +965,21 @@ final class KeyboardViewModel {
             try? await Task.sleep(for: .seconds(duration))
             guard let self, !Task.isCancelled else { return }
             if case .error = self.state {
+                self.clearRetryableAudio()
                 self.state = .idle
             }
         }
     }
 
     private static func isRetryableError(_ error: Error) -> Bool {
+        if let sttError = error as? AppleOnDeviceTranscriberError {
+            switch sttError {
+            case .unavailableOnPlatform, .unsupportedLanguage:
+                return false
+            case .assetInstallFailed, .timedOut:
+                return true
+            }
+        }
         if let pccError = error as? ApplePrivateCloudCleanupError {
             if case .unavailable = pccError {
                 return false
@@ -891,15 +1060,20 @@ final class KeyboardViewModel {
 
     private func triggerImpact(_ style: UIImpactFeedbackGenerator.FeedbackStyle) {
         guard config.hapticsEnabled else { return }
-        let generator = UIImpactFeedbackGenerator(style: style)
-        generator.prepare()
+        let generator: UIImpactFeedbackGenerator
+        if let cached = impactGenerators[style] {
+            generator = cached
+        } else {
+            generator = UIImpactFeedbackGenerator(style: style)
+            impactGenerators[style] = generator
+        }
         generator.impactOccurred()
+        generator.prepare()
     }
 
     private func triggerNotification(_ type: UINotificationFeedbackGenerator.FeedbackType) {
         guard config.hapticsEnabled else { return }
-        let generator = UINotificationFeedbackGenerator()
-        generator.prepare()
-        generator.notificationOccurred(type)
+        notificationGenerator.notificationOccurred(type)
+        notificationGenerator.prepare()
     }
 }

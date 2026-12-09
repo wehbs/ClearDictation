@@ -6,6 +6,7 @@ import SwiftUI
 struct DictationSettingsPage: View {
     @Bindable var viewModel: AppViewModel
     @State private var localModels = CohereNanoDownloadManager.shared
+    @State private var showRemoveModelConfirmation = false
 
     var body: some View {
         PlainPageScaffold(title: "Dictation") {
@@ -103,8 +104,8 @@ struct DictationSettingsPage: View {
             PlainSectionHeader(title: "Style")
 
             PlainCard {
-                ForEach(Array(DictationStyle.allCases.enumerated()), id: \.element.id) { index, style in
-                    if index > 0 {
+                ForEach(DictationStyle.allCases) { style in
+                    if style != DictationStyle.allCases.first {
                         PlainDivider()
                     }
                     let isSelected = viewModel.config.style == style
@@ -117,6 +118,8 @@ struct DictationSettingsPage: View {
                                 HStack(spacing: 6) {
                                     Text(style.displayName)
                                         .font(.body)
+                                        .lineLimit(1)
+                                        .layoutPriority(1)
                                         .foregroundStyle(AppTheme.textBase)
                                     if !linkedDictionaries.isEmpty {
                                         HStack(spacing: 4) {
@@ -148,6 +151,7 @@ struct DictationSettingsPage: View {
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
+                    .accessibilityAddTraits(isSelected ? .isSelected : [])
                 }
             }
 
@@ -167,12 +171,13 @@ struct DictationSettingsPage: View {
                     .font(.subheadline)
                     .foregroundStyle(AppTheme.textBase)
                     .lineLimit(3...6)
+                    .accessibilityLabel("Custom instructions")
 
                     if !viewModel.config.customInstructions.isEmpty {
                         HStack {
                             Spacer()
                             Button("Clear") {
-                                viewModel.config.customInstructions = ""
+                                viewModel.clearCustomInstructions()
                             }
                             .font(.footnote.weight(.medium))
                             .foregroundStyle(AppTheme.textMuted)
@@ -186,10 +191,26 @@ struct DictationSettingsPage: View {
             PlainSectionFooter(text: "Applied on top of the selected Style preset and your Dictionary.")
         }
         .onAppear {
+            viewModel.refreshLiveState()
             localModels.refreshStatus()
         }
         .onChange(of: viewModel.config) { _, _ in
-            viewModel.saveConfig()
+            viewModel.scheduleSaveConfig()
+        }
+        .onDisappear {
+            viewModel.flushPendingConfigSave()
+        }
+        .confirmationDialog(
+            "Remove Cohere Transcribe 2.0 Nano?",
+            isPresented: $showRemoveModelConfirmation,
+            titleVisibility: .visible
+        ) {
+            Button("Remove Model", role: .destructive) {
+                localModels.removeModel()
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("Frees ~440 MB of storage. The keyboard will use Apple Speech until you download it again.")
         }
     }
 
@@ -240,7 +261,7 @@ struct DictationSettingsPage: View {
 
                 case .ready:
                     Button {
-                        localModels.removeModel()
+                        showRemoveModelConfirmation = true
                     } label: {
                         Text("Remove")
                             .font(.footnote.weight(.medium))
@@ -264,6 +285,26 @@ struct DictationSettingsPage: View {
                     .foregroundStyle(AppTheme.danger)
             }
 
+            if localModels.isInstalled && localModels.wasKeyboardLoadInterrupted {
+                HStack(spacing: 10) {
+                    Text("Paused in keyboard after a recent memory limit. Using Apple Speech for now.")
+                        .font(.footnote)
+                        .foregroundStyle(AppTheme.warning)
+                    Spacer(minLength: 6)
+                    Button {
+                        localModels.resetKeyboardCrashGuard()
+                    } label: {
+                        Text("Retry")
+                            .font(.footnote.weight(.medium))
+                            .foregroundStyle(AppTheme.textBase)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5)
+                            .background(AppTheme.layer02, in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+
             if !localModels.isKeyboardHardwareEligible {
                 Text("Keyboard Neural Engine runtime requires an 8 GB+ iPhone. This device automatically falls back to Apple Speech in the keyboard.")
                     .font(.footnote)
@@ -285,31 +326,47 @@ struct DictationSettingsPage: View {
             return "Verifying SHA-256 & compiling Core ML…"
         case .warmingNeuralEngine:
             return "Optimizing for Apple Neural Engine (one-time)…"
-        case .ready(let bytesOnDisk):
+        case .ready(let bytesOnDisk, let aneWarmed):
             let size = ByteCountFormatter.string(fromByteCount: max(bytesOnDisk, CohereNanoModelStore.release.bytes), countStyle: .file)
-            return "Ready in keyboard (\(size) · ANE ready)"
+            if !localModels.isKeyboardHardwareEligible {
+                return "Installed (\(size) · falls back to Apple Speech in keyboard)"
+            }
+            return aneWarmed
+                ? "Ready in keyboard (\(size) · ANE ready)"
+                : "Installed (\(size))"
         case .failed:
-            return "Download incomplete · tap Download to retry"
+            return "Install failed · tap Download to retry"
         }
     }
 
     private var appleSpeechRow: some View {
-        HStack(spacing: 10) {
+        let activeLanguageCode = DictationLanguage.resolved(from: viewModel.config.language).rawValue
+        let statusDisplay: (text: String, isError: Bool) = {
+            switch localModels.appleSpeechStatus {
+            case .ready(let code) where code == activeLanguageCode:
+                return ("Apple Speech on-device asset ready", false)
+            case .failed(let code, let message) where code == activeLanguageCode:
+                return (message, true)
+            default:
+                return ("System-managed Apple Speech model · 0 MB app download", false)
+            }
+        }()
+
+        return HStack(spacing: 10) {
             VStack(alignment: .leading, spacing: 2) {
                 Text("Apple Speech On-Device")
                     .font(.subheadline.weight(.medium))
                     .foregroundStyle(AppTheme.textBase)
-                Text(localModels.appleSpeechStatusMessage ?? "System-managed iOS 26 model · 0 MB app download")
+                Text(statusDisplay.text)
                     .font(.footnote)
-                    .foregroundStyle(AppTheme.textMuted)
+                    .foregroundStyle(statusDisplay.isError ? AppTheme.danger : AppTheme.textMuted)
             }
 
             Spacer(minLength: 8)
 
             Button {
                 Task {
-                    let languageCode = DictationLanguage.resolved(from: viewModel.config.language).rawValue
-                    await localModels.prepareAppleSpeech(languageCode: languageCode)
+                    await localModels.prepareAppleSpeech(languageCode: activeLanguageCode)
                 }
             } label: {
                 if localModels.appleSpeechPreparing {
@@ -331,12 +388,10 @@ struct DictationSettingsPage: View {
     }
 }
 
-// MARK: - API Keys & Cleanup Model Page
+// MARK: - Cleanup Model Page
 
 struct APIKeysAndCleanupPage: View {
     @Bindable var viewModel: AppViewModel
-    @State private var appleAvailability: AppleOnDeviceAvailability = AppleOnDeviceCleaner.availability()
-    @State private var pccAvailability: ApplePrivateCloudAvailability = ApplePrivateCloudCleaner.availability()
 
     var body: some View {
         PlainPageScaffold(title: "Cleanup") {
@@ -379,16 +434,16 @@ struct APIKeysAndCleanupPage: View {
 
                     HStack(spacing: 10) {
                         PlainStatusDot(
-                            color: pccAvailability.isAvailable ? AppTheme.success : AppTheme.warning,
+                            color: viewModel.pccAvailability.isAvailable ? AppTheme.success : AppTheme.warning,
                             size: 8
                         )
                         VStack(alignment: .leading, spacing: 2) {
-                            Text("Apple Private Cloud (PCC)")
+                            Text("Apple Private Cloud")
                                 .font(.subheadline.weight(.medium))
                                 .foregroundStyle(AppTheme.textBase)
-                            Text(pccAvailability.shortStatus)
+                            Text(viewModel.pccAvailability.shortStatus)
                                 .font(.footnote)
-                                .foregroundStyle(pccAvailability.isAvailable ? AppTheme.textMuted : AppTheme.warning)
+                                .foregroundStyle(viewModel.pccAvailability.isAvailable ? AppTheme.textMuted : AppTheme.warning)
                         }
                         Spacer()
                         Text("Built-in")
@@ -404,16 +459,16 @@ struct APIKeysAndCleanupPage: View {
 
                     HStack(spacing: 10) {
                         PlainStatusDot(
-                            color: appleAvailability.isAvailable ? AppTheme.success : AppTheme.warning,
+                            color: viewModel.appleAvailability.isAvailable ? AppTheme.success : AppTheme.warning,
                             size: 8
                         )
                         VStack(alignment: .leading, spacing: 2) {
-                            Text("Apple Intelligence (~3B)")
+                            Text("Apple On-Device (~3B)")
                                 .font(.subheadline.weight(.medium))
                                 .foregroundStyle(AppTheme.textBase)
-                            Text(appleAvailability.shortStatus)
+                            Text(viewModel.appleAvailability.shortStatus)
                                 .font(.footnote)
-                                .foregroundStyle(appleAvailability.isAvailable ? AppTheme.textMuted : AppTheme.warning)
+                                .foregroundStyle(viewModel.appleAvailability.isAvailable ? AppTheme.textMuted : AppTheme.warning)
                         }
                         Spacer()
                         Text("Built-in")
@@ -432,11 +487,16 @@ struct APIKeysAndCleanupPage: View {
                             .font(.footnote)
                             .foregroundStyle(AppTheme.textMuted)
 
-                        TextField("Model ID", text: $viewModel.config.model)
-                            .font(.system(.body, design: .monospaced))
-                            .foregroundStyle(AppTheme.textBase)
-                            .textInputAutocapitalization(.never)
-                            .autocorrectionDisabled()
+                        TextField(
+                            "",
+                            text: $viewModel.config.model,
+                            prompt: Text(viewModel.config.provider.defaultModel).foregroundStyle(AppTheme.textFaint)
+                        )
+                        .font(.system(.body, design: .monospaced))
+                        .foregroundStyle(AppTheme.textBase)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .accessibilityLabel("Model ID")
 
                         ScrollView(.horizontal, showsIndicators: false) {
                             HStack(spacing: 8) {
@@ -456,6 +516,7 @@ struct APIKeysAndCleanupPage: View {
                                             .foregroundStyle(isSelected ? AppTheme.textContrast : AppTheme.textBase)
                                     }
                                     .buttonStyle(.plain)
+                                    .accessibilityAddTraits(isSelected ? .isSelected : [])
                                 }
                             }
                         }
@@ -464,20 +525,36 @@ struct APIKeysAndCleanupPage: View {
 
                     if viewModel.config.provider == .openAI {
                         PlainDivider()
-                        HStack {
+                        HStack(spacing: 12) {
                             Text("OpenAI Service Tier")
                                 .foregroundStyle(AppTheme.textBase)
-                            Spacer()
-                            Picker("OpenAI Service Tier", selection: $viewModel.config.openAIServiceTier) {
+                            Spacer(minLength: 12)
+                            Menu {
                                 ForEach(OpenAIServiceTier.allCases) { tier in
-                                    Text(tier.rawValue.capitalized).tag(tier)
+                                    Button {
+                                        viewModel.config.openAIServiceTier = tier
+                                    } label: {
+                                        if viewModel.config.openAIServiceTier == tier {
+                                            Label(tier.displayName, systemImage: "checkmark")
+                                        } else {
+                                            Text(tier.displayName)
+                                        }
+                                    }
                                 }
+                            } label: {
+                                HStack(spacing: 5) {
+                                    Text(viewModel.config.openAIServiceTier.displayName)
+                                        .font(.body)
+                                        .lineLimit(1)
+                                    Image(systemName: "chevron.up.chevron.down")
+                                        .font(.system(size: 11, weight: .semibold))
+                                }
+                                .foregroundStyle(AppTheme.textMuted)
                             }
-                            .labelsHidden()
-                            .tint(AppTheme.textMuted)
+                            .accessibilityLabel("OpenAI Service Tier: \(viewModel.config.openAIServiceTier.displayName)")
                         }
                         .padding(.horizontal, 16)
-                        .padding(.vertical, 10)
+                        .padding(.vertical, 12)
                     }
 
                     if viewModel.config.provider == .openAI || viewModel.config.provider == .anthropic {
@@ -488,7 +565,7 @@ struct APIKeysAndCleanupPage: View {
                                 .foregroundStyle(AppTheme.textMuted)
                             Picker("Reasoning Effort", selection: $viewModel.config.reasoningEffort) {
                                 ForEach(ReasoningEffort.allCases) { effort in
-                                    Text(effort.rawValue.capitalized).tag(effort)
+                                    Text(effort.displayName).tag(effort)
                                 }
                             }
                             .pickerStyle(.segmented)
@@ -516,13 +593,21 @@ struct APIKeysAndCleanupPage: View {
                         .tint(AppTheme.success)
                         .padding(.horizontal, 16)
                         .padding(.vertical, 12)
+
+                    if viewModel.config.fallbackToAppleOnDeviceCleanup && !viewModel.appleAvailability.isAvailable {
+                        PlainDivider()
+                        HStack(spacing: 8) {
+                            PlainStatusDot(color: AppTheme.warning, size: 7)
+                            Text("Apple On-Device unavailable: \(viewModel.appleAvailability.shortStatus)")
+                                .font(.footnote)
+                                .foregroundStyle(AppTheme.warning)
+                        }
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 10)
+                    }
                 }
 
-                PlainSectionFooter(
-                    text: viewModel.config.fallbackToAppleOnDeviceCleanup
-                        ? "When offline or at quota limit, runs Apple On-Device (~3B) cleanup before falling back to raw local transcription."
-                        : "Default: inserts the raw transcription from your local speech model directly when offline or at quota limit."
-                )
+                PlainSectionFooter(text: offlineFallbackFooter)
             }
 
             if viewModel.config.provider.requiresAPIKey {
@@ -533,7 +618,6 @@ struct APIKeysAndCleanupPage: View {
                     case .openAI:
                         PlainAPIKeyRow(
                             title: "OpenAI",
-                            badge: nil,
                             placeholder: "sk-…",
                             text: $viewModel.keys.openAI,
                             isSaved: viewModel.isKeySaved(viewModel.keys.openAI, comparedTo: viewModel.savedKeysSnapshot.openAI)
@@ -541,7 +625,6 @@ struct APIKeysAndCleanupPage: View {
                     case .anthropic:
                         PlainAPIKeyRow(
                             title: "Anthropic",
-                            badge: nil,
                             placeholder: "sk-ant-…",
                             text: $viewModel.keys.anthropic,
                             isSaved: viewModel.isKeySaved(viewModel.keys.anthropic, comparedTo: viewModel.savedKeysSnapshot.anthropic)
@@ -549,7 +632,6 @@ struct APIKeysAndCleanupPage: View {
                     case .gemini:
                         PlainAPIKeyRow(
                             title: "Google Gemini",
-                            badge: nil,
                             placeholder: "AIza…",
                             text: $viewModel.keys.gemini,
                             isSaved: viewModel.isKeySaved(viewModel.keys.gemini, comparedTo: viewModel.savedKeysSnapshot.gemini)
@@ -591,7 +673,7 @@ struct APIKeysAndCleanupPage: View {
                             .foregroundStyle(viewModel.areKeysConfigured ? AppTheme.textBase : AppTheme.textFaint)
                             .frame(maxWidth: .infinity)
                             .frame(height: 38)
-                            .background(AppTheme.layer02, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                            .background(AppTheme.layer02, in: RoundedRectangle(cornerRadius: AppTheme.controlRadius, style: .continuous))
                         }
                         .buttonStyle(.plain)
                         .disabled(viewModel.isTestingConnections || !viewModel.areKeysConfigured)
@@ -609,30 +691,41 @@ struct APIKeysAndCleanupPage: View {
             }
         }
         .onAppear {
-            appleAvailability = AppleOnDeviceCleaner.availability()
-            pccAvailability = ApplePrivateCloudCleaner.availability()
+            viewModel.refreshLiveState()
         }
         .onChange(of: viewModel.keys) { _, _ in
             viewModel.scheduleSaveKeys()
         }
         .onChange(of: viewModel.config) { _, _ in
-            viewModel.saveConfig()
+            viewModel.scheduleSaveConfig()
         }
         .onDisappear {
             viewModel.flushPendingKeySave()
+            viewModel.flushPendingConfigSave()
+            viewModel.cancelConnectionTest()
         }
     }
 
     private var cleanupSectionFooter: String {
         if viewModel.config.provider == .applePrivateCloud {
-            return pccAvailability.detailMessage(
+            return viewModel.pccAvailability.detailMessage(
                 fallbackToOnDevice: viewModel.config.fallbackToAppleOnDeviceCleanup
             )
         }
         if viewModel.config.provider == .appleIntelligence {
-            return appleAvailability.detailMessage
+            return viewModel.appleAvailability.detailMessage
         }
         return "Choose a preset for \(viewModel.config.provider.displayName) or enter any custom model ID. Uses the full cloud cleanup prompt."
+    }
+
+    private var offlineFallbackFooter: String {
+        let condition = viewModel.config.provider == .applePrivateCloud
+            ? "when offline or at quota limit"
+            : "when offline"
+        if viewModel.config.fallbackToAppleOnDeviceCleanup {
+            return "Runs Apple On-Device (~3B) cleanup \(condition) before falling back to raw local transcription."
+        }
+        return "Default: inserts the raw transcription from your local speech model directly \(condition)."
     }
 }
 
@@ -697,8 +790,8 @@ struct HistoryAndPrivacyPage: View {
                 }
             } else {
                 PlainCard {
-                    ForEach(Array(viewModel.history.enumerated()), id: \.element.id) { index, item in
-                        if index > 0 {
+                    ForEach(viewModel.history) { item in
+                        if item.id != viewModel.history.first?.id {
                             PlainDivider()
                         }
                         Button {
@@ -719,6 +812,7 @@ struct HistoryAndPrivacyPage: View {
                                     Text("\(item.transcriptionMs + item.cleanupMs) ms")
                                 }
                                 .font(.caption)
+                                .lineLimit(1)
                                 .foregroundStyle(AppTheme.textFaint)
                             }
                             .frame(maxWidth: .infinity, alignment: .leading)
@@ -731,20 +825,24 @@ struct HistoryAndPrivacyPage: View {
                 }
             }
         }
+        .onAppear {
+            viewModel.refreshHistory()
+        }
         .onChange(of: viewModel.config) { _, _ in
             viewModel.saveConfig()
         }
         .sheet(item: $selectedItem) { item in
             HistoryDetailSheet(
                 item: item,
-                onCopyCleaned: { viewModel.copyToClipboard(item.cleanedText) },
-                onCopyRaw: { viewModel.copyToClipboard(item.rawTranscript, toast: "Raw transcript copied") },
+                onCopyCleaned: { UIPasteboard.general.string = item.cleanedText },
+                onCopyRaw: { UIPasteboard.general.string = item.rawTranscript },
                 onDelete: {
                     viewModel.deleteHistoryItem(item)
                     selectedItem = nil
                 }
             )
             .preferredColorScheme(.dark)
+            .tint(AppTheme.textBase)
         }
         .confirmationDialog("Clear Recording History?", isPresented: $showClearConfirmation, titleVisibility: .visible) {
             Button("Clear All", role: .destructive) {
@@ -759,7 +857,6 @@ struct HistoryAndPrivacyPage: View {
 
 private struct PlainAPIKeyRow: View {
     let title: String
-    let badge: String?
     let placeholder: String
     @Binding var text: String
     let isSaved: Bool
@@ -772,15 +869,6 @@ private struct PlainAPIKeyRow: View {
                 Text(title)
                     .font(.subheadline.weight(.medium))
                     .foregroundStyle(AppTheme.textBase)
-
-                if let badge {
-                    Text(badge)
-                        .font(.caption2.weight(.semibold))
-                        .padding(.horizontal, 7)
-                        .padding(.vertical, 2)
-                        .background(AppTheme.layer02, in: Capsule())
-                        .foregroundStyle(AppTheme.textBase)
-                }
 
                 Spacer()
 
@@ -806,7 +894,7 @@ private struct PlainAPIKeyRow: View {
                 .foregroundStyle(AppTheme.textBase)
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled()
-                .textContentType(.password)
+                .accessibilityLabel("\(title) API key")
 
                 Button {
                     isRevealed.toggle()
@@ -814,6 +902,8 @@ private struct PlainAPIKeyRow: View {
                     Image(systemName: isRevealed ? "eye.slash" : "eye")
                         .font(.system(size: 14))
                         .foregroundStyle(AppTheme.textMuted)
+                        .frame(width: 36, height: 36)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel(isRevealed ? "Hide \(title) API key" : "Show \(title) API key")
@@ -840,12 +930,19 @@ private struct PlainConnectionBadge: View {
 }
 
 private struct HistoryDetailSheet: View {
+    private enum CopiedKind: Equatable {
+        case cleaned
+        case raw
+    }
+
     let item: DictationHistoryItem
     let onCopyCleaned: () -> Void
     let onCopyRaw: () -> Void
     let onDelete: () -> Void
 
     @Environment(\.dismiss) private var dismiss
+    @State private var copiedKind: CopiedKind?
+    @State private var resetTask: Task<Void, Never>?
 
     var body: some View {
         NavigationStack {
@@ -883,8 +980,12 @@ private struct HistoryDetailSheet: View {
 
                 Button {
                     onCopyCleaned()
+                    flashCopied(.cleaned)
                 } label: {
-                    PlainPrimaryButtonLabel(title: "Copy Cleaned Text", icon: "doc.on.doc")
+                    PlainPrimaryButtonLabel(
+                        title: copiedKind == .cleaned ? "Copied Cleaned Text" : "Copy Cleaned Text",
+                        icon: copiedKind == .cleaned ? "checkmark" : "doc.on.doc"
+                    )
                 }
                 .buttonStyle(.plain)
                 .padding(.top, 4)
@@ -892,13 +993,20 @@ private struct HistoryDetailSheet: View {
                 HStack(spacing: 12) {
                     Button {
                         onCopyRaw()
+                        flashCopied(.raw)
                     } label: {
-                        Text("Copy raw")
-                            .font(.subheadline.weight(.medium))
-                            .foregroundStyle(AppTheme.textBase)
-                            .frame(maxWidth: .infinity)
-                            .frame(height: 40)
-                            .background(AppTheme.layer01, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        HStack(spacing: 6) {
+                            if copiedKind == .raw {
+                                Image(systemName: "checkmark")
+                                    .font(.system(size: 12, weight: .semibold))
+                            }
+                            Text(copiedKind == .raw ? "Copied raw" : "Copy raw")
+                        }
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(AppTheme.textBase)
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 40)
+                        .background(AppTheme.layer01, in: RoundedRectangle(cornerRadius: AppTheme.controlRadius, style: .continuous))
                     }
                     .buttonStyle(.plain)
 
@@ -910,7 +1018,7 @@ private struct HistoryDetailSheet: View {
                             .foregroundStyle(AppTheme.danger)
                             .frame(maxWidth: .infinity)
                             .frame(height: 40)
-                            .background(AppTheme.dangerSurface, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                            .background(AppTheme.dangerSurface, in: RoundedRectangle(cornerRadius: AppTheme.controlRadius, style: .continuous))
                     }
                     .buttonStyle(.plain)
                 }
@@ -920,6 +1028,21 @@ private struct HistoryDetailSheet: View {
                     Button("Done") { dismiss() }
                 }
             }
+            .onDisappear {
+                resetTask?.cancel()
+                resetTask = nil
+            }
+        }
+    }
+
+    private func flashCopied(_ kind: CopiedKind) {
+        resetTask?.cancel()
+        copiedKind = kind
+        AccessibilityNotification.Announcement(kind == .cleaned ? "Copied cleaned text" : "Copied raw transcript").post()
+        resetTask = Task { @MainActor in
+            try? await Task.sleep(for: .seconds(1.5))
+            guard !Task.isCancelled else { return }
+            copiedKind = nil
         }
     }
 

@@ -12,8 +12,15 @@ struct ClearDictationApp: App {
                     viewModel.handleDeepLink(url)
                 }
                 .onChange(of: scenePhase) { _, newPhase in
-                    if newPhase == .active {
+                    switch newPhase {
+                    case .active:
                         viewModel.refreshLiveState()
+                        CohereNanoDownloadManager.shared.refreshStatus()
+                    case .inactive, .background:
+                        viewModel.flushPendingKeySave()
+                        viewModel.flushPendingConfigSave()
+                    @unknown default:
+                        break
                     }
                 }
         }

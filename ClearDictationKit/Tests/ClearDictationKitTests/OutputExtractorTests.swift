@@ -1,4 +1,3 @@
-import CryptoKit
 import Foundation
 import Testing
 @testable import ClearDictationKit
@@ -80,7 +79,34 @@ struct OutputExtractorTests {
         let applePrompt = ClearDictationConstants.systemPrompt(for: .appleIntelligence)
         #expect(applePrompt == ClearDictationConstants.appleOnDeviceSystemPrompt)
         #expect(!applePrompt.contains("<output>"))
+        #expect(applePrompt.contains("<transcript>"))
         #expect(applePrompt.contains("word or short phrase"))
         #expect(applePrompt.count < cloudPrompt.count / 2)
+    }
+
+    @Test("normalizeAppleCleanupOutput strips single outer wrapper without corrupting internal quotes or literal tags")
+    func normalizeAppleCleanupOutputCases() {
+        #expect(
+            ClearDictationConstants.normalizeAppleCleanupOutput("\"Hello world.\"", rawTranscript: "hello world")
+                == "Hello world."
+        )
+        #expect(
+            ClearDictationConstants.normalizeAppleCleanupOutput(
+                "\"Hello\" and \"world\"",
+                rawTranscript: "hello and world"
+            ) == "\"Hello\" and \"world\""
+        )
+        #expect(
+            ClearDictationConstants.normalizeAppleCleanupOutput(
+                "<output>Clean text.</output>",
+                rawTranscript: "clean text"
+            ) == "Clean text."
+        )
+        #expect(
+            ClearDictationConstants.normalizeAppleCleanupOutput(
+                "Write </output> to finish.",
+                rawTranscript: "write slash output to finish"
+            ) == "Write </output> to finish."
+        )
     }
 }

@@ -1,7 +1,7 @@
 name: ClearDictation
 options:
   deploymentTarget:
-    iOS: "26.0"
+    iOS: "27.0"
   bundleIdPrefix: wehbellc
   createIntermediateGroups: true
 
@@ -23,7 +23,6 @@ targets:
         MARKETING_VERSION: "1.0.0"
         CURRENT_PROJECT_VERSION: "21"
         TARGETED_DEVICE_FAMILY: "1,2"
-        IPHONEOS_DEPLOYMENT_TARGET: "26.0"
         INFOPLIST_FILE: ClearDictation/Info.plist
         CODE_SIGN_ENTITLEMENTS: ClearDictation/ClearDictation.entitlements
         GENERATE_INFOPLIST_FILE: NO
@@ -50,7 +49,6 @@ targets:
         CURRENT_PROJECT_VERSION: "21"
         TARGETED_DEVICE_FAMILY: "1,2"
         APPLICATION_EXTENSION_API_ONLY: YES
-        IPHONEOS_DEPLOYMENT_TARGET: "26.0"
         INFOPLIST_FILE: ClearDictationKeyboard/Info.plist
         CODE_SIGN_ENTITLEMENTS: ClearDictationKeyboard/ClearDictationKeyboard.entitlements
         GENERATE_INFOPLIST_FILE: NO
@@ -68,6 +66,9 @@ schemes:
       config: Debug
     test:
       config: Debug
+      testPlans:
+        - path: ClearDictation.xctestplan
+          defaultPlan: true
     profile:
       config: Release
     analyze:

@@ -29,10 +29,6 @@ public enum CleanupProvider: String, Codable, CaseIterable, Sendable, Identifiab
         }
     }
 
-    public var isOnDevice: Bool {
-        self == .appleIntelligence
-    }
-
     public var isAppleManaged: Bool {
         self == .appleIntelligence || self == .applePrivateCloud
     }
@@ -48,13 +44,6 @@ public enum TranscriptionEngine: String, Codable, CaseIterable, Sendable, Identi
 
     public var id: String { rawValue }
 
-    public var displayName: String {
-        switch self {
-        case .cohereNano: "Cohere Transcribe 2.0 Nano"
-        case .appleSpeech: "Apple Speech"
-        }
-    }
-
     public var shortName: String {
         switch self {
         case .cohereNano: "Cohere Nano"
@@ -62,17 +51,10 @@ public enum TranscriptionEngine: String, Codable, CaseIterable, Sendable, Identi
         }
     }
 
-    public var shortBadge: String {
-        switch self {
-        case .cohereNano: "COHERE NANO"
-        case .appleSpeech: "APPLE LOCAL"
-        }
-    }
-
     public var subtitle: String {
         switch self {
         case .cohereNano: "On-device Cohere Transcribe 2.0 Nano (Neural Engine) · falls back to raw transcript when offline."
-        case .appleSpeech: "Built-in iOS 26 Apple Speech (0 MB download) · falls back to raw transcript when offline."
+        case .appleSpeech: "Built-in Apple Speech (0 MB download) · falls back to raw transcript when offline."
         }
     }
 
@@ -164,21 +146,6 @@ public enum DictationStyle: String, Codable, CaseIterable, Sendable, Identifiabl
         }
     }
 
-    public var exampleText: String {
-        switch self {
-        case .naturalClean:
-            "Tell Sophie I'm leaving in 5 minutes and picking up coffee on the way."
-        case .conciseChat:
-            "Leaving in 5, grabbing coffee on the way"
-        case .work:
-            "Following up on the Q3 roadmap—let's align with the team before Friday's review."
-        case .polishedEmail:
-            "Hi team, I'll send over the updated deck by 3:00 PM today. Let me know if you have any feedback."
-        case .veryCasual:
-            "hey are you free for lunch tomorrow? let's do 12 if that works for you"
-        }
-    }
-
     public var instruction: String? {
         switch self {
         case .naturalClean:
@@ -208,7 +175,14 @@ public struct CustomDictionary: Codable, Identifiable, Equatable, Sendable {
     public let id: UUID
     public var name: String
     public var entries: [String: String]
-    public var linkedStyles: [DictationStyle]
+    public var linkedStyles: [DictationStyle] {
+        didSet {
+            let normalized = Self.normalizedStyles(linkedStyles)
+            if linkedStyles != normalized {
+                linkedStyles = normalized
+            }
+        }
+    }
 
     public init(
         id: UUID = UUID(),
@@ -227,8 +201,8 @@ public struct CustomDictionary: Codable, Identifiable, Equatable, Sendable {
         self.id = try container.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
         self.name = try container.decodeIfPresent(String.self, forKey: .name) ?? "Untitled"
         self.entries = try container.decodeIfPresent([String: String].self, forKey: .entries) ?? [:]
-        let rawStyles = try container.decodeIfPresent([DictationStyle].self, forKey: .linkedStyles) ?? []
-        self.linkedStyles = Self.normalizedStyles(rawStyles)
+        let rawStyleStrings = (try? container.decodeIfPresent([String].self, forKey: .linkedStyles)) ?? []
+        self.linkedStyles = Self.normalizedStyles(rawStyleStrings.compactMap(DictationStyle.init(rawValue:)))
     }
 
     public var linkedStylesSummary: String {
@@ -243,33 +217,6 @@ public struct CustomDictionary: Codable, Identifiable, Equatable, Sendable {
     }
 }
 
-public enum HardwareColorway: String, Codable, CaseIterable, Sendable, Identifiable {
-    case auto
-    case studioCream
-    case matteGraphite
-    case fieldCobalt
-
-    public var id: String { rawValue }
-
-    public var displayName: String {
-        switch self {
-        case .auto: "Auto"
-        case .studioCream: "Studio Cream"
-        case .matteGraphite: "Matte Graphite"
-        case .fieldCobalt: "Field Cobalt"
-        }
-    }
-
-    public var subtitle: String {
-        switch self {
-        case .auto: "Cream in Light, Graphite in Dark"
-        case .studioCream: "Warm Braun matte & vermilion"
-        case .matteGraphite: "Anodized dark slate & vermilion"
-        case .fieldCobalt: "Industrial cobalt & studio amber"
-        }
-    }
-}
-
 public struct DictationConfig: Codable, Equatable, Sendable {
     public var transcriptionEngine: TranscriptionEngine
     public var provider: CleanupProvider
@@ -280,10 +227,8 @@ public struct DictationConfig: Codable, Equatable, Sendable {
     public var language: String
     public var vocabulary: [String: String]
     public var customDictionaries: [CustomDictionary]
-    public var systemPrompt: String
     public var style: DictationStyle
     public var customInstructions: String
-    public var colorway: HardwareColorway
     public var voiceIsolation: Bool
     public var hapticsEnabled: Bool
     public var saveHistory: Bool
@@ -300,10 +245,8 @@ public struct DictationConfig: Codable, Equatable, Sendable {
         language: String = "en",
         vocabulary: [String: String] = ClearDictationConstants.defaultVocabulary,
         customDictionaries: [CustomDictionary] = [.defaultWork],
-        systemPrompt: String = ClearDictationConstants.defaultSystemPrompt,
         style: DictationStyle = .naturalClean,
         customInstructions: String = "",
-        colorway: HardwareColorway = .auto,
         voiceIsolation: Bool = true,
         hapticsEnabled: Bool = true,
         saveHistory: Bool = true,
@@ -319,10 +262,8 @@ public struct DictationConfig: Codable, Equatable, Sendable {
         self.language = language
         self.vocabulary = vocabulary
         self.customDictionaries = customDictionaries
-        self.systemPrompt = systemPrompt
         self.style = style
         self.customInstructions = customInstructions
-        self.colorway = colorway
         self.voiceIsolation = voiceIsolation
         self.hapticsEnabled = hapticsEnabled
         self.saveHistory = saveHistory
@@ -335,24 +276,22 @@ public struct DictationConfig: Codable, Equatable, Sendable {
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         let defaults = DictationConfig.default
-        self.transcriptionEngine = try container.decodeIfPresent(TranscriptionEngine.self, forKey: .transcriptionEngine) ?? defaults.transcriptionEngine
-        self.provider = try container.decodeIfPresent(CleanupProvider.self, forKey: .provider) ?? defaults.provider
-        self.model = try container.decodeIfPresent(String.self, forKey: .model) ?? self.provider.defaultModel
-        self.openAIServiceTier = try container.decodeIfPresent(OpenAIServiceTier.self, forKey: .openAIServiceTier) ?? defaults.openAIServiceTier
-        self.reasoningEffort = try container.decodeIfPresent(ReasoningEffort.self, forKey: .reasoningEffort) ?? defaults.reasoningEffort
-        self.enablePromptCache = try container.decodeIfPresent(Bool.self, forKey: .enablePromptCache) ?? defaults.enablePromptCache
-        self.language = try container.decodeIfPresent(String.self, forKey: .language) ?? defaults.language
-        self.vocabulary = try container.decodeIfPresent([String: String].self, forKey: .vocabulary) ?? defaults.vocabulary
-        self.customDictionaries = try container.decodeIfPresent([CustomDictionary].self, forKey: .customDictionaries) ?? defaults.customDictionaries
-        self.systemPrompt = try container.decodeIfPresent(String.self, forKey: .systemPrompt) ?? defaults.systemPrompt
-        self.style = try container.decodeIfPresent(DictationStyle.self, forKey: .style) ?? defaults.style
-        self.customInstructions = try container.decodeIfPresent(String.self, forKey: .customInstructions) ?? defaults.customInstructions
-        self.colorway = try container.decodeIfPresent(HardwareColorway.self, forKey: .colorway) ?? defaults.colorway
-        self.voiceIsolation = try container.decodeIfPresent(Bool.self, forKey: .voiceIsolation) ?? defaults.voiceIsolation
-        self.hapticsEnabled = try container.decodeIfPresent(Bool.self, forKey: .hapticsEnabled) ?? defaults.hapticsEnabled
-        self.saveHistory = try container.decodeIfPresent(Bool.self, forKey: .saveHistory) ?? defaults.saveHistory
-        self.autoStartOnOpen = try container.decodeIfPresent(Bool.self, forKey: .autoStartOnOpen) ?? defaults.autoStartOnOpen
-        self.fallbackToAppleOnDeviceCleanup = try container.decodeIfPresent(Bool.self, forKey: .fallbackToAppleOnDeviceCleanup) ?? defaults.fallbackToAppleOnDeviceCleanup
+        self.transcriptionEngine = (try? container.decodeIfPresent(TranscriptionEngine.self, forKey: .transcriptionEngine)) ?? defaults.transcriptionEngine
+        self.provider = (try? container.decodeIfPresent(CleanupProvider.self, forKey: .provider)) ?? defaults.provider
+        self.model = (try? container.decodeIfPresent(String.self, forKey: .model)) ?? self.provider.defaultModel
+        self.openAIServiceTier = (try? container.decodeIfPresent(OpenAIServiceTier.self, forKey: .openAIServiceTier)) ?? defaults.openAIServiceTier
+        self.reasoningEffort = (try? container.decodeIfPresent(ReasoningEffort.self, forKey: .reasoningEffort)) ?? defaults.reasoningEffort
+        self.enablePromptCache = (try? container.decodeIfPresent(Bool.self, forKey: .enablePromptCache)) ?? defaults.enablePromptCache
+        self.language = (try? container.decodeIfPresent(String.self, forKey: .language)) ?? defaults.language
+        self.vocabulary = (try? container.decodeIfPresent([String: String].self, forKey: .vocabulary)) ?? defaults.vocabulary
+        self.customDictionaries = (try? container.decodeIfPresent([CustomDictionary].self, forKey: .customDictionaries)) ?? defaults.customDictionaries
+        self.style = (try? container.decodeIfPresent(DictationStyle.self, forKey: .style)) ?? defaults.style
+        self.customInstructions = (try? container.decodeIfPresent(String.self, forKey: .customInstructions)) ?? defaults.customInstructions
+        self.voiceIsolation = (try? container.decodeIfPresent(Bool.self, forKey: .voiceIsolation)) ?? defaults.voiceIsolation
+        self.hapticsEnabled = (try? container.decodeIfPresent(Bool.self, forKey: .hapticsEnabled)) ?? defaults.hapticsEnabled
+        self.saveHistory = (try? container.decodeIfPresent(Bool.self, forKey: .saveHistory)) ?? defaults.saveHistory
+        self.autoStartOnOpen = (try? container.decodeIfPresent(Bool.self, forKey: .autoStartOnOpen)) ?? defaults.autoStartOnOpen
+        self.fallbackToAppleOnDeviceCleanup = (try? container.decodeIfPresent(Bool.self, forKey: .fallbackToAppleOnDeviceCleanup)) ?? defaults.fallbackToAppleOnDeviceCleanup
     }
 
     /// Returns the General dictionary merged with every custom dictionary linked to `targetStyle`.
@@ -450,6 +389,19 @@ public struct DictationHistoryItem: Codable, Identifiable, Equatable, Sendable {
         self.transcriptionMs = transcriptionMs
         self.cleanupMs = cleanupMs
         self.cachedInputTokens = cachedInputTokens
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try container.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
+        self.createdAt = try container.decodeIfPresent(Date.self, forKey: .createdAt) ?? Date()
+        self.rawTranscript = try container.decodeIfPresent(String.self, forKey: .rawTranscript) ?? ""
+        self.cleanedText = try container.decodeIfPresent(String.self, forKey: .cleanedText) ?? ""
+        self.provider = (try? container.decodeIfPresent(CleanupProvider.self, forKey: .provider)) ?? .applePrivateCloud
+        self.model = try container.decodeIfPresent(String.self, forKey: .model) ?? ""
+        self.transcriptionMs = try container.decodeIfPresent(Int.self, forKey: .transcriptionMs) ?? 0
+        self.cleanupMs = try container.decodeIfPresent(Int.self, forKey: .cleanupMs) ?? 0
+        self.cachedInputTokens = try container.decodeIfPresent(Int.self, forKey: .cachedInputTokens)
     }
 }
 

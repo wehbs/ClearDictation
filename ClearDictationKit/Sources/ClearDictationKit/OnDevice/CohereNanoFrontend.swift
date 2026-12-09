@@ -8,7 +8,7 @@ import Foundation
 
 /// Pure-Swift audio loader, silence gate, chunk splitter, Accelerate `vDSP` log-mel frontend,
 /// and SentencePiece/BPE token decoder for `CohereNanoRuntime`. Contains zero network code and
-/// zero Core ML compilation calls so it is safe inside `HEXKeyboard.appex`.
+/// zero Core ML compilation calls so it is safe inside `ClearDictationKeyboard.appex`.
 public enum CohereNanoFrontend {
     public static let sampleRate: Double = 16_000
     public static let nFFT = 512
@@ -40,6 +40,12 @@ public enum CohereNanoFrontend {
         return win
     }()
 
+    private static let fftLog2N = vDSP_Length(9) // 2^9 = 512
+    nonisolated(unsafe) private static let sharedFFTSetup: FFTSetup? = vDSP_create_fftsetup(
+        fftLog2N,
+        FFTRadix(kFFTRadix2)
+    )
+
     /// Loads any `AVAudioFile`-readable recording into 16 kHz mono float32 PCM samples.
     public static func loadAudio16kMono(from url: URL) throws -> [Float] {
         let file = try AVAudioFile(forReading: url)
@@ -47,18 +53,27 @@ public enum CohereNanoFrontend {
         guard totalSourceFrames > 0 else { return [] }
 
         let sourceFormat = file.processingFormat
+        let inputChunkFrames: AVAudioFrameCount = 16_384
         if sourceFormat.sampleRate == sampleRate,
            sourceFormat.channelCount == 1,
            sourceFormat.commonFormat == .pcmFormatFloat32,
            !sourceFormat.isInterleaved {
-            let count = AVAudioFrameCount(totalSourceFrames)
-            guard let buffer = AVAudioPCMBuffer(pcmFormat: sourceFormat, frameCapacity: count) else {
+            guard let buffer = AVAudioPCMBuffer(pcmFormat: sourceFormat, frameCapacity: inputChunkFrames) else {
                 throw CohereNanoRuntimeError.invalidAudio
             }
-            try file.read(into: buffer)
-            let readCount = Int(buffer.frameLength)
-            guard readCount > 0, let channel = buffer.floatChannelData?[0] else { return [] }
-            return Array(UnsafeBufferPointer(start: channel, count: readCount))
+            var samples: [Float] = []
+            if totalSourceFrames > 0, totalSourceFrames < 32_000_000 {
+                samples.reserveCapacity(Int(totalSourceFrames))
+            }
+            while true {
+                buffer.frameLength = 0
+                try file.read(into: buffer, frameCount: inputChunkFrames)
+                let readCount = Int(buffer.frameLength)
+                guard readCount > 0, let channel = buffer.floatChannelData?[0] else { break }
+                samples.append(contentsOf: UnsafeBufferPointer(start: channel, count: readCount))
+                if readCount < Int(inputChunkFrames) { break }
+            }
+            return samples
         }
 
         guard let targetFormat = AVAudioFormat(
@@ -70,7 +85,6 @@ public enum CohereNanoFrontend {
             throw CohereNanoRuntimeError.invalidAudio
         }
 
-        let inputChunkFrames: AVAudioFrameCount = 16_384
         let ratio = sampleRate / max(sourceFormat.sampleRate, 1)
         let outputChunkFrames = max(AVAudioFrameCount(4096), AVAudioFrameCount(ceil(Double(inputChunkFrames) * ratio)) + 64)
         guard let inputBuffer = AVAudioPCMBuffer(pcmFormat: sourceFormat, frameCapacity: inputChunkFrames),
@@ -94,16 +108,9 @@ public enum CohereNanoFrontend {
                     outStatus.pointee = .endOfStream
                     return nil
                 }
-                let remaining = totalSourceFrames - file.framePosition
-                if remaining <= 0 {
-                    reachedEOF = true
-                    outStatus.pointee = .endOfStream
-                    return nil
-                }
                 do {
                     inputBuffer.frameLength = 0
-                    let toRead = AVAudioFrameCount(min(Int64(inputChunkFrames), remaining))
-                    try file.read(into: inputBuffer, frameCount: toRead)
+                    try file.read(into: inputBuffer, frameCount: inputChunkFrames)
                     if inputBuffer.frameLength == 0 {
                         reachedEOF = true
                         outStatus.pointee = .endOfStream
@@ -154,24 +161,29 @@ public enum CohereNanoFrontend {
         windowSamples: Int = splitWindowSamples,
         strideSamples: Int = splitStrideSamples
     ) -> [ArraySlice<Float>] {
+        guard !samples.isEmpty, maxSamples > 0 else { return [] }
         guard samples.count > maxSamples else { return [samples[...]] }
         var chunks: [ArraySlice<Float>] = []
         var start = 0
         let total = samples.count
-        let halfWin = windowSamples / 2
+        let clampedWindow = max(0, min(windowSamples, total))
+        let halfWin = clampedWindow / 2
+        let clampedSearchStart = max(0, searchStart)
+        let clampedSearchEnd = max(clampedSearchStart, min(searchEnd, maxSamples))
 
         samples.withUnsafeBufferPointer { buf in
             guard let base = buf.baseAddress else { return }
             while total - start > maxSamples {
-                let lo = min(start + searchStart, total - windowSamples)
-                let hi = min(start + searchEnd, total - windowSamples)
+                let maxPos = total - clampedWindow
+                let lo = max(start, min(start + clampedSearchStart, maxPos))
+                let hi = min(start + clampedSearchEnd, maxPos)
                 var bestSplit = start + maxSamples
-                if lo <= hi, windowSamples > 0 {
+                if lo <= hi, clampedWindow > 0 {
                     var bestEnergy = Float.infinity
                     var pos = lo
                     while pos <= hi {
                         var sumSq: Float = 0
-                        vDSP_svesq(base + pos, 1, &sumSq, vDSP_Length(windowSamples))
+                        vDSP_svesq(base + pos, 1, &sumSq, vDSP_Length(clampedWindow))
                         if sumSq < bestEnergy {
                             bestEnergy = sumSq
                             bestSplit = pos + halfWin
@@ -220,95 +232,130 @@ public enum CohereNanoFrontend {
     ) -> (mel: [Float], validFrames: Int) {
         let count = samples.count
         let validFrames = min(count / hopLength, maxMelFrames)
-        guard validFrames > 0 else { return ([], 0) }
-
-        let pad = nFFT / 2 // 256 (center=True, constant=0)
-        var padded = [Float](repeating: 0, count: count + 2 * pad)
-        samples.withUnsafeBufferPointer { src in
-            guard let sb = src.baseAddress, count > 0 else { return }
-            padded[pad] = sb[0]
-            for i in 1..<count {
-                padded[pad + i] = sb[i] - preEmphasis * sb[i - 1]
-            }
-        }
-
-        let log2n = vDSP_Length(9) // 2^9 = 512
-        guard let fftSetup = vDSP_create_fftsetup(log2n, FFTRadix(kFFTRadix2)) else {
+        guard validFrames > 0,
+              melFiltersTransposed.count >= nFreqs * nMels,
+              let fftSetup = sharedFFTSetup else {
             return ([], 0)
         }
-        defer { vDSP_destroy_fftsetup(fftSetup) }
 
-        var powerSpec = [Float](repeating: 0, count: validFrames * nFreqs)
-        var frame = [Float](repeating: 0, count: nFFT)
-        var realBuf = [Float](repeating: 0, count: nFFT / 2)
-        var imagBuf = [Float](repeating: 0, count: nFFT / 2)
-        let win = hannWindow
+        // Compute power spectrogram inside an inner scope so `padded` (up to 2.24 MB) is freed
+        // before allocating `mel`, keeping peak keyboard RAM low.
+        let totalMel = validFrames * nMels
+        var mel = [Float](repeating: 0, count: totalMel)
+        do {
+            let pad = nFFT / 2 // 256 (center=True, constant=0)
+            var powerSpec = [Float](repeating: 0, count: validFrames * nFreqs)
+            do {
+                var padded = [Float](repeating: 0, count: count + 2 * pad)
+                samples.withUnsafeBufferPointer { src in
+                    guard let sb = src.baseAddress, count > 0 else { return }
+                    padded[pad] = sb[0]
+                    for i in 1..<count {
+                        padded[pad + i] = sb[i] - preEmphasis * sb[i - 1]
+                    }
+                }
 
-        padded.withUnsafeBufferPointer { pb in
-            guard let pBase = pb.baseAddress else { return }
-            for f in 0..<validFrames {
-                let start = f * hopLength
-                vDSP_vmul(pBase + start, 1, win, 1, &frame, 1, vDSP_Length(nFFT))
-                realBuf.withUnsafeMutableBufferPointer { rb in
-                    imagBuf.withUnsafeMutableBufferPointer { ib in
-                        var split = DSPSplitComplex(realp: rb.baseAddress!, imagp: ib.baseAddress!)
-                        frame.withUnsafeBufferPointer { fb in
-                            fb.baseAddress!.withMemoryRebound(to: DSPComplex.self, capacity: nFFT / 2) { cp in
-                                vDSP_ctoz(cp, 2, &split, 1, vDSP_Length(nFFT / 2))
+                var frame = [Float](repeating: 0, count: nFFT)
+                var realBuf = [Float](repeating: 0, count: nFFT / 2)
+                var imagBuf = [Float](repeating: 0, count: nFFT / 2)
+                var magBuf = [Float](repeating: 0, count: nFFT / 2)
+                var quarter: Float = 0.25
+                let win = hannWindow
+                let halfFFT = vDSP_Length(nFFT / 2)
+
+                padded.withUnsafeBufferPointer { pb in
+                    guard let pBase = pb.baseAddress else { return }
+                    realBuf.withUnsafeMutableBufferPointer { rb in
+                        imagBuf.withUnsafeMutableBufferPointer { ib in
+                            frame.withUnsafeMutableBufferPointer { fb in
+                                magBuf.withUnsafeMutableBufferPointer { mb in
+                                    powerSpec.withUnsafeMutableBufferPointer { psb in
+                                        var split = DSPSplitComplex(realp: rb.baseAddress!, imagp: ib.baseAddress!)
+                                        for f in 0..<validFrames {
+                                            let start = f * hopLength
+                                            vDSP_vmul(pBase + start, 1, win, 1, fb.baseAddress!, 1, vDSP_Length(nFFT))
+                                            fb.baseAddress!.withMemoryRebound(to: DSPComplex.self, capacity: nFFT / 2) { cp in
+                                                vDSP_ctoz(cp, 2, &split, 1, halfFFT)
+                                            }
+                                            vDSP_fft_zrip(fftSetup, &split, 1, fftLog2N, FFTDirection(kFFTDirection_Forward))
+                                            // vDSP_fft_zrip scales by 2x -> multiply squared magnitudes by 0.25.
+                                            vDSP_zvmags(&split, 1, mb.baseAddress!, 1, halfFFT)
+                                            vDSP_vsmul(mb.baseAddress!, 1, &quarter, mb.baseAddress!, 1, halfFFT)
+
+                                            let base = f * nFreqs
+                                            let dc = rb[0] * 0.5
+                                            let nyq = ib[0] * 0.5
+                                            psb[base] = dc * dc
+                                            psb[base + nFreqs - 1] = nyq * nyq
+                                            if nFreqs > 2 {
+                                                memcpy(
+                                                    psb.baseAddress! + base + 1,
+                                                    mb.baseAddress! + 1,
+                                                    (nFreqs - 2) * MemoryLayout<Float>.size
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
                             }
-                        }
-                        vDSP_fft_zrip(fftSetup, &split, 1, log2n, FFTDirection(kFFTDirection_Forward))
-                        // vDSP_fft_zrip scales by 2x -> multiply real/imag by 0.5 before squaring.
-                        let base = f * nFreqs
-                        let dc = rb[0] * 0.5
-                        let nyq = ib[0] * 0.5
-                        powerSpec[base] = dc * dc
-                        powerSpec[base + nFreqs - 1] = nyq * nyq
-                        for k in 1..<(nFreqs - 1) {
-                            let re = rb[k] * 0.5
-                            let im = ib[k] * 0.5
-                            powerSpec[base + k] = re * re + im * im
                         }
                     }
                 }
             }
+
+            // (validFrames, 257) x (257, 128) -> (validFrames, 128)
+            vDSP_mmul(
+                powerSpec, 1,
+                melFiltersTransposed, 1,
+                &mel, 1,
+                vDSP_Length(validFrames),
+                vDSP_Length(nMels),
+                vDSP_Length(nFreqs)
+            )
         }
 
-        // (validFrames, 257) x (257, 128) -> (validFrames, 128)
-        let totalMel = validFrames * nMels
-        var linearMel = [Float](repeating: 0, count: totalMel)
-        vDSP_mmul(
-            powerSpec, 1,
-            melFiltersTransposed, 1,
-            &linearMel, 1,
-            vDSP_Length(validFrames),
-            vDSP_Length(nMels),
-            vDSP_Length(nFreqs)
-        )
-
-        var guardedMel = [Float](repeating: 0, count: totalMel)
+        // Add log guard and take natural log in-place to avoid allocating two extra 1.8 MB arrays.
         var guardVal = logGuard
-        vDSP_vsadd(linearMel, 1, &guardVal, &guardedMel, 1, vDSP_Length(totalMel))
+        var count32 = Int32(totalMel)
+        mel.withUnsafeMutableBufferPointer { mb in
+            guard let ptr = mb.baseAddress else { return }
+            vDSP_vsadd(ptr, 1, &guardVal, ptr, 1, vDSP_Length(totalMel))
+            vvlogf(ptr, ptr, &count32)
+        }
 
-        var mel = [Float](repeating: 0, count: totalMel)
-        vForce.log(guardedMel, result: &mel)
-
-        // Per-mel-bin normalization with Bessel variance (validFrames - 1).
-        if validFrames > 1 {
+        // Per-mel-bin normalization with Bessel variance (validFrames - 1), accumulated row-major.
+        if validFrames == 1 {
+            for i in 0..<totalMel { mel[i] = 0 }
+        } else {
             let invN = 1.0 / Float(validFrames)
             let invNm1 = 1.0 / Float(validFrames - 1)
-            for m in 0..<nMels {
-                var sum: Float = 0
-                for f in 0..<validFrames { sum += mel[f * nMels + m] }
-                let mean = sum * invN
-                var vsum: Float = 0
-                for f in 0..<validFrames {
-                    let d = mel[f * nMels + m] - mean
-                    vsum += d * d
+            var means = [Float](repeating: 0, count: nMels)
+            var varSums = [Float](repeating: 0, count: nMels)
+            var invStds = [Float](repeating: 0, count: nMels)
+
+            for f in 0..<validFrames {
+                let row = f * nMels
+                for m in 0..<nMels {
+                    means[m] += mel[row + m]
                 }
-                let invStd = 1.0 / (sqrt(vsum * invNm1) + normEps)
-                for f in 0..<validFrames {
-                    mel[f * nMels + m] = (mel[f * nMels + m] - mean) * invStd
+            }
+            for m in 0..<nMels {
+                means[m] *= invN
+            }
+            for f in 0..<validFrames {
+                let row = f * nMels
+                for m in 0..<nMels {
+                    let d = mel[row + m] - means[m]
+                    varSums[m] += d * d
+                }
+            }
+            for m in 0..<nMels {
+                invStds[m] = 1.0 / (sqrt(varSums[m] * invNm1) + normEps)
+            }
+            for f in 0..<validFrames {
+                let row = f * nMels
+                for m in 0..<nMels {
+                    mel[row + m] = (mel[row + m] - means[m]) * invStds[m]
                 }
             }
         }
@@ -360,55 +407,59 @@ public struct CohereNanoTokenizer: Sendable {
     private let specialIDs: Set<Int>
 
     init(contentsOf url: URL, expectedVocabSize: Int = 16_384) throws {
-        let data = try Data(contentsOf: url)
-        guard let root = try JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let model = root["model"] as? [String: Any],
-              let vocab = model["vocab"] as? [String: Int] else {
-            throw CohereNanoRuntimeError.invalidTokenizer
-        }
-
-        var maxID = expectedVocabSize - 1
-        for id in vocab.values where id > maxID { maxID = id }
-        let added = root["added_tokens"] as? [[String: Any]] ?? []
-        for entry in added {
-            if let id = entry["id"] as? Int, id > maxID { maxID = id }
-        }
-
-        let size = maxID + 1
-        var pieces = [String](repeating: "", count: size)
-        var byteFallback = [UInt8?](repeating: nil, count: size)
-        var specialIDs = Set<Int>()
-
-        for (token, id) in vocab where id >= 0 && id < size {
-            if let byte = Self.parseByteToken(token) {
-                byteFallback[id] = byte
-            } else {
-                pieces[id] = token.replacingOccurrences(of: "\u{2581}", with: " ")
+        let parsed: ([String], [UInt8?], Set<Int>) = try autoreleasepool {
+            let data = try Data(contentsOf: url)
+            guard let root = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let model = root["model"] as? [String: Any],
+                  let vocab = model["vocab"] as? [String: Int] else {
+                throw CohereNanoRuntimeError.invalidTokenizer
             }
-            if Self.isControlToken(token) {
-                specialIDs.insert(id)
-            }
-        }
 
-        for entry in added {
-            guard let id = entry["id"] as? Int, id >= 0 && id < size else { continue }
-            if let content = entry["content"] as? String {
-                if let byte = Self.parseByteToken(content) {
+            var maxID = expectedVocabSize - 1
+            for id in vocab.values where id > maxID { maxID = id }
+            let added = root["added_tokens"] as? [[String: Any]] ?? []
+            for entry in added {
+                if let id = entry["id"] as? Int, id > maxID { maxID = id }
+            }
+
+            let size = maxID + 1
+            var pieces = [String](repeating: "", count: size)
+            var byteFallback = [UInt8?](repeating: nil, count: size)
+            var specialIDs = Set<Int>()
+
+            for (token, id) in vocab where id >= 0 && id < size {
+                if let byte = Self.parseByteToken(token) {
                     byteFallback[id] = byte
                 } else {
-                    pieces[id] = content.replacingOccurrences(of: "\u{2581}", with: " ")
+                    pieces[id] = token.replacingOccurrences(of: "\u{2581}", with: " ")
                 }
-                if (entry["special"] as? Bool) == true || Self.isControlToken(content) {
+                if Self.isControlToken(token) {
                     specialIDs.insert(id)
                 }
-            } else if (entry["special"] as? Bool) == true {
-                specialIDs.insert(id)
             }
+
+            for entry in added {
+                guard let id = entry["id"] as? Int, id >= 0 && id < size else { continue }
+                if let content = entry["content"] as? String {
+                    if let byte = Self.parseByteToken(content) {
+                        byteFallback[id] = byte
+                    } else {
+                        byteFallback[id] = nil
+                        pieces[id] = content.replacingOccurrences(of: "\u{2581}", with: " ")
+                    }
+                    if (entry["special"] as? Bool) == true || Self.isControlToken(content) {
+                        specialIDs.insert(id)
+                    }
+                } else if (entry["special"] as? Bool) == true {
+                    specialIDs.insert(id)
+                }
+            }
+            return (pieces, byteFallback, specialIDs)
         }
 
-        self.pieces = pieces
-        self.byteFallback = byteFallback
-        self.specialIDs = specialIDs
+        self.pieces = parsed.0
+        self.byteFallback = parsed.1
+        self.specialIDs = parsed.2
     }
 
     public func decode(_ tokenIDs: [Int]) -> String {

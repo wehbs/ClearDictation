@@ -42,7 +42,8 @@ public final class AudioWAVWriter: @unchecked Sendable {
     private var finalStats: (frames: Int64, durationSeconds: Double) = (0, 0)
 
     public init(url: URL, sampleRate: Double) throws {
-        guard sampleRate.isFinite, sampleRate > 0 else {
+        let maxSampleRate = Double(UInt32.max / UInt32(Self.bytesPerFrame))
+        guard sampleRate.isFinite, sampleRate >= 1, sampleRate <= maxSampleRate else {
             throw AudioWAVWriterError.invalidSampleRate(sampleRate)
         }
 
@@ -104,7 +105,9 @@ public final class AudioWAVWriter: @unchecked Sendable {
                     }
                 }
 
-                let clampedByteCount = UInt32(min(max(dataBytesWritten, 0), Int64(UInt32.max) - 36))
+                // Keep Subchunk2Size even so 16-bit PCM frame alignment is preserved when clamping.
+                let maxEvenByteCount = Int64(UInt32.max - 37)
+                let clampedByteCount = UInt32(min(max(dataBytesWritten, 0), maxEvenByteCount))
                 let header = Self.makeWAVHeader(sampleRate: sampleRate, dataByteCount: clampedByteCount)
                 do {
                     try handle.seek(toOffset: 0)
@@ -139,6 +142,12 @@ public final class AudioWAVWriter: @unchecked Sendable {
 
     // MARK: - Audio Energy Analysis
 
+    /// Analyzes 16-bit mono PCM WAV file on disk using memory mapping to avoid heap spikes.
+    public static func analyzeEnergy(at url: URL) throws -> AudioEnergyMetrics {
+        let mapped = try Data(contentsOf: url, options: .mappedIfSafe)
+        return analyzeEnergy(wavData: mapped)
+    }
+
     /// Analyzes 16-bit mono PCM WAV bytes (after the 44-byte RIFF/WAVE header) to detect pure silence.
     public static func analyzeEnergy(wavData: Data) -> AudioEnergyMetrics {
         guard wavData.count > headerSize else {
@@ -151,8 +160,17 @@ public final class AudioWAVWriter: @unchecked Sendable {
             return AudioEnergyMetrics(peak: 0, maxWindowRMS: 0, sampleCount: 0)
         }
 
-        // 100ms window at 16 kHz = 1600 samples.
-        let windowSize = min(sampleCount, 1600)
+        // Read SampleRate from standard WAV header (bytes 24..<28) when plausible, else assume 16 kHz.
+        let headerRate: Int = wavData.withUnsafeBytes { rawBuffer in
+            let bytes = rawBuffer.bindMemory(to: UInt8.self)
+            let rate = UInt32(bytes[24])
+                | (UInt32(bytes[25]) << 8)
+                | (UInt32(bytes[26]) << 16)
+                | (UInt32(bytes[27]) << 24)
+            return (1_000...192_000).contains(rate) ? Int(rate) : 16_000
+        }
+        let targetWindow = max(1, headerRate / 10) // 100ms window
+        let windowSize = min(sampleCount, targetWindow)
         var peak: Float = 0
         var maxWindowRMS: Float = 0
         var windowSumSquares: Double = 0
@@ -184,7 +202,10 @@ public final class AudioWAVWriter: @unchecked Sendable {
         }
 
         if windowFrames > 0 {
-            let rms = Float(sqrt(windowSumSquares / Double(windowFrames)))
+            // Divide partial tail by the full window size when >= 1 full window existed so a tiny
+            // boundary click in a 1-sample tail cannot artificially inflate RMS above the gate.
+            let denominator = sampleCount >= targetWindow ? Double(windowSize) : Double(windowFrames)
+            let rms = Float(sqrt(windowSumSquares / denominator))
             if rms > maxWindowRMS {
                 maxWindowRMS = rms
             }

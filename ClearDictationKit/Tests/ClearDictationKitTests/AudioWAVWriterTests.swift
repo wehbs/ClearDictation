@@ -99,7 +99,7 @@ struct AudioWAVWriterTests {
         #expect(stats.durationSeconds == 0)
     }
 
-    @Test("Rejects non-positive sample rate")
+    @Test("Rejects non-positive, non-finite, and overflowing sample rates")
     func rejectsInvalidSampleRate() {
         let url = temporaryWAVURL()
         #expect(throws: AudioWAVWriterError.invalidSampleRate(0)) {
@@ -107,6 +107,15 @@ struct AudioWAVWriterTests {
         }
         #expect(throws: AudioWAVWriterError.invalidSampleRate(-16_000)) {
             _ = try AudioWAVWriter(url: url, sampleRate: -16_000)
+        }
+        #expect(throws: AudioWAVWriterError.self) {
+            _ = try AudioWAVWriter(url: url, sampleRate: .nan)
+        }
+        #expect(throws: AudioWAVWriterError.self) {
+            _ = try AudioWAVWriter(url: url, sampleRate: .infinity)
+        }
+        #expect(throws: AudioWAVWriterError.self) {
+            _ = try AudioWAVWriter(url: url, sampleRate: Double(UInt32.max))
         }
     }
 
@@ -123,5 +132,45 @@ struct AudioWAVWriterTests {
         let fileData = try Data(contentsOf: url)
         #expect(fileData.count == 48)
         #expect(readUInt32LE(fileData, at: 40) == 4)
+    }
+
+    @Test("Analyzes WAV energy from memory-mapped file without over-weighting tiny tail windows")
+    func analyzesEnergyAccurately() throws {
+        let url = temporaryWAVURL()
+        defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+
+        // 48 kHz header: 48,000 silent frames (10 full 4800-sample windows) plus a 4-sample
+        // sub-peak tail (Int16(300) -> 0.00915 < peak threshold 0.012). Without dividing the
+        // partial tail by the full 4800-sample window size, its RMS would be 0.00915 >= 0.003.
+        let writer = try AudioWAVWriter(url: url, sampleRate: 48_000)
+        writer.append(pcm16Data: Data(repeating: 0, count: 48_000 * 2))
+        var tail = Data()
+        for _ in 0..<4 {
+            var sample = Int16(300).littleEndian
+            withUnsafeBytes(of: &sample) { tail.append(contentsOf: $0) }
+        }
+        writer.append(pcm16Data: tail)
+        _ = writer.finish()
+
+        let metrics = try AudioWAVWriter.analyzeEnergy(at: url)
+        #expect(metrics.sampleCount == 48_004)
+        #expect(metrics.maxWindowRMS < 0.001)
+        #expect(metrics.hasAudibleAudio == false)
+
+        // Sustained audible tone exceeds energy gate cleanly.
+        let audibleURL = temporaryWAVURL()
+        defer { try? FileManager.default.removeItem(at: audibleURL.deletingLastPathComponent()) }
+        let audibleWriter = try AudioWAVWriter(url: audibleURL, sampleRate: 16_000)
+        var tone = Data(capacity: 8_000 * 2)
+        for frame in 0..<8_000 {
+            var sample = Int16((sin(2.0 * .pi * 440.0 * Double(frame) / 16_000.0) * 8_000.0).rounded()).littleEndian
+            withUnsafeBytes(of: &sample) { tone.append(contentsOf: $0) }
+        }
+        audibleWriter.append(pcm16Data: tone)
+        _ = audibleWriter.finish()
+
+        let audibleMetrics = try AudioWAVWriter.analyzeEnergy(at: audibleURL)
+        #expect(audibleMetrics.sampleCount == 8_000)
+        #expect(audibleMetrics.hasAudibleAudio == true)
     }
 }

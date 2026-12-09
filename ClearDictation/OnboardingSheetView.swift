@@ -45,7 +45,7 @@ struct OnboardingSheetView: View {
                                     .foregroundStyle(AppTheme.textContrast)
                                     .frame(maxWidth: .infinity)
                                     .frame(height: 40)
-                                    .background(AppTheme.bgContrast, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                    .background(AppTheme.bgContrast, in: RoundedRectangle(cornerRadius: AppTheme.controlRadius, style: .continuous))
                             }
                             .buttonStyle(.plain)
                         }
@@ -60,10 +60,10 @@ struct OnboardingSheetView: View {
                             number: 2,
                             title: "Cleanup Model",
                             subtitle: apiKeySubtitle,
-                            done: viewModel.areKeysConfigured
+                            done: viewModel.isCleanupReady
                         )
 
-                        if !viewModel.areKeysConfigured {
+                        if !viewModel.isCleanupReady {
                             Button {
                                 onOpenAPIKeys()
                             } label: {
@@ -72,7 +72,7 @@ struct OnboardingSheetView: View {
                                     .foregroundStyle(AppTheme.textContrast)
                                     .frame(maxWidth: .infinity)
                                     .frame(height: 40)
-                                    .background(AppTheme.bgContrast, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                    .background(AppTheme.bgContrast, in: RoundedRectangle(cornerRadius: AppTheme.controlRadius, style: .continuous))
                             }
                             .buttonStyle(.plain)
                         }
@@ -86,33 +86,26 @@ struct OnboardingSheetView: View {
                         stepHeader(
                             number: 3,
                             title: "Enable Keyboard & Full Access",
-                            subtitle: "Settings → General → Keyboard → Keyboards → Add Clear Dictation, then turn on Allow Full Access.",
-                            done: viewModel.isKeyboardEnabled
+                            subtitle: viewModel.isKeyboardEnabled
+                                ? "Keyboard added. Verify Allow Full Access is turned on under Settings → Apps → Clear Dictation → Keyboards."
+                                : "Settings → Apps → Clear Dictation → Keyboards → enable Clear Dictation and Allow Full Access.",
+                            done: viewModel.isKeyboardEnabled,
+                            doneLabel: "Added"
                         )
 
                         Button {
                             openAppSettings()
                         } label: {
-                            Text(viewModel.isKeyboardEnabled ? "Open Keyboard Settings" : "Open iOS Settings")
+                            Text(viewModel.isKeyboardEnabled ? "Verify Full Access in Settings" : "Open iOS Settings")
                                 .font(.subheadline.weight(.medium))
                                 .foregroundStyle(AppTheme.textBase)
                                 .frame(maxWidth: .infinity)
                                 .frame(height: 40)
-                                .background(AppTheme.layer02, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                .background(AppTheme.layer02, in: RoundedRectangle(cornerRadius: AppTheme.controlRadius, style: .continuous))
                         }
                         .buttonStyle(.plain)
                     }
                     .padding(16)
-                }
-
-                if viewModel.isSetupComplete {
-                    Button {
-                        dismiss()
-                    } label: {
-                        PlainPrimaryButtonLabel(title: "Done")
-                    }
-                    .buttonStyle(.plain)
-                    .padding(.top, 4)
                 }
             }
             .toolbar {
@@ -126,7 +119,13 @@ struct OnboardingSheetView: View {
         }
     }
 
-    private func stepHeader(number: Int, title: String, subtitle: String, done: Bool) -> some View {
+    private func stepHeader(
+        number: Int,
+        title: String,
+        subtitle: String,
+        done: Bool,
+        doneLabel: String = "Ready"
+    ) -> some View {
         HStack(alignment: .top, spacing: 12) {
             ZStack {
                 Circle()
@@ -147,9 +146,10 @@ struct OnboardingSheetView: View {
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(AppTheme.textBase)
                     Spacer()
-                    Text(done ? "Ready" : "Pending")
+                    Text(done ? doneLabel : "Pending")
                         .font(.caption.weight(.medium))
                         .foregroundStyle(done ? AppTheme.success : AppTheme.warning)
+                        .lineLimit(1)
                 }
 
                 Text(subtitle)
@@ -157,14 +157,19 @@ struct OnboardingSheetView: View {
                     .foregroundStyle(AppTheme.textMuted)
             }
         }
+        .accessibilityElement(children: .combine)
     }
 
     private var apiKeySubtitle: String {
         if viewModel.config.provider == .applePrivateCloud {
-            return "Using Apple Private Cloud (iOS 27+, 32K context) — no API key needed."
+            return viewModel.pccAvailability.isAvailable
+                ? "Using Apple Private Cloud (32K context) — no API key needed."
+                : viewModel.pccAvailability.detailMessage
         }
         if viewModel.config.provider == .appleIntelligence {
-            return "Using Apple On-Device (~3B) — 100% offline, no API key needed."
+            return viewModel.appleAvailability.isAvailable
+                ? "Using Apple On-Device (~3B) — 100% offline, no API key needed."
+                : viewModel.appleAvailability.detailMessage
         }
         return "Add your \(viewModel.config.provider.displayName) key, or switch to Apple Private Cloud or Apple On-Device for 0-key cleanup."
     }

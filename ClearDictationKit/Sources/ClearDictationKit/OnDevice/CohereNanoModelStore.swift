@@ -222,10 +222,16 @@ public enum CohereNanoModelStore {
     }
 
     public static func hasKeyboardMemoryHeadroom(
-        available: UInt64 = currentAvailableMemory()
+        available: UInt64? = nil
     ) -> Bool {
-        // Simulator / macOS reports 0 (unbounded); physical iPhone reports remaining bytes before Jetsam.
-        available == 0 || available >= minimumKeyboardAvailableMemory
+        if let available {
+            return available >= minimumKeyboardAvailableMemory
+        }
+        #if os(macOS) || targetEnvironment(simulator)
+        return true
+        #else
+        return currentAvailableMemory() >= minimumKeyboardAvailableMemory
+        #endif
     }
 
     // MARK: - File & Checksum Utilities
@@ -284,9 +290,13 @@ public enum CohereNanoModelStore {
         var hasher = SHA256()
         let chunkSize = 1 << 20
         while true {
-            let chunk = try handle.read(upToCount: chunkSize) ?? Data()
-            if chunk.isEmpty { break }
-            hasher.update(data: chunk)
+            let done: Bool = try autoreleasepool {
+                let chunk = try handle.read(upToCount: chunkSize) ?? Data()
+                if chunk.isEmpty { return true }
+                hasher.update(data: chunk)
+                return false
+            }
+            if done { break }
         }
         let digest = hasher.finalize()
         return digest.map { String(format: "%02x", $0) }.joined()
@@ -321,29 +331,50 @@ public enum CohereNanoModelStore {
 /// If iOS terminates the keyboard extension mid-load, `lastLoadWasInterrupted` stays true on the
 /// next launch so the keyboard automatically falls back to Apple Speech instead of boot-looping.
 public struct CohereNanoLoadGuard: Sendable {
-    private let suiteName: String?
+    private final class DefaultsBox: @unchecked Sendable {
+        let defaults: UserDefaults
+        init(_ defaults: UserDefaults) {
+            self.defaults = defaults
+        }
+    }
+
+    private let store: DefaultsBox
     private let keyPrefix: String
 
     public init(
         suiteName: String? = ClearDictationConstants.appGroupID,
         keyPrefix: String = "cleardictation.cohereNano.loadGuard"
     ) {
-        self.suiteName = suiteName
+        let resolved: UserDefaults
+        if let suiteName, let suite = UserDefaults(suiteName: suiteName) {
+            resolved = suite
+        } else {
+            resolved = .standard
+        }
+        self.store = DefaultsBox(resolved)
         self.keyPrefix = keyPrefix
     }
 
-    private var defaults: UserDefaults {
-        if let suiteName, let suite = UserDefaults(suiteName: suiteName) {
-            return suite
-        }
-        return .standard
-    }
+    /// Auto-clears a previous Jetsam interruption after 24 hours so one transient memory spike
+    /// doesn't permanently disable Cohere Nano until reinstall.
+    public static let interruptionCooldown: TimeInterval = 24 * 60 * 60
+
+    private var defaults: UserDefaults { store.defaults }
 
     private var loadingKey: String { "\(keyPrefix).loading" }
     private var interruptedKey: String { "\(keyPrefix).interrupted" }
+    private var interruptedAtKey: String { "\(keyPrefix).interruptedAt" }
 
     public var lastLoadWasInterrupted: Bool {
-        defaults.bool(forKey: interruptedKey)
+        let store = defaults
+        guard store.bool(forKey: interruptedKey) else { return false }
+        let timestamp = store.double(forKey: interruptedAtKey)
+        if timestamp > 0, Date().timeIntervalSince1970 - timestamp >= Self.interruptionCooldown {
+            store.set(false, forKey: interruptedKey)
+            store.removeObject(forKey: interruptedAtKey)
+            return false
+        }
+        return true
     }
 
     /// Call once on keyboard extension launch to convert any lingering `loading` flag into `interrupted`.
@@ -351,6 +382,7 @@ public struct CohereNanoLoadGuard: Sendable {
         let store = defaults
         if store.bool(forKey: loadingKey) {
             store.set(true, forKey: interruptedKey)
+            store.set(Date().timeIntervalSince1970, forKey: interruptedAtKey)
             store.set(false, forKey: loadingKey)
         }
     }
@@ -364,6 +396,7 @@ public struct CohereNanoLoadGuard: Sendable {
         store.set(false, forKey: loadingKey)
         if succeeded {
             store.set(false, forKey: interruptedKey)
+            store.removeObject(forKey: interruptedAtKey)
         }
     }
 
@@ -371,5 +404,6 @@ public struct CohereNanoLoadGuard: Sendable {
         let store = defaults
         store.removeObject(forKey: loadingKey)
         store.removeObject(forKey: interruptedKey)
+        store.removeObject(forKey: interruptedAtKey)
     }
 }

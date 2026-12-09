@@ -1,7 +1,7 @@
 import Foundation
 import os
 
-public final class DictationSettingsStore: Sendable {
+public final class DictationSettingsStore: @unchecked Sendable {
     public static let shared = DictationSettingsStore()
 
     private enum StorageKey {
@@ -12,24 +12,23 @@ public final class DictationSettingsStore: Sendable {
 
     private static let maxHistoryItems = 100
 
-    private let suiteName: String?
+    private let defaults: UserDefaults
+    private let encoder = JSONEncoder()
+    private let decoder = JSONDecoder()
     private let lock = OSAllocatedUnfairLock()
 
     public init(suiteName: String? = ClearDictationConstants.appGroupID) {
-        self.suiteName = suiteName
-    }
-
-    private var defaults: UserDefaults {
         if let suiteName, let suiteDefaults = UserDefaults(suiteName: suiteName) {
-            return suiteDefaults
+            self.defaults = suiteDefaults
+        } else {
+            self.defaults = .standard
         }
-        return .standard
     }
 
     public func loadConfig() -> DictationConfig {
         lock.withLock {
             guard let data = defaults.data(forKey: StorageKey.config),
-                  let decoded = try? JSONDecoder().decode(DictationConfig.self, from: data)
+                  let decoded = try? decoder.decode(DictationConfig.self, from: data)
             else {
                 return .default
             }
@@ -39,7 +38,7 @@ public final class DictationSettingsStore: Sendable {
 
     public func saveConfig(_ config: DictationConfig) {
         lock.withLock {
-            if let data = try? JSONEncoder().encode(config) {
+            if let data = try? encoder.encode(config) {
                 defaults.set(data, forKey: StorageKey.config)
             }
         }
@@ -58,7 +57,7 @@ public final class DictationSettingsStore: Sendable {
             if items.count > Self.maxHistoryItems {
                 items = Array(items.prefix(Self.maxHistoryItems))
             }
-            if let data = try? JSONEncoder().encode(items) {
+            if let data = try? encoder.encode(items) {
                 defaults.set(data, forKey: StorageKey.history)
             }
         }
@@ -67,8 +66,10 @@ public final class DictationSettingsStore: Sendable {
     public func deleteHistoryItem(id: UUID) {
         lock.withLock {
             var items = loadHistoryUnlocked()
+            let previousCount = items.count
             items.removeAll { $0.id == id }
-            if let data = try? JSONEncoder().encode(items) {
+            guard items.count != previousCount else { return }
+            if let data = try? encoder.encode(items) {
                 defaults.set(data, forKey: StorageKey.history)
             }
         }
@@ -83,7 +84,7 @@ public final class DictationSettingsStore: Sendable {
     public func loadHeldDictation() -> HeldDictation? {
         lock.withLock {
             guard let data = defaults.data(forKey: StorageKey.heldDictation),
-                  let decoded = try? JSONDecoder().decode(HeldDictation.self, from: data)
+                  let decoded = try? decoder.decode(HeldDictation.self, from: data)
             else {
                 return nil
             }
@@ -91,12 +92,14 @@ public final class DictationSettingsStore: Sendable {
         }
     }
 
-    public func saveHeldDictation(_ text: String) {
+    @discardableResult
+    public func saveHeldDictation(_ text: String) -> HeldDictation {
         lock.withLock {
             let held = HeldDictation(id: UUID(), text: text, createdAt: Date())
-            if let data = try? JSONEncoder().encode(held) {
+            if let data = try? encoder.encode(held) {
                 defaults.set(data, forKey: StorageKey.heldDictation)
             }
+            return held
         }
     }
 
@@ -110,7 +113,7 @@ public final class DictationSettingsStore: Sendable {
 
     private func loadHistoryUnlocked() -> [DictationHistoryItem] {
         guard let data = defaults.data(forKey: StorageKey.history),
-              let decoded = try? JSONDecoder().decode([DictationHistoryItem].self, from: data)
+              let decoded = try? decoder.decode([DictationHistoryItem].self, from: data)
         else {
             return []
         }

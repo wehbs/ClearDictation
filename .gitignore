@@ -7,7 +7,6 @@ DerivedData/
 *.xcscmblueprint
 *.xccheckout
 *.moved-aside
-ClearDictation.xcodeproj/xcuserdata/
-ClearDictation.xcodeproj/project.xcworkspace/xcuserdata/
+**/xcuserdata/
 .env
 .env.*

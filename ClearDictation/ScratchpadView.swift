@@ -1,4 +1,3 @@
-import ClearDictationKit
 import SwiftUI
 
 struct ScratchpadView: View {
@@ -28,6 +27,7 @@ struct ScratchpadView: View {
                         .scrollContentBackground(.hidden)
                         .frame(minHeight: 240)
                         .focused($isFocused)
+                        .accessibilityLabel("Voice scratchpad")
                 }
                 .padding(14)
             }

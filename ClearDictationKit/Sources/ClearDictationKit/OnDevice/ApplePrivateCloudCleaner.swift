@@ -52,11 +52,11 @@ public enum ApplePrivateCloudAvailability: Equatable, Sendable {
             }
             return "Daily Private Cloud limit reached. Dictations will \(fallbackToOnDevice ? "fall back to Apple On-Device" : "insert your raw local transcript") until your quota resets."
         case .deviceNotEligible:
-            return "This device does not support Apple Private Cloud Compute. Choose Apple On-Device or a cloud API provider instead."
+            return "This device does not support Apple Private Cloud Compute. Choose a cloud API provider (OpenAI, Anthropic, or Google Gemini) instead."
         case .systemNotReady:
             return "Apple Intelligence / Private Cloud Compute isn't ready yet. Check iOS Settings → Apple Intelligence & Siri and your internet connection."
         case .requiresIOS27:
-            return "Apple Private Cloud Compute requires iOS 27 or later. Use Apple On-Device or a cloud API provider on iOS 26."
+            return "Apple Private Cloud Compute requires iOS 27 or later."
         }
     }
 }
@@ -89,39 +89,49 @@ public enum ApplePrivateCloudCleaner {
         #if canImport(FoundationModels)
         if #available(iOS 27.0, macOS 27.0, *) {
             let model = PrivateCloudComputeLanguageModel()
-            switch model.availability {
-            case .available:
-                let quota = model.quotaUsage
-                switch quota.status {
-                case .limitReached:
-                    return .quotaLimitReached(resetDate: quota.resetDate)
-                case .belowLimit(let info):
-                    return .available(approachingLimit: info.isApproachingLimit)
-                @unknown default:
-                    return .available(approachingLimit: false)
-                }
-            case .unavailable(.deviceNotEligible):
-                return .deviceNotEligible
-            case .unavailable(.systemNotReady):
-                return .systemNotReady
-            @unknown default:
-                return .systemNotReady
-            }
+            return availability(for: model)
         }
         #endif
         return .requiresIOS27
     }
 
+    #if canImport(FoundationModels)
+    @available(iOS 27.0, macOS 27.0, *)
+    private static func availability(for model: PrivateCloudComputeLanguageModel) -> ApplePrivateCloudAvailability {
+        switch model.availability {
+        case .available:
+            let quota = model.quotaUsage
+            switch quota.status {
+            case .limitReached:
+                return .quotaLimitReached(resetDate: quota.resetDate)
+            case .belowLimit(let info):
+                return .available(approachingLimit: info.isApproachingLimit)
+            @unknown default:
+                return .available(approachingLimit: false)
+            }
+        case .unavailable(.deviceNotEligible):
+            return .deviceNotEligible
+        case .unavailable(.systemNotReady):
+            return .systemNotReady
+        @unknown default:
+            return .systemNotReady
+        }
+    }
+    #endif
+
     /// Builds the full-detail instructions tailored for Apple Private Cloud Compute's 32K context window,
     /// injecting Style presets, Custom Instructions, and the complete Dictionary JSON.
     public static func buildInstructions(config: DictationConfig) -> String {
-        var sections: [String] = [ClearDictationConstants.applePrivateCloudSystemPrompt]
+        var sections: [String] = [ClearDictationConstants.systemPrompt(for: .applePrivateCloud)]
 
         var styleLines: [String] = []
         if let styleInstruction = config.style.instruction {
             styleLines.append(styleInstruction)
         }
-        let custom = config.customInstructions.trimmingCharacters(in: .whitespacesAndNewlines)
+        let custom = ClearDictationConstants.escapeDelimiterTags(
+            config.customInstructions.trimmingCharacters(in: .whitespacesAndNewlines),
+            tags: ["style_instructions", "transcript", "vocabulary"]
+        )
         if !custom.isEmpty {
             styleLines.append(custom)
         }
@@ -136,7 +146,7 @@ public enum ApplePrivateCloudCleaner {
             )
         }
 
-        let vocabJSON = encodeVocabularyJSON(config.effectiveVocabulary)
+        let vocabJSON = ClearDictationConstants.encodeVocabularyJSON(config.effectiveVocabulary)
         sections.append("<vocabulary>\n\(vocabJSON)\n</vocabulary>")
 
         return sections.joined(separator: "\n\n")
@@ -146,31 +156,45 @@ public enum ApplePrivateCloudCleaner {
         _ rawTranscript: String,
         config: DictationConfig
     ) async throws -> String {
+        try await cleanWithUsage(rawTranscript, config: config).text
+    }
+
+    public static func cleanWithUsage(
+        _ rawTranscript: String,
+        config: DictationConfig
+    ) async throws -> (text: String, cachedTokens: Int?) {
         let trimmed = rawTranscript.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
             throw DictationPipelineError.emptyTranscript
         }
 
-        let status = availability()
-        switch status {
-        case .available:
-            break
-        case .quotaLimitReached:
-            throw ApplePrivateCloudCleanupError.recoverableFallback("Private Cloud daily limit reached.")
-        case .deviceNotEligible, .systemNotReady, .requiresIOS27:
-            throw ApplePrivateCloudCleanupError.unavailable(status)
-        }
-
         #if canImport(FoundationModels)
         if #available(iOS 27.0, macOS 27.0, *) {
-            let instructions = buildInstructions(config: config)
-            let prompt = "<transcript>\n\(trimmed)\n</transcript>"
             let model = PrivateCloudComputeLanguageModel()
+            let status = availability(for: model)
+            switch status {
+            case .available:
+                break
+            case .quotaLimitReached:
+                throw ApplePrivateCloudCleanupError.recoverableFallback("Private Cloud daily limit reached.")
+            case .systemNotReady:
+                throw ApplePrivateCloudCleanupError.recoverableFallback("Private Cloud is temporarily unavailable.")
+            case .deviceNotEligible, .requiresIOS27:
+                throw ApplePrivateCloudCleanupError.unavailable(status)
+            }
+
+            let instructions = buildInstructions(config: config)
+            let escapedTranscript = ClearDictationConstants.escapeDelimiterTags(trimmed, tags: ["transcript"])
+            let prompt = "<transcript>\n\(escapedTranscript)\n</transcript>"
             let session = LanguageModelSession(
                 model: model,
                 instructions: Instructions(instructions)
             )
-            let options = GenerationOptions(samplingMode: .greedy)
+            let maxResponseTokens = max(1024, trimmed.count * 2 + 256)
+            let options = GenerationOptions(
+                samplingMode: .greedy,
+                maximumResponseTokens: maxResponseTokens
+            )
 
             do {
                 let response = try await session.respond(
@@ -178,11 +202,17 @@ public enum ApplePrivateCloudCleaner {
                     generating: ApplePrivateCloudDictation.self,
                     options: options
                 )
-                let cleaned = normalizeOutput(response.content.cleanedText, rawTranscript: trimmed)
+                let cleaned = ClearDictationConstants.normalizeAppleCleanupOutput(
+                    response.content.cleanedText,
+                    rawTranscript: trimmed
+                )
                 guard !cleaned.isEmpty else {
                     throw ApplePrivateCloudCleanupError.recoverableFallback("Private Cloud returned empty text.")
                 }
-                return cleaned
+                let cachedCount = response.usage.input.cachedTokenCount
+                return (text: cleaned, cachedTokens: cachedCount > 0 ? cachedCount : nil)
+            } catch is CancellationError {
+                throw CancellationError()
             } catch let error as ApplePrivateCloudCleanupError {
                 throw error
             } catch {
@@ -194,29 +224,5 @@ public enum ApplePrivateCloudCleaner {
         #endif
 
         throw ApplePrivateCloudCleanupError.unavailable(.requiresIOS27)
-    }
-
-    private static func encodeVocabularyJSON(_ vocabulary: [String: String]) -> String {
-        guard !vocabulary.isEmpty,
-              let data = try? JSONSerialization.data(
-                  withJSONObject: vocabulary,
-                  options: [.sortedKeys, .withoutEscapingSlashes]
-              ),
-              let string = String(data: data, encoding: .utf8)
-        else {
-            return "{}"
-        }
-        return string
-    }
-
-    private static func normalizeOutput(_ candidate: String, rawTranscript: String) -> String {
-        var text = OutputExtractor.extract(from: candidate).trimmingCharacters(in: .whitespacesAndNewlines)
-        if text.count >= 2,
-           text.hasPrefix("\""),
-           text.hasSuffix("\""),
-           !rawTranscript.hasPrefix("\"") {
-            text = String(text.dropFirst().dropLast()).trimmingCharacters(in: .whitespacesAndNewlines)
-        }
-        return text
     }
 }

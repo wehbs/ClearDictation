@@ -30,13 +30,17 @@ public enum DictationPipelineError: LocalizedError, Equatable, Sendable {
 public struct DictationPipeline: Sendable {
     private static let openAIEndpoint = URL(string: "https://api.openai.com/v1/responses")!
     private static let anthropicEndpoint = URL(string: "https://api.anthropic.com/v1/messages")!
+    private static let openAIModelsEndpoint = URL(string: "https://api.openai.com/v1/models")!
+    private static let anthropicModelsEndpoint = URL(string: "https://api.anthropic.com/v1/models")!
+    private static let geminiModelsEndpoint = URL(string: "https://generativelanguage.googleapis.com/v1beta/models")!
+    private static let geminiModelPathAllowedCharacters = CharacterSet.urlPathAllowed
+        .subtracting(CharacterSet(charactersIn: "/:?#"))
     private static let anthropicVersion = "2023-06-01"
-    private static let openAIPromptCacheKey = "dictation-sol-fast-medium-v1"
     private static let anthropicPrimaryModel = "claude-sonnet-5-5"
     private static let anthropicFallbackModel = "claude-sonnet-5"
+    private static let maxOutputTokens = 8000
     private static let cleanupTimeoutSeconds: TimeInterval = 25
     private static let keyCheckTimeoutSeconds: TimeInterval = 10
-    private static let wavHeaderSize = 44
 
     private let session: URLSession
 
@@ -54,34 +58,27 @@ public struct DictationPipeline: Sendable {
             throw DictationPipelineError.emptyTranscript
         }
 
-        if config.provider == .applePrivateCloud {
-            let cleaned = try await ApplePrivateCloudCleaner.clean(trimmedTranscript, config: config)
-            return (text: cleaned, cachedTokens: nil)
-        }
-
-        if config.provider == .appleIntelligence {
-            let cleaned = try await AppleOnDeviceCleaner.clean(trimmedTranscript, config: config)
-            return (text: cleaned, cachedTokens: nil)
-        }
-
-        let trimmedKey = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmedKey.isEmpty else {
-            throw DictationPipelineError.missingCleanupKey(config.provider)
-        }
-
         switch config.provider {
-        case .openAI:
-            return try await cleanupWithOpenAI(trimmedTranscript, config: config, apiKey: trimmedKey)
-        case .anthropic:
-            return try await cleanupWithAnthropic(trimmedTranscript, config: config, apiKey: trimmedKey)
-        case .gemini:
-            return try await cleanupWithGemini(trimmedTranscript, config: config, apiKey: trimmedKey)
         case .applePrivateCloud:
-            let cleaned = try await ApplePrivateCloudCleaner.clean(trimmedTranscript, config: config)
-            return (text: cleaned, cachedTokens: nil)
+            return try await ApplePrivateCloudCleaner.cleanWithUsage(trimmedTranscript, config: config)
         case .appleIntelligence:
             let cleaned = try await AppleOnDeviceCleaner.clean(trimmedTranscript, config: config)
             return (text: cleaned, cachedTokens: nil)
+        case .openAI, .anthropic, .gemini:
+            let trimmedKey = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmedKey.isEmpty else {
+                throw DictationPipelineError.missingCleanupKey(config.provider)
+            }
+            switch config.provider {
+            case .openAI:
+                return try await cleanupWithOpenAI(trimmedTranscript, config: config, apiKey: trimmedKey)
+            case .anthropic:
+                return try await cleanupWithAnthropic(trimmedTranscript, config: config, apiKey: trimmedKey)
+            case .gemini:
+                return try await cleanupWithGemini(trimmedTranscript, config: config, apiKey: trimmedKey)
+            case .applePrivateCloud, .appleIntelligence:
+                preconditionFailure("Handled above")
+            }
         }
     }
 
@@ -95,7 +92,7 @@ public struct DictationPipeline: Sendable {
         privateCloudCleaner: (@Sendable (String, DictationConfig) async throws -> String)? = nil
     ) async throws -> DictationResult {
         // Local PCM16 energy gate before invoking on-device STT.
-        _ = try loadAudibleWAV(from: wavURL)
+        try validateAudibleWAV(at: wavURL)
 
         onStage?(.transcribing)
         let transcriptionStart = ContinuousClock.now
@@ -116,28 +113,42 @@ public struct DictationPipeline: Sendable {
             let cleanupStart = ContinuousClock.now
             do {
                 let cleanedText: String
+                let cachedTokens: Int?
                 if let privateCloudCleaner {
                     cleanedText = try await privateCloudCleaner(trimmedRaw, config)
+                    cachedTokens = nil
                 } else {
-                    cleanedText = try await ApplePrivateCloudCleaner.clean(trimmedRaw, config: config)
+                    let pccResult = try await ApplePrivateCloudCleaner.cleanWithUsage(trimmedRaw, config: config)
+                    cleanedText = pccResult.text
+                    cachedTokens = pccResult.cachedTokens
                 }
                 let finalCleaned = cleanedText.trimmingCharacters(in: .whitespacesAndNewlines)
-                let cleanupMs = millisecondsElapsed(since: cleanupStart)
-                return DictationResult(
-                    rawTranscript: trimmedRaw,
-                    cleanedText: finalCleaned.isEmpty ? trimmedRaw : finalCleaned,
-                    transcriptionMs: transcriptionMs,
-                    cleanupMs: cleanupMs,
-                    cachedInputTokens: nil,
-                    usedOfflineFallback: finalCleaned.isEmpty
-                )
-            } catch let error as ApplePrivateCloudCleanupError {
-                switch error {
-                case .recoverableFallback:
-                    return await offlineCleanupFallback(
+                guard !finalCleaned.isEmpty else {
+                    return try await offlineCleanupFallback(
                         rawTranscript: trimmedRaw,
                         config: config,
                         transcriptionMs: transcriptionMs,
+                        onStage: onStage,
+                        localCleaner: localCleaner
+                    )
+                }
+                let cleanupMs = millisecondsElapsed(since: cleanupStart)
+                return DictationResult(
+                    rawTranscript: trimmedRaw,
+                    cleanedText: finalCleaned,
+                    transcriptionMs: transcriptionMs,
+                    cleanupMs: cleanupMs,
+                    cachedInputTokens: cachedTokens,
+                    usedOfflineFallback: false
+                )
+            } catch let error as ApplePrivateCloudCleanupError {
+                switch error {
+                case .recoverableFallback, .unavailable(.systemNotReady):
+                    return try await offlineCleanupFallback(
+                        rawTranscript: trimmedRaw,
+                        config: config,
+                        transcriptionMs: transcriptionMs,
+                        onStage: onStage,
                         localCleaner: localCleaner
                     )
                 case .unavailable:
@@ -188,10 +199,11 @@ public struct DictationPipeline: Sendable {
         let cleanupKey = keys.cleanupKey(for: config.provider).trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleanupKey.isEmpty else {
             // No cloud cleanup key configured: default to raw local transcript (or Apple On-Device if enabled).
-            return await offlineCleanupFallback(
+            return try await offlineCleanupFallback(
                 rawTranscript: trimmedRaw,
                 config: config,
                 transcriptionMs: transcriptionMs,
+                onStage: onStage,
                 localCleaner: localCleaner
             )
         }
@@ -215,10 +227,11 @@ public struct DictationPipeline: Sendable {
             )
         } catch {
             if Self.isOfflineConnectivityError(error) {
-                return await offlineCleanupFallback(
+                return try await offlineCleanupFallback(
                     rawTranscript: trimmedRaw,
                     config: config,
                     transcriptionMs: transcriptionMs,
+                    onStage: onStage,
                     localCleaner: localCleaner
                 )
             }
@@ -230,27 +243,28 @@ public struct DictationPipeline: Sendable {
         rawTranscript: String,
         config: DictationConfig,
         transcriptionMs: Int,
+        onStage: (@Sendable (PipelineStage) -> Void)?,
         localCleaner: (@Sendable (String, DictationConfig) async throws -> String)?
-    ) async -> DictationResult {
+    ) async throws -> DictationResult {
+        try Task.checkCancellation()
+
         if config.fallbackToAppleOnDeviceCleanup {
+            let cleanerClosure: (@Sendable (String, DictationConfig) async throws -> String)?
             if let localCleaner {
-                let cleanupStart = ContinuousClock.now
-                if let cleaned = try? await localCleaner(rawTranscript, config) {
-                    let trimmed = cleaned.trimmingCharacters(in: .whitespacesAndNewlines)
-                    if !trimmed.isEmpty {
-                        return DictationResult(
-                            rawTranscript: rawTranscript,
-                            cleanedText: trimmed,
-                            transcriptionMs: transcriptionMs,
-                            cleanupMs: millisecondsElapsed(since: cleanupStart),
-                            cachedInputTokens: nil,
-                            usedOfflineFallback: true
-                        )
-                    }
-                }
+                cleanerClosure = localCleaner
             } else if AppleOnDeviceCleaner.availability().isAvailable {
+                cleanerClosure = { transcript, cfg in
+                    try await AppleOnDeviceCleaner.clean(transcript, config: cfg)
+                }
+            } else {
+                cleanerClosure = nil
+            }
+
+            if let cleanerClosure {
+                onStage?(.cleaningUp)
                 let cleanupStart = ContinuousClock.now
-                if let cleaned = try? await AppleOnDeviceCleaner.clean(rawTranscript, config: config) {
+                do {
+                    let cleaned = try await cleanerClosure(rawTranscript, config)
                     let trimmed = cleaned.trimmingCharacters(in: .whitespacesAndNewlines)
                     if !trimmed.isEmpty {
                         return DictationResult(
@@ -262,10 +276,15 @@ public struct DictationPipeline: Sendable {
                             usedOfflineFallback: true
                         )
                     }
+                } catch is CancellationError {
+                    throw CancellationError()
+                } catch {
+                    // Fall through to raw local transcript.
                 }
             }
         }
 
+        try Task.checkCancellation()
         return DictationResult(
             rawTranscript: rawTranscript,
             cleanedText: rawTranscript,
@@ -296,6 +315,9 @@ public struct DictationPipeline: Sendable {
         if nsError.domain == NSURLErrorDomain {
             return isOfflineConnectivityError(URLError(URLError.Code(rawValue: nsError.code)))
         }
+        if let underlying = nsError.userInfo[NSUnderlyingErrorKey] as? Error {
+            return isOfflineConnectivityError(underlying)
+        }
         return false
     }
 
@@ -304,12 +326,28 @@ public struct DictationPipeline: Sendable {
         if config.transcriptionEngine == .cohereNano,
            let installed = CohereNanoModelStore.installed() {
             let tokenID = CohereNanoModelStore.tokenID(for: languageCode)
-            return try await Task.detached(priority: .userInitiated) {
+            let work = Task.detached(priority: .userInitiated) {
                 let runtime = try CohereNanoRuntime(installed: installed)
                 return try runtime.transcribe(audioURL: wavURL, languageTokenID: tokenID)
-            }.value
+            }
+            do {
+                let text = try await withTaskCancellationHandler {
+                    try await work.value
+                } onCancel: {
+                    work.cancel()
+                }
+                let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmed.isEmpty {
+                    return trimmed
+                }
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                // Fall back to Apple Speech if Cohere Nano fails outside the keyboard runner.
+            }
         }
 
+        try Task.checkCancellation()
         let vocabTerms = config.effectiveVocabulary.keys.sorted()
         return try await AppleOnDeviceTranscriber.transcribe(
             wavURL: wavURL,
@@ -318,33 +356,33 @@ public struct DictationPipeline: Sendable {
         )
     }
 
-    private func loadAudibleWAV(from wavURL: URL) throws -> (Data, AudioEnergyMetrics) {
-        let wavData: Data
+    private func validateAudibleWAV(at wavURL: URL) throws {
+        let energy: AudioEnergyMetrics
         do {
-            wavData = try Data(contentsOf: wavURL)
+            energy = try AudioWAVWriter.analyzeEnergy(at: wavURL)
         } catch {
             throw DictationPipelineError.emptyAudio
         }
-        guard wavData.count > Self.wavHeaderSize else {
+        guard energy.sampleCount > 0 else {
             throw DictationPipelineError.emptyAudio
         }
-        let energy = AudioWAVWriter.analyzeEnergy(wavData: wavData)
         guard energy.hasAudibleAudio else {
             throw DictationPipelineError.emptyTranscript
         }
-        return (wavData, energy)
     }
 
     // MARK: - Lightweight API Key Verification
 
     public func verifyCleanupKey(provider: CleanupProvider, apiKey: String) async -> KeyCheckResult {
-        if provider == .applePrivateCloud {
+        switch provider {
+        case .applePrivateCloud:
             let status = ApplePrivateCloudCleaner.availability()
             return KeyCheckResult(isValid: status.isAvailable, detail: status.shortStatus)
-        }
-        if provider == .appleIntelligence {
+        case .appleIntelligence:
             let status = AppleOnDeviceCleaner.availability()
             return KeyCheckResult(isValid: status.isAvailable, detail: status.shortStatus)
+        case .openAI, .anthropic, .gemini:
+            break
         }
 
         let trimmed = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -355,23 +393,20 @@ public struct DictationPipeline: Sendable {
         var request: URLRequest
         switch provider {
         case .openAI:
-            request = URLRequest(url: URL(string: "https://api.openai.com/v1/models")!)
+            request = URLRequest(url: Self.openAIModelsEndpoint)
             request.setValue("Bearer \(trimmed)", forHTTPHeaderField: "Authorization")
         case .anthropic:
-            request = URLRequest(url: URL(string: "https://api.anthropic.com/v1/models")!)
+            request = URLRequest(url: Self.anthropicModelsEndpoint)
             request.setValue(trimmed, forHTTPHeaderField: "x-api-key")
             request.setValue(Self.anthropicVersion, forHTTPHeaderField: "anthropic-version")
         case .gemini:
-            request = URLRequest(url: URL(string: "https://generativelanguage.googleapis.com/v1beta/models")!)
+            request = URLRequest(url: Self.geminiModelsEndpoint)
             request.setValue(trimmed, forHTTPHeaderField: "x-goog-api-key")
-        case .applePrivateCloud:
-            let status = ApplePrivateCloudCleaner.availability()
-            return KeyCheckResult(isValid: status.isAvailable, detail: status.shortStatus)
-        case .appleIntelligence:
-            let status = AppleOnDeviceCleaner.availability()
-            return KeyCheckResult(isValid: status.isAvailable, detail: status.shortStatus)
+        case .applePrivateCloud, .appleIntelligence:
+            preconditionFailure("Handled above")
         }
         request.httpMethod = "GET"
+        request.cachePolicy = .reloadIgnoringLocalCacheData
         request.timeoutInterval = Self.keyCheckTimeoutSeconds
         return await performKeyCheck(request, providerName: provider.displayName)
     }
@@ -393,11 +428,12 @@ public struct DictationPipeline: Sendable {
                 isValid: false,
                 detail: message.isEmpty ? "HTTP \(http.statusCode)" : message
             )
-        } catch let urlError as URLError where urlError.code == .notConnectedToInternet {
-            return KeyCheckResult(isValid: false, detail: "No internet connection")
         } catch let urlError as URLError where urlError.code == .timedOut {
             return KeyCheckResult(isValid: false, detail: "Connection timed out")
         } catch {
+            if Self.isOfflineConnectivityError(error) {
+                return KeyCheckResult(isValid: false, detail: "No internet connection")
+            }
             return KeyCheckResult(isValid: false, detail: error.localizedDescription)
         }
     }
@@ -405,15 +441,17 @@ public struct DictationPipeline: Sendable {
     // MARK: - Request Builders (Internal for Testing)
 
     func buildStaticPrefix(config: DictationConfig) -> String {
-        let basePrompt = config.systemPrompt.isEmpty
-            ? ClearDictationConstants.defaultSystemPrompt
-            : config.systemPrompt
+        let cloudProvider = config.provider.isAppleManaged ? CleanupProvider.openAI : config.provider
+        let basePrompt = ClearDictationConstants.systemPrompt(for: cloudProvider)
 
         var styleLines: [String] = []
         if let styleInstruction = config.style.instruction {
             styleLines.append(styleInstruction)
         }
-        let custom = config.customInstructions.trimmingCharacters(in: .whitespacesAndNewlines)
+        let custom = ClearDictationConstants.escapeDelimiterTags(
+            config.customInstructions.trimmingCharacters(in: .whitespacesAndNewlines),
+            tags: ["style_instructions", "transcript", "vocabulary", "output"]
+        )
         if !custom.isEmpty {
             styleLines.append(custom)
         }
@@ -439,12 +477,41 @@ public struct DictationPipeline: Sendable {
             }
         }
 
-        let vocabJSON = Self.encodeVocabularyJSON(config.effectiveVocabulary)
+        let vocabJSON = ClearDictationConstants.encodeVocabularyJSON(config.effectiveVocabulary)
         return "\(assembledPrompt)\n\n<vocabulary>\n\(vocabJSON)\n</vocabulary>"
     }
 
     func buildTranscriptUserText(_ rawTranscript: String) -> String {
-        "<transcript>\n\(rawTranscript)\n</transcript>"
+        let escaped = ClearDictationConstants.escapeDelimiterTags(rawTranscript, tags: ["transcript"])
+        return "<transcript>\n\(escaped)\n</transcript>"
+    }
+
+    static func openAIPromptCacheKey(model: String, config: DictationConfig) -> String {
+        let sanitizedModel = model
+            .lowercased()
+            .map { $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "-" || $0 == ".") ? $0 : "-" }
+        let raw = "dictation-\(String(sanitizedModel))-\(config.style.rawValue)-\(config.reasoningEffort.rawValue)-v2"
+        return String(raw.prefix(64))
+    }
+
+    static func anthropicSupportsAdaptiveThinking(model: String) -> Bool {
+        let tokens = model.lowercased().split(separator: "-")
+        // Locate the first short numeric token (the major version, skipping 8-digit date suffixes).
+        guard let majorIndex = tokens.firstIndex(where: { $0.count <= 2 && Int($0) != nil }),
+              let major = Int(tokens[majorIndex])
+        else {
+            return false
+        }
+        if major >= 5 {
+            return true
+        }
+        if major == 4, majorIndex + 1 < tokens.count,
+           tokens[majorIndex + 1].count <= 2,
+           let minor = Int(tokens[majorIndex + 1])
+        {
+            return minor >= 5
+        }
+        return false
     }
 
     func makeOpenAIRequest(
@@ -472,7 +539,7 @@ public struct DictationPipeline: Sendable {
         var payload: [String: Any] = [
             "model": model,
             "reasoning": ["effort": config.reasoningEffort.rawValue],
-            "max_output_tokens": 8000,
+            "max_output_tokens": Self.maxOutputTokens,
             "store": false,
             "input": [
                 [
@@ -491,7 +558,7 @@ public struct DictationPipeline: Sendable {
         }
 
         if config.enablePromptCache {
-            payload["prompt_cache_key"] = Self.openAIPromptCacheKey
+            payload["prompt_cache_key"] = Self.openAIPromptCacheKey(model: model, config: config)
             payload["prompt_cache_options"] = [
                 "mode": "explicit",
                 "ttl": "30m",
@@ -525,11 +592,9 @@ public struct DictationPipeline: Sendable {
             systemBlock["cache_control"] = ["type": "ephemeral"]
         }
 
-        let payload: [String: Any] = [
+        var payload: [String: Any] = [
             "model": model,
-            "max_tokens": 8000,
-            "thinking": ["type": "adaptive"],
-            "output_config": ["effort": config.reasoningEffort.rawValue],
+            "max_tokens": Self.maxOutputTokens,
             "stop_sequences": ["</output>"],
             "system": [systemBlock],
             "messages": [
@@ -539,6 +604,10 @@ public struct DictationPipeline: Sendable {
                 ],
             ],
         ]
+        if Self.anthropicSupportsAdaptiveThinking(model: model) {
+            payload["thinking"] = ["type": "adaptive"]
+            payload["output_config"] = ["effort": config.reasoningEffort.rawValue]
+        }
 
         var request = URLRequest(url: Self.anthropicEndpoint)
         request.httpMethod = "POST"
@@ -555,12 +624,14 @@ public struct DictationPipeline: Sendable {
         config: DictationConfig,
         apiKey: String
     ) throws -> URLRequest {
-        let model = resolvedModel(for: .gemini, configured: config.model)
+        var model = resolvedModel(for: .gemini, configured: config.model)
+        if model.hasPrefix("models/") {
+            model = String(model.dropFirst("models/".count))
+        }
         let staticPrefix = buildStaticPrefix(config: config)
         let userText = buildTranscriptUserText(rawTranscript)
 
-        let allowedPathCharacters = CharacterSet.urlPathAllowed.subtracting(CharacterSet(charactersIn: "/:?#"))
-        let encodedModel = model.addingPercentEncoding(withAllowedCharacters: allowedPathCharacters) ?? model
+        let encodedModel = model.addingPercentEncoding(withAllowedCharacters: Self.geminiModelPathAllowedCharacters) ?? model
 
         var components = URLComponents()
         components.scheme = "https"
@@ -586,7 +657,7 @@ public struct DictationPipeline: Sendable {
                 ],
             ],
             "generationConfig": [
-                "maxOutputTokens": 8000,
+                "maxOutputTokens": Self.maxOutputTokens,
             ],
         ]
 
@@ -619,11 +690,22 @@ public struct DictationPipeline: Sendable {
             throw DictationPipelineError.invalidResponse(stage: "Cleanup (OpenAI)")
         }
 
+        if let status = json["status"] as? String,
+           status == "incomplete" || status == "failed",
+           rawText.range(of: "</output>", options: [.caseInsensitive]) == nil
+        {
+            throw DictationPipelineError.invalidResponse(stage: "Cleanup (OpenAI)")
+        }
+
         let usage = json["usage"] as? [String: Any]
         let inputDetails = usage?["input_tokens_details"] as? [String: Any]
         let cachedTokens = inputDetails?["cached_tokens"] as? Int
 
-        return (text: OutputExtractor.extract(from: rawText), cachedTokens: cachedTokens)
+        let extracted = OutputExtractor.extract(from: rawText)
+        guard !extracted.isEmpty else {
+            throw DictationPipelineError.invalidResponse(stage: "Cleanup (OpenAI)")
+        }
+        return (text: extracted, cachedTokens: cachedTokens)
     }
 
     private func extractOpenAIText(from json: [String: Any]) -> String? {
@@ -632,7 +714,8 @@ public struct DictationPipeline: Sendable {
             let targetItem = candidateMessages.last ?? outputItems.last(where: { $0["content"] is [[String: Any]] })
 
             if let contentBlocks = targetItem?["content"] as? [[String: Any]] {
-                let textParts = contentBlocks.compactMap { $0["text"] as? String }
+                let outputTextBlocks = contentBlocks.filter { ($0["type"] as? String) == "output_text" }
+                let textParts = outputTextBlocks.compactMap { $0["text"] as? String }
                 if !textParts.isEmpty {
                     return textParts.joined()
                 }
@@ -654,40 +737,71 @@ public struct DictationPipeline: Sendable {
         let primaryModel = resolvedModel(for: .anthropic, configured: config.model)
         let canFallback = (primaryModel == Self.anthropicPrimaryModel)
 
+        let primaryOutcome: AnthropicCallOutcome?
+        let primaryError: Error?
         do {
-            let outcome = try await executeAnthropicCall(
+            primaryOutcome = try await executeAnthropicCall(
                 rawTranscript: rawTranscript,
                 config: config,
                 model: primaryModel,
                 apiKey: apiKey
             )
+            primaryError = nil
+        } catch {
+            primaryOutcome = nil
+            primaryError = error
+        }
+
+        if let outcome = primaryOutcome {
             let isTruncatedOrIncomplete = outcome.stopReason == "max_tokens"
                 || outcome.stopReason == "refusal"
                 || (outcome.stopReason != nil
                     && outcome.stopReason != "stop_sequence"
                     && outcome.stopReason != "end_turn")
-            if canFallback && (isTruncatedOrIncomplete || outcome.extractedText.isEmpty) {
-                let fallback = try await executeAnthropicCall(
-                    rawTranscript: rawTranscript,
-                    config: config,
-                    model: Self.anthropicFallbackModel,
-                    apiKey: apiKey
-                )
-                return (text: fallback.extractedText, cachedTokens: fallback.cachedTokens)
+            if !(isTruncatedOrIncomplete || outcome.extractedText.isEmpty) {
+                return (text: outcome.extractedText, cachedTokens: outcome.cachedTokens)
             }
-            return (text: outcome.extractedText, cachedTokens: outcome.cachedTokens)
-        } catch {
             guard canFallback else {
+                guard !outcome.extractedText.isEmpty else {
+                    throw DictationPipelineError.invalidResponse(stage: "Cleanup (Anthropic)")
+                }
+                return (text: outcome.extractedText, cachedTokens: outcome.cachedTokens)
+            }
+        } else if let error = primaryError {
+            guard canFallback, Self.shouldRetryAnthropicFallback(for: error) else {
                 throw error
             }
-            let fallback = try await executeAnthropicCall(
-                rawTranscript: rawTranscript,
-                config: config,
-                model: Self.anthropicFallbackModel,
-                apiKey: apiKey
-            )
-            return (text: fallback.extractedText, cachedTokens: fallback.cachedTokens)
         }
+
+        let fallback = try await executeAnthropicCall(
+            rawTranscript: rawTranscript,
+            config: config,
+            model: Self.anthropicFallbackModel,
+            apiKey: apiKey
+        )
+        guard !fallback.extractedText.isEmpty else {
+            throw DictationPipelineError.invalidResponse(stage: "Cleanup (Anthropic)")
+        }
+        return (text: fallback.extractedText, cachedTokens: fallback.cachedTokens)
+    }
+
+    private static func shouldRetryAnthropicFallback(for error: Error) -> Bool {
+        if Task.isCancelled || error is CancellationError {
+            return false
+        }
+        if let urlError = error as? URLError, urlError.code == .cancelled {
+            return false
+        }
+        if isOfflineConnectivityError(error) {
+            return false
+        }
+        if case let DictationPipelineError.httpError(_, statusCode, _) = error {
+            // Never retry client/auth/permission errors on the fallback model.
+            if statusCode == 400 || statusCode == 401 || statusCode == 403 {
+                return false
+            }
+        }
+        return true
     }
 
     private struct AnthropicCallOutcome {
@@ -755,6 +869,16 @@ public struct DictationPipeline: Sendable {
             throw DictationPipelineError.invalidResponse(stage: "Cleanup (Gemini)")
         }
 
+        let finishReason = (firstCandidate["finishReason"] as? String)?.uppercased()
+        if let finishReason {
+            switch finishReason {
+            case "SAFETY", "RECITATION", "BLOCKLIST", "PROHIBITED_CONTENT", "SPII", "MALFORMED_FUNCTION_CALL":
+                throw DictationPipelineError.invalidResponse(stage: "Cleanup (Gemini)")
+            default:
+                break
+            }
+        }
+
         let rawText = parts
             .filter { ($0["thought"] as? Bool) != true }
             .compactMap { $0["text"] as? String }
@@ -764,10 +888,20 @@ public struct DictationPipeline: Sendable {
             throw DictationPipelineError.invalidResponse(stage: "Cleanup (Gemini)")
         }
 
+        if finishReason == "MAX_TOKENS",
+           rawText.range(of: "</output>", options: [.caseInsensitive]) == nil
+        {
+            throw DictationPipelineError.invalidResponse(stage: "Cleanup (Gemini)")
+        }
+
         let usageMetadata = json["usageMetadata"] as? [String: Any]
         let cachedTokens = usageMetadata?["cachedContentTokenCount"] as? Int
 
-        return (text: OutputExtractor.extract(from: rawText), cachedTokens: cachedTokens)
+        let extracted = OutputExtractor.extract(from: rawText)
+        guard !extracted.isEmpty else {
+            throw DictationPipelineError.invalidResponse(stage: "Cleanup (Gemini)")
+        }
+        return (text: extracted, cachedTokens: cachedTokens)
     }
 
     // MARK: - Utilities
@@ -775,19 +909,6 @@ public struct DictationPipeline: Sendable {
     private func resolvedModel(for provider: CleanupProvider, configured: String) -> String {
         let trimmed = configured.trimmingCharacters(in: .whitespacesAndNewlines)
         return trimmed.isEmpty ? provider.defaultModel : trimmed
-    }
-
-    private static func encodeVocabularyJSON(_ vocabulary: [String: String]) -> String {
-        guard !vocabulary.isEmpty,
-              let data = try? JSONSerialization.data(
-                  withJSONObject: vocabulary,
-                  options: [.sortedKeys, .withoutEscapingSlashes]
-              ),
-              let string = String(data: data, encoding: .utf8)
-        else {
-            return "{}"
-        }
-        return string
     }
 
     private func validateHTTPResponse(_ response: URLResponse, data: Data, stage: String) throws {
@@ -809,13 +930,16 @@ public struct DictationPipeline: Sendable {
             if let errorObj = json["error"] as? [String: Any],
                let message = errorObj["message"] as? String
             {
-                return message.trimmingCharacters(in: .whitespacesAndNewlines)
+                let trimmed = message.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmed.isEmpty { return trimmed }
             }
             if let errorString = json["error"] as? String {
-                return errorString.trimmingCharacters(in: .whitespacesAndNewlines)
+                let trimmed = errorString.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmed.isEmpty { return trimmed }
             }
             if let message = json["message"] as? String {
-                return message.trimmingCharacters(in: .whitespacesAndNewlines)
+                let trimmed = message.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmed.isEmpty { return trimmed }
             }
         }
         if let body = String(data: data, encoding: .utf8) {

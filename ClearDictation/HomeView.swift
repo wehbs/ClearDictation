@@ -19,7 +19,7 @@ struct HomeView: View {
                     heldDictationCard(held)
                 }
 
-                if localModels.isBusy {
+                if localModels.isBusy || localModels.isFailed {
                     modelStatusCard
                 }
 
@@ -52,7 +52,7 @@ struct HomeView: View {
                         PlainLinkRow(
                             title: "Cleanup",
                             subtitle: apiSummary,
-                            subtitleColor: viewModel.areKeysConfigured ? AppTheme.textMuted : AppTheme.warning,
+                            subtitleColor: viewModel.isCleanupReady ? AppTheme.textMuted : AppTheme.warning,
                             icon: "sparkles"
                         )
                     }
@@ -162,6 +162,8 @@ struct HomeView: View {
                 )
             }
             .buttonStyle(.plain)
+            .accessibilityLabel(viewModel.isSetupComplete ? "Setup ready" : "Finish setup")
+            .accessibilityHint("Opens setup checklist")
         }
     }
 
@@ -181,34 +183,10 @@ struct HomeView: View {
                 .foregroundStyle(AppTheme.textBase)
                 .lineLimit(2...6)
                 .focused($isQuickFieldFocused)
+                .accessibilityLabel("Quick dictation test")
 
                 if !viewModel.playgroundText.isEmpty || isQuickFieldFocused {
                     HStack(spacing: 12) {
-                        if !viewModel.playgroundText.isEmpty {
-                            Button {
-                                viewModel.copyToClipboard(viewModel.playgroundText, toast: "Copied")
-                            } label: {
-                                Text("Copy")
-                                    .font(.footnote.weight(.medium))
-                                    .foregroundStyle(AppTheme.textBase)
-                                    .padding(.horizontal, 10)
-                                    .padding(.vertical, 5)
-                                    .background(AppTheme.layer02, in: Capsule())
-                            }
-                            .buttonStyle(.plain)
-
-                            Button {
-                                viewModel.playgroundText = ""
-                            } label: {
-                                Text("Clear")
-                                    .font(.footnote.weight(.medium))
-                                    .foregroundStyle(AppTheme.textMuted)
-                            }
-                            .buttonStyle(.plain)
-                        }
-
-                        Spacer()
-
                         if isQuickFieldFocused {
                             Button {
                                 isQuickFieldFocused = false
@@ -216,6 +194,35 @@ struct HomeView: View {
                                 Text("Done")
                                     .font(.footnote.weight(.semibold))
                                     .foregroundStyle(AppTheme.textBase)
+                                    .padding(.vertical, 5)
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                        }
+
+                        Spacer()
+
+                        if !viewModel.playgroundText.isEmpty {
+                            Button {
+                                viewModel.playgroundText = ""
+                            } label: {
+                                Text("Clear")
+                                    .font(.footnote.weight(.medium))
+                                    .foregroundStyle(AppTheme.textMuted)
+                                    .padding(.vertical, 5)
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+
+                            Button {
+                                viewModel.copyToClipboard(viewModel.playgroundText, toast: "Copied")
+                            } label: {
+                                Text("Copy")
+                                    .font(.footnote.weight(.semibold))
+                                    .foregroundStyle(AppTheme.textContrast)
+                                    .padding(.horizontal, 12)
+                                    .padding(.vertical, 6)
+                                    .background(AppTheme.bgContrast, in: Capsule())
                             }
                             .buttonStyle(.plain)
                         }
@@ -267,6 +274,8 @@ struct HomeView: View {
                         Text("Dismiss")
                             .font(.footnote.weight(.medium))
                             .foregroundStyle(AppTheme.textMuted)
+                            .padding(.vertical, 6)
+                            .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                 }
@@ -282,13 +291,13 @@ struct HomeView: View {
             PlainCard {
                 VStack(alignment: .leading, spacing: 8) {
                     HStack(spacing: 8) {
-                        if localModels.isBusy {
+                        if localModels.isFailed {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .font(.system(size: 13, weight: .semibold))
+                                .foregroundStyle(AppTheme.danger)
+                        } else {
                             ProgressView()
                                 .controlSize(.small)
-                        } else {
-                            Image(systemName: "arrow.down.circle")
-                                .font(.system(size: 14, weight: .medium))
-                                .foregroundStyle(AppTheme.textMuted)
                         }
 
                         Text("Cohere Transcribe 2.0 Nano")
@@ -304,7 +313,7 @@ struct HomeView: View {
 
                     Text(modelCardSubtitle)
                         .font(.footnote)
-                        .foregroundStyle(AppTheme.textMuted)
+                        .foregroundStyle(localModels.isFailed ? AppTheme.danger : AppTheme.textMuted)
 
                     if case .downloading(let received, let total) = localModels.state, total > 0 {
                         ProgressView(value: min(1.0, Double(received) / Double(total)))
@@ -363,10 +372,14 @@ struct HomeView: View {
 
     private var apiSummary: String {
         if viewModel.config.provider == .applePrivateCloud {
-            return "Apple Private Cloud · Built-in"
+            return viewModel.pccAvailability.isAvailable
+                ? "Apple Private Cloud · Built-in"
+                : "Apple Private Cloud · \(viewModel.pccAvailability.shortStatus)"
         }
         if viewModel.config.provider == .appleIntelligence {
-            return "Apple On-Device · Built-in"
+            return viewModel.appleAvailability.isAvailable
+                ? "Apple On-Device · Built-in"
+                : "Apple On-Device · \(viewModel.appleAvailability.shortStatus)"
         }
         if !viewModel.areKeysConfigured {
             return "Add API key"

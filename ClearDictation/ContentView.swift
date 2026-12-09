@@ -1,9 +1,7 @@
-import ClearDictationKit
 import SwiftUI
 
 struct ContentView: View {
     @Bindable var viewModel: AppViewModel
-    @Environment(\.scenePhase) private var scenePhase
 
     var body: some View {
         NavigationStack(path: $viewModel.navigationPath) {
@@ -34,19 +32,16 @@ struct ContentView: View {
                 }
             )
             .preferredColorScheme(.dark)
+            .tint(AppTheme.textBase)
         }
         .overlay(alignment: .bottom) {
             if let toast = viewModel.toastMessage {
                 PlainToastBanner(message: toast)
                     .padding(.bottom, 20)
+                    .allowsHitTesting(false)
                     .transition(.move(edge: .bottom).combined(with: .opacity))
             }
         }
         .animation(AppMotion.settle, value: viewModel.toastMessage)
-        .onChange(of: scenePhase) { _, newPhase in
-            if newPhase == .active {
-                viewModel.refreshLiveState()
-            }
-        }
     }
 }

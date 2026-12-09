@@ -5,8 +5,14 @@ final class KeyboardViewController: UIInputViewController {
     private static let keyboardHeight: CGFloat = 154
 
     private let viewModel = KeyboardViewModel()
-    private var hostingController: UIHostingController<DictationKeyboardView>?
-    private var heightConstraint: NSLayoutConstraint?
+    private var hostLifecycleObservers: [NSObjectProtocol] = []
+
+    isolated deinit {
+        for observer in hostLifecycleObservers {
+            NotificationCenter.default.removeObserver(observer)
+        }
+        viewModel.teardown()
+    }
 
     override func viewDidLoad() {
         super.viewDidLoad()
@@ -21,6 +27,9 @@ final class KeyboardViewController: UIInputViewController {
             advanceInputMode: { [weak self] in
                 self?.advanceToNextInputMode()
             },
+            handleInputModeList: { [weak self] fromView, event in
+                self?.handleInputModeList(from: fromView, with: event)
+            },
             openURL: { [weak self] url in
                 self?.openURLInHostApp(url)
             }
@@ -28,6 +37,7 @@ final class KeyboardViewController: UIInputViewController {
 
         installHeightConstraint()
         installKeyboardView()
+        installHostLifecycleObservers()
     }
 
     override func viewWillAppear(_ animated: Bool) {
@@ -68,11 +78,10 @@ final class KeyboardViewController: UIInputViewController {
     // MARK: - Private Setup
 
     private func installHeightConstraint() {
-        let targetView = inputView ?? view!
+        guard let targetView = inputView ?? view else { return }
         let constraint = targetView.heightAnchor.constraint(equalToConstant: Self.keyboardHeight)
         constraint.priority = UILayoutPriority(999)
         constraint.isActive = true
-        heightConstraint = constraint
     }
 
     private func installKeyboardView() {
@@ -92,7 +101,29 @@ final class KeyboardViewController: UIInputViewController {
         ])
 
         controller.didMove(toParent: self)
-        hostingController = controller
+    }
+
+    private func installHostLifecycleObservers() {
+        let center = NotificationCenter.default
+        let resignObserver = center.addObserver(
+            forName: .NSExtensionHostWillResignActive,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.viewModel.handleDisappear()
+            }
+        }
+        let backgroundObserver = center.addObserver(
+            forName: .NSExtensionHostDidEnterBackground,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.viewModel.handleDisappear()
+            }
+        }
+        hostLifecycleObservers = [resignObserver, backgroundObserver]
     }
 
     private func openURLInHostApp(_ url: URL) {

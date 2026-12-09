@@ -44,7 +44,6 @@ struct DictationSettingsStoreTests {
             language: "es",
             vocabulary: ["Oso": "My dog", "Shamir": "My first name"],
             customDictionaries: [workDict],
-            systemPrompt: "Custom prompt",
             style: .work,
             voiceIsolation: false,
             hapticsEnabled: false,
@@ -71,7 +70,6 @@ struct DictationSettingsStoreTests {
         #expect(decoded.autoStartOnOpen == false)
         #expect(decoded.fallbackToAppleOnDeviceCleanup == false)
         #expect(decoded.customDictionaries == [.defaultWork])
-        #expect(decoded.systemPrompt == ClearDictationConstants.defaultSystemPrompt)
     }
 
     @Test("Style-linked dictionaries merge on top of General only for linked styles and preserve empty custom list")
@@ -135,6 +133,53 @@ struct DictationSettingsStoreTests {
         emptyCustom.customDictionaries = []
         store.saveConfig(emptyCustom)
         #expect(store.loadConfig().customDictionaries.isEmpty)
+
+        // Direct mutation of linkedStyles normalizes order and removes duplicates via didSet.
+        var dict = CustomDictionary(name: "Engineering", entries: ["API": "Interface"])
+        dict.linkedStyles = [.veryCasual, .work, .veryCasual, .conciseChat]
+        #expect(dict.linkedStyles == [.conciseChat, .work, .veryCasual])
+    }
+
+    @Test("Unknown enum rawValues in saved config or history preserve user data instead of failing decode")
+    func resilientDecodingForUnknownEnumValues() throws {
+        let configJSON = Data(#"""
+        {
+          "provider": "futureProvider",
+          "style": "futureStyle",
+          "reasoningEffort": "ultra",
+          "openAIServiceTier": "turbo",
+          "colorway": "titanium",
+          "systemPrompt": "Legacy persisted prompt",
+          "vocabulary": { "Oso": "My dog" },
+          "customDictionaries": [
+            {
+              "name": "Custom",
+              "entries": { "QBR": "Quarterly Business Review" },
+              "linkedStyles": ["work", "removedStyle", "work"]
+            }
+          ]
+        }
+        """#.utf8)
+        let decoded = try JSONDecoder().decode(DictationConfig.self, from: configJSON)
+        #expect(decoded.provider == DictationConfig.default.provider)
+        #expect(decoded.style == .naturalClean)
+        #expect(decoded.vocabulary == ["Oso": "My dog"])
+        #expect(decoded.customDictionaries.count == 1)
+        #expect(decoded.customDictionaries[0].linkedStyles == [.work])
+
+        let historyJSON = Data(#"""
+        {
+          "rawTranscript": "um test",
+          "cleanedText": "Test.",
+          "provider": "legacyRemovedProvider",
+          "model": "old-model",
+          "transcriptionMs": 120,
+          "cleanupMs": 300
+        }
+        """#.utf8)
+        let item = try JSONDecoder().decode(DictationHistoryItem.self, from: historyJSON)
+        #expect(item.cleanedText == "Test.")
+        #expect(item.provider == .applePrivateCloud)
     }
 
     @Test("Legacy cloud STT engine rawValues migrate cleanly to Cohere Nano")
@@ -188,6 +233,24 @@ struct DictationSettingsStoreTests {
 
         store.clearHistory()
         #expect(store.loadHistory().isEmpty)
+
+        // Caps history at 100 items, keeping newest entries.
+        for i in 1...105 {
+            store.appendHistory(
+                DictationHistoryItem(
+                    rawTranscript: "raw \(i)",
+                    cleanedText: "clean \(i)",
+                    provider: .applePrivateCloud,
+                    model: "apple-private-cloud",
+                    transcriptionMs: 10,
+                    cleanupMs: 20
+                )
+            )
+        }
+        let capped = store.loadHistory()
+        #expect(capped.count == 100)
+        #expect(capped.first?.cleanedText == "clean 105")
+        #expect(capped.last?.cleanedText == "clean 6")
     }
 
     @Test("Held dictation saves, loads, overwrites, and clears")
@@ -197,13 +260,14 @@ struct DictationSettingsStoreTests {
 
         #expect(store.loadHeldDictation() == nil)
 
-        store.saveHeldDictation("Tell Sophie I am on my way.")
+        let savedFirst = store.saveHeldDictation("Tell Sophie I am on my way.")
         let firstHeld = store.loadHeldDictation()
-        #expect(firstHeld != nil)
+        #expect(firstHeld == savedFirst)
         #expect(firstHeld?.text == "Tell Sophie I am on my way.")
 
-        store.saveHeldDictation("Updated held dictation.")
+        let savedSecond = store.saveHeldDictation("Updated held dictation.")
         let secondHeld = store.loadHeldDictation()
+        #expect(secondHeld == savedSecond)
         #expect(secondHeld?.text == "Updated held dictation.")
         #expect(secondHeld?.id != firstHeld?.id)
 

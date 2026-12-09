@@ -16,17 +16,17 @@ public enum CohereNanoRuntimeError: Error, LocalizedError, Equatable {
     public var errorDescription: String? {
         switch self {
         case .invalidResourceSize:
-            ("The 14-language speech model files are damaged.")
+            "The Cohere Nano speech model files are damaged."
         case .invalidTokenizer:
-            ("The 14-language speech model vocabulary couldn't be read.")
+            "The Cohere Nano speech model vocabulary couldn't be read."
         case .invalidModelShape:
-            ("The 14-language speech model has an unexpected layout.")
+            "The Cohere Nano speech model has an unexpected layout."
         case .invalidAudio:
-            ("Couldn't read the recording.")
+            "Couldn't read the recording."
         case .nonFiniteLogits:
-            ("The 14-language speech model produced an invalid result.")
+            "The Cohere Nano speech model produced an invalid result."
         case .missingOutput:
-            ("The 14-language speech model didn't return a result.")
+            "The Cohere Nano speech model didn't return a result."
         }
     }
 }
@@ -130,55 +130,66 @@ public final class CohereNanoRuntime: @unchecked Sendable {
         return CohereNanoFrontend.joinTranscripts(parts)
     }
 
+    private func encodeChunk(_ samples: ArraySlice<Float>) throws -> (ckArr: MLMultiArray, cvArr: MLMultiArray, validEncLen: Int)? {
+        try autoreleasepool {
+            let (melF32, validMel) = CohereNanoFrontend.extractMel(
+                samples: samples,
+                melFiltersTransposed: melFiltersTransposed
+            )
+            guard validMel > 0 else { return nil }
+
+            let melArr = try MLMultiArray(shape: [1, NSNumber(value: Self.tMel), NSNumber(value: Self.melBins)], dataType: .float16)
+            let m1Arr = try MLMultiArray(shape: [1, 1, NSNumber(value: Self.tMel / 2), 1], dataType: .float16)
+            let m2Arr = try MLMultiArray(shape: [1, 1, NSNumber(value: Self.tMel / 4), 1], dataType: .float16)
+            let m3Arr = try MLMultiArray(shape: [1, 1, NSNumber(value: Self.tMel / 8), 1], dataType: .float16)
+            let emArr = try MLMultiArray(shape: [1, NSNumber(value: Self.tEnc)], dataType: .float16)
+
+            let melPtr = melArr.dataPointer.bindMemory(to: Float16.self, capacity: Self.tMel * Self.melBins)
+            memset(melPtr, 0, Self.tMel * Self.melBins * MemoryLayout<Float16>.size)
+            let activeMelCount = validMel * Self.melBins
+            for i in 0..<activeMelCount {
+                melPtr[i] = Float16(melF32[i])
+            }
+
+            let (l1, l2, l3) = CohereNanoFrontend.subsamplingStepLens(validMel)
+            Self.fillBinaryMask(m1Arr, count: Self.tMel / 2, valid: l1)
+            Self.fillBinaryMask(m2Arr, count: Self.tMel / 4, valid: l2)
+            Self.fillBinaryMask(m3Arr, count: Self.tMel / 8, valid: l3)
+            Self.fillBinaryMask(emArr, count: Self.tEnc, valid: l3)
+
+            let encProvider = try MLDictionaryFeatureProvider(dictionary: [
+                "mel": MLFeatureValue(multiArray: melArr),
+                "sub_mask1": MLFeatureValue(multiArray: m1Arr),
+                "sub_mask2": MLFeatureValue(multiArray: m2Arr),
+                "sub_mask3": MLFeatureValue(multiArray: m3Arr),
+                "enc_mask": MLFeatureValue(multiArray: emArr),
+            ])
+            let encOut = try encoder.prediction(from: encProvider)
+            guard let srcCK = encOut.featureValue(for: "cross_k")?.multiArrayValue,
+                  let srcCV = encOut.featureValue(for: "cross_v")?.multiArrayValue else {
+                throw CohereNanoRuntimeError.missingOutput("cross_kv")
+            }
+
+            let ckArr = try MLMultiArray(
+                shape: [NSNumber(value: Self.decoderLayers), NSNumber(value: Self.crossHeads), NSNumber(value: Self.tEnc), NSNumber(value: Self.headDim)],
+                dataType: .float16
+            )
+            let cvArr = try MLMultiArray(
+                shape: [NSNumber(value: Self.decoderLayers), NSNumber(value: Self.crossHeads), NSNumber(value: Self.tEnc), NSNumber(value: Self.headDim)],
+                dataType: .float16
+            )
+            try Self.copyFloat16(from: srcCK, to: ckArr)
+            try Self.copyFloat16(from: srcCV, to: cvArr)
+            return (ckArr, cvArr, l3)
+        }
+    }
+
     private func transcribeChunk(_ samples: ArraySlice<Float>, languageTokenID: Int32) throws -> String {
-        let (melF32, validMel) = CohereNanoFrontend.extractMel(
-            samples: samples,
-            melFiltersTransposed: melFiltersTransposed
-        )
-        guard validMel > 0 else { return "" }
-
-        let melArr = try MLMultiArray(shape: [1, NSNumber(value: Self.tMel), NSNumber(value: Self.melBins)], dataType: .float16)
-        let m1Arr = try MLMultiArray(shape: [1, 1, NSNumber(value: Self.tMel / 2), 1], dataType: .float16)
-        let m2Arr = try MLMultiArray(shape: [1, 1, NSNumber(value: Self.tMel / 4), 1], dataType: .float16)
-        let m3Arr = try MLMultiArray(shape: [1, 1, NSNumber(value: Self.tMel / 8), 1], dataType: .float16)
-        let emArr = try MLMultiArray(shape: [1, NSNumber(value: Self.tEnc)], dataType: .float16)
-
-        let melPtr = melArr.dataPointer.bindMemory(to: Float16.self, capacity: Self.tMel * Self.melBins)
-        memset(melPtr, 0, Self.tMel * Self.melBins * MemoryLayout<Float16>.size)
-        let activeMelCount = validMel * Self.melBins
-        for i in 0..<activeMelCount {
-            melPtr[i] = Float16(melF32[i])
-        }
-
-        let (l1, l2, l3) = CohereNanoFrontend.subsamplingStepLens(validMel)
-        Self.fillBinaryMask(m1Arr, count: Self.tMel / 2, valid: l1)
-        Self.fillBinaryMask(m2Arr, count: Self.tMel / 4, valid: l2)
-        Self.fillBinaryMask(m3Arr, count: Self.tMel / 8, valid: l3)
-        Self.fillBinaryMask(emArr, count: Self.tEnc, valid: l3)
-
-        let encProvider = try MLDictionaryFeatureProvider(dictionary: [
-            "mel": MLFeatureValue(multiArray: melArr),
-            "sub_mask1": MLFeatureValue(multiArray: m1Arr),
-            "sub_mask2": MLFeatureValue(multiArray: m2Arr),
-            "sub_mask3": MLFeatureValue(multiArray: m3Arr),
-            "enc_mask": MLFeatureValue(multiArray: emArr),
-        ])
-        let encOut = try encoder.prediction(from: encProvider)
-        guard let srcCK = encOut.featureValue(for: "cross_k")?.multiArrayValue,
-              let srcCV = encOut.featureValue(for: "cross_v")?.multiArrayValue else {
-            throw CohereNanoRuntimeError.missingOutput("cross_kv")
-        }
-
-        let ckArr = try MLMultiArray(
-            shape: [NSNumber(value: Self.decoderLayers), NSNumber(value: Self.crossHeads), NSNumber(value: Self.tEnc), NSNumber(value: Self.headDim)],
-            dataType: .float16
-        )
-        let cvArr = try MLMultiArray(
-            shape: [NSNumber(value: Self.decoderLayers), NSNumber(value: Self.crossHeads), NSNumber(value: Self.tEnc), NSNumber(value: Self.headDim)],
-            dataType: .float16
-        )
-        Self.copyFloat16(from: srcCK, to: ckArr)
-        Self.copyFloat16(from: srcCV, to: cvArr)
+        // Release all encoder input/output buffers before allocating decoder KV caches (~10 MB peak RAM saved).
+        guard let encoded = try encodeChunk(samples) else { return "" }
+        let ckArr = encoded.ckArr
+        let cvArr = encoded.cvArr
+        let l3 = encoded.validEncLen
 
         let cbArr = try MLMultiArray(shape: [1, 1, 1, NSNumber(value: Self.tEnc)], dataType: .float16)
         let cbPtr = cbArr.dataPointer.bindMemory(to: Float16.self, capacity: Self.tEnc)
@@ -222,45 +233,49 @@ public final class CohereNanoRuntime: @unchecked Sendable {
             "cross_attn_bias": MLFeatureValue(multiArray: cbArr),
         ])
 
-        func runStep(tokenID: Int, step: Int) throws -> MLMultiArray {
+        func runStep(tokenID: Int, step: Int, computeNextToken: Bool) throws -> Int? {
+            try Task.checkCancellation()
             guard tokenID >= 0 && tokenID < Self.vocabSize else {
                 throw CohereNanoRuntimeError.nonFiniteLogits
             }
-            fillTokenEmbedding(tokenID: tokenID, into: tokEmbPtr)
-            let ropeByteOffset = step * Self.headDim * MemoryLayout<Float16>.size
-            let ropeBytes = Self.headDim * MemoryLayout<Float16>.size
-            _ = ropeCosData.withUnsafeBytes { raw in
-                memcpy(cosPtr, raw.baseAddress!.advanced(by: ropeByteOffset), ropeBytes)
-            }
-            _ = ropeSinData.withUnsafeBytes { raw in
-                memcpy(sinPtr, raw.baseAddress!.advanced(by: ropeByteOffset), ropeBytes)
-            }
-            for i in 0..<Self.maxDecodeTokens {
-                sbPtr[i] = i < step ? Float16(0.0) : Self.maskNegInf
-            }
-            sbPtr[Self.maxDecodeTokens] = Float16(0.0)
+            return try autoreleasepool {
+                fillTokenEmbedding(tokenID: tokenID, into: tokEmbPtr)
+                let ropeByteOffset = step * Self.headDim * MemoryLayout<Float16>.size
+                let ropeBytes = Self.headDim * MemoryLayout<Float16>.size
+                _ = ropeCosData.withUnsafeBytes { raw in
+                    memcpy(cosPtr, raw.baseAddress!.advanced(by: ropeByteOffset), ropeBytes)
+                }
+                _ = ropeSinData.withUnsafeBytes { raw in
+                    memcpy(sinPtr, raw.baseAddress!.advanced(by: ropeByteOffset), ropeBytes)
+                }
+                for i in 0..<Self.maxDecodeTokens {
+                    sbPtr[i] = i < step ? Float16(0.0) : Self.maskNegInf
+                }
+                sbPtr[Self.maxDecodeTokens] = Float16(0.0)
 
-            let decOut = try decoder.prediction(from: decProvider)
-            guard let nkArr = decOut.featureValue(for: "new_self_k")?.multiArrayValue,
-                  let nvArr = decOut.featureValue(for: "new_self_v")?.multiArrayValue,
-                  let logits = decOut.featureValue(for: "logits")?.multiArrayValue else {
-                throw CohereNanoRuntimeError.missingOutput("decoder")
+                let decOut = try decoder.prediction(from: decProvider)
+                guard let nkArr = decOut.featureValue(for: "new_self_k")?.multiArrayValue,
+                      let nvArr = decOut.featureValue(for: "new_self_v")?.multiArrayValue,
+                      let logits = decOut.featureValue(for: "logits")?.multiArrayValue else {
+                    throw CohereNanoRuntimeError.missingOutput("decoder")
+                }
+                try Self.scatterSelfKV(from: nkArr, into: skPtr, step: step)
+                try Self.scatterSelfKV(from: nvArr, into: svPtr, step: step)
+                guard computeNextToken else { return nil }
+                return try Self.argmaxFinite(logits)
             }
-            Self.scatterSelfKV(from: nkArr, into: skPtr, step: step)
-            Self.scatterSelfKV(from: nvArr, into: svPtr, step: step)
-            return logits
         }
 
         let prompt = Self.promptPrefix + [languageTokenID]
-        var lastLogits: MLMultiArray?
+        var initialNextToken: Int?
         for (step, tokenID) in prompt.enumerated() {
-            lastLogits = try runStep(tokenID: Int(tokenID), step: step)
+            let isLastPrompt = (step == prompt.count - 1)
+            initialNextToken = try runStep(tokenID: Int(tokenID), step: step, computeNextToken: isLastPrompt)
         }
-        guard let initialLogits = lastLogits else { return "" }
+        guard var nextToken = initialNextToken else { return "" }
 
         var generated: [Int] = []
         generated.reserveCapacity(64)
-        var nextToken = try Self.argmaxFinite(initialLogits)
         var step = prompt.count
         var prevToken = -1
         var repeatCount = 0
@@ -275,8 +290,8 @@ public final class CohereNanoRuntime: @unchecked Sendable {
             }
             generated.append(nextToken)
             guard step < Self.maxDecodeTokens else { break }
-            let logits = try runStep(tokenID: nextToken, step: step)
-            nextToken = try Self.argmaxFinite(logits)
+            guard let candidate = try runStep(tokenID: nextToken, step: step, computeNextToken: true) else { break }
+            nextToken = candidate
             step += 1
         }
         return tokenizer.decode(generated)
@@ -316,30 +331,74 @@ public final class CohereNanoRuntime: @unchecked Sendable {
         return true
     }
 
-    private static func copyFloat16(from src: MLMultiArray, to dst: MLMultiArray) {
-        let count = dst.count
-        let dstPtr = dst.dataPointer.bindMemory(to: Float16.self, capacity: count)
+    private static func stridedCapacity(_ shape: [Int], _ strides: [Int]) -> Int {
+        guard shape.count == strides.count, !shape.isEmpty else { return 0 }
+        var maxIndex = 0
+        for i in 0..<shape.count where shape[i] > 0 {
+            maxIndex += (shape[i] - 1) * strides[i]
+        }
+        return maxIndex + 1
+    }
+
+    private static func copyFloat16(from src: MLMultiArray, to dst: MLMultiArray) throws {
+        let srcShape = src.shape.map(\.intValue)
+        let dstShape = dst.shape.map(\.intValue)
+        let s = src.strides.map(\.intValue)
+        let dStrides = dst.strides.map(\.intValue)
+        guard srcShape == [decoderLayers, crossHeads, tEnc, headDim],
+              dstShape == srcShape,
+              s.count == 4,
+              dStrides.count == 4 else {
+            throw CohereNanoRuntimeError.invalidModelShape
+        }
+
+        let dstSpan = stridedCapacity(dstShape, dStrides)
+        let dstPtr = dst.dataPointer.bindMemory(to: Float16.self, capacity: dstSpan)
         if src.dataType == .float16 && isCompact(src) && isCompact(dst) {
-            memcpy(dstPtr, src.dataPointer, count * MemoryLayout<Float16>.size)
+            memcpy(dstPtr, src.dataPointer, dst.count * MemoryLayout<Float16>.size)
             return
         }
-        let s = src.strides.map(\.intValue)
-        let srcPtr = src.dataPointer.bindMemory(to: Float16.self, capacity: src.count)
-        var outIdx = 0
-        for l in 0..<decoderLayers {
-            for h in 0..<crossHeads {
-                for t in 0..<tEnc {
-                    let base = l * s[0] + h * s[1] + t * s[2]
-                    for d in 0..<headDim {
-                        dstPtr[outIdx] = srcPtr[base + d * s[3]]
-                        outIdx += 1
+
+        let srcSpan = stridedCapacity(srcShape, s)
+        switch src.dataType {
+        case .float16:
+            let srcPtr = src.dataPointer.bindMemory(to: Float16.self, capacity: srcSpan)
+            for l in 0..<decoderLayers {
+                for h in 0..<crossHeads {
+                    for t in 0..<tEnc {
+                        let sBase = l * s[0] + h * s[1] + t * s[2]
+                        let dBase = l * dStrides[0] + h * dStrides[1] + t * dStrides[2]
+                        for d in 0..<headDim {
+                            dstPtr[dBase + d * dStrides[3]] = srcPtr[sBase + d * s[3]]
+                        }
                     }
                 }
             }
+        case .float32:
+            let srcPtr = src.dataPointer.bindMemory(to: Float.self, capacity: srcSpan)
+            for l in 0..<decoderLayers {
+                for h in 0..<crossHeads {
+                    for t in 0..<tEnc {
+                        let sBase = l * s[0] + h * s[1] + t * s[2]
+                        let dBase = l * dStrides[0] + h * dStrides[1] + t * dStrides[2]
+                        for d in 0..<headDim {
+                            dstPtr[dBase + d * dStrides[3]] = Float16(srcPtr[sBase + d * s[3]])
+                        }
+                    }
+                }
+            }
+        default:
+            throw CohereNanoRuntimeError.invalidModelShape
         }
     }
 
-    private static func scatterSelfKV(from src: MLMultiArray, into dst: UnsafeMutablePointer<Float16>, step: Int) {
+    private static func scatterSelfKV(from src: MLMultiArray, into dst: UnsafeMutablePointer<Float16>, step: Int) throws {
+        let srcShape = src.shape.map(\.intValue)
+        let s = src.strides.map(\.intValue)
+        guard srcShape == [decoderLayers, kvHeads, 1, headDim], s.count == 4 else {
+            throw CohereNanoRuntimeError.invalidModelShape
+        }
+
         let rowBytes = headDim * MemoryLayout<Float16>.size
         let layerHeads = decoderLayers * kvHeads
         if src.dataType == .float16 && isCompact(src) {
@@ -349,28 +408,53 @@ public final class CohereNanoRuntime: @unchecked Sendable {
             }
             return
         }
-        let s = src.strides.map(\.intValue)
-        let srcPtr = src.dataPointer.bindMemory(to: Float16.self, capacity: src.count)
-        for l in 0..<decoderLayers {
-            for h in 0..<kvHeads {
-                let lh = l * kvHeads + h
-                let dstRow = dst + (lh * maxDecodeTokens + step) * headDim
-                let base = l * s[0] + h * s[1]
-                for d in 0..<headDim {
-                    dstRow[d] = srcPtr[base + d * s[3]]
+
+        let srcSpan = stridedCapacity(srcShape, s)
+        switch src.dataType {
+        case .float16:
+            let srcPtr = src.dataPointer.bindMemory(to: Float16.self, capacity: srcSpan)
+            for l in 0..<decoderLayers {
+                for h in 0..<kvHeads {
+                    let lh = l * kvHeads + h
+                    let dstRow = dst + (lh * maxDecodeTokens + step) * headDim
+                    let base = l * s[0] + h * s[1]
+                    for d in 0..<headDim {
+                        dstRow[d] = srcPtr[base + d * s[3]]
+                    }
                 }
             }
+        case .float32:
+            let srcPtr = src.dataPointer.bindMemory(to: Float.self, capacity: srcSpan)
+            for l in 0..<decoderLayers {
+                for h in 0..<kvHeads {
+                    let lh = l * kvHeads + h
+                    let dstRow = dst + (lh * maxDecodeTokens + step) * headDim
+                    let base = l * s[0] + h * s[1]
+                    for d in 0..<headDim {
+                        dstRow[d] = Float16(srcPtr[base + d * s[3]])
+                    }
+                }
+            }
+        default:
+            throw CohereNanoRuntimeError.invalidModelShape
         }
     }
 
     private static func argmaxFinite(_ logits: MLMultiArray) throws -> Int {
-        let n = logits.count
-        guard n > 0 else { throw CohereNanoRuntimeError.nonFiniteLogits }
+        let shape = logits.shape.map(\.intValue)
+        guard let n = shape.last,
+              n == Self.vocabSize,
+              shape.dropLast().allSatisfy({ $0 == 1 }) else {
+            throw CohereNanoRuntimeError.invalidModelShape
+        }
+        let stride = logits.strides.last?.intValue ?? 1
+        guard stride > 0 else { throw CohereNanoRuntimeError.invalidModelShape }
+        let span = (n - 1) * stride + 1
+
         var bestIdx = 0
         var bestVal = -Float.infinity
         if logits.dataType == .float16 {
-            let ptr = logits.dataPointer.bindMemory(to: Float16.self, capacity: n)
-            let stride = logits.strides.last?.intValue ?? 1
+            let ptr = logits.dataPointer.bindMemory(to: Float16.self, capacity: span)
             for i in 0..<n {
                 let v = Float(ptr[i * stride])
                 guard v.isFinite else { throw CohereNanoRuntimeError.nonFiniteLogits }
@@ -382,8 +466,7 @@ public final class CohereNanoRuntime: @unchecked Sendable {
             return bestIdx
         }
         if logits.dataType == .float32 {
-            let ptr = logits.dataPointer.bindMemory(to: Float.self, capacity: n)
-            let stride = logits.strides.last?.intValue ?? 1
+            let ptr = logits.dataPointer.bindMemory(to: Float.self, capacity: span)
             for i in 0..<n {
                 let v = ptr[i * stride]
                 guard v.isFinite else { throw CohereNanoRuntimeError.nonFiniteLogits }
