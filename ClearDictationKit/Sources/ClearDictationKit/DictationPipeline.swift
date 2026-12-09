@@ -54,6 +54,11 @@ public struct DictationPipeline: Sendable {
             throw DictationPipelineError.emptyTranscript
         }
 
+        if config.provider == .applePrivateCloud {
+            let cleaned = try await ApplePrivateCloudCleaner.clean(trimmedTranscript, config: config)
+            return (text: cleaned, cachedTokens: nil)
+        }
+
         if config.provider == .appleIntelligence {
             let cleaned = try await AppleOnDeviceCleaner.clean(trimmedTranscript, config: config)
             return (text: cleaned, cachedTokens: nil)
@@ -71,6 +76,9 @@ public struct DictationPipeline: Sendable {
             return try await cleanupWithAnthropic(trimmedTranscript, config: config, apiKey: trimmedKey)
         case .gemini:
             return try await cleanupWithGemini(trimmedTranscript, config: config, apiKey: trimmedKey)
+        case .applePrivateCloud:
+            let cleaned = try await ApplePrivateCloudCleaner.clean(trimmedTranscript, config: config)
+            return (text: cleaned, cachedTokens: nil)
         case .appleIntelligence:
             let cleaned = try await AppleOnDeviceCleaner.clean(trimmedTranscript, config: config)
             return (text: cleaned, cachedTokens: nil)
@@ -83,7 +91,8 @@ public struct DictationPipeline: Sendable {
         keys: APIKeys,
         onStage: (@Sendable (PipelineStage) -> Void)? = nil,
         localTranscriber: (@Sendable (URL, DictationConfig) async throws -> String)? = nil,
-        localCleaner: (@Sendable (String, DictationConfig) async throws -> String)? = nil
+        localCleaner: (@Sendable (String, DictationConfig) async throws -> String)? = nil,
+        privateCloudCleaner: (@Sendable (String, DictationConfig) async throws -> String)? = nil
     ) async throws -> DictationResult {
         // Local PCM16 energy gate before invoking on-device STT.
         _ = try loadAudibleWAV(from: wavURL)
@@ -101,6 +110,41 @@ public struct DictationPipeline: Sendable {
             throw DictationPipelineError.emptyTranscript
         }
         let transcriptionMs = millisecondsElapsed(since: transcriptionStart)
+
+        if config.provider == .applePrivateCloud {
+            onStage?(.cleaningUp)
+            let cleanupStart = ContinuousClock.now
+            do {
+                let cleanedText: String
+                if let privateCloudCleaner {
+                    cleanedText = try await privateCloudCleaner(trimmedRaw, config)
+                } else {
+                    cleanedText = try await ApplePrivateCloudCleaner.clean(trimmedRaw, config: config)
+                }
+                let finalCleaned = cleanedText.trimmingCharacters(in: .whitespacesAndNewlines)
+                let cleanupMs = millisecondsElapsed(since: cleanupStart)
+                return DictationResult(
+                    rawTranscript: trimmedRaw,
+                    cleanedText: finalCleaned.isEmpty ? trimmedRaw : finalCleaned,
+                    transcriptionMs: transcriptionMs,
+                    cleanupMs: cleanupMs,
+                    cachedInputTokens: nil,
+                    usedOfflineFallback: finalCleaned.isEmpty
+                )
+            } catch let error as ApplePrivateCloudCleanupError {
+                switch error {
+                case .recoverableFallback:
+                    return await offlineCleanupFallback(
+                        rawTranscript: trimmedRaw,
+                        config: config,
+                        transcriptionMs: transcriptionMs,
+                        localCleaner: localCleaner
+                    )
+                case .unavailable:
+                    throw error
+                }
+            }
+        }
 
         if config.provider == .appleIntelligence {
             onStage?(.cleaningUp)
@@ -143,7 +187,7 @@ public struct DictationPipeline: Sendable {
 
         let cleanupKey = keys.cleanupKey(for: config.provider).trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleanupKey.isEmpty else {
-            // No cloud cleanup key configured: try Apple On-Device if available, else raw transcript.
+            // No cloud cleanup key configured: default to raw local transcript (or Apple On-Device if enabled).
             return await offlineCleanupFallback(
                 rawTranscript: trimmedRaw,
                 config: config,
@@ -188,34 +232,36 @@ public struct DictationPipeline: Sendable {
         transcriptionMs: Int,
         localCleaner: (@Sendable (String, DictationConfig) async throws -> String)?
     ) async -> DictationResult {
-        if let localCleaner {
-            let cleanupStart = ContinuousClock.now
-            if let cleaned = try? await localCleaner(rawTranscript, config) {
-                let trimmed = cleaned.trimmingCharacters(in: .whitespacesAndNewlines)
-                if !trimmed.isEmpty {
-                    return DictationResult(
-                        rawTranscript: rawTranscript,
-                        cleanedText: trimmed,
-                        transcriptionMs: transcriptionMs,
-                        cleanupMs: millisecondsElapsed(since: cleanupStart),
-                        cachedInputTokens: nil,
-                        usedOfflineFallback: true
-                    )
+        if config.fallbackToAppleOnDeviceCleanup {
+            if let localCleaner {
+                let cleanupStart = ContinuousClock.now
+                if let cleaned = try? await localCleaner(rawTranscript, config) {
+                    let trimmed = cleaned.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !trimmed.isEmpty {
+                        return DictationResult(
+                            rawTranscript: rawTranscript,
+                            cleanedText: trimmed,
+                            transcriptionMs: transcriptionMs,
+                            cleanupMs: millisecondsElapsed(since: cleanupStart),
+                            cachedInputTokens: nil,
+                            usedOfflineFallback: true
+                        )
+                    }
                 }
-            }
-        } else if AppleOnDeviceCleaner.availability().isAvailable {
-            let cleanupStart = ContinuousClock.now
-            if let cleaned = try? await AppleOnDeviceCleaner.clean(rawTranscript, config: config) {
-                let trimmed = cleaned.trimmingCharacters(in: .whitespacesAndNewlines)
-                if !trimmed.isEmpty {
-                    return DictationResult(
-                        rawTranscript: rawTranscript,
-                        cleanedText: trimmed,
-                        transcriptionMs: transcriptionMs,
-                        cleanupMs: millisecondsElapsed(since: cleanupStart),
-                        cachedInputTokens: nil,
-                        usedOfflineFallback: true
-                    )
+            } else if AppleOnDeviceCleaner.availability().isAvailable {
+                let cleanupStart = ContinuousClock.now
+                if let cleaned = try? await AppleOnDeviceCleaner.clean(rawTranscript, config: config) {
+                    let trimmed = cleaned.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !trimmed.isEmpty {
+                        return DictationResult(
+                            rawTranscript: rawTranscript,
+                            cleanedText: trimmed,
+                            transcriptionMs: transcriptionMs,
+                            cleanupMs: millisecondsElapsed(since: cleanupStart),
+                            cachedInputTokens: nil,
+                            usedOfflineFallback: true
+                        )
+                    }
                 }
             }
         }
@@ -291,6 +337,10 @@ public struct DictationPipeline: Sendable {
     // MARK: - Lightweight API Key Verification
 
     public func verifyCleanupKey(provider: CleanupProvider, apiKey: String) async -> KeyCheckResult {
+        if provider == .applePrivateCloud {
+            let status = ApplePrivateCloudCleaner.availability()
+            return KeyCheckResult(isValid: status.isAvailable, detail: status.shortStatus)
+        }
         if provider == .appleIntelligence {
             let status = AppleOnDeviceCleaner.availability()
             return KeyCheckResult(isValid: status.isAvailable, detail: status.shortStatus)
@@ -313,6 +363,9 @@ public struct DictationPipeline: Sendable {
         case .gemini:
             request = URLRequest(url: URL(string: "https://generativelanguage.googleapis.com/v1beta/models")!)
             request.setValue(trimmed, forHTTPHeaderField: "x-goog-api-key")
+        case .applePrivateCloud:
+            let status = ApplePrivateCloudCleaner.availability()
+            return KeyCheckResult(isValid: status.isAvailable, detail: status.shortStatus)
         case .appleIntelligence:
             let status = AppleOnDeviceCleaner.availability()
             return KeyCheckResult(isValid: status.isAvailable, detail: status.shortStatus)

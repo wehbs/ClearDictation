@@ -4,6 +4,7 @@ public enum CleanupProvider: String, Codable, CaseIterable, Sendable, Identifiab
     case openAI
     case anthropic
     case gemini
+    case applePrivateCloud
     case appleIntelligence
 
     public var id: String { rawValue }
@@ -13,6 +14,7 @@ public enum CleanupProvider: String, Codable, CaseIterable, Sendable, Identifiab
         case .openAI: "OpenAI"
         case .anthropic: "Anthropic"
         case .gemini: "Google Gemini"
+        case .applePrivateCloud: "Apple Private Cloud"
         case .appleIntelligence: "Apple On-Device"
         }
     }
@@ -22,6 +24,7 @@ public enum CleanupProvider: String, Codable, CaseIterable, Sendable, Identifiab
         case .openAI: "gpt-6.2-sol"
         case .anthropic: "claude-haiku-5-5"
         case .gemini: "gemini-4-hydrogen"
+        case .applePrivateCloud: "apple-private-cloud"
         case .appleIntelligence: "apple-on-device"
         }
     }
@@ -30,8 +33,12 @@ public enum CleanupProvider: String, Codable, CaseIterable, Sendable, Identifiab
         self == .appleIntelligence
     }
 
+    public var isAppleManaged: Bool {
+        self == .appleIntelligence || self == .applePrivateCloud
+    }
+
     public var requiresAPIKey: Bool {
-        !isOnDevice
+        !isAppleManaged
     }
 }
 
@@ -64,8 +71,8 @@ public enum TranscriptionEngine: String, Codable, CaseIterable, Sendable, Identi
 
     public var subtitle: String {
         switch self {
-        case .cohereNano: "On-device Cohere Transcribe 2.0 Nano (Neural Engine) + cloud cleanup · offline fallback"
-        case .appleSpeech: "Built-in iOS 26 Apple Speech (0 MB download) + cloud cleanup · offline fallback"
+        case .cohereNano: "On-device Cohere Transcribe 2.0 Nano (Neural Engine) · falls back to raw transcript when offline."
+        case .appleSpeech: "Built-in iOS 26 Apple Speech (0 MB download) · falls back to raw transcript when offline."
         }
     }
 
@@ -202,6 +209,8 @@ public struct DictationConfig: Codable, Equatable, Sendable {
     public var voiceIsolation: Bool
     public var hapticsEnabled: Bool
     public var saveHistory: Bool
+    public var autoStartOnOpen: Bool
+    public var fallbackToAppleOnDeviceCleanup: Bool
 
     public init(
         transcriptionEngine: TranscriptionEngine = .cohereNano,
@@ -218,7 +227,9 @@ public struct DictationConfig: Codable, Equatable, Sendable {
         colorway: HardwareColorway = .auto,
         voiceIsolation: Bool = true,
         hapticsEnabled: Bool = true,
-        saveHistory: Bool = true
+        saveHistory: Bool = true,
+        autoStartOnOpen: Bool = false,
+        fallbackToAppleOnDeviceCleanup: Bool = false
     ) {
         self.transcriptionEngine = transcriptionEngine
         self.provider = provider
@@ -235,6 +246,8 @@ public struct DictationConfig: Codable, Equatable, Sendable {
         self.voiceIsolation = voiceIsolation
         self.hapticsEnabled = hapticsEnabled
         self.saveHistory = saveHistory
+        self.autoStartOnOpen = autoStartOnOpen
+        self.fallbackToAppleOnDeviceCleanup = fallbackToAppleOnDeviceCleanup
     }
 
     public static let `default` = DictationConfig()
@@ -257,6 +270,8 @@ public struct DictationConfig: Codable, Equatable, Sendable {
         self.voiceIsolation = try container.decodeIfPresent(Bool.self, forKey: .voiceIsolation) ?? defaults.voiceIsolation
         self.hapticsEnabled = try container.decodeIfPresent(Bool.self, forKey: .hapticsEnabled) ?? defaults.hapticsEnabled
         self.saveHistory = try container.decodeIfPresent(Bool.self, forKey: .saveHistory) ?? defaults.saveHistory
+        self.autoStartOnOpen = try container.decodeIfPresent(Bool.self, forKey: .autoStartOnOpen) ?? defaults.autoStartOnOpen
+        self.fallbackToAppleOnDeviceCleanup = try container.decodeIfPresent(Bool.self, forKey: .fallbackToAppleOnDeviceCleanup) ?? defaults.fallbackToAppleOnDeviceCleanup
     }
 }
 
@@ -276,7 +291,7 @@ public struct APIKeys: Sendable, Equatable {
         case .openAI: openAI
         case .anthropic: anthropic
         case .gemini: gemini
-        case .appleIntelligence: ""
+        case .applePrivateCloud, .appleIntelligence: ""
         }
     }
 

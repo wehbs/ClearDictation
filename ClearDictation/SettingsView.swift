@@ -59,6 +59,18 @@ struct DictationSettingsPage: View {
 
             PlainSectionFooter(text: viewModel.config.transcriptionEngine.subtitle)
 
+            PlainSectionHeader(title: "Keyboard")
+
+            PlainCard {
+                Toggle("Auto-Start on Keyboard Open", isOn: $viewModel.config.autoStartOnOpen)
+                    .foregroundStyle(AppTheme.textBase)
+                    .tint(AppTheme.success)
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 12)
+            }
+
+            PlainSectionFooter(text: "Starts hands-free recording immediately as soon as you switch to the Clear Dictation keyboard.")
+
             PlainSectionHeader(title: "Style")
 
             PlainCard {
@@ -276,6 +288,7 @@ struct DictationSettingsPage: View {
 struct APIKeysAndCleanupPage: View {
     @Bindable var viewModel: AppViewModel
     @State private var appleAvailability: AppleOnDeviceAvailability = AppleOnDeviceCleaner.availability()
+    @State private var pccAvailability: ApplePrivateCloudAvailability = ApplePrivateCloudCleaner.availability()
 
     var body: some View {
         PlainPageScaffold(title: "Cleanup & API Keys") {
@@ -313,7 +326,32 @@ struct APIKeysAndCleanupPage: View {
                 .padding(.horizontal, 16)
                 .padding(.vertical, 12)
 
-                if viewModel.config.provider == .appleIntelligence {
+                if viewModel.config.provider == .applePrivateCloud {
+                    PlainDivider()
+
+                    HStack(spacing: 10) {
+                        PlainStatusDot(
+                            color: pccAvailability.isAvailable ? AppTheme.success : AppTheme.warning,
+                            size: 8
+                        )
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Apple Private Cloud (PCC)")
+                                .font(.subheadline.weight(.medium))
+                                .foregroundStyle(AppTheme.textBase)
+                            Text(pccAvailability.shortStatus)
+                                .font(.footnote)
+                                .foregroundStyle(pccAvailability.isAvailable ? AppTheme.textMuted : AppTheme.warning)
+                        }
+                        Spacer()
+                        Text("0 Keys")
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(AppTheme.textMuted)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 4)
+                            .background(AppTheme.layer02, in: Capsule())
+                    }
+                    .padding(16)
+                } else if viewModel.config.provider == .appleIntelligence {
                     PlainDivider()
 
                     HStack(spacing: 10) {
@@ -421,6 +459,24 @@ struct APIKeysAndCleanupPage: View {
 
             PlainSectionFooter(text: cleanupSectionFooter)
 
+            if viewModel.config.provider != .appleIntelligence {
+                PlainSectionHeader(title: "Offline Fallback")
+
+                PlainCard {
+                    Toggle("Fallback to Apple On-Device", isOn: $viewModel.config.fallbackToAppleOnDeviceCleanup)
+                        .foregroundStyle(AppTheme.textBase)
+                        .tint(AppTheme.success)
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 12)
+                }
+
+                PlainSectionFooter(
+                    text: viewModel.config.fallbackToAppleOnDeviceCleanup
+                        ? "When offline or at quota limit, runs Apple On-Device (~3B) cleanup before falling back to raw local transcription."
+                        : "Default: inserts the raw transcription from your local speech model directly when offline or at quota limit."
+                )
+            }
+
             PlainSectionHeader(title: "Cloud API Keys")
 
             PlainCard {
@@ -502,11 +558,12 @@ struct APIKeysAndCleanupPage: View {
             PlainSectionFooter(
                 text: viewModel.config.provider.requiresAPIKey
                     ? "Only one cloud key is needed—raw speech is transcribed on-device, then cleaned up by your selected model. Stored securely in Keychain."
-                    : "Optional while using Apple On-Device. Add a cloud key anytime to switch to OpenAI, Anthropic, or Google Gemini."
+                    : "Optional while using \(viewModel.config.provider.displayName). Add a cloud key anytime to switch to OpenAI, Anthropic, or Google Gemini."
             )
         }
         .onAppear {
             appleAvailability = AppleOnDeviceCleaner.availability()
+            pccAvailability = ApplePrivateCloudCleaner.availability()
         }
         .onChange(of: viewModel.keys) { _, _ in
             viewModel.scheduleSaveKeys()
@@ -520,6 +577,11 @@ struct APIKeysAndCleanupPage: View {
     }
 
     private var cleanupSectionFooter: String {
+        if viewModel.config.provider == .applePrivateCloud {
+            return pccAvailability.detailMessage(
+                fallbackToOnDevice: viewModel.config.fallbackToAppleOnDeviceCleanup
+            )
+        }
         if viewModel.config.provider == .appleIntelligence {
             return appleAvailability.detailMessage
         }

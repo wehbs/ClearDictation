@@ -112,6 +112,9 @@ final class KeyboardViewModel {
     }
 
     var activeModelDisplay: String {
+        if config.provider == .applePrivateCloud {
+            return "Apple Private Cloud"
+        }
         if config.provider == .appleIntelligence {
             return "Apple On-Device"
         }
@@ -120,6 +123,9 @@ final class KeyboardViewModel {
     }
 
     var providerBadgeText: String {
+        if config.provider == .applePrivateCloud {
+            return "Apple Private Cloud"
+        }
         if config.provider == .appleIntelligence {
             return "Apple On-Device"
         }
@@ -154,12 +160,14 @@ final class KeyboardViewModel {
     private var openURLHandler: ((URL) -> Void)?
 
     private var isKeyboardVisible = false
+    private var hasAutoStartedThisAppearance = false
     private var sessionID: UInt64 = 0
     private var isStartingCapture = false
     private var pendingReleaseWhileStarting = false
     private var activeRecordingStartedAt: Date?
     private var retryableWavURL: URL?
 
+    private var autoStartTask: Task<Void, Never>?
     private var startTask: Task<Void, Never>?
     private var pipelineTask: Task<Void, Never>?
     private var statusResetTask: Task<Void, Never>?
@@ -196,12 +204,45 @@ final class KeyboardViewModel {
         needsInputModeSwitchKey: Bool
     ) {
         isKeyboardVisible = true
+        hasAutoStartedThisAppearance = false
+        autoStartTask?.cancel()
+        autoStartTask = nil
         self.hasFullAccess = hasFullAccess
         self.needsInputModeSwitchKey = needsInputModeSwitchKey
         refreshEnvironment()
         webCapture.attach(to: hostView)
         webCapture.prewarmIfPermitted(hasFullAccess: hasFullAccess)
         KeyboardLocalSTTRunner.shared.warmUpIfNeeded(for: config.transcriptionEngine)
+    }
+
+    func handleDidAppear() {
+        guard isKeyboardVisible, !hasAutoStartedThisAppearance else { return }
+        refreshEnvironment()
+        guard config.autoStartOnOpen, setupIssue == nil else { return }
+        switch state {
+        case .idle, .inserted:
+            break
+        default:
+            return
+        }
+
+        autoStartTask?.cancel()
+        autoStartTask = Task { @MainActor [weak self] in
+            // Let the keyboard window & prewarmed WKWebView settle before opening the mic.
+            try? await Task.sleep(for: .milliseconds(120))
+            guard let self, !Task.isCancelled else { return }
+            guard self.isKeyboardVisible,
+                  !self.hasAutoStartedThisAppearance,
+                  self.config.autoStartOnOpen,
+                  self.setupIssue == nil else { return }
+            switch self.state {
+            case .idle, .inserted:
+                self.hasAutoStartedThisAppearance = true
+                self.startRecording(locked: true)
+            default:
+                break
+            }
+        }
     }
 
     func handleInputModeSwitchKeyChanged(_ needsSwitchKey: Bool) {
@@ -219,6 +260,9 @@ final class KeyboardViewModel {
 
     func handleDisappear() {
         isKeyboardVisible = false
+        hasAutoStartedThisAppearance = false
+        autoStartTask?.cancel()
+        autoStartTask = nil
         // If actively connecting or recording when keyboard dismisses, release the mic cleanly.
         // If already transcribing/cleaning up, let pipelineTask finish so it saves HeldDictation!
         if state.isActiveCapture {
@@ -235,6 +279,9 @@ final class KeyboardViewModel {
 
     func teardown() {
         isKeyboardVisible = false
+        hasAutoStartedThisAppearance = false
+        autoStartTask?.cancel()
+        autoStartTask = nil
         startTask?.cancel()
         startTask = nil
         statusResetTask?.cancel()
@@ -254,6 +301,9 @@ final class KeyboardViewModel {
     // MARK: - Dictation Controls
 
     func beginHoldToTalk() {
+        autoStartTask?.cancel()
+        autoStartTask = nil
+        hasAutoStartedThisAppearance = true
         refreshEnvironment()
         guard ensureReadyForDictation() else { return }
 
@@ -305,6 +355,9 @@ final class KeyboardViewModel {
     }
 
     func toggleHandsFreeLock() {
+        autoStartTask?.cancel()
+        autoStartTask = nil
+        hasAutoStartedThisAppearance = true
         switch state {
         case .connecting(let locked):
             if locked {
@@ -340,6 +393,9 @@ final class KeyboardViewModel {
     }
 
     func cancelActiveOperation() {
+        autoStartTask?.cancel()
+        autoStartTask = nil
+        hasAutoStartedThisAppearance = true
         statusResetTask?.cancel()
         statusResetTask = nil
         clearRetryableAudio()
@@ -455,6 +511,8 @@ final class KeyboardViewModel {
     }
 
     func advanceToNextInputMode() {
+        autoStartTask?.cancel()
+        autoStartTask = nil
         advanceInputModeHandler?()
     }
 
@@ -678,9 +736,16 @@ final class KeyboardViewModel {
                     let inserted = self.insertFormattedText(cleaned)
                     self.lastInsertedText = inserted
                     self.triggerNotification(.success)
-                    let previewText = result.usedOfflineFallback
-                        ? "OFFLINE RAW · \(cleaned)"
-                        : cleaned
+                    let previewText: String
+                    if result.usedOfflineFallback {
+                        if result.cleanupMs == 0 || result.cleanedText == result.rawTranscript {
+                            previewText = "RAW FALLBACK · \(cleaned)"
+                        } else {
+                            previewText = "ON-DEVICE FALLBACK · \(cleaned)"
+                        }
+                    } else {
+                        previewText = cleaned
+                    }
                     self.showInsertedPreview(previewText)
                 } else {
                     // Keyboard dismissed mid-flight: preserve cleaned text for one-tap recovery next time.
@@ -746,6 +811,12 @@ final class KeyboardViewModel {
     }
 
     private static func isRetryableError(_ error: Error) -> Bool {
+        if let pccError = error as? ApplePrivateCloudCleanupError {
+            if case .unavailable = pccError {
+                return false
+            }
+            return true
+        }
         if let appleError = error as? AppleOnDeviceCleanupError {
             if case .unavailable = appleError {
                 return false
@@ -774,6 +845,14 @@ final class KeyboardViewModel {
                 return "Request timed out"
             default:
                 break
+            }
+        }
+        if let pccError = error as? ApplePrivateCloudCleanupError {
+            switch pccError {
+            case .unavailable(let status):
+                return status.shortStatus
+            case .recoverableFallback(let reason):
+                return reason
             }
         }
         if let appleError = error as? AppleOnDeviceCleanupError {

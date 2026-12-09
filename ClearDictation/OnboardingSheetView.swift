@@ -160,10 +160,13 @@ struct OnboardingSheetView: View {
     }
 
     private var apiKeySubtitle: String {
+        if viewModel.config.provider == .applePrivateCloud {
+            return "Using Apple Private Cloud (iOS 27+, 32K context) — no API key needed."
+        }
         if viewModel.config.provider == .appleIntelligence {
             return "Using Apple On-Device (~3B) — 100% offline, no API key needed."
         }
-        return "Add your \(viewModel.config.provider.displayName) key, or switch to Apple On-Device for 0-key offline cleanup."
+        return "Add your \(viewModel.config.provider.displayName) key, or switch to Apple Private Cloud or Apple On-Device for 0-key cleanup."
     }
 
     private func openAppSettings() {

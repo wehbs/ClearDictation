@@ -39,6 +39,11 @@ final class KeyboardViewController: UIInputViewController {
         )
     }
 
+    override func viewDidAppear(_ animated: Bool) {
+        super.viewDidAppear(animated)
+        viewModel.handleDidAppear()
+    }
+
     override func viewWillLayoutSubviews() {
         super.viewWillLayoutSubviews()
         viewModel.handleInputModeSwitchKeyChanged(needsInputModeSwitchKey)

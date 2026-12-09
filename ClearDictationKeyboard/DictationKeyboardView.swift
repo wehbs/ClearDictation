@@ -152,7 +152,13 @@ struct DictationKeyboardView: View {
                 Circle()
                     .fill(p.success)
                     .frame(width: 6, height: 6)
-                Text(preview.hasPrefix("OFFLINE RAW") ? "Inserted offline" : "Inserted")
+                Text(
+                    preview.hasPrefix("RAW FALLBACK · ")
+                        ? "Inserted raw"
+                        : preview.hasPrefix("ON-DEVICE FALLBACK · ")
+                        ? "Inserted on-device"
+                        : "Inserted"
+                )
                     .font(.system(size: 13, weight: .medium))
                     .foregroundStyle(p.textMuted)
                     .lineLimit(1)

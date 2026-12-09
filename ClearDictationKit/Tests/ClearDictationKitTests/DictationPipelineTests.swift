@@ -540,7 +540,7 @@ struct DictationPipelineTests {
         #expect(result.cachedInputTokens == 1100)
     }
 
-    @Test("On-device STT falls back to raw transcript when offline")
+    @Test("On-device STT defaults to raw transcript when offline and only uses Apple On-Device when opted in")
     func onDeviceSTTOfflineFallback() async throws {
         let sessionID = UUID().uuidString
         MockURLProtocol.register(id: sessionID) { _ in
@@ -559,31 +559,54 @@ struct DictationPipelineTests {
         config.transcriptionEngine = .appleSpeech
         config.provider = .openAI
         config.model = "gpt-6.2-sol"
+        #expect(config.fallbackToAppleOnDeviceCleanup == false)
 
         let pipeline = DictationPipeline(session: MockURLProtocol.makeSession(id: sessionID))
-        let result = try await pipeline.run(
+
+        // Default (toggle OFF): returns raw transcript immediately without invoking Apple On-Device cleanup.
+        let localCleanerCalled = OSAllocatedUnfairLock<Bool>(initialState: false)
+        let defaultResult = try await pipeline.run(
             wavURL: tempURL,
             config: config,
             keys: APIKeys(openAI: "sk_live"),
-            localTranscriber: { _, _ in "Pick up milk on the way home." },
-            localCleaner: { _, _ in throw AppleOnDeviceCleanupError.unavailable(.deviceNotEligible) }
+            localTranscriber: { _, _ in "um pick up milk on the way home" },
+            localCleaner: { _, _ in
+                localCleanerCalled.withLock { $0 = true }
+                return "Should not run when fallback toggle is off."
+            }
         )
 
-        #expect(result.rawTranscript == "Pick up milk on the way home.")
-        #expect(result.cleanedText == "Pick up milk on the way home.")
-        #expect(result.usedOfflineFallback)
-        #expect(result.cleanupMs == 0)
+        #expect(localCleanerCalled.withLock { $0 } == false)
+        #expect(defaultResult.rawTranscript == "um pick up milk on the way home")
+        #expect(defaultResult.cleanedText == "um pick up milk on the way home")
+        #expect(defaultResult.usedOfflineFallback)
+        #expect(defaultResult.cleanupMs == 0)
 
-        // When offline and Apple On-Device is available, offline fallback cleans locally instead of raw text.
+        // Opted in (toggle ON): invokes Apple On-Device cleanup when offline.
+        var optedInConfig = config
+        optedInConfig.fallbackToAppleOnDeviceCleanup = true
+
         let cleanedOffline = try await pipeline.run(
             wavURL: tempURL,
-            config: config,
+            config: optedInConfig,
             keys: APIKeys(openAI: "sk_live"),
             localTranscriber: { _, _ in "um pick up milk on the way home" },
             localCleaner: { _, _ in "Pick up milk on the way home." }
         )
         #expect(cleanedOffline.cleanedText == "Pick up milk on the way home.")
         #expect(cleanedOffline.usedOfflineFallback)
+
+        // Opted in (toggle ON) but Apple On-Device unavailable: still returns raw transcript cleanly.
+        let unavailableFallback = try await pipeline.run(
+            wavURL: tempURL,
+            config: optedInConfig,
+            keys: APIKeys(openAI: "sk_live"),
+            localTranscriber: { _, _ in "Pick up milk on the way home." },
+            localCleaner: { _, _ in throw AppleOnDeviceCleanupError.unavailable(.deviceNotEligible) }
+        )
+        #expect(unavailableFallback.cleanedText == "Pick up milk on the way home.")
+        #expect(unavailableFallback.usedOfflineFallback)
+        #expect(unavailableFallback.cleanupMs == 0)
     }
 
     @Test("On-device STT surfaces HTTP 401 auth errors instead of silently falling back")
@@ -705,6 +728,105 @@ struct DictationPipelineTests {
         )
         #expect(fallbackResult.cleanedText == "Raw dictated text.")
         #expect(fallbackResult.usedOfflineFallback == true)
+    }
+
+    @Test("Apple Private Cloud provider runs with zero API keys, builds full PCC instructions, and respects fallback toggle")
+    func applePrivateCloudCleanupProvider() async throws {
+        let tempURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("apple-pcc-\(UUID().uuidString).wav")
+        defer { try? FileManager.default.removeItem(at: tempURL) }
+        let writer = try AudioWAVWriter(url: tempURL, sampleRate: 16_000)
+        writer.append(pcm16Data: Data(repeating: 0x10, count: 3200))
+        _ = writer.finish()
+
+        var config = DictationConfig.default
+        config.transcriptionEngine = .cohereNano
+        config.provider = .applePrivateCloud
+        config.style = .conciseChat
+        config.customInstructions = "Keep sentences crisp."
+        config.vocabulary = [
+            "Oso": "My dog (sounds like 'also')",
+            "Shamir": "My first name",
+        ]
+
+        // Zero API keys required when Apple Private Cloud is active.
+        #expect(APIKeys().isReady(for: config) == true)
+        #expect(APIKeys().missingKeyDescription(for: config) == nil)
+        #expect(config.fallbackToAppleOnDeviceCleanup == false)
+
+        // PCC instructions use the full editing prompt + Style + complete Dictionary JSON (no XML output tags).
+        let instructions = ApplePrivateCloudCleaner.buildInstructions(config: config)
+        #expect(instructions.contains("Execute Self-Corrections"))
+        #expect(instructions.contains("<style_instructions>"))
+        #expect(instructions.contains("Keep sentences crisp."))
+        #expect(instructions.contains("<vocabulary>\n{\"Oso\":\"My dog (sounds like 'also')\",\"Shamir\":\"My first name\"}\n</vocabulary>"))
+        #expect(!instructions.contains("<output>"))
+
+        // Happy path
+        let stages = OSAllocatedUnfairLock<[PipelineStage]>(initialState: [])
+        let pipeline = DictationPipeline()
+        let result = try await pipeline.run(
+            wavURL: tempURL,
+            config: config,
+            keys: APIKeys(),
+            onStage: { stage in stages.withLock { $0.append(stage) } },
+            localTranscriber: { _, _ in "um tell Sophie to walk also at five" },
+            privateCloudCleaner: { _, _ in "Tell Sophie to walk Oso at 5" }
+        )
+
+        #expect(stages.withLock { $0 } == [.transcribing, .cleaningUp])
+        #expect(result.rawTranscript == "um tell Sophie to walk also at five")
+        #expect(result.cleanedText == "Tell Sophie to walk Oso at 5")
+        #expect(!result.usedOfflineFallback)
+
+        // Quota/network fallback with default toggle OFF -> raw local transcript, NEVER calls localCleaner.
+        let localCleanerCalled = OSAllocatedUnfairLock<Bool>(initialState: false)
+        let rawFallback = try await pipeline.run(
+            wavURL: tempURL,
+            config: config,
+            keys: APIKeys(),
+            localTranscriber: { _, _ in "um raw local text from cohere" },
+            localCleaner: { _, _ in
+                localCleanerCalled.withLock { $0 = true }
+                return "Should not be invoked"
+            },
+            privateCloudCleaner: { _, _ in
+                throw ApplePrivateCloudCleanupError.recoverableFallback("Daily limit reached")
+            }
+        )
+        #expect(localCleanerCalled.withLock { $0 } == false)
+        #expect(rawFallback.cleanedText == "um raw local text from cohere")
+        #expect(rawFallback.usedOfflineFallback == true)
+        #expect(rawFallback.cleanupMs == 0)
+
+        // Quota/network fallback with toggle ON -> invokes Apple On-Device cleanup.
+        var optedInConfig = config
+        optedInConfig.fallbackToAppleOnDeviceCleanup = true
+        let onDeviceFallback = try await pipeline.run(
+            wavURL: tempURL,
+            config: optedInConfig,
+            keys: APIKeys(),
+            localTranscriber: { _, _ in "um raw local text from cohere" },
+            localCleaner: { _, _ in "Raw local text from Cohere." },
+            privateCloudCleaner: { _, _ in
+                throw ApplePrivateCloudCleanupError.recoverableFallback("Daily limit reached")
+            }
+        )
+        #expect(onDeviceFallback.cleanedText == "Raw local text from Cohere.")
+        #expect(onDeviceFallback.usedOfflineFallback == true)
+
+        // Unavailable status surfaces actionable error instead of swallowing it.
+        await #expect(throws: ApplePrivateCloudCleanupError.unavailable(.requiresIOS27)) {
+            _ = try await pipeline.run(
+                wavURL: tempURL,
+                config: config,
+                keys: APIKeys(),
+                localTranscriber: { _, _ in "Hello world" },
+                privateCloudCleaner: { _, _ in
+                    throw ApplePrivateCloudCleanupError.unavailable(.requiresIOS27)
+                }
+            )
+        }
     }
 
     @Test("CohereNanoFrontend silence check, chunk splitting, and transcript joining")

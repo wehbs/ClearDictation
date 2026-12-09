@@ -347,6 +347,9 @@ struct HomeView: View {
     }
 
     private var apiSummary: String {
+        if viewModel.config.provider == .applePrivateCloud {
+            return "Apple Private Cloud · No API key"
+        }
         if viewModel.config.provider == .appleIntelligence {
             return "Apple On-Device · No API key"
         }

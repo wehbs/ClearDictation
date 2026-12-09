@@ -31,7 +31,9 @@ struct DictationSettingsStoreTests {
             vocabulary: ["Oso": "My dog", "Shamir": "My first name"],
             systemPrompt: "Custom prompt",
             voiceIsolation: false,
-            hapticsEnabled: false
+            hapticsEnabled: false,
+            autoStartOnOpen: true,
+            fallbackToAppleOnDeviceCleanup: true
         )
 
         store.saveConfig(custom)
@@ -50,6 +52,8 @@ struct DictationSettingsStoreTests {
         #expect(decoded.enablePromptCache == true)
         #expect(decoded.reasoningEffort == .low)
         #expect(decoded.saveHistory == true)
+        #expect(decoded.autoStartOnOpen == false)
+        #expect(decoded.fallbackToAppleOnDeviceCleanup == false)
         #expect(decoded.systemPrompt == ClearDictationConstants.defaultSystemPrompt)
     }
 
@@ -138,6 +142,8 @@ struct DictationSettingsStoreTests {
         #expect(keys.isReady(for: .openAI) == true)
         #expect(keys.isReady(for: .anthropic) == false)
         #expect(keys.isReady(for: .gemini) == true)
+        #expect(APIKeys().isReady(for: .applePrivateCloud) == true)
+        #expect(APIKeys().isReady(for: .appleIntelligence) == true)
 
         var openAIConfig = DictationConfig.default
         openAIConfig.provider = .openAI

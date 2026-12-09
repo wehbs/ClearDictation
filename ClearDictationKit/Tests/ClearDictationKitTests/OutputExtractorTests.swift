@@ -62,13 +62,20 @@ struct OutputExtractorTests {
         #expect(OutputExtractor.extract(from: raw) == "Cleaned text here.")
     }
 
-    @Test("Provider-tailored prompts match cloud SOTA vs Apple On-Device contracts")
+    @Test("Provider-tailored prompts match cloud SOTA, Apple Private Cloud, and Apple On-Device contracts")
     func providerTailoredPrompts() {
         let cloudPrompt = ClearDictationConstants.systemPrompt(for: .openAI)
         #expect(cloudPrompt == ClearDictationConstants.defaultSystemPrompt)
         #expect(cloudPrompt.contains("<output></output>"))
         #expect(cloudPrompt.contains("word or short phrase"))
         #expect(cloudPrompt.contains("Execute Self-Corrections"))
+
+        let pccPrompt = ClearDictationConstants.systemPrompt(for: .applePrivateCloud)
+        #expect(pccPrompt == ClearDictationConstants.applePrivateCloudSystemPrompt)
+        #expect(!pccPrompt.contains("<output>"))
+        #expect(pccPrompt.contains("Execute Self-Corrections"))
+        #expect(pccPrompt.contains("word or short phrase"))
+        #expect(pccPrompt.contains("EXAMPLES:"))
 
         let applePrompt = ClearDictationConstants.systemPrompt(for: .appleIntelligence)
         #expect(applePrompt == ClearDictationConstants.appleOnDeviceSystemPrompt)
