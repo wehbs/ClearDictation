@@ -4,6 +4,7 @@ public enum CleanupProvider: String, Codable, CaseIterable, Sendable, Identifiab
     case openAI
     case anthropic
     case gemini
+    case appleIntelligence
 
     public var id: String { rawValue }
 
@@ -12,6 +13,7 @@ public enum CleanupProvider: String, Codable, CaseIterable, Sendable, Identifiab
         case .openAI: "OpenAI"
         case .anthropic: "Anthropic"
         case .gemini: "Google Gemini"
+        case .appleIntelligence: "Apple On-Device"
         }
     }
 
@@ -20,67 +22,57 @@ public enum CleanupProvider: String, Codable, CaseIterable, Sendable, Identifiab
         case .openAI: "gpt-6.2-sol"
         case .anthropic: "claude-haiku-5-5"
         case .gemini: "gemini-4-hydrogen"
+        case .appleIntelligence: "apple-on-device"
         }
+    }
+
+    public var isOnDevice: Bool {
+        self == .appleIntelligence
+    }
+
+    public var requiresAPIKey: Bool {
+        !isOnDevice
     }
 }
 
 public enum TranscriptionEngine: String, Codable, CaseIterable, Sendable, Identifiable {
-    case groqWhisper
-    case openAITranscribe
-    case appleSpeech
     case cohereNano
-    case geminiTranscribe
-    case geminiNativeAudio
+    case appleSpeech
 
     public var id: String { rawValue }
 
     public var displayName: String {
         switch self {
-        case .groqWhisper: "Groq Whisper + Cleanup LLM"
-        case .openAITranscribe: "OpenAI 1-Key (gpt-transcribe)"
-        case .appleSpeech: "On-Device Apple Speech + Cleanup"
-        case .cohereNano: "On-Device Cohere Nano + Cleanup"
-        case .geminiTranscribe: "Gemini 3.5 Transcribe (1-Hop)"
-        case .geminiNativeAudio: "Gemini 4 Hydrogen (1-Hop Audio)"
+        case .cohereNano: "Cohere Transcribe 2.0 Nano"
+        case .appleSpeech: "Apple Speech"
+        }
+    }
+
+    public var shortName: String {
+        switch self {
+        case .cohereNano: "Cohere Nano"
+        case .appleSpeech: "Apple Speech"
         }
     }
 
     public var shortBadge: String {
         switch self {
-        case .groqWhisper: "GROQ V3"
-        case .openAITranscribe: "GPT-TRANSCRIBE"
-        case .appleSpeech: "APPLE LOCAL"
         case .cohereNano: "COHERE NANO"
-        case .geminiTranscribe: "1-HOP SMART"
-        case .geminiNativeAudio: "1-HOP AUDIO"
+        case .appleSpeech: "APPLE LOCAL"
         }
     }
 
     public var subtitle: String {
         switch self {
-        case .groqWhisper: "2 keys · Groq Whisper v3 STT + your selected cleanup model"
-        case .openAITranscribe: "1 OpenAI key · gpt-transcribe + GPT-6.2 Sol / Terra cleanup"
-        case .appleSpeech: "1 key · On-device iOS 26 Apple Speech (0 MB) + cloud cleanup · offline fallback"
-        case .cohereNano: "1 key · On-device Cohere Transcribe 2.0 Nano (ANE) + cloud cleanup · offline fallback"
-        case .geminiTranscribe: "1 Google key · Fastest & cheapest (built-in Smart cleanup + lexicon)"
-        case .geminiNativeAudio: "1 Google key · Raw audio + full Style presets & custom instructions"
+        case .cohereNano: "On-device Cohere Transcribe 2.0 Nano (Neural Engine) + cloud cleanup · offline fallback"
+        case .appleSpeech: "Built-in iOS 26 Apple Speech (0 MB download) + cloud cleanup · offline fallback"
         }
     }
 
-    public var isSingleHop: Bool {
-        self == .geminiTranscribe || self == .geminiNativeAudio
-    }
-
-    public var isOnDeviceSTT: Bool {
-        self == .appleSpeech || self == .cohereNano
-    }
-
-    public var supportsStylePresets: Bool {
-        self != .geminiTranscribe
-    }
-
-    public var requiresGroqKey: Bool {
-        self == .groqWhisper
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        let raw = (try? container.decode(String.self)) ?? ""
+        self = TranscriptionEngine(rawValue: raw) ?? .cohereNano
     }
 }
 
@@ -212,11 +204,11 @@ public struct DictationConfig: Codable, Equatable, Sendable {
     public var saveHistory: Bool
 
     public init(
-        transcriptionEngine: TranscriptionEngine = .groqWhisper,
+        transcriptionEngine: TranscriptionEngine = .cohereNano,
         provider: CleanupProvider = .openAI,
-        model: String = "gpt-6.1-sol",
+        model: String = CleanupProvider.openAI.defaultModel,
         openAIServiceTier: OpenAIServiceTier = .fast,
-        reasoningEffort: ReasoningEffort = .medium,
+        reasoningEffort: ReasoningEffort = .low,
         enablePromptCache: Bool = true,
         language: String = "en",
         vocabulary: [String: String] = ClearDictationConstants.defaultVocabulary,
@@ -269,13 +261,11 @@ public struct DictationConfig: Codable, Equatable, Sendable {
 }
 
 public struct APIKeys: Sendable, Equatable {
-    public var groq: String
     public var openAI: String
     public var anthropic: String
     public var gemini: String
 
-    public init(groq: String = "", openAI: String = "", anthropic: String = "", gemini: String = "") {
-        self.groq = groq
+    public init(openAI: String = "", anthropic: String = "", gemini: String = "") {
         self.openAI = openAI
         self.anthropic = anthropic
         self.gemini = gemini
@@ -286,47 +276,23 @@ public struct APIKeys: Sendable, Equatable {
         case .openAI: openAI
         case .anthropic: anthropic
         case .gemini: gemini
+        case .appleIntelligence: ""
         }
     }
 
     public func isReady(for provider: CleanupProvider) -> Bool {
-        !groq.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            && !cleanupKey(for: provider).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        if !provider.requiresAPIKey {
+            return true
+        }
+        return !cleanupKey(for: provider).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
     public func isReady(for config: DictationConfig) -> Bool {
-        let hasGroq = !groq.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        let hasOpenAI = !openAI.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        let hasGemini = !gemini.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        let hasCleanup = !cleanupKey(for: config.provider).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-
-        switch config.transcriptionEngine {
-        case .groqWhisper:
-            return hasGroq && hasCleanup
-        case .openAITranscribe:
-            return hasOpenAI && hasCleanup
-        case .appleSpeech, .cohereNano:
-            return hasCleanup
-        case .geminiTranscribe, .geminiNativeAudio:
-            return hasGemini
-        }
+        isReady(for: config.provider)
     }
 
     public func missingKeyDescription(for config: DictationConfig) -> String? {
-        guard !isReady(for: config) else { return nil }
-        switch config.transcriptionEngine {
-        case .groqWhisper:
-            return "Groq & \(config.provider.displayName)"
-        case .openAITranscribe:
-            if config.provider == .openAI {
-                return "OpenAI"
-            }
-            return "OpenAI & \(config.provider.displayName)"
-        case .appleSpeech, .cohereNano:
-            return config.provider.displayName
-        case .geminiTranscribe, .geminiNativeAudio:
-            return "Google Gemini"
-        }
+        isReady(for: config) ? nil : config.provider.displayName
     }
 }
 

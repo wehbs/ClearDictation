@@ -225,31 +225,23 @@ struct DictationKeyboardView: View {
                     .buttonStyle(.plain)
                 }
 
-                if viewModel.config.transcriptionEngine.supportsStylePresets {
-                    Button {
-                        showStyleTray = true
-                    } label: {
-                        HStack(spacing: 4) {
-                            Text(viewModel.config.style.displayName)
-                                .font(.system(size: 13, weight: .medium))
-                                .lineLimit(1)
-                            Image(systemName: "chevron.down")
-                                .font(.system(size: 10, weight: .medium))
-                                .foregroundStyle(p.textMuted)
-                        }
-                        .foregroundStyle(p.textMuted)
-                        .padding(.horizontal, 8)
-                        .frame(height: 26)
+                Button {
+                    showStyleTray = true
+                } label: {
+                    HStack(spacing: 4) {
+                        Text(viewModel.config.style.displayName)
+                            .font(.system(size: 13, weight: .medium))
+                            .lineLimit(1)
+                        Image(systemName: "chevron.down")
+                            .font(.system(size: 10, weight: .medium))
+                            .foregroundStyle(p.textMuted)
                     }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("Style: \(viewModel.config.style.displayName)")
-                } else {
-                    Text("Smart")
-                        .font(.system(size: 12, weight: .medium))
-                        .foregroundStyle(p.textMuted)
-                        .padding(.horizontal, 8)
-                        .frame(height: 26)
+                    .foregroundStyle(p.textMuted)
+                    .padding(.horizontal, 8)
+                    .frame(height: 26)
                 }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Style: \(viewModel.config.style.displayName)")
             }
         }
     }

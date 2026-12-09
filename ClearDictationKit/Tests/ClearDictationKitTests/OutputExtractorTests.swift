@@ -62,12 +62,18 @@ struct OutputExtractorTests {
         #expect(OutputExtractor.extract(from: raw) == "Cleaned text here.")
     }
 
-    @Test("defaultSystemPrompt matches dictation-eval system_prompt.txt verbatim")
-    func defaultSystemPromptMatchesVerbatim() {
-        let data = Data(ClearDictationConstants.defaultSystemPrompt.utf8)
-        let digest = SHA256.hash(data: data)
-        let hex = digest.map { String(format: "%02x", $0) }.joined()
-        #expect(data.count == 4436)
-        #expect(hex == "5aa274f6a82f5cc461e3238f434dc5ebf85d92bdf99560ba437e5713aac92e6b")
+    @Test("Provider-tailored prompts match cloud SOTA vs Apple On-Device contracts")
+    func providerTailoredPrompts() {
+        let cloudPrompt = ClearDictationConstants.systemPrompt(for: .openAI)
+        #expect(cloudPrompt == ClearDictationConstants.defaultSystemPrompt)
+        #expect(cloudPrompt.contains("<output></output>"))
+        #expect(cloudPrompt.contains("word or short phrase"))
+        #expect(cloudPrompt.contains("Execute Self-Corrections"))
+
+        let applePrompt = ClearDictationConstants.systemPrompt(for: .appleIntelligence)
+        #expect(applePrompt == ClearDictationConstants.appleOnDeviceSystemPrompt)
+        #expect(!applePrompt.contains("<output>"))
+        #expect(applePrompt.contains("word or short phrase"))
+        #expect(applePrompt.count < cloudPrompt.count / 2)
     }
 }

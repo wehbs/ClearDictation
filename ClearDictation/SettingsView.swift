@@ -9,39 +9,27 @@ struct DictationSettingsPage: View {
 
     var body: some View {
         PlainPageScaffold(title: "Dictation") {
-            PlainSectionHeader(title: "Speech Engine")
+            PlainSectionHeader(title: "On-Device Speech")
 
             PlainCard {
-                HStack(spacing: 12) {
-                    Text("Engine")
-                        .foregroundStyle(AppTheme.textBase)
-                    Spacer(minLength: 12)
-                    Menu {
-                        ForEach(TranscriptionEngine.allCases) { engine in
-                            Button {
-                                viewModel.selectTranscriptionEngine(engine)
-                            } label: {
-                                if viewModel.config.transcriptionEngine == engine {
-                                    Label(engine.displayName, systemImage: "checkmark")
-                                } else {
-                                    Text(engine.displayName)
-                                }
-                            }
-                        }
-                    } label: {
-                        HStack(spacing: 5) {
-                            Text(shortEngineLabel(viewModel.config.transcriptionEngine))
-                                .font(.body)
-                                .lineLimit(1)
-                            Image(systemName: "chevron.up.chevron.down")
-                                .font(.system(size: 11, weight: .semibold))
-                        }
+                VStack(alignment: .leading, spacing: 10) {
+                    Text("Speech Model")
+                        .font(.subheadline)
                         .foregroundStyle(AppTheme.textMuted)
+                    Picker(
+                        "Speech Model",
+                        selection: Binding(
+                            get: { viewModel.config.transcriptionEngine },
+                            set: { viewModel.selectTranscriptionEngine($0) }
+                        )
+                    ) {
+                        ForEach(TranscriptionEngine.allCases) { engine in
+                            Text(engine.shortName).tag(engine)
+                        }
                     }
-                    .accessibilityLabel("Engine: \(viewModel.config.transcriptionEngine.displayName)")
+                    .pickerStyle(.segmented)
                 }
-                .padding(.horizontal, 16)
-                .padding(.vertical, 12)
+                .padding(16)
 
                 PlainDivider()
 
@@ -60,104 +48,89 @@ struct DictationSettingsPage: View {
                 .padding(.horizontal, 16)
                 .padding(.vertical, 12)
 
+                PlainDivider()
+
                 if viewModel.config.transcriptionEngine == .cohereNano {
-                    PlainDivider()
                     cohereNanoRow
-                } else if viewModel.config.transcriptionEngine == .appleSpeech {
-                    PlainDivider()
+                } else {
                     appleSpeechRow
                 }
             }
 
             PlainSectionFooter(text: viewModel.config.transcriptionEngine.subtitle)
 
-            if viewModel.config.transcriptionEngine.supportsStylePresets {
-                PlainSectionHeader(title: "Style")
+            PlainSectionHeader(title: "Style")
 
-                PlainCard {
-                    ForEach(Array(DictationStyle.allCases.enumerated()), id: \.element.id) { index, style in
-                        if index > 0 {
-                            PlainDivider()
-                        }
-                        let isSelected = viewModel.config.style == style
-                        Button {
-                            viewModel.selectStyle(style)
-                        } label: {
-                            HStack(spacing: 12) {
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(style.displayName)
-                                        .font(.body)
-                                        .foregroundStyle(AppTheme.textBase)
-                                    Text(style.subtitle)
-                                        .font(.footnote)
-                                        .foregroundStyle(AppTheme.textMuted)
-                                }
-                                Spacer(minLength: 8)
-                                if isSelected {
-                                    Image(systemName: "checkmark")
-                                        .font(.system(size: 13, weight: .semibold))
-                                        .foregroundStyle(AppTheme.textBase)
-                                }
-                            }
-                            .padding(.horizontal, 16)
-                            .padding(.vertical, 12)
-                            .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
+            PlainCard {
+                ForEach(Array(DictationStyle.allCases.enumerated()), id: \.element.id) { index, style in
+                    if index > 0 {
+                        PlainDivider()
                     }
-                }
-
-                PlainSectionHeader(title: "Custom Instructions")
-
-                PlainCard {
-                    VStack(alignment: .leading, spacing: 8) {
-                        TextField(
-                            "",
-                            text: $viewModel.config.customInstructions,
-                            prompt: Text("Optional extra cleanup rules (e.g. \"use bullet points for lists\")")
-                                .foregroundStyle(AppTheme.textFaint),
-                            axis: .vertical
-                        )
-                        .font(.subheadline)
-                        .foregroundStyle(AppTheme.textBase)
-                        .lineLimit(3...6)
-
-                        if !viewModel.config.customInstructions.isEmpty {
-                            HStack {
-                                Spacer()
-                                Button("Clear") {
-                                    viewModel.config.customInstructions = ""
-                                }
-                                .font(.footnote.weight(.medium))
-                                .foregroundStyle(AppTheme.textMuted)
-                                .buttonStyle(.plain)
+                    let isSelected = viewModel.config.style == style
+                    Button {
+                        viewModel.selectStyle(style)
+                    } label: {
+                        HStack(spacing: 12) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(style.displayName)
+                                    .font(.body)
+                                    .foregroundStyle(AppTheme.textBase)
+                                Text(style.subtitle)
+                                    .font(.footnote)
+                                    .foregroundStyle(AppTheme.textMuted)
+                            }
+                            Spacer(minLength: 8)
+                            if isSelected {
+                                Image(systemName: "checkmark")
+                                    .font(.system(size: 13, weight: .semibold))
+                                    .foregroundStyle(AppTheme.textBase)
                             }
                         }
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 12)
+                        .contentShape(Rectangle())
                     }
-                    .padding(16)
+                    .buttonStyle(.plain)
                 }
-
-                PlainSectionFooter(text: "Applied on top of the selected Style preset and your Dictionary.")
-            } else {
-                PlainSectionFooter(text: "Gemini 3.5 Transcribe uses Google's built-in Smart cleanup; Style presets and custom instructions apply to all other engines.")
             }
+
+            PlainSectionHeader(title: "Custom Instructions")
+
+            PlainCard {
+                VStack(alignment: .leading, spacing: 8) {
+                    TextField(
+                        "",
+                        text: $viewModel.config.customInstructions,
+                        prompt: Text("Optional extra cleanup rules (e.g. \"use bullet points for lists\")")
+                            .foregroundStyle(AppTheme.textFaint),
+                        axis: .vertical
+                    )
+                    .font(.subheadline)
+                    .foregroundStyle(AppTheme.textBase)
+                    .lineLimit(3...6)
+
+                    if !viewModel.config.customInstructions.isEmpty {
+                        HStack {
+                            Spacer()
+                            Button("Clear") {
+                                viewModel.config.customInstructions = ""
+                            }
+                            .font(.footnote.weight(.medium))
+                            .foregroundStyle(AppTheme.textMuted)
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+                .padding(16)
+            }
+
+            PlainSectionFooter(text: "Applied on top of the selected Style preset and your Dictionary.")
         }
         .onAppear {
             localModels.refreshStatus()
         }
         .onChange(of: viewModel.config) { _, _ in
             viewModel.saveConfig()
-        }
-    }
-
-    private func shortEngineLabel(_ engine: TranscriptionEngine) -> String {
-        switch engine {
-        case .groqWhisper: return "Groq Whisper"
-        case .openAITranscribe: return "OpenAI 1-Key"
-        case .appleSpeech: return "Apple Speech"
-        case .cohereNano: return "Cohere Nano"
-        case .geminiTranscribe: return "Gemini 3.5 Smart"
-        case .geminiNativeAudio: return "Gemini 4 Audio"
         }
     }
 
@@ -302,133 +275,70 @@ struct DictationSettingsPage: View {
 
 struct APIKeysAndCleanupPage: View {
     @Bindable var viewModel: AppViewModel
+    @State private var appleAvailability: AppleOnDeviceAvailability = AppleOnDeviceCleaner.availability()
 
     var body: some View {
-        PlainPageScaffold(title: "API Keys & Cleanup") {
-            PlainSectionHeader(title: "API Keys")
+        PlainPageScaffold(title: "Cleanup & API Keys") {
+            PlainSectionHeader(title: "Cleanup Model")
 
             PlainCard {
-                PlainAPIKeyRow(
-                    title: "OpenAI",
-                    badge: openAIKeyBadge,
-                    placeholder: "sk-…",
-                    text: $viewModel.keys.openAI,
-                    isSaved: viewModel.isKeySaved(viewModel.keys.openAI, comparedTo: viewModel.savedKeysSnapshot.openAI)
-                )
-
-                PlainDivider()
-
-                PlainAPIKeyRow(
-                    title: "Google Gemini",
-                    badge: geminiKeyBadge,
-                    placeholder: "AIza…",
-                    text: $viewModel.keys.gemini,
-                    isSaved: viewModel.isKeySaved(viewModel.keys.gemini, comparedTo: viewModel.savedKeysSnapshot.gemini)
-                )
-
-                PlainDivider()
-
-                PlainAPIKeyRow(
-                    title: "Groq (Whisper STT)",
-                    badge: viewModel.config.transcriptionEngine == .groqWhisper ? "Required" : nil,
-                    placeholder: "gsk_…",
-                    text: $viewModel.keys.groq,
-                    isSaved: viewModel.isKeySaved(viewModel.keys.groq, comparedTo: viewModel.savedKeysSnapshot.groq)
-                )
-
-                PlainDivider()
-
-                PlainAPIKeyRow(
-                    title: "Anthropic",
-                    badge: anthropicKeyBadge,
-                    placeholder: "sk-ant-…",
-                    text: $viewModel.keys.anthropic,
-                    isSaved: viewModel.isKeySaved(viewModel.keys.anthropic, comparedTo: viewModel.savedKeysSnapshot.anthropic)
-                )
-
-                if let error = viewModel.keychainSaveError {
-                    PlainDivider()
-                    HStack(spacing: 6) {
-                        Image(systemName: "exclamationmark.triangle.fill")
-                        Text(error)
-                    }
-                    .font(.footnote)
-                    .foregroundStyle(AppTheme.danger)
-                    .padding(16)
-                }
-
-                PlainDivider()
-
-                VStack(alignment: .leading, spacing: 10) {
-                    Button {
-                        Task {
-                            await viewModel.testConnections()
+                HStack(spacing: 12) {
+                    Text("Provider")
+                        .foregroundStyle(AppTheme.textBase)
+                    Spacer(minLength: 12)
+                    Menu {
+                        ForEach(CleanupProvider.allCases) { provider in
+                            Button {
+                                viewModel.selectProvider(provider)
+                            } label: {
+                                if viewModel.config.provider == provider {
+                                    Label(provider.displayName, systemImage: "checkmark")
+                                } else {
+                                    Text(provider.displayName)
+                                }
+                            }
                         }
                     } label: {
-                        HStack(spacing: 8) {
-                            if viewModel.isTestingConnections {
-                                ProgressView()
-                                    .controlSize(.small)
-                                Text("Testing connection…")
-                            } else {
-                                Image(systemName: "antenna.radiowaves.left.and.right")
-                                Text("Test API Connection")
-                            }
+                        HStack(spacing: 5) {
+                            Text(viewModel.config.provider.displayName)
+                                .font(.body)
+                                .lineLimit(1)
+                            Image(systemName: "chevron.up.chevron.down")
+                                .font(.system(size: 11, weight: .semibold))
                         }
-                        .font(.subheadline.weight(.medium))
-                        .foregroundStyle(viewModel.areKeysConfigured ? AppTheme.textBase : AppTheme.textFaint)
-                        .frame(maxWidth: .infinity)
-                        .frame(height: 38)
-                        .background(AppTheme.layer02, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        .foregroundStyle(AppTheme.textMuted)
                     }
-                    .buttonStyle(.plain)
-                    .disabled(viewModel.isTestingConnections || !viewModel.areKeysConfigured)
-
-                    if viewModel.groqCheckResult != nil || viewModel.cleanupCheckResult != nil {
-                        HStack(spacing: 12) {
-                            if let firstResult = viewModel.groqCheckResult {
-                                let firstName = viewModel.config.transcriptionEngine == .openAITranscribe ? "OpenAI STT" : "Groq STT"
-                                PlainConnectionBadge(name: firstName, result: firstResult)
-                            }
-                            if let secondResult = viewModel.cleanupCheckResult {
-                                let secondName = viewModel.config.transcriptionEngine.isSingleHop
-                                    ? "Google Gemini"
-                                    : viewModel.config.provider.displayName
-                                PlainConnectionBadge(name: secondName, result: secondResult)
-                            }
-                        }
-                    }
+                    .accessibilityLabel("Provider: \(viewModel.config.provider.displayName)")
                 }
-                .padding(16)
-            }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 12)
 
-            PlainSectionFooter(text: "Stored securely in your device Keychain and sent directly to your chosen provider.")
+                if viewModel.config.provider == .appleIntelligence {
+                    PlainDivider()
 
-            if !viewModel.config.transcriptionEngine.isSingleHop {
-                PlainSectionHeader(title: "Cleanup Model")
-
-                PlainCard {
-                    HStack {
-                        Text("Provider")
-                            .foregroundStyle(AppTheme.textBase)
-                        Spacer()
-                        Picker(
-                            "Provider",
-                            selection: Binding(
-                                get: { viewModel.config.provider },
-                                set: { viewModel.selectProvider($0) }
-                            )
-                        ) {
-                            ForEach(CleanupProvider.allCases) { provider in
-                                Text(provider.displayName).tag(provider)
-                            }
+                    HStack(spacing: 10) {
+                        PlainStatusDot(
+                            color: appleAvailability.isAvailable ? AppTheme.success : AppTheme.warning,
+                            size: 8
+                        )
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Apple Intelligence (~3B)")
+                                .font(.subheadline.weight(.medium))
+                                .foregroundStyle(AppTheme.textBase)
+                            Text(appleAvailability.shortStatus)
+                                .font(.footnote)
+                                .foregroundStyle(appleAvailability.isAvailable ? AppTheme.textMuted : AppTheme.warning)
                         }
-                        .labelsHidden()
-                        .tint(AppTheme.textMuted)
+                        Spacer()
+                        Text("0 Keys")
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(AppTheme.textMuted)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 4)
+                            .background(AppTheme.layer02, in: Capsule())
                     }
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 10)
-
+                    .padding(16)
+                } else {
                     PlainDivider()
 
                     VStack(alignment: .leading, spacing: 10) {
@@ -507,22 +417,96 @@ struct APIKeysAndCleanupPage: View {
                             .padding(.vertical, 12)
                     }
                 }
+            }
 
-                PlainSectionFooter(text: "Choose a preset for \(viewModel.config.provider.displayName) or enter any custom model ID.")
-            } else if viewModel.config.transcriptionEngine == .geminiNativeAudio {
-                PlainSectionHeader(title: "Gemini Audio Model")
+            PlainSectionFooter(text: cleanupSectionFooter)
 
-                PlainCard {
-                    TextField("gemini-4-hydrogen", text: $viewModel.config.model)
-                        .font(.system(.body, design: .monospaced))
-                        .foregroundStyle(AppTheme.textBase)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                        .padding(16)
+            PlainSectionHeader(title: "Cloud API Keys")
+
+            PlainCard {
+                PlainAPIKeyRow(
+                    title: "OpenAI",
+                    badge: viewModel.config.provider == .openAI ? "Active" : nil,
+                    placeholder: "sk-…",
+                    text: $viewModel.keys.openAI,
+                    isSaved: viewModel.isKeySaved(viewModel.keys.openAI, comparedTo: viewModel.savedKeysSnapshot.openAI)
+                )
+
+                PlainDivider()
+
+                PlainAPIKeyRow(
+                    title: "Anthropic",
+                    badge: viewModel.config.provider == .anthropic ? "Active" : nil,
+                    placeholder: "sk-ant-…",
+                    text: $viewModel.keys.anthropic,
+                    isSaved: viewModel.isKeySaved(viewModel.keys.anthropic, comparedTo: viewModel.savedKeysSnapshot.anthropic)
+                )
+
+                PlainDivider()
+
+                PlainAPIKeyRow(
+                    title: "Google Gemini",
+                    badge: viewModel.config.provider == .gemini ? "Active" : nil,
+                    placeholder: "AIza…",
+                    text: $viewModel.keys.gemini,
+                    isSaved: viewModel.isKeySaved(viewModel.keys.gemini, comparedTo: viewModel.savedKeysSnapshot.gemini)
+                )
+
+                if let error = viewModel.keychainSaveError {
+                    PlainDivider()
+                    HStack(spacing: 6) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                        Text(error)
+                    }
+                    .font(.footnote)
+                    .foregroundStyle(AppTheme.danger)
+                    .padding(16)
                 }
 
-                PlainSectionFooter(text: "Default: gemini-4-hydrogen. Processes raw audio + Style presets and Dictionary in one hop.")
+                if viewModel.config.provider.requiresAPIKey {
+                    PlainDivider()
+
+                    VStack(alignment: .leading, spacing: 10) {
+                        Button {
+                            Task {
+                                await viewModel.testConnections()
+                            }
+                        } label: {
+                            HStack(spacing: 8) {
+                                if viewModel.isTestingConnections {
+                                    ProgressView()
+                                        .controlSize(.small)
+                                    Text("Testing connection…")
+                                } else {
+                                    Image(systemName: "antenna.radiowaves.left.and.right")
+                                    Text("Test API Key")
+                                }
+                            }
+                            .font(.subheadline.weight(.medium))
+                            .foregroundStyle(viewModel.areKeysConfigured ? AppTheme.textBase : AppTheme.textFaint)
+                            .frame(maxWidth: .infinity)
+                            .frame(height: 38)
+                            .background(AppTheme.layer02, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(viewModel.isTestingConnections || !viewModel.areKeysConfigured)
+
+                        if let result = viewModel.cleanupCheckResult {
+                            PlainConnectionBadge(name: viewModel.config.provider.displayName, result: result)
+                        }
+                    }
+                    .padding(16)
+                }
             }
+
+            PlainSectionFooter(
+                text: viewModel.config.provider.requiresAPIKey
+                    ? "Only one cloud key is needed—raw speech is transcribed on-device, then cleaned up by your selected model. Stored securely in Keychain."
+                    : "Optional while using Apple On-Device. Add a cloud key anytime to switch to OpenAI, Anthropic, or Google Gemini."
+            )
+        }
+        .onAppear {
+            appleAvailability = AppleOnDeviceCleaner.availability()
         }
         .onChange(of: viewModel.keys) { _, _ in
             viewModel.scheduleSaveKeys()
@@ -535,36 +519,11 @@ struct APIKeysAndCleanupPage: View {
         }
     }
 
-    private var geminiKeyBadge: String? {
-        if viewModel.config.transcriptionEngine.isSingleHop {
-            return "1-Key Active"
+    private var cleanupSectionFooter: String {
+        if viewModel.config.provider == .appleIntelligence {
+            return appleAvailability.detailMessage
         }
-        if viewModel.config.transcriptionEngine.isOnDeviceSTT {
-            return viewModel.config.provider == .gemini ? "1-Key Active" : nil
-        }
-        return viewModel.config.provider == .gemini ? "Active" : nil
-    }
-
-    private var openAIKeyBadge: String? {
-        switch viewModel.config.transcriptionEngine {
-        case .openAITranscribe:
-            return viewModel.config.provider == .openAI ? "1-Key Active" : "STT Required"
-        case .appleSpeech, .cohereNano:
-            return viewModel.config.provider == .openAI ? "1-Key Active" : nil
-        case .groqWhisper:
-            return viewModel.config.provider == .openAI ? "Active" : nil
-        case .geminiTranscribe, .geminiNativeAudio:
-            return nil
-        }
-    }
-
-    private var anthropicKeyBadge: String? {
-        if viewModel.config.transcriptionEngine.isOnDeviceSTT {
-            return viewModel.config.provider == .anthropic ? "1-Key Active" : nil
-        }
-        return !viewModel.config.transcriptionEngine.isSingleHop && viewModel.config.provider == .anthropic
-            ? "Active"
-            : nil
+        return "Choose a preset for \(viewModel.config.provider.displayName) or enter any custom model ID. Uses the full cloud cleanup prompt."
     }
 }
 

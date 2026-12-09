@@ -19,7 +19,6 @@ public final class SharedKeychain: Sendable {
     public static let shared = SharedKeychain()
 
     private enum Account: String {
-        case groq
         case openAI = "openai"
         case anthropic
         case gemini
@@ -35,7 +34,6 @@ public final class SharedKeychain: Sendable {
 
     public func loadKeys() -> APIKeys {
         APIKeys(
-            groq: loadValue(for: .groq) ?? "",
             openAI: loadValue(for: .openAI) ?? "",
             anthropic: loadValue(for: .anthropic) ?? "",
             gemini: loadValue(for: .gemini) ?? ""
@@ -43,7 +41,6 @@ public final class SharedKeychain: Sendable {
     }
 
     public func saveKeys(_ keys: APIKeys) throws {
-        try saveValue(keys.groq, for: .groq)
         try saveValue(keys.openAI, for: .openAI)
         try saveValue(keys.anthropic, for: .anthropic)
         try saveValue(keys.gemini, for: .gemini)

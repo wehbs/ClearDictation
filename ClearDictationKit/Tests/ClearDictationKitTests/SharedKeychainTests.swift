@@ -13,7 +13,6 @@ struct SharedKeychainTests {
         #expect(keychain.loadKeys() == APIKeys())
 
         let initial = APIKeys(
-            groq: "gsk_test_value",
             openAI: "sk_test_openai",
             anthropic: "sk_ant_test",
             gemini: "AIza_test"
@@ -23,8 +22,7 @@ struct SharedKeychainTests {
 
         // Update one key and clear another.
         let updated = APIKeys(
-            groq: "gsk_updated_value",
-            openAI: "sk_test_openai",
+            openAI: "sk_updated_openai",
             anthropic: "",
             gemini: "AIza_test"
         )
@@ -41,7 +39,7 @@ struct SharedKeychainTests {
         )
         defer { try? keychain.saveKeys(APIKeys()) }
 
-        let keys = APIKeys(groq: "gsk_fallback", openAI: "sk_fallback")
+        let keys = APIKeys(openAI: "sk_fallback", anthropic: "sk_ant_fallback")
         try keychain.saveKeys(keys)
         #expect(keychain.loadKeys() == keys)
     }

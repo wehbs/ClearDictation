@@ -49,7 +49,7 @@ struct HomeView: View {
 
                     NavigationLink(value: AppRoute.apiKeys) {
                         PlainLinkRow(
-                            title: "API Keys & Cleanup",
+                            title: "Cleanup & API Keys",
                             subtitle: apiSummary,
                             subtitleColor: viewModel.areKeysConfigured ? AppTheme.textMuted : AppTheme.warning,
                             icon: "key"
@@ -338,16 +338,7 @@ struct HomeView: View {
     // MARK: - Row Summaries
 
     private var dictationSummary: String {
-        let engineLabel: String
-        switch viewModel.config.transcriptionEngine {
-        case .groqWhisper: engineLabel = "Groq Whisper"
-        case .openAITranscribe: engineLabel = "OpenAI 1-Key"
-        case .appleSpeech: engineLabel = "Apple Speech"
-        case .cohereNano: engineLabel = "Cohere Nano"
-        case .geminiTranscribe: engineLabel = "Gemini 3.5 Smart"
-        case .geminiNativeAudio: engineLabel = "Gemini 4 Audio"
-        }
-        return "\(engineLabel) · \(viewModel.activeStyleDisplay)"
+        "\(viewModel.config.transcriptionEngine.shortName) · \(viewModel.activeStyleDisplay)"
     }
 
     private var dictionarySummary: String {
@@ -356,11 +347,11 @@ struct HomeView: View {
     }
 
     private var apiSummary: String {
+        if viewModel.config.provider == .appleIntelligence {
+            return "Apple On-Device · No API key"
+        }
         if !viewModel.areKeysConfigured {
             return "Add API key"
-        }
-        if viewModel.config.transcriptionEngine.isSingleHop {
-            return viewModel.activeModelDisplay
         }
         return "\(viewModel.config.provider.displayName) · \(viewModel.activeModelDisplay)"
     }

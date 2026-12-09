@@ -112,25 +112,22 @@ final class KeyboardViewModel {
     }
 
     var activeModelDisplay: String {
-        switch config.transcriptionEngine {
-        case .geminiTranscribe:
-            return "gemini-3.5-transcribe"
-        case .geminiNativeAudio:
-            let trimmed = config.model.trimmingCharacters(in: .whitespacesAndNewlines)
-            return trimmed.lowercased().hasPrefix("gemini") && trimmed != "gemini-3.5-transcribe"
-                ? trimmed
-                : CleanupProvider.gemini.defaultModel
-        case .groqWhisper, .openAITranscribe, .appleSpeech, .cohereNano:
-            return config.model
+        if config.provider == .appleIntelligence {
+            return "Apple On-Device"
         }
+        let configured = config.model.trimmingCharacters(in: .whitespacesAndNewlines)
+        return configured.isEmpty ? config.provider.defaultModel : configured
     }
 
     var providerBadgeText: String {
-        "\(config.provider.displayName) · \(activeModelDisplay)"
+        if config.provider == .appleIntelligence {
+            return "Apple On-Device"
+        }
+        return "\(config.provider.displayName) · \(activeModelDisplay)"
     }
 
     var activeStyleName: String {
-        config.transcriptionEngine.supportsStylePresets ? config.style.displayName : "Smart 1-Hop"
+        config.style.displayName
     }
 
     func cycleStyle() {
@@ -657,17 +654,13 @@ final class KeyboardViewModel {
                 self.clearRetryableAudio()
 
                 if activeConfig.saveHistory {
-                    let loggedProvider: CleanupProvider = activeConfig.transcriptionEngine.isSingleHop ? .gemini : activeConfig.provider
-                    let loggedModel: String = activeConfig.transcriptionEngine == .geminiTranscribe
-                        ? "gemini-3.5-transcribe"
-                        : (activeConfig.transcriptionEngine == .geminiNativeAudio ? self.activeModelDisplay : activeConfig.model)
                     let historyItem = DictationHistoryItem(
                         id: UUID(),
                         createdAt: Date(),
                         rawTranscript: result.rawTranscript,
                         cleanedText: result.cleanedText,
-                        provider: loggedProvider,
-                        model: loggedModel,
+                        provider: activeConfig.provider,
+                        model: self.activeModelDisplay,
                         transcriptionMs: result.transcriptionMs,
                         cleanupMs: result.cleanupMs,
                         cachedInputTokens: result.cachedInputTokens
@@ -753,9 +746,15 @@ final class KeyboardViewModel {
     }
 
     private static func isRetryableError(_ error: Error) -> Bool {
+        if let appleError = error as? AppleOnDeviceCleanupError {
+            if case .unavailable = appleError {
+                return false
+            }
+            return true
+        }
         if let pipelineError = error as? DictationPipelineError {
             switch pipelineError {
-            case .emptyAudio, .emptyTranscript, .missingGroqKey, .missingCleanupKey:
+            case .emptyAudio, .emptyTranscript, .missingCleanupKey:
                 return false
             case .httpError(_, let code, _):
                 return code != 401 && code != 403
@@ -777,10 +776,16 @@ final class KeyboardViewModel {
                 break
             }
         }
+        if let appleError = error as? AppleOnDeviceCleanupError {
+            switch appleError {
+            case .unavailable(let status):
+                return status.shortStatus
+            case .recoverableFallback(let reason):
+                return reason
+            }
+        }
         if let pipelineError = error as? DictationPipelineError {
             switch pipelineError {
-            case .missingGroqKey:
-                return "Add Groq API key in Clear Dictation"
             case .missingCleanupKey(let provider):
                 return "Add \(provider.displayName) API key in Clear Dictation"
             case .emptyAudio:

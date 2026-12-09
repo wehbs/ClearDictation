@@ -53,12 +53,12 @@ struct OnboardingSheetView: View {
                     .padding(16)
                 }
 
-                // Step 2: API Keys
+                // Step 2: Cleanup Model / API Key
                 PlainCard {
                     VStack(alignment: .leading, spacing: 12) {
                         stepHeader(
                             number: 2,
-                            title: "API Key",
+                            title: "Cleanup Model",
                             subtitle: apiKeySubtitle,
                             done: viewModel.areKeysConfigured
                         )
@@ -67,7 +67,7 @@ struct OnboardingSheetView: View {
                             Button {
                                 onOpenAPIKeys()
                             } label: {
-                                Text("Add API Key")
+                                Text("Configure Cleanup Model")
                                     .font(.subheadline.weight(.semibold))
                                     .foregroundStyle(AppTheme.textContrast)
                                     .frame(maxWidth: .infinity)
@@ -160,18 +160,10 @@ struct OnboardingSheetView: View {
     }
 
     private var apiKeySubtitle: String {
-        switch viewModel.config.transcriptionEngine {
-        case .groqWhisper:
-            return "Groq (Whisper STT) + \(viewModel.config.provider.displayName) cleanup key."
-        case .openAITranscribe:
-            return "1-Key OpenAI (gpt-transcribe + \(viewModel.activeModelDisplay))."
-        case .appleSpeech:
-            return "On-device Apple Speech + \(viewModel.config.provider.displayName) cleanup (offline fallback built in)."
-        case .cohereNano:
-            return "On-device Cohere Nano + \(viewModel.config.provider.displayName) cleanup (offline fallback built in)."
-        case .geminiTranscribe, .geminiNativeAudio:
-            return "1-Key Google Gemini (\(viewModel.activeModelDisplay))."
+        if viewModel.config.provider == .appleIntelligence {
+            return "Using Apple On-Device (~3B) — 100% offline, no API key needed."
         }
+        return "Add your \(viewModel.config.provider.displayName) key, or switch to Apple On-Device for 0-key offline cleanup."
     }
 
     private func openAppSettings() {

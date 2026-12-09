@@ -68,7 +68,6 @@ final class AppViewModel {
     private(set) var isKeyboardEnabled: Bool
     private(set) var keychainSaveError: String?
     private(set) var isTestingConnections = false
-    private(set) var groqCheckResult: KeyCheckResult?
     private(set) var cleanupCheckResult: KeyCheckResult?
     private(set) var toastMessage: String?
 
@@ -108,10 +107,6 @@ final class AppViewModel {
         micPermission == .denied
     }
 
-    var hasGroqKey: Bool {
-        !trimmed(keys.groq).isEmpty
-    }
-
     var hasOpenAIKey: Bool {
         !trimmed(keys.openAI).isEmpty
     }
@@ -121,7 +116,10 @@ final class AppViewModel {
     }
 
     var hasActiveCleanupKey: Bool {
-        !trimmed(keys.cleanupKey(for: config.provider)).isEmpty
+        if !config.provider.requiresAPIKey {
+            return true
+        }
+        return !trimmed(keys.cleanupKey(for: config.provider)).isEmpty
     }
 
     var areKeysConfigured: Bool {
@@ -129,21 +127,15 @@ final class AppViewModel {
     }
 
     var activeModelDisplay: String {
-        switch config.transcriptionEngine {
-        case .geminiTranscribe:
-            return "gemini-3.5-transcribe"
-        case .geminiNativeAudio:
-            let trimmedModel = trimmed(config.model)
-            return trimmedModel.lowercased().hasPrefix("gemini") && trimmedModel != "gemini-3.5-transcribe"
-                ? trimmedModel
-                : CleanupProvider.gemini.defaultModel
-        case .groqWhisper, .openAITranscribe, .appleSpeech, .cohereNano:
-            return config.model
+        if config.provider == .appleIntelligence {
+            return "Apple On-Device"
         }
+        let configured = trimmed(config.model)
+        return configured.isEmpty ? config.provider.defaultModel : configured
     }
 
     var activeStyleDisplay: String {
-        config.transcriptionEngine.supportsStylePresets ? config.style.displayName : "Smart 1-Hop"
+        config.style.displayName
     }
 
     var completedSetupSteps: Int {
@@ -269,7 +261,6 @@ final class AppViewModel {
     }
 
     func scheduleSaveKeys() {
-        groqCheckResult = nil
         cleanupCheckResult = nil
         keySaveTask?.cancel()
         keySaveTask = Task { @MainActor [weak self] in
@@ -287,65 +278,17 @@ final class AppViewModel {
     func testConnections() async {
         saveKeys()
         isTestingConnections = true
-        groqCheckResult = nil
         cleanupCheckResult = nil
 
         let currentKeys = sanitizedKeys(keys)
-        let activeEngine = config.transcriptionEngine
         let activeProvider = config.provider
-        let pipeline = self.pipeline
-
-        switch activeEngine {
-        case .groqWhisper:
-            async let groqTask = pipeline.verifyGroqKey(currentKeys.groq)
-            async let cleanupTask = pipeline.verifyCleanupKey(
-                provider: activeProvider,
-                apiKey: currentKeys.cleanupKey(for: activeProvider)
-            )
-            let (groqResult, cleanupResult) = await (groqTask, cleanupTask)
-            groqCheckResult = groqResult
-            cleanupCheckResult = cleanupResult
-            if groqResult.isValid && cleanupResult.isValid {
-                showToast("API keys verified")
-            }
-
-        case .openAITranscribe:
-            if activeProvider == .openAI {
-                let openAIResult = await pipeline.verifyCleanupKey(provider: .openAI, apiKey: currentKeys.openAI)
-                cleanupCheckResult = openAIResult
-                if openAIResult.isValid {
-                    showToast("OpenAI key verified")
-                }
-            } else {
-                async let sttTask = pipeline.verifyCleanupKey(provider: .openAI, apiKey: currentKeys.openAI)
-                async let cleanupTask = pipeline.verifyCleanupKey(
-                    provider: activeProvider,
-                    apiKey: currentKeys.cleanupKey(for: activeProvider)
-                )
-                let (sttResult, cleanupResult) = await (sttTask, cleanupTask)
-                groqCheckResult = sttResult
-                cleanupCheckResult = cleanupResult
-                if sttResult.isValid && cleanupResult.isValid {
-                    showToast("API keys verified")
-                }
-            }
-
-        case .appleSpeech, .cohereNano:
-            let cleanupResult = await pipeline.verifyCleanupKey(
-                provider: activeProvider,
-                apiKey: currentKeys.cleanupKey(for: activeProvider)
-            )
-            cleanupCheckResult = cleanupResult
-            if cleanupResult.isValid {
-                showToast("\(activeProvider.displayName) key verified")
-            }
-
-        case .geminiTranscribe, .geminiNativeAudio:
-            let geminiResult = await pipeline.verifyCleanupKey(provider: .gemini, apiKey: currentKeys.gemini)
-            cleanupCheckResult = geminiResult
-            if geminiResult.isValid {
-                showToast("Gemini key verified")
-            }
+        let cleanupResult = await pipeline.verifyCleanupKey(
+            provider: activeProvider,
+            apiKey: currentKeys.cleanupKey(for: activeProvider)
+        )
+        cleanupCheckResult = cleanupResult
+        if cleanupResult.isValid {
+            showToast("\(activeProvider.displayName) key verified")
         }
 
         isTestingConnections = false
@@ -354,33 +297,9 @@ final class AppViewModel {
     func selectTranscriptionEngine(_ engine: TranscriptionEngine) {
         guard config.transcriptionEngine != engine else { return }
         config.transcriptionEngine = engine
-        groqCheckResult = nil
-        cleanupCheckResult = nil
-
-        switch engine {
-        case .geminiTranscribe:
-            config.provider = .gemini
-            config.model = "gemini-3.5-transcribe"
-        case .geminiNativeAudio:
-            config.provider = .gemini
-            if !trimmed(config.model).lowercased().hasPrefix("gemini") || config.model == "gemini-3.5-transcribe" {
-                config.model = CleanupProvider.gemini.defaultModel
-            }
-        case .openAITranscribe:
-            if config.provider != .openAI || config.model == "gemini-3.5-transcribe" {
-                config.provider = .openAI
-                config.model = CleanupProvider.openAI.defaultModel
-            }
-        case .groqWhisper, .appleSpeech, .cohereNano:
-            if config.model == "gemini-3.5-transcribe" {
-                config.provider = .openAI
-                config.model = CleanupProvider.openAI.defaultModel
-            }
-        }
-
         saveConfig()
         triggerLightHaptic()
-        showToast("Engine: \(engine.shortBadge)")
+        showToast("Speech: \(engine.shortName)")
     }
 
     func selectProvider(_ newProvider: CleanupProvider) {
@@ -492,7 +411,6 @@ final class AppViewModel {
 
     private func sanitizedKeys(_ raw: APIKeys) -> APIKeys {
         APIKeys(
-            groq: trimmed(raw.groq),
             openAI: trimmed(raw.openAI),
             anthropic: trimmed(raw.anthropic),
             gemini: trimmed(raw.gemini)
