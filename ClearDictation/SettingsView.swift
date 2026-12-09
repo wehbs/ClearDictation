@@ -339,7 +339,7 @@ struct APIKeysAndCleanupPage: View {
     @State private var pccAvailability: ApplePrivateCloudAvailability = ApplePrivateCloudCleaner.availability()
 
     var body: some View {
-        PlainPageScaffold(title: "Cleanup & API Keys") {
+        PlainPageScaffold(title: "Cleanup") {
             PlainSectionHeader(title: "Cleanup Model")
 
             PlainCard {
@@ -391,7 +391,7 @@ struct APIKeysAndCleanupPage: View {
                                 .foregroundStyle(pccAvailability.isAvailable ? AppTheme.textMuted : AppTheme.warning)
                         }
                         Spacer()
-                        Text("0 Keys")
+                        Text("Built-in")
                             .font(.caption.weight(.medium))
                             .foregroundStyle(AppTheme.textMuted)
                             .padding(.horizontal, 8)
@@ -416,7 +416,7 @@ struct APIKeysAndCleanupPage: View {
                                 .foregroundStyle(appleAvailability.isAvailable ? AppTheme.textMuted : AppTheme.warning)
                         }
                         Spacer()
-                        Text("0 Keys")
+                        Text("Built-in")
                             .font(.caption.weight(.medium))
                             .foregroundStyle(AppTheme.textMuted)
                             .padding(.horizontal, 8)
@@ -525,49 +525,50 @@ struct APIKeysAndCleanupPage: View {
                 )
             }
 
-            PlainSectionHeader(title: "Cloud API Keys")
+            if viewModel.config.provider.requiresAPIKey {
+                PlainSectionHeader(title: "API Key")
 
-            PlainCard {
-                PlainAPIKeyRow(
-                    title: "OpenAI",
-                    badge: viewModel.config.provider == .openAI ? "Active" : nil,
-                    placeholder: "sk-…",
-                    text: $viewModel.keys.openAI,
-                    isSaved: viewModel.isKeySaved(viewModel.keys.openAI, comparedTo: viewModel.savedKeysSnapshot.openAI)
-                )
-
-                PlainDivider()
-
-                PlainAPIKeyRow(
-                    title: "Anthropic",
-                    badge: viewModel.config.provider == .anthropic ? "Active" : nil,
-                    placeholder: "sk-ant-…",
-                    text: $viewModel.keys.anthropic,
-                    isSaved: viewModel.isKeySaved(viewModel.keys.anthropic, comparedTo: viewModel.savedKeysSnapshot.anthropic)
-                )
-
-                PlainDivider()
-
-                PlainAPIKeyRow(
-                    title: "Google Gemini",
-                    badge: viewModel.config.provider == .gemini ? "Active" : nil,
-                    placeholder: "AIza…",
-                    text: $viewModel.keys.gemini,
-                    isSaved: viewModel.isKeySaved(viewModel.keys.gemini, comparedTo: viewModel.savedKeysSnapshot.gemini)
-                )
-
-                if let error = viewModel.keychainSaveError {
-                    PlainDivider()
-                    HStack(spacing: 6) {
-                        Image(systemName: "exclamationmark.triangle.fill")
-                        Text(error)
+                PlainCard {
+                    switch viewModel.config.provider {
+                    case .openAI:
+                        PlainAPIKeyRow(
+                            title: "OpenAI",
+                            badge: nil,
+                            placeholder: "sk-…",
+                            text: $viewModel.keys.openAI,
+                            isSaved: viewModel.isKeySaved(viewModel.keys.openAI, comparedTo: viewModel.savedKeysSnapshot.openAI)
+                        )
+                    case .anthropic:
+                        PlainAPIKeyRow(
+                            title: "Anthropic",
+                            badge: nil,
+                            placeholder: "sk-ant-…",
+                            text: $viewModel.keys.anthropic,
+                            isSaved: viewModel.isKeySaved(viewModel.keys.anthropic, comparedTo: viewModel.savedKeysSnapshot.anthropic)
+                        )
+                    case .gemini:
+                        PlainAPIKeyRow(
+                            title: "Google Gemini",
+                            badge: nil,
+                            placeholder: "AIza…",
+                            text: $viewModel.keys.gemini,
+                            isSaved: viewModel.isKeySaved(viewModel.keys.gemini, comparedTo: viewModel.savedKeysSnapshot.gemini)
+                        )
+                    case .applePrivateCloud, .appleIntelligence:
+                        EmptyView()
                     }
-                    .font(.footnote)
-                    .foregroundStyle(AppTheme.danger)
-                    .padding(16)
-                }
 
-                if viewModel.config.provider.requiresAPIKey {
+                    if let error = viewModel.keychainSaveError {
+                        PlainDivider()
+                        HStack(spacing: 6) {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                            Text(error)
+                        }
+                        .font(.footnote)
+                        .foregroundStyle(AppTheme.danger)
+                        .padding(16)
+                    }
+
                     PlainDivider()
 
                     VStack(alignment: .leading, spacing: 10) {
@@ -601,13 +602,11 @@ struct APIKeysAndCleanupPage: View {
                     }
                     .padding(16)
                 }
-            }
 
-            PlainSectionFooter(
-                text: viewModel.config.provider.requiresAPIKey
-                    ? "Only one cloud key is needed—raw speech is transcribed on-device, then cleaned up by your selected model. Stored securely in Keychain."
-                    : "Optional while using \(viewModel.config.provider.displayName). Add a cloud key anytime to switch to OpenAI, Anthropic, or Google Gemini."
-            )
+                PlainSectionFooter(
+                    text: "Required for \(viewModel.config.provider.displayName). Raw speech stays on-device; only the transcript is sent for cleanup. Stored securely in Keychain."
+                )
+            }
         }
         .onAppear {
             appleAvailability = AppleOnDeviceCleaner.availability()

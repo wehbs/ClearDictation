@@ -49,10 +49,10 @@ struct HomeView: View {
 
                     NavigationLink(value: AppRoute.apiKeys) {
                         PlainLinkRow(
-                            title: "Cleanup & API Keys",
+                            title: "Cleanup",
                             subtitle: apiSummary,
                             subtitleColor: viewModel.areKeysConfigured ? AppTheme.textMuted : AppTheme.warning,
-                            icon: "key"
+                            icon: "sparkles"
                         )
                     }
                     .buttonStyle(.plain)
@@ -353,10 +353,10 @@ struct HomeView: View {
 
     private var apiSummary: String {
         if viewModel.config.provider == .applePrivateCloud {
-            return "Apple Private Cloud · No API key"
+            return "Apple Private Cloud · Built-in"
         }
         if viewModel.config.provider == .appleIntelligence {
-            return "Apple On-Device · No API key"
+            return "Apple On-Device · Built-in"
         }
         if !viewModel.areKeysConfigured {
             return "Add API key"
