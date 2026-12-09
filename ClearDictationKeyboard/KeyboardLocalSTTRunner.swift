@@ -94,6 +94,7 @@ final class KeyboardLocalSTTRunner {
 
     func transcribe(wavURL: URL, config: DictationConfig) async throws -> String {
         noteLaunchOnce()
+        let languageCode = DictationLanguage.resolved(from: config.language).rawValue
 
         if config.transcriptionEngine == .cohereNano {
             if let runtime = cachedRuntime,
@@ -107,7 +108,7 @@ final class KeyboardLocalSTTRunner {
                         releaseCachedRuntime()
                     }
                 }
-                let tokenID = CohereNanoModelStore.tokenID(for: config.language)
+                let tokenID = CohereNanoModelStore.tokenID(for: languageCode)
                 do {
                     let text = try await Task.detached(priority: .userInitiated) {
                         try runtime.transcribe(audioURL: wavURL, languageTokenID: tokenID)
@@ -129,7 +130,7 @@ final class KeyboardLocalSTTRunner {
         let vocabTerms = config.effectiveVocabulary.keys.sorted()
         return try await AppleOnDeviceTranscriber.transcribe(
             wavURL: wavURL,
-            languageCode: config.language,
+            languageCode: languageCode,
             vocabularyTerms: vocabTerms
         )
     }

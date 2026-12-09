@@ -45,17 +45,34 @@ struct DictationSettingsPage: View {
 
                 PlainDivider()
 
-                HStack {
+                HStack(spacing: 12) {
                     Text("Language")
                         .foregroundStyle(AppTheme.textBase)
-                    Spacer()
-                    TextField("en", text: $viewModel.config.language)
-                        .multilineTextAlignment(.trailing)
-                        .font(.system(.body, design: .monospaced))
+                    Spacer(minLength: 12)
+                    let selectedLanguage = DictationLanguage.resolved(from: viewModel.config.language)
+                    Menu {
+                        ForEach(DictationLanguage.allCases) { language in
+                            Button {
+                                viewModel.config.language = language.rawValue
+                            } label: {
+                                if selectedLanguage == language {
+                                    Label(language.displayName, systemImage: "checkmark")
+                                } else {
+                                    Text(language.displayName)
+                                }
+                            }
+                        }
+                    } label: {
+                        HStack(spacing: 5) {
+                            Text(selectedLanguage.displayName)
+                                .font(.body)
+                                .lineLimit(1)
+                            Image(systemName: "chevron.up.chevron.down")
+                                .font(.system(size: 11, weight: .semibold))
+                        }
                         .foregroundStyle(AppTheme.textMuted)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                        .frame(maxWidth: 100)
+                    }
+                    .accessibilityLabel("Language: \(selectedLanguage.displayName)")
                 }
                 .padding(.horizontal, 16)
                 .padding(.vertical, 12)
@@ -259,7 +276,7 @@ struct DictationSettingsPage: View {
     private var cohereNanoStatusSubtitle: String {
         switch localModels.state {
         case .notInstalled:
-            return "\(localModels.downloadSizeFormatted) download · 14 languages · Neural Engine"
+            return "\(localModels.downloadSizeFormatted) download · English & Spanish · Neural Engine"
         case .downloading(let received, let total):
             let got = ByteCountFormatter.string(fromByteCount: received, countStyle: .file)
             let exp = ByteCountFormatter.string(fromByteCount: total, countStyle: .file)
@@ -291,7 +308,8 @@ struct DictationSettingsPage: View {
 
             Button {
                 Task {
-                    await localModels.prepareAppleSpeech(languageCode: viewModel.config.language)
+                    let languageCode = DictationLanguage.resolved(from: viewModel.config.language).rawValue
+                    await localModels.prepareAppleSpeech(languageCode: languageCode)
                 }
             } label: {
                 if localModels.appleSpeechPreparing {

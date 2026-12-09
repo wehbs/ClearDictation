@@ -113,6 +113,28 @@ public enum OpenAIServiceTier: String, Codable, CaseIterable, Sendable, Identifi
     }
 }
 
+public enum DictationLanguage: String, Codable, CaseIterable, Sendable, Identifiable {
+    case english = "en"
+    case spanish = "es"
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .english: "English"
+        case .spanish: "Spanish"
+        }
+    }
+
+    public static func resolved(from code: String) -> DictationLanguage {
+        let normalized = code.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if normalized == "es" || normalized.hasPrefix("es-") || normalized.hasPrefix("es_") {
+            return .spanish
+        }
+        return .english
+    }
+}
+
 public enum DictationStyle: String, Codable, CaseIterable, Sendable, Identifiable {
     case naturalClean
     case conciseChat

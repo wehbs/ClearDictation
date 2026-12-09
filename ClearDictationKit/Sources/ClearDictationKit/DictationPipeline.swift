@@ -300,9 +300,10 @@ public struct DictationPipeline: Sendable {
     }
 
     private static func defaultLocalTranscribe(wavURL: URL, config: DictationConfig) async throws -> String {
+        let languageCode = DictationLanguage.resolved(from: config.language).rawValue
         if config.transcriptionEngine == .cohereNano,
            let installed = CohereNanoModelStore.installed() {
-            let tokenID = CohereNanoModelStore.tokenID(for: config.language)
+            let tokenID = CohereNanoModelStore.tokenID(for: languageCode)
             return try await Task.detached(priority: .userInitiated) {
                 let runtime = try CohereNanoRuntime(installed: installed)
                 return try runtime.transcribe(audioURL: wavURL, languageTokenID: tokenID)
@@ -312,7 +313,7 @@ public struct DictationPipeline: Sendable {
         let vocabTerms = config.effectiveVocabulary.keys.sorted()
         return try await AppleOnDeviceTranscriber.transcribe(
             wavURL: wavURL,
-            languageCode: config.language,
+            languageCode: languageCode,
             vocabularyTerms: vocabTerms
         )
     }

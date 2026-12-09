@@ -23,6 +23,10 @@ struct DictationSettingsStoreTests {
         #expect(DictationConfig.default.provider == .applePrivateCloud)
         #expect(DictationConfig.default.model == CleanupProvider.applePrivateCloud.defaultModel)
         #expect(APIKeys().isReady(for: .default) == true)
+        #expect(DictationLanguage.resolved(from: "en") == .english)
+        #expect(DictationLanguage.resolved(from: "es") == .spanish)
+        #expect(DictationLanguage.resolved(from: "es-MX") == .spanish)
+        #expect(DictationLanguage.resolved(from: "fr") == .english)
 
         let workDict = CustomDictionary(
             name: "Work",
