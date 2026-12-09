@@ -19,7 +19,7 @@ struct HomeView: View {
                     heldDictationCard(held)
                 }
 
-                if localModels.isBusy || (viewModel.config.transcriptionEngine == .cohereNano && !localModels.isInstalled) {
+                if localModels.isBusy {
                     modelStatusCard
                 }
 
@@ -29,6 +29,7 @@ struct HomeView: View {
                         PlainLinkRow(
                             title: "Dictation",
                             subtitle: dictationSummary,
+                            subtitleColor: needsCohereDownload ? AppTheme.warning : AppTheme.textMuted,
                             icon: "waveform"
                         )
                     }
@@ -337,8 +338,17 @@ struct HomeView: View {
 
     // MARK: - Row Summaries
 
+    private var needsCohereDownload: Bool {
+        viewModel.config.transcriptionEngine == .cohereNano
+            && !localModels.isInstalled
+            && !localModels.isBusy
+    }
+
     private var dictationSummary: String {
-        "\(viewModel.config.transcriptionEngine.shortName) · \(viewModel.activeStyleDisplay)"
+        if needsCohereDownload {
+            return "\(viewModel.config.transcriptionEngine.shortName) · Download needed"
+        }
+        return "\(viewModel.config.transcriptionEngine.shortName) · \(viewModel.activeStyleDisplay)"
     }
 
     private var dictionarySummary: String {
