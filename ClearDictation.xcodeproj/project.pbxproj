@@ -305,7 +305,7 @@
 				CODE_SIGN_ENTITLEMENTS = ClearDictation/ClearDictation.entitlements;
 				CODE_SIGN_IDENTITY = "iPhone Developer";
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 21;
+				CURRENT_PROJECT_VERSION = 22;
 				DEVELOPMENT_TEAM = 2JRPLKN666;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = ClearDictation/Info.plist;
@@ -330,7 +330,7 @@
 				CODE_SIGN_ENTITLEMENTS = ClearDictation/ClearDictation.entitlements;
 				CODE_SIGN_IDENTITY = "iPhone Developer";
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 21;
+				CURRENT_PROJECT_VERSION = 22;
 				DEVELOPMENT_TEAM = 2JRPLKN666;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = ClearDictation/Info.plist;
@@ -353,7 +353,7 @@
 				APPLICATION_EXTENSION_API_ONLY = YES;
 				CODE_SIGN_ENTITLEMENTS = ClearDictationKeyboard/ClearDictationKeyboard.entitlements;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 21;
+				CURRENT_PROJECT_VERSION = 22;
 				DEVELOPMENT_TEAM = 2JRPLKN666;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = ClearDictationKeyboard/Info.plist;
@@ -495,7 +495,7 @@
 				APPLICATION_EXTENSION_API_ONLY = YES;
 				CODE_SIGN_ENTITLEMENTS = ClearDictationKeyboard/ClearDictationKeyboard.entitlements;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 21;
+				CURRENT_PROJECT_VERSION = 22;
 				DEVELOPMENT_TEAM = 2JRPLKN666;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = ClearDictationKeyboard/Info.plist;
