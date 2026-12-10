@@ -49,6 +49,8 @@ final class KeyboardLocalSTTRunner {
 
         let memory = CohereNanoModelStore.KeyboardMemorySnapshot.current()
         guard CohereNanoModelStore.allowsKeyboardModelLoad(snapshot: memory) else {
+            let msg = "Low headroom (\(memory.available >> 20) MB free / \(memory.limit >> 20) MB limit)"
+            loadGuard.recordDiagnostic(msg)
             Self.logger.notice("cohere-nano: skipping load (short of memory: avail=\(memory.available >> 20, privacy: .public)MB limit=\(memory.limit >> 20, privacy: .public)MB)")
             return
         }
@@ -66,6 +68,7 @@ final class KeyboardLocalSTTRunner {
 
         enum LoadOutcome: Sendable {
             case notInstalled
+            case lowMemory
             case notOnNeuralEngine
             case loaded(CohereNanoRuntime)
         }
@@ -75,26 +78,40 @@ final class KeyboardLocalSTTRunner {
                 try Task.checkCancellation()
                 guard let installed = CohereNanoModelStore.installed() else { return .notInstalled }
 
+                let preMem = CohereNanoModelStore.KeyboardMemorySnapshot.current()
+                guard CohereNanoModelStore.allowsKeyboardModelLoad(snapshot: preMem) else {
+                    guardCopy.recordDiagnostic("Low headroom (\(preMem.available >> 20) MB free / \(preMem.limit >> 20) MB limit)")
+                    return .lowMemory
+                }
+
+                guardCopy.recordDiagnostic("Loading (\(preMem.footprint >> 20) MB used, \(preMem.available >> 20) MB free / \(preMem.limit >> 20) MB limit)")
                 guardCopy.beginLoad()
                 var finishedOK = false
                 defer { guardCopy.finishLoad(succeeded: finishedOK) }
 
-                let neuralBefore = CohereNanoModelStore.KeyboardMemorySnapshot.current().neural
+                let neuralBefore = preMem.neural
                 var runtime: CohereNanoRuntime? = try CohereNanoRuntime(installed: installed)
                 let after = CohereNanoModelStore.KeyboardMemorySnapshot.current()
 
                 let onEngine: Bool
                 if after.neural >= neuralBefore,
                    after.neural - neuralBefore >= CohereNanoModelStore.minimumNeuralEngineLedgerDelta {
+                    CohereNanoModelStore.markANEPlanVerified()
                     onEngine = true
                 } else if after.neural == 0 {
-                    // Release before inspecting MLComputePlan so encoder weights are never resident twice.
-                    runtime = nil
-                    if await Self.plansNeuralEngine(installed.encoder), !Task.isCancelled {
-                        runtime = try CohereNanoRuntime(installed: installed)
+                    if CohereNanoModelStore.isANEPlanVerified() {
+                        // Already verified on Neural Engine in the companion app; avoid unloading and double-loading in keyboard.
                         onEngine = !Task.isCancelled
                     } else {
-                        onEngine = false
+                        // Release before inspecting MLComputePlan so encoder weights are never resident twice.
+                        runtime = nil
+                        if await Self.plansNeuralEngine(installed.encoder), !Task.isCancelled {
+                            CohereNanoModelStore.markANEPlanVerified()
+                            runtime = try CohereNanoRuntime(installed: installed)
+                            onEngine = !Task.isCancelled
+                        } else {
+                            onEngine = false
+                        }
                     }
                 } else {
                     onEngine = false
@@ -102,9 +119,11 @@ final class KeyboardLocalSTTRunner {
 
                 guard onEngine, let readyRuntime = runtime else {
                     runtime = nil
+                    guardCopy.recordDiagnostic("Did not land on Neural Engine (neural=\(after.neural >> 20) MB)")
                     return .notOnNeuralEngine
                 }
                 finishedOK = true
+                guardCopy.recordDiagnostic("Ready (\(after.footprint >> 20) MB used, \(after.available >> 20) MB free, \(after.neural >> 20) MB ANE)")
                 return .loaded(readyRuntime)
             }
 
@@ -118,7 +137,7 @@ final class KeyboardLocalSTTRunner {
                 self.loadTask = nil
 
                 switch outcome {
-                case .notInstalled:
+                case .notInstalled, .lowMemory:
                     return
                 case .notOnNeuralEngine:
                     self.setAsideInProcess = true
@@ -148,6 +167,14 @@ final class KeyboardLocalSTTRunner {
         }
     }
 
+    /// Marks an in-flight Core ML load as a clean dismissal so a routine OS extension termination
+    /// after the user dismisses the keyboard is never miscounted as a Jetsam OOM crash.
+    func handleDisappear() {
+        if loadTask != nil {
+            loadGuard.markCleanDismissal()
+        }
+    }
+
     func handleMemoryWarning() {
         lastMemoryWarningAt = Date()
         loadGeneration &+= 1
@@ -164,6 +191,10 @@ final class KeyboardLocalSTTRunner {
     }
 
     func transcribe(wavURL: URL, config: DictationConfig) async throws -> String {
+        try await transcribeWithEngine(wavURL: wavURL, config: config).text
+    }
+
+    func transcribeWithEngine(wavURL: URL, config: DictationConfig) async throws -> LocalTranscriptionOutput {
         noteLaunchOnce()
         let languageCode = DictationLanguage.resolved(from: config.language).rawValue
 
@@ -191,7 +222,10 @@ final class KeyboardLocalSTTRunner {
                         work.cancel()
                     }
                     // Cohere Nano succeeded cleanly; do not double-run Apple Speech on silence/empty output.
-                    return text.trimmingCharacters(in: .whitespacesAndNewlines)
+                    return LocalTranscriptionOutput(
+                        text: text.trimmingCharacters(in: .whitespacesAndNewlines),
+                        engine: .cohereNano
+                    )
                 } catch is CancellationError {
                     throw CancellationError()
                 } catch {
@@ -201,20 +235,17 @@ final class KeyboardLocalSTTRunner {
                     Self.logger.error("cohere-nano: transcribe failed, falling back to Apple Speech: \(error.localizedDescription, privacy: .public)")
                     releaseCachedRuntime()
                 }
-            } else {
-                // Kick off background warm-up if not already loading, and fall back immediately
-                // to streaming Apple Speech for this clip so the user never waits or hits Jetsam.
-                warmUpIfNeeded(for: .cohereNano)
             }
         }
 
         try Task.checkCancellation()
         let vocabTerms = config.effectiveVocabulary.keys.sorted()
-        return try await AppleOnDeviceTranscriber.transcribe(
+        let text = try await AppleOnDeviceTranscriber.transcribe(
             wavURL: wavURL,
             languageCode: languageCode,
             vocabularyTerms: vocabTerms
         )
+        return LocalTranscriptionOutput(text: text, engine: .appleSpeech)
     }
 
     // MARK: - Private

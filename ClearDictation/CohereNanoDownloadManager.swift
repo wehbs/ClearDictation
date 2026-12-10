@@ -1,4 +1,5 @@
 import ClearDictationKit
+import CoreML
 import Foundation
 import Observation
 import UIKit
@@ -16,8 +17,11 @@ final class CohereNanoDownloadManager {
     }
 
     enum AppleSpeechStatus: Equatable {
-        case idle
+        case checking(languageCode: String)
+        case needsDownload(languageCode: String)
+        case downloading(languageCode: String)
         case ready(languageCode: String)
+        case unsupported(languageCode: String)
         case failed(languageCode: String, message: String)
     }
 
@@ -26,11 +30,12 @@ final class CohereNanoDownloadManager {
 
     private(set) var state: State = .notInstalled
     private(set) var wasKeyboardLoadInterrupted = false
-    private(set) var appleSpeechPreparing = false
-    private(set) var appleSpeechStatus: AppleSpeechStatus = .idle
+    private(set) var keyboardLoadDiagnostic: String?
+    private(set) var appleSpeechStatus: AppleSpeechStatus = .checking(languageCode: "en")
 
     @ObservationIgnored private var downloadTask: Task<Void, Never>?
     @ObservationIgnored private var statusCheckTask: Task<Void, Never>?
+    @ObservationIgnored private var appleSpeechTask: Task<Void, Never>?
     @ObservationIgnored private var generation: UInt64 = 0
     @ObservationIgnored private var aneWarmupFailedSHA: String?
     @ObservationIgnored private var backgroundTaskID: UIBackgroundTaskIdentifier = .invalid
@@ -69,7 +74,9 @@ final class CohereNanoDownloadManager {
     }
 
     func refreshStatus() {
-        wasKeyboardLoadInterrupted = CohereNanoLoadGuard().lastLoadWasInterrupted
+        let guardStore = CohereNanoLoadGuard()
+        wasKeyboardLoadInterrupted = guardStore.lastLoadWasInterrupted
+        keyboardLoadDiagnostic = guardStore.lastDiagnostic
         guard downloadTask == nil else { return }
         let activeGen = generation
         let warmedSHA = sharedDefaults.string(forKey: Self.aneWarmedSHAKey)
@@ -82,12 +89,13 @@ final class CohereNanoDownloadManager {
             let bytes = installed != nil
                 ? CohereNanoModelStore.bytesOnDisk(at: CohereNanoModelStore.directory)
                 : 0
+            let anePlanVerified = CohereNanoModelStore.isANEPlanVerified()
             await MainActor.run { [weak self] in
                 guard let self, self.generation == activeGen, self.downloadTask == nil else { return }
                 self.statusCheckTask = nil
                 if let installed {
                     let releaseSHA = CohereNanoModelStore.release.sha256
-                    if warmedSHA == releaseSHA {
+                    if warmedSHA == releaseSHA && anePlanVerified {
                         self.state = .ready(bytesOnDisk: bytes, aneWarmed: true)
                     } else if failedSHA == releaseSHA {
                         // Already attempted ANE warm-up this session; avoid infinite retry loop.
@@ -107,6 +115,7 @@ final class CohereNanoDownloadManager {
     func resetKeyboardCrashGuard() {
         CohereNanoLoadGuard().reset()
         wasKeyboardLoadInterrupted = false
+        keyboardLoadDiagnostic = nil
         aneWarmupFailedSHA = nil
         refreshStatus()
     }
@@ -135,7 +144,8 @@ final class CohereNanoDownloadManager {
         beginBackgroundWork(name: "ClearDictation.CohereNanoWarmup")
 
         downloadTask = Task.detached(priority: .utility) { [weak self] in
-            // Load once in the full companion app to populate Apple's `aned` plan cache, then release.
+            // Load once in the full companion app to populate Apple's `aned` plan cache and verify
+            // Neural Engine execution so the keyboard extension never has to double-load.
             let warmed: Bool = autoreleasepool {
                 do {
                     _ = try CohereNanoRuntime(installed: installed)
@@ -143,6 +153,9 @@ final class CohereNanoDownloadManager {
                 } catch {
                     return false
                 }
+            }
+            if warmed, !Task.isCancelled, await Self.plansNeuralEngine(installed.encoder) {
+                CohereNanoModelStore.markANEPlanVerified()
             }
             guard !Task.isCancelled else {
                 await MainActor.run { [weak self] in self?.endBackgroundWork() }
@@ -160,6 +173,7 @@ final class CohereNanoDownloadManager {
                 }
                 CohereNanoLoadGuard().reset()
                 self.wasKeyboardLoadInterrupted = false
+                self.keyboardLoadDiagnostic = nil
                 self.downloadTask = nil
                 self.endBackgroundWork()
                 self.state = .ready(bytesOnDisk: bytes, aneWarmed: warmed)
@@ -231,6 +245,9 @@ final class CohereNanoDownloadManager {
                         return false
                     }
                 }
+                if warmed, !Task.isCancelled, await Self.plansNeuralEngine(installed.encoder) {
+                    CohereNanoModelStore.markANEPlanVerified()
+                }
                 guard !Task.isCancelled else {
                     await MainActor.run { [weak self] in self?.endBackgroundWork() }
                     return
@@ -247,6 +264,7 @@ final class CohereNanoDownloadManager {
                     }
                     CohereNanoLoadGuard().reset()
                     self.wasKeyboardLoadInterrupted = false
+                    self.keyboardLoadDiagnostic = nil
                     self.downloadTask = nil
                     self.endBackgroundWork()
                     self.state = .ready(bytesOnDisk: bytes, aneWarmed: warmed)
@@ -300,9 +318,11 @@ final class CohereNanoDownloadManager {
         previousTask?.cancel()
         endBackgroundWork()
         sharedDefaults.removeObject(forKey: Self.aneWarmedSHAKey)
+        CohereNanoModelStore.clearANEPlanVerification()
         aneWarmupFailedSHA = nil
         CohereNanoLoadGuard().reset()
         wasKeyboardLoadInterrupted = false
+        keyboardLoadDiagnostic = nil
         state = .notInstalled
 
         downloadTask = Task.detached(priority: .utility) { [weak self] in
@@ -315,16 +335,73 @@ final class CohereNanoDownloadManager {
         }
     }
 
-    func prepareAppleSpeech(languageCode: String) async {
-        guard !appleSpeechPreparing else { return }
-        appleSpeechPreparing = true
-        appleSpeechStatus = .idle
+    func refreshAppleSpeechStatus(languageCode: String) {
+        if case .downloading(let active) = appleSpeechStatus, active == languageCode {
+            return
+        }
+        appleSpeechTask?.cancel()
+        appleSpeechStatus = .checking(languageCode: languageCode)
+        appleSpeechTask = Task { [weak self] in
+            let asset = await AppleOnDeviceTranscriber.assetStatus(languageCode: languageCode)
+            guard let self, !Task.isCancelled else { return }
+            switch asset {
+            case .installed:
+                self.appleSpeechStatus = .ready(languageCode: languageCode)
+            case .downloading:
+                self.appleSpeechStatus = .downloading(languageCode: languageCode)
+            case .notInstalled:
+                self.appleSpeechStatus = .needsDownload(languageCode: languageCode)
+            case .unsupported:
+                self.appleSpeechStatus = .unsupported(languageCode: languageCode)
+            }
+        }
+    }
+
+    @discardableResult
+    func prepareAppleSpeech(languageCode: String) async -> Bool {
+        if case .downloading(let active) = appleSpeechStatus, active == languageCode {
+            return false
+        }
+        appleSpeechTask?.cancel()
+        appleSpeechTask = nil
+        appleSpeechStatus = .downloading(languageCode: languageCode)
         do {
             try await AppleOnDeviceTranscriber.prepareAssets(languageCode: languageCode)
             appleSpeechStatus = .ready(languageCode: languageCode)
+            return true
+        } catch is CancellationError {
+            refreshAppleSpeechStatus(languageCode: languageCode)
+            return false
         } catch {
             appleSpeechStatus = .failed(languageCode: languageCode, message: error.localizedDescription)
+            return false
         }
-        appleSpeechPreparing = false
+    }
+
+    nonisolated private static func plansNeuralEngine(_ encoderURL: URL) async -> Bool {
+        let config = MLModelConfiguration()
+        config.computeUnits = .cpuAndNeuralEngine
+        guard let plan = try? await MLComputePlan.load(contentsOf: encoderURL, configuration: config),
+              case .program(let program) = plan.modelStructure else {
+            return false
+        }
+        var neural = 0.0
+        var total = 0.0
+        func walk(_ block: MLModelStructure.Program.Block) {
+            for operation in block.operations {
+                let weight = plan.estimatedCost(of: operation)?.weight ?? 0
+                total += weight
+                if case .neuralEngine = plan.deviceUsage(for: operation)?.preferred {
+                    neural += weight
+                }
+                for sub in operation.blocks {
+                    walk(sub)
+                }
+            }
+        }
+        for (_, function) in program.functions {
+            walk(function.block)
+        }
+        return total > 0 && neural >= total * 0.5
     }
 }

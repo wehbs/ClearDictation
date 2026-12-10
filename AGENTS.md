@@ -132,11 +132,17 @@ public struct DictationHistoryItem: Codable, Identifiable, Equatable, Sendable {
     public let createdAt: Date
     public let rawTranscript: String
     public let cleanedText: String
+    public let transcriptionEngine: TranscriptionEngine?
     public let provider: CleanupProvider
     public let model: String
     public let transcriptionMs: Int
     public let cleanupMs: Int
     public let cachedInputTokens: Int?
+}
+
+public struct LocalTranscriptionOutput: Sendable, Equatable {
+    public let text: String
+    public let engine: TranscriptionEngine
 }
 
 public struct HeldDictation: Codable, Equatable, Sendable {
@@ -153,6 +159,7 @@ public enum PipelineStage: Sendable, Equatable {
 public struct DictationResult: Sendable, Equatable {
     public let rawTranscript: String
     public let cleanedText: String
+    public let transcriptionEngine: TranscriptionEngine?
     public let transcriptionMs: Int
     public let cleanupMs: Int
     public let cachedInputTokens: Int?

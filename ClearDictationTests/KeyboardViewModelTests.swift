@@ -453,4 +453,42 @@ struct KeyboardViewModelTests {
         vm.teardown()
         #expect(counter.clearCount == 3)
     }
+
+    @Test("Saved history records the actual dictation engine used, including Apple Speech fallback")
+    func historyRecordsActualTranscriptionEngine() async {
+        let (store, suite) = makeIsolatedStore()
+        defer { UserDefaults.standard.removePersistentDomain(forName: suite) }
+
+        var cfg = store.loadConfig()
+        cfg.transcriptionEngine = .cohereNano
+        cfg.provider = .applePrivateCloud
+        cfg.saveHistory = true
+        store.saveConfig(cfg)
+
+        let capture = MockAudioCapture()
+        let proxy = MockTextProxy()
+
+        // Simulate Cohere Nano configured, but runner fell back to Apple Speech for this clip.
+        let vm = KeyboardViewModel(
+            settingsStore: store,
+            webCapture: capture,
+            localTranscriberWithEngine: { _, _ in
+                LocalTranscriptionOutput(text: "um fallback check", engine: .appleSpeech)
+            },
+            privateCloudCleaner: { _, _ in "Fallback check." },
+            privateCloudPrewarmer: { _ in }
+        )
+        vm.bind(proxyProvider: { proxy }, advanceInputMode: {}, handleInputModeList: { _, _ in }, openURL: { _ in })
+        vm.handleAppear(hostView: UIView(), hasFullAccess: true, needsInputModeSwitchKey: true)
+
+        vm.toggleHandsFreeLock()
+        #expect(await waitUntil { vm.state.isRecording })
+        vm.finishRecording()
+
+        #expect(await waitUntil { proxy.insertedTexts == ["Fallback check."] })
+        let saved = store.loadHistory()
+        #expect(saved.count == 1)
+        #expect(saved[0].transcriptionEngine == .appleSpeech)
+        #expect(saved[0].model == "Apple Private Cloud")
+    }
 }

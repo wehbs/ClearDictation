@@ -88,6 +88,7 @@ public struct DictationPipeline: Sendable {
         keys: APIKeys,
         onStage: (@Sendable (PipelineStage) -> Void)? = nil,
         localTranscriber: (@Sendable (URL, DictationConfig) async throws -> String)? = nil,
+        localTranscriberWithEngine: (@Sendable (URL, DictationConfig) async throws -> LocalTranscriptionOutput)? = nil,
         localCleaner: (@Sendable (String, DictationConfig) async throws -> String)? = nil,
         privateCloudCleaner: (@Sendable (String, DictationConfig) async throws -> String)? = nil
     ) async throws -> DictationResult {
@@ -96,13 +97,17 @@ public struct DictationPipeline: Sendable {
 
         onStage?(.transcribing)
         let transcriptionStart = ContinuousClock.now
-        let rawTranscript: String
-        if let localTranscriber {
-            rawTranscript = try await localTranscriber(wavURL, config)
+        let transcriptionOutput: LocalTranscriptionOutput
+        if let localTranscriberWithEngine {
+            transcriptionOutput = try await localTranscriberWithEngine(wavURL, config)
+        } else if let localTranscriber {
+            let text = try await localTranscriber(wavURL, config)
+            transcriptionOutput = LocalTranscriptionOutput(text: text, engine: config.transcriptionEngine)
         } else {
-            rawTranscript = try await Self.defaultLocalTranscribe(wavURL: wavURL, config: config)
+            transcriptionOutput = try await Self.defaultLocalTranscribe(wavURL: wavURL, config: config)
         }
-        let trimmedRaw = rawTranscript.trimmingCharacters(in: .whitespacesAndNewlines)
+        let actualEngine = transcriptionOutput.engine
+        let trimmedRaw = transcriptionOutput.text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedRaw.isEmpty else {
             throw DictationPipelineError.emptyTranscript
         }
@@ -127,6 +132,7 @@ public struct DictationPipeline: Sendable {
                     return try await offlineCleanupFallback(
                         rawTranscript: trimmedRaw,
                         config: config,
+                        transcriptionEngine: actualEngine,
                         transcriptionMs: transcriptionMs,
                         onStage: onStage,
                         localCleaner: localCleaner
@@ -136,6 +142,7 @@ public struct DictationPipeline: Sendable {
                 return DictationResult(
                     rawTranscript: trimmedRaw,
                     cleanedText: finalCleaned,
+                    transcriptionEngine: actualEngine,
                     transcriptionMs: transcriptionMs,
                     cleanupMs: cleanupMs,
                     cachedInputTokens: cachedTokens,
@@ -147,6 +154,7 @@ public struct DictationPipeline: Sendable {
                     return try await offlineCleanupFallback(
                         rawTranscript: trimmedRaw,
                         config: config,
+                        transcriptionEngine: actualEngine,
                         transcriptionMs: transcriptionMs,
                         onStage: onStage,
                         localCleaner: localCleaner
@@ -172,6 +180,7 @@ public struct DictationPipeline: Sendable {
                 return DictationResult(
                     rawTranscript: trimmedRaw,
                     cleanedText: finalCleaned.isEmpty ? trimmedRaw : finalCleaned,
+                    transcriptionEngine: actualEngine,
                     transcriptionMs: transcriptionMs,
                     cleanupMs: cleanupMs,
                     cachedInputTokens: nil,
@@ -184,6 +193,7 @@ public struct DictationPipeline: Sendable {
                     return DictationResult(
                         rawTranscript: trimmedRaw,
                         cleanedText: trimmedRaw,
+                        transcriptionEngine: actualEngine,
                         transcriptionMs: transcriptionMs,
                         cleanupMs: millisecondsElapsed(since: cleanupStart),
                         cachedInputTokens: nil,
@@ -202,6 +212,7 @@ public struct DictationPipeline: Sendable {
             return try await offlineCleanupFallback(
                 rawTranscript: trimmedRaw,
                 config: config,
+                transcriptionEngine: actualEngine,
                 transcriptionMs: transcriptionMs,
                 onStage: onStage,
                 localCleaner: localCleaner
@@ -220,6 +231,7 @@ public struct DictationPipeline: Sendable {
             return DictationResult(
                 rawTranscript: trimmedRaw,
                 cleanedText: cleanedText,
+                transcriptionEngine: actualEngine,
                 transcriptionMs: transcriptionMs,
                 cleanupMs: cleanupMs,
                 cachedInputTokens: cachedTokens,
@@ -230,6 +242,7 @@ public struct DictationPipeline: Sendable {
                 return try await offlineCleanupFallback(
                     rawTranscript: trimmedRaw,
                     config: config,
+                    transcriptionEngine: actualEngine,
                     transcriptionMs: transcriptionMs,
                     onStage: onStage,
                     localCleaner: localCleaner
@@ -242,6 +255,7 @@ public struct DictationPipeline: Sendable {
     private func offlineCleanupFallback(
         rawTranscript: String,
         config: DictationConfig,
+        transcriptionEngine: TranscriptionEngine,
         transcriptionMs: Int,
         onStage: (@Sendable (PipelineStage) -> Void)?,
         localCleaner: (@Sendable (String, DictationConfig) async throws -> String)?
@@ -270,6 +284,7 @@ public struct DictationPipeline: Sendable {
                         return DictationResult(
                             rawTranscript: rawTranscript,
                             cleanedText: trimmed,
+                            transcriptionEngine: transcriptionEngine,
                             transcriptionMs: transcriptionMs,
                             cleanupMs: millisecondsElapsed(since: cleanupStart),
                             cachedInputTokens: nil,
@@ -288,6 +303,7 @@ public struct DictationPipeline: Sendable {
         return DictationResult(
             rawTranscript: rawTranscript,
             cleanedText: rawTranscript,
+            transcriptionEngine: transcriptionEngine,
             transcriptionMs: transcriptionMs,
             cleanupMs: 0,
             cachedInputTokens: nil,
@@ -321,7 +337,7 @@ public struct DictationPipeline: Sendable {
         return false
     }
 
-    private static func defaultLocalTranscribe(wavURL: URL, config: DictationConfig) async throws -> String {
+    private static func defaultLocalTranscribe(wavURL: URL, config: DictationConfig) async throws -> LocalTranscriptionOutput {
         let languageCode = DictationLanguage.resolved(from: config.language).rawValue
         if config.transcriptionEngine == .cohereNano,
            let installed = CohereNanoModelStore.installed() {
@@ -338,7 +354,7 @@ public struct DictationPipeline: Sendable {
                 }
                 let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
                 if !trimmed.isEmpty {
-                    return trimmed
+                    return LocalTranscriptionOutput(text: trimmed, engine: .cohereNano)
                 }
             } catch is CancellationError {
                 throw CancellationError()
@@ -349,11 +365,12 @@ public struct DictationPipeline: Sendable {
 
         try Task.checkCancellation()
         let vocabTerms = config.effectiveVocabulary.keys.sorted()
-        return try await AppleOnDeviceTranscriber.transcribe(
+        let text = try await AppleOnDeviceTranscriber.transcribe(
             wavURL: wavURL,
             languageCode: languageCode,
             vocabularyTerms: vocabTerms
         )
+        return LocalTranscriptionOutput(text: text, engine: .appleSpeech)
     }
 
     private func validateAudibleWAV(at wavURL: URL) throws {

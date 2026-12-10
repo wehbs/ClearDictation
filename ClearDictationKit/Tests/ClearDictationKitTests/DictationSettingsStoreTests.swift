@@ -180,6 +180,21 @@ struct DictationSettingsStoreTests {
         let item = try JSONDecoder().decode(DictationHistoryItem.self, from: historyJSON)
         #expect(item.cleanedText == "Test.")
         #expect(item.provider == .applePrivateCloud)
+        #expect(item.transcriptionEngine == nil)
+
+        let unknownEngineJSON = Data(#"""
+        {
+          "rawTranscript": "um future",
+          "cleanedText": "Future.",
+          "transcriptionEngine": "futureModelV9",
+          "provider": "applePrivateCloud",
+          "model": "Apple Private Cloud",
+          "transcriptionMs": 120,
+          "cleanupMs": 300
+        }
+        """#.utf8)
+        let futureItem = try JSONDecoder().decode(DictationHistoryItem.self, from: unknownEngineJSON)
+        #expect(futureItem.transcriptionEngine == nil)
     }
 
     @Test("Legacy cloud STT engine rawValues migrate cleanly to Cohere Nano")
@@ -202,6 +217,7 @@ struct DictationSettingsStoreTests {
         let first = DictationHistoryItem(
             rawTranscript: "um first",
             cleanedText: "First.",
+            transcriptionEngine: .cohereNano,
             provider: .openAI,
             model: "gpt-6.2-sol",
             transcriptionMs: 420,
@@ -211,6 +227,7 @@ struct DictationSettingsStoreTests {
         let second = DictationHistoryItem(
             rawTranscript: "uh second",
             cleanedText: "Second.",
+            transcriptionEngine: .appleSpeech,
             provider: .anthropic,
             model: "claude-sonnet-5-5",
             transcriptionMs: 390,
@@ -224,7 +241,9 @@ struct DictationSettingsStoreTests {
         let loaded = store.loadHistory()
         #expect(loaded.count == 2)
         #expect(loaded[0] == second)
+        #expect(loaded[0].transcriptionEngine == .appleSpeech)
         #expect(loaded[1] == first)
+        #expect(loaded[1].transcriptionEngine == .cohereNano)
 
         store.deleteHistoryItem(id: second.id)
         let afterDelete = store.loadHistory()

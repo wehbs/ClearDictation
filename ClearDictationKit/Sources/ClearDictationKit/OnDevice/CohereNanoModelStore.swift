@@ -294,6 +294,33 @@ public enum CohereNanoModelStore {
         #endif
     }
 
+    private static let aneVerifiedSHAKey = "cleardictation.cohereNano.aneVerifiedSHA"
+
+    private static var sharedDefaults: UserDefaults {
+        UserDefaults(suiteName: ClearDictationConstants.appGroupID) ?? .standard
+    }
+
+    public static func isANEPlanVerified(
+        for sha256: String = release.sha256,
+        defaults: UserDefaults? = nil
+    ) -> Bool {
+        let store = defaults ?? sharedDefaults
+        return store.string(forKey: aneVerifiedSHAKey) == sha256
+    }
+
+    public static func markANEPlanVerified(
+        for sha256: String = release.sha256,
+        defaults: UserDefaults? = nil
+    ) {
+        let store = defaults ?? sharedDefaults
+        store.set(sha256, forKey: aneVerifiedSHAKey)
+    }
+
+    public static func clearANEPlanVerification(defaults: UserDefaults? = nil) {
+        let store = defaults ?? sharedDefaults
+        store.removeObject(forKey: aneVerifiedSHAKey)
+    }
+
     /// True when the keyboard extension has enough Jetsam budget (`limit >= 131 MB`) and free
     /// headroom (`available >= 58 MB`) to load Cohere Nano safely without risking an OOM kill.
     public static func allowsKeyboardModelLoad(
@@ -473,6 +500,15 @@ public struct CohereNanoLoadGuard: Sendable {
     private var interruptedKey: String { "\(keyPrefix).interrupted" }
     private var interruptedAtKey: String { "\(keyPrefix).interruptedAt" }
     private var interruptedBuildKey: String { "\(keyPrefix).interruptedBuild" }
+    private var diagnosticKey: String { "\(keyPrefix).diagnostic" }
+
+    public var lastDiagnostic: String? {
+        defaults.string(forKey: diagnosticKey)
+    }
+
+    public func recordDiagnostic(_ message: String) {
+        defaults.set(message, forKey: diagnosticKey)
+    }
 
     public var lastLoadWasInterrupted: Bool {
         let store = defaults
@@ -511,6 +547,12 @@ public struct CohereNanoLoadGuard: Sendable {
         defaults.set(true, forKey: loadingKey)
     }
 
+    /// Clears the in-flight `loading` flag when the keyboard dismisses cleanly so a routine iOS
+    /// background extension termination afterward is not misclassified as a Jetsam OOM crash.
+    public func markCleanDismissal() {
+        defaults.set(false, forKey: loadingKey)
+    }
+
     public func finishLoad(succeeded: Bool) {
         let store = defaults
         store.set(false, forKey: loadingKey)
@@ -522,6 +564,7 @@ public struct CohereNanoLoadGuard: Sendable {
     public func reset() {
         let store = defaults
         store.removeObject(forKey: loadingKey)
+        store.removeObject(forKey: diagnosticKey)
         clearInterruptionState()
     }
 

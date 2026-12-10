@@ -144,7 +144,8 @@ final class KeyboardViewModel {
     private let keychain: SharedKeychain
     private let pipeline: DictationPipeline
     private let webCapture: any KeyboardAudioCapturing
-    private let localTranscriber: @Sendable (URL, DictationConfig) async throws -> String
+    private let localTranscriber: (@Sendable (URL, DictationConfig) async throws -> String)?
+    private let localTranscriberWithEngine: (@Sendable (URL, DictationConfig) async throws -> LocalTranscriptionOutput)?
     private let localCleaner: (@Sendable (String, DictationConfig) async throws -> String)?
     private let privateCloudCleaner: (@Sendable (String, DictationConfig) async throws -> String)?
     private let privateCloudPrewarmer: @Sendable (DictationConfig) -> Void
@@ -178,9 +179,8 @@ final class KeyboardViewModel {
         keychain: SharedKeychain = .shared,
         pipeline: DictationPipeline = DictationPipeline(),
         webCapture: any KeyboardAudioCapturing = KeyboardWebCapture(),
-        localTranscriber: @escaping @Sendable (URL, DictationConfig) async throws -> String = { url, cfg in
-            try await KeyboardLocalSTTRunner.shared.transcribe(wavURL: url, config: cfg)
-        },
+        localTranscriber: (@Sendable (URL, DictationConfig) async throws -> String)? = nil,
+        localTranscriberWithEngine: (@Sendable (URL, DictationConfig) async throws -> LocalTranscriptionOutput)? = nil,
         localCleaner: (@Sendable (String, DictationConfig) async throws -> String)? = nil,
         privateCloudCleaner: (@Sendable (String, DictationConfig) async throws -> String)? = nil,
         privateCloudPrewarmer: @escaping @Sendable (DictationConfig) -> Void = { config in
@@ -198,6 +198,15 @@ final class KeyboardViewModel {
         self.pipeline = pipeline
         self.webCapture = webCapture
         self.localTranscriber = localTranscriber
+        if let localTranscriberWithEngine {
+            self.localTranscriberWithEngine = localTranscriberWithEngine
+        } else if localTranscriber == nil {
+            self.localTranscriberWithEngine = { url, cfg in
+                try await KeyboardLocalSTTRunner.shared.transcribeWithEngine(wavURL: url, config: cfg)
+            }
+        } else {
+            self.localTranscriberWithEngine = nil
+        }
         self.localCleaner = localCleaner
         self.privateCloudCleaner = privateCloudCleaner
         self.privateCloudPrewarmer = privateCloudPrewarmer
@@ -239,11 +248,18 @@ final class KeyboardViewModel {
         _ = refreshEnvironment()
         webCapture.attach(to: hostView)
         // Sequence warmups so WKWebView settles before Cohere Nano measures memory headroom.
+        // Skip loading during active capture/processing (e.g. auto-start) so Core ML doesn't
+        // spike RAM concurrently with getUserMedia + AudioWorklet + PCC; it warms once idle.
         let engine = config.transcriptionEngine
         webCapture.prewarmIfPermitted(hasFullAccess: hasFullAccess) { [weak self] in
             Task { @MainActor [weak self] in
                 try? await Task.sleep(for: .milliseconds(250))
-                guard let self, !Task.isCancelled, self.isKeyboardVisible, self.hasFullAccess else { return }
+                guard let self,
+                      !Task.isCancelled,
+                      self.isKeyboardVisible,
+                      self.hasFullAccess,
+                      !self.state.isActiveCapture,
+                      !self.state.isProcessing else { return }
                 KeyboardLocalSTTRunner.shared.warmUpIfNeeded(for: engine)
             }
         }
@@ -304,6 +320,8 @@ final class KeyboardViewModel {
         autoStartTask = nil
         // Do not cancel an in-flight Core ML warm-up on normal dismiss (matches Hex):
         // MLModel loading is non-interruptible and letting it finish prevents redundant cold loads.
+        // Mark the dismissal cleanly so routine OS background termination isn't miscounted as OOM.
+        KeyboardLocalSTTRunner.shared.handleDisappear()
         // If actively connecting or recording when keyboard dismisses, release the mic cleanly.
         // If already transcribing/cleaning up, let pipelineTask finish so it saves HeldDictation!
         if state.isActiveCapture {
@@ -892,6 +910,7 @@ final class KeyboardViewModel {
                         }
                     },
                     localTranscriber: self.localTranscriber,
+                    localTranscriberWithEngine: self.localTranscriberWithEngine,
                     localCleaner: self.localCleaner,
                     privateCloudCleaner: self.privateCloudCleaner
                 )
@@ -914,6 +933,7 @@ final class KeyboardViewModel {
                         createdAt: Date(),
                         rawTranscript: result.rawTranscript,
                         cleanedText: cleaned,
+                        transcriptionEngine: result.transcriptionEngine,
                         provider: activeConfig.provider,
                         model: Self.modelLabel(
                             for: activeConfig,
@@ -942,6 +962,8 @@ final class KeyboardViewModel {
                         status = .cleaned
                     }
                     self.showInsertedStatus(status)
+                    // Now that capture & pipeline are idle, warm Cohere Nano if deferred during auto-start.
+                    KeyboardLocalSTTRunner.shared.warmUpIfNeeded(for: activeConfig.transcriptionEngine)
                 } else {
                     // Keyboard dismissed mid-flight: preserve cleaned text for one-tap recovery next time.
                     self.heldDictation = self.settingsStore.saveHeldDictation(cleaned)

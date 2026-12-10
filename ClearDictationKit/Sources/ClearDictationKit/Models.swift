@@ -363,6 +363,7 @@ public struct DictationHistoryItem: Codable, Identifiable, Equatable, Sendable {
     public let createdAt: Date
     public let rawTranscript: String
     public let cleanedText: String
+    public let transcriptionEngine: TranscriptionEngine?
     public let provider: CleanupProvider
     public let model: String
     public let transcriptionMs: Int
@@ -374,6 +375,7 @@ public struct DictationHistoryItem: Codable, Identifiable, Equatable, Sendable {
         createdAt: Date = Date(),
         rawTranscript: String,
         cleanedText: String,
+        transcriptionEngine: TranscriptionEngine? = nil,
         provider: CleanupProvider,
         model: String,
         transcriptionMs: Int,
@@ -384,6 +386,7 @@ public struct DictationHistoryItem: Codable, Identifiable, Equatable, Sendable {
         self.createdAt = createdAt
         self.rawTranscript = rawTranscript
         self.cleanedText = cleanedText
+        self.transcriptionEngine = transcriptionEngine
         self.provider = provider
         self.model = model
         self.transcriptionMs = transcriptionMs
@@ -397,11 +400,26 @@ public struct DictationHistoryItem: Codable, Identifiable, Equatable, Sendable {
         self.createdAt = try container.decodeIfPresent(Date.self, forKey: .createdAt) ?? Date()
         self.rawTranscript = try container.decodeIfPresent(String.self, forKey: .rawTranscript) ?? ""
         self.cleanedText = try container.decodeIfPresent(String.self, forKey: .cleanedText) ?? ""
+        if let rawEngine = try? container.decodeIfPresent(String.self, forKey: .transcriptionEngine) {
+            self.transcriptionEngine = TranscriptionEngine(rawValue: rawEngine)
+        } else {
+            self.transcriptionEngine = nil
+        }
         self.provider = (try? container.decodeIfPresent(CleanupProvider.self, forKey: .provider)) ?? .applePrivateCloud
         self.model = try container.decodeIfPresent(String.self, forKey: .model) ?? ""
         self.transcriptionMs = try container.decodeIfPresent(Int.self, forKey: .transcriptionMs) ?? 0
         self.cleanupMs = try container.decodeIfPresent(Int.self, forKey: .cleanupMs) ?? 0
         self.cachedInputTokens = try container.decodeIfPresent(Int.self, forKey: .cachedInputTokens)
+    }
+}
+
+public struct LocalTranscriptionOutput: Sendable, Equatable {
+    public let text: String
+    public let engine: TranscriptionEngine
+
+    public init(text: String, engine: TranscriptionEngine) {
+        self.text = text
+        self.engine = engine
     }
 }
 
@@ -425,6 +443,7 @@ public enum PipelineStage: Sendable, Equatable {
 public struct DictationResult: Sendable, Equatable {
     public let rawTranscript: String
     public let cleanedText: String
+    public let transcriptionEngine: TranscriptionEngine?
     public let transcriptionMs: Int
     public let cleanupMs: Int
     public let cachedInputTokens: Int?
@@ -433,6 +452,7 @@ public struct DictationResult: Sendable, Equatable {
     public init(
         rawTranscript: String,
         cleanedText: String,
+        transcriptionEngine: TranscriptionEngine? = nil,
         transcriptionMs: Int,
         cleanupMs: Int,
         cachedInputTokens: Int? = nil,
@@ -440,6 +460,7 @@ public struct DictationResult: Sendable, Equatable {
     ) {
         self.rawTranscript = rawTranscript
         self.cleanedText = cleanedText
+        self.transcriptionEngine = transcriptionEngine
         self.transcriptionMs = transcriptionMs
         self.cleanupMs = cleanupMs
         self.cachedInputTokens = cachedInputTokens

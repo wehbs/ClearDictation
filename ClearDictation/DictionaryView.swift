@@ -91,11 +91,11 @@ struct DictionaryView: View {
                     .buttonStyle(.plain)
                 }
 
-                PlainSectionFooter(
-                    text: custom.linkedStyles.isEmpty
-                        ? "Link at least one writing style so \(custom.name) terms activate automatically."
-                        : "Added on top of General whenever you dictate using \(custom.linkedStylesSummary)."
-                )
+                if custom.linkedStyles.isEmpty {
+                    PlainSectionFooter(
+                        text: "Link at least one writing style so \(custom.name) terms activate automatically."
+                    )
+                }
             }
 
             PlainCard {
@@ -129,10 +129,6 @@ struct DictionaryView: View {
                 }
                 .padding(.horizontal, 14)
                 .padding(.vertical, 11)
-            }
-
-            if selectedCustomDictionary == nil {
-                PlainSectionFooter(text: "Always active across every writing style. Add names, spellings, and personal terms.")
             }
 
             let allEntries = allEntriesInSelection
@@ -460,7 +456,7 @@ private struct DictionaryEditorSheet: View {
                     TextField(
                         "",
                         text: $rule,
-                        prompt: Text("When to use it or phonetic hint (optional)").foregroundStyle(AppTheme.textFaint),
+                        prompt: Text("e.g. My dog's name (sounds like 'also') — optional").foregroundStyle(AppTheme.textFaint),
                         axis: .vertical
                     )
                     .font(.subheadline)
@@ -469,8 +465,6 @@ private struct DictionaryEditorSheet: View {
                     .padding(16)
                     .accessibilityLabel("Context or rule")
                 }
-
-                PlainSectionFooter(text: "Example: \"My dog's name (sounds like 'also')\" or \"Quarterly Business Review acronym\" helps cleanup pick the right spelling from context.")
 
                 if let onDelete {
                     Button {
@@ -585,8 +579,6 @@ private struct CustomDictionaryConfigSheet: View {
                         .accessibilityAddTraits(isLinked ? .isSelected : [])
                     }
                 }
-
-                PlainSectionFooter(text: "Terms in this dictionary merge on top of your General dictionary whenever any checked writing style is active.")
 
                 if onDelete != nil {
                     Button {

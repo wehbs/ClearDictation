@@ -87,8 +87,6 @@ struct DictationSettingsPage: View {
                 }
             }
 
-            PlainSectionFooter(text: viewModel.config.transcriptionEngine.subtitle)
-
             PlainSectionHeader(title: "Keyboard")
 
             PlainCard {
@@ -98,8 +96,6 @@ struct DictationSettingsPage: View {
                     .padding(.horizontal, 16)
                     .padding(.vertical, 12)
             }
-
-            PlainSectionFooter(text: "Starts hands-free recording immediately as soon as you switch to the Clear Dictation keyboard.")
 
             PlainSectionHeader(title: "Style")
 
@@ -155,8 +151,6 @@ struct DictationSettingsPage: View {
                 }
             }
 
-            PlainSectionFooter(text: "Switch styles anytime from the keyboard bar. Link style-specific dictionaries in Dictionary.")
-
             PlainSectionHeader(title: "Custom Instructions")
 
             PlainCard {
@@ -187,12 +181,26 @@ struct DictationSettingsPage: View {
                 }
                 .padding(16)
             }
-
-            PlainSectionFooter(text: "Applied on top of the selected Style preset and your Dictionary.")
         }
         .onAppear {
             viewModel.refreshLiveState()
             localModels.refreshStatus()
+            if viewModel.config.transcriptionEngine == .appleSpeech {
+                let code = DictationLanguage.resolved(from: viewModel.config.language).rawValue
+                localModels.refreshAppleSpeechStatus(languageCode: code)
+            }
+        }
+        .onChange(of: viewModel.config.transcriptionEngine) { _, newEngine in
+            if newEngine == .appleSpeech {
+                let code = DictationLanguage.resolved(from: viewModel.config.language).rawValue
+                localModels.refreshAppleSpeechStatus(languageCode: code)
+            }
+        }
+        .onChange(of: viewModel.config.language) { _, newLanguage in
+            if viewModel.config.transcriptionEngine == .appleSpeech {
+                let code = DictationLanguage.resolved(from: newLanguage).rawValue
+                localModels.refreshAppleSpeechStatus(languageCode: code)
+            }
         }
         .onChange(of: viewModel.config) { _, _ in
             viewModel.scheduleSaveConfig()
@@ -287,9 +295,16 @@ struct DictationSettingsPage: View {
 
             if localModels.isInstalled && localModels.wasKeyboardLoadInterrupted {
                 HStack(spacing: 10) {
-                    Text("Paused in keyboard after a recent memory limit. Using Apple Speech for now.")
-                        .font(.footnote)
-                        .foregroundStyle(AppTheme.warning)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Paused in keyboard after a recent memory limit. Using Apple Speech for now.")
+                            .font(.footnote)
+                            .foregroundStyle(AppTheme.warning)
+                        if let detail = localModels.keyboardLoadDiagnostic, !detail.isEmpty {
+                            Text(detail)
+                                .font(.caption)
+                                .foregroundStyle(AppTheme.textFaint)
+                        }
+                    }
                     Spacer(minLength: 6)
                     Button {
                         localModels.resetKeyboardCrashGuard()
@@ -340,49 +355,98 @@ struct DictationSettingsPage: View {
     }
 
     private var appleSpeechRow: some View {
-        let activeLanguageCode = DictationLanguage.resolved(from: viewModel.config.language).rawValue
-        let statusDisplay: (text: String, isError: Bool) = {
-            switch localModels.appleSpeechStatus {
-            case .ready(let code) where code == activeLanguageCode:
-                return ("Apple Speech on-device asset ready", false)
-            case .failed(let code, let message) where code == activeLanguageCode:
-                return (message, true)
-            default:
-                return ("System-managed Apple Speech model · 0 MB app download", false)
-            }
-        }()
+        let selectedLanguage = DictationLanguage.resolved(from: viewModel.config.language)
+        let activeLanguageCode = selectedLanguage.rawValue
 
         return HStack(spacing: 10) {
             VStack(alignment: .leading, spacing: 2) {
-                Text("Apple Speech On-Device")
+                Text("Apple Speech")
                     .font(.subheadline.weight(.medium))
                     .foregroundStyle(AppTheme.textBase)
-                Text(statusDisplay.text)
-                    .font(.footnote)
-                    .foregroundStyle(statusDisplay.isError ? AppTheme.danger : AppTheme.textMuted)
+                switch localModels.appleSpeechStatus {
+                case .checking(let code) where code == activeLanguageCode:
+                    Text("Checking on-device asset…")
+                        .font(.footnote)
+                        .foregroundStyle(AppTheme.textMuted)
+                case .ready(let code) where code == activeLanguageCode:
+                    Text("On-device asset ready (\(selectedLanguage.displayName))")
+                        .font(.footnote)
+                        .foregroundStyle(AppTheme.textMuted)
+                case .downloading(let code) where code == activeLanguageCode:
+                    Text("Downloading \(selectedLanguage.displayName) asset…")
+                        .font(.footnote)
+                        .foregroundStyle(AppTheme.textMuted)
+                case .unsupported(let code) where code == activeLanguageCode:
+                    Text("\(selectedLanguage.displayName) isn't supported on this device")
+                        .font(.footnote)
+                        .foregroundStyle(AppTheme.warning)
+                case .failed(let code, let message) where code == activeLanguageCode:
+                    Text(message)
+                        .font(.footnote)
+                        .foregroundStyle(AppTheme.danger)
+                default:
+                    Text("Download \(selectedLanguage.displayName) voice asset")
+                        .font(.footnote)
+                        .foregroundStyle(AppTheme.textMuted)
+                }
             }
 
             Spacer(minLength: 8)
 
-            Button {
-                Task {
-                    await localModels.prepareAppleSpeech(languageCode: activeLanguageCode)
+            switch localModels.appleSpeechStatus {
+            case .checking(let code) where code == activeLanguageCode,
+                 .downloading(let code) where code == activeLanguageCode:
+                ProgressView()
+                    .controlSize(.small)
+
+            case .ready(let code) where code == activeLanguageCode:
+                HStack(spacing: 5) {
+                    PlainStatusDot(color: AppTheme.success, size: 6)
+                    Text("Ready")
                 }
-            } label: {
-                if localModels.appleSpeechPreparing {
-                    ProgressView()
-                        .controlSize(.small)
-                } else {
-                    Text("Prepare")
+                .font(.caption.weight(.medium))
+                .foregroundStyle(AppTheme.success)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
+                .background(AppTheme.layer02, in: Capsule())
+
+            case .unsupported(let code) where code == activeLanguageCode:
+                EmptyView()
+
+            case .failed(let code, _) where code == activeLanguageCode:
+                Button {
+                    Task {
+                        if await localModels.prepareAppleSpeech(languageCode: activeLanguageCode) {
+                            viewModel.showToast("Apple Speech ready")
+                        }
+                    }
+                } label: {
+                    Text("Retry")
                         .font(.footnote.weight(.medium))
                         .foregroundStyle(AppTheme.textBase)
                         .padding(.horizontal, 12)
                         .padding(.vertical, 6)
                         .background(AppTheme.layer02, in: Capsule())
                 }
+                .buttonStyle(.plain)
+
+            default:
+                Button {
+                    Task {
+                        if await localModels.prepareAppleSpeech(languageCode: activeLanguageCode) {
+                            viewModel.showToast("Apple Speech ready")
+                        }
+                    }
+                } label: {
+                    Text("Download")
+                        .font(.footnote.weight(.semibold))
+                        .foregroundStyle(AppTheme.textContrast)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 6)
+                        .background(AppTheme.bgContrast, in: Capsule())
+                }
+                .buttonStyle(.plain)
             }
-            .buttonStyle(.plain)
-            .disabled(localModels.appleSpeechPreparing)
         }
         .padding(16)
     }
@@ -437,14 +501,9 @@ struct APIKeysAndCleanupPage: View {
                             color: viewModel.pccAvailability.isAvailable ? AppTheme.success : AppTheme.warning,
                             size: 8
                         )
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("Apple Private Cloud")
-                                .font(.subheadline.weight(.medium))
-                                .foregroundStyle(AppTheme.textBase)
-                            Text(viewModel.pccAvailability.shortStatus)
-                                .font(.footnote)
-                                .foregroundStyle(viewModel.pccAvailability.isAvailable ? AppTheme.textMuted : AppTheme.warning)
-                        }
+                        Text(viewModel.pccAvailability.shortStatus)
+                            .font(.subheadline)
+                            .foregroundStyle(viewModel.pccAvailability.isAvailable ? AppTheme.textMuted : AppTheme.warning)
                         Spacer()
                         Text("Built-in")
                             .font(.caption.weight(.medium))
@@ -453,7 +512,8 @@ struct APIKeysAndCleanupPage: View {
                             .padding(.vertical, 4)
                             .background(AppTheme.layer02, in: Capsule())
                     }
-                    .padding(16)
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 12)
                 } else if viewModel.config.provider == .appleIntelligence {
                     PlainDivider()
 
@@ -462,14 +522,9 @@ struct APIKeysAndCleanupPage: View {
                             color: viewModel.appleAvailability.isAvailable ? AppTheme.success : AppTheme.warning,
                             size: 8
                         )
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("Apple On-Device (~3B)")
-                                .font(.subheadline.weight(.medium))
-                                .foregroundStyle(AppTheme.textBase)
-                            Text(viewModel.appleAvailability.shortStatus)
-                                .font(.footnote)
-                                .foregroundStyle(viewModel.appleAvailability.isAvailable ? AppTheme.textMuted : AppTheme.warning)
-                        }
+                        Text(viewModel.appleAvailability.shortStatus)
+                            .font(.subheadline)
+                            .foregroundStyle(viewModel.appleAvailability.isAvailable ? AppTheme.textMuted : AppTheme.warning)
                         Spacer()
                         Text("Built-in")
                             .font(.caption.weight(.medium))
@@ -478,7 +533,8 @@ struct APIKeysAndCleanupPage: View {
                             .padding(.vertical, 4)
                             .background(AppTheme.layer02, in: Capsule())
                     }
-                    .padding(16)
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 12)
                 } else {
                     PlainDivider()
 
@@ -582,7 +638,9 @@ struct APIKeysAndCleanupPage: View {
                 }
             }
 
-            PlainSectionFooter(text: cleanupSectionFooter)
+            if let warningFooter = cleanupWarningFooter {
+                PlainSectionFooter(text: warningFooter)
+            }
 
             if viewModel.config.provider != .appleIntelligence {
                 PlainSectionHeader(title: "Offline Fallback")
@@ -606,8 +664,6 @@ struct APIKeysAndCleanupPage: View {
                         .padding(.vertical, 10)
                     }
                 }
-
-                PlainSectionFooter(text: offlineFallbackFooter)
             }
 
             if viewModel.config.provider.requiresAPIKey {
@@ -684,10 +740,6 @@ struct APIKeysAndCleanupPage: View {
                     }
                     .padding(16)
                 }
-
-                PlainSectionFooter(
-                    text: "Required for \(viewModel.config.provider.displayName). Raw speech stays on-device; only the transcript is sent for cleanup. Stored securely in Keychain."
-                )
             }
         }
         .onAppear {
@@ -706,26 +758,21 @@ struct APIKeysAndCleanupPage: View {
         }
     }
 
-    private var cleanupSectionFooter: String {
+    private var cleanupWarningFooter: String? {
         if viewModel.config.provider == .applePrivateCloud {
-            return viewModel.pccAvailability.detailMessage(
-                fallbackToOnDevice: viewModel.config.fallbackToAppleOnDeviceCleanup
-            )
+            switch viewModel.pccAvailability {
+            case .available(let approaching) where !approaching:
+                return nil
+            default:
+                return viewModel.pccAvailability.detailMessage(
+                    fallbackToOnDevice: viewModel.config.fallbackToAppleOnDeviceCleanup
+                )
+            }
         }
-        if viewModel.config.provider == .appleIntelligence {
+        if viewModel.config.provider == .appleIntelligence, !viewModel.appleAvailability.isAvailable {
             return viewModel.appleAvailability.detailMessage
         }
-        return "Choose a preset for \(viewModel.config.provider.displayName) or enter any custom model ID. Uses the full cloud cleanup prompt."
-    }
-
-    private var offlineFallbackFooter: String {
-        let condition = viewModel.config.provider == .applePrivateCloud
-            ? "when offline or at quota limit"
-            : "when offline"
-        if viewModel.config.fallbackToAppleOnDeviceCleanup {
-            return "Runs Apple On-Device (~3B) cleanup \(condition) before falling back to raw local transcription."
-        }
-        return "Default: inserts the raw transcription from your local speech model directly \(condition)."
+        return nil
     }
 }
 
@@ -763,8 +810,6 @@ struct HistoryAndPrivacyPage: View {
                     .padding(.horizontal, 16)
                     .padding(.vertical, 12)
             }
-
-            PlainSectionFooter(text: "Voice Isolation reduces background noise during capture. Audio files are deleted right after transcription.")
 
             HStack {
                 PlainSectionHeader(title: "Recent Recordings")
@@ -804,16 +849,27 @@ struct HistoryAndPrivacyPage: View {
                                     .lineLimit(3)
                                     .multilineTextAlignment(.leading)
 
-                                HStack(spacing: 8) {
-                                    Text(item.createdAt, style: .relative)
-                                    Text("·")
-                                    Text(item.model)
-                                    Text("·")
-                                    Text("\(item.transcriptionMs + item.cleanupMs) ms")
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(Self.modelSummary(for: item))
+                                        .font(.caption)
+                                        .lineLimit(1)
+                                        .foregroundStyle(AppTheme.textMuted)
+
+                                    HStack(spacing: 8) {
+                                        Text(item.createdAt, style: .relative)
+                                        Text("·")
+                                        Text("\(item.transcriptionMs + item.cleanupMs) ms")
+                                            .monospacedDigit()
+                                        if let cached = item.cachedInputTokens, cached > 0 {
+                                            Text("·")
+                                            Text("\(cached) cached")
+                                                .monospacedDigit()
+                                        }
+                                    }
+                                    .font(.caption)
+                                    .lineLimit(1)
+                                    .foregroundStyle(AppTheme.textFaint)
                                 }
-                                .font(.caption)
-                                .lineLimit(1)
-                                .foregroundStyle(AppTheme.textFaint)
                             }
                             .frame(maxWidth: .infinity, alignment: .leading)
                             .padding(.horizontal, 16)
@@ -850,6 +906,13 @@ struct HistoryAndPrivacyPage: View {
             }
             Button("Cancel", role: .cancel) {}
         }
+    }
+
+    private static func modelSummary(for item: DictationHistoryItem) -> String {
+        if let engine = item.transcriptionEngine {
+            return "\(engine.shortName) → \(item.model)"
+        }
+        return item.model
     }
 }
 
@@ -965,10 +1028,13 @@ private struct HistoryDetailSheet: View {
                         .padding(16)
                 }
 
-                PlainSectionHeader(title: "Timing")
+                PlainSectionHeader(title: "Details")
                 PlainCard {
                     VStack(spacing: 8) {
-                        metricRow("Model", item.model)
+                        if let engine = item.transcriptionEngine {
+                            metricRow("Dictation model", engine.shortName)
+                        }
+                        metricRow("Cleanup model", item.model)
                         metricRow("Transcription", "\(item.transcriptionMs) ms")
                         metricRow("Cleanup", "\(item.cleanupMs) ms")
                         if let cached = item.cachedInputTokens, cached > 0 {

@@ -32,9 +32,31 @@ public enum AppleOnDeviceTranscriberError: LocalizedError, Equatable, Sendable {
     }
 }
 
+public enum AppleSpeechAssetState: Equatable, Sendable {
+    case installed
+    case notInstalled
+    case downloading
+    case unsupported
+}
+
 /// On-device iOS 26+ `SpeechAnalyzer` transcriber (`SpeechTranscriber` with `DictationTranscriber`
 /// fallback), supporting custom vocabulary hints via `AnalysisContext.contextualStrings`.
 public enum AppleOnDeviceTranscriber {
+    public static func assetStatus(languageCode: String) async -> AppleSpeechAssetState {
+        #if canImport(Speech)
+        #if os(iOS)
+        if #available(iOS 26.0, *) {
+            return await assetStatusIOS26(languageCode: languageCode)
+        }
+        #else
+        if #available(macOS 26.0, *) {
+            return await assetStatusIOS26(languageCode: languageCode)
+        }
+        #endif
+        #endif
+        return .unsupported
+    }
+
     public static func transcribe(
         wavURL: URL,
         languageCode: String,
@@ -170,6 +192,26 @@ public enum AppleOnDeviceTranscriber {
             }
         }
         throw AppleOnDeviceTranscriberError.unsupportedLanguage(trimmed.isEmpty ? Locale.current.identifier : trimmed)
+    }
+
+    @available(iOS 26.0, macOS 26.0, *)
+    private static func assetStatusIOS26(languageCode: String) async -> AppleSpeechAssetState {
+        guard let resolved = try? await resolveModule(languageCode: languageCode) else {
+            return .unsupported
+        }
+        let status = await AssetInventory.status(forModules: [resolved.speechModule])
+        switch status {
+        case .installed:
+            return .installed
+        case .downloading:
+            return .downloading
+        case .supported:
+            return .notInstalled
+        case .unsupported:
+            return .unsupported
+        @unknown default:
+            return .notInstalled
+        }
     }
 
     @available(iOS 26.0, macOS 26.0, *)

@@ -78,4 +78,39 @@ struct KeyboardLocalSTTRunnerTests {
         #expect(CohereNanoModelStore.allowsKeyboardModelLoad(snapshot: busy) == false)
         #expect(CohereNanoModelStore.allowsKeyboardTranscription(audioSeconds: 10, snapshot: busy) == true)
     }
+
+    @Test("Clean keyboard dismissal mid-load never triggers false-positive memory lockout")
+    func cleanDismissalPreventsFalseMemoryLockout() {
+        let prefix = "test.cleardictation.runner.dismiss.\(UUID().uuidString)"
+        let loadGuard = CohereNanoLoadGuard(suiteName: nil, keyPrefix: prefix, build: "27")
+        defer { loadGuard.reset() }
+
+        // Simulate 4 back-to-back keyboard appearances where user dismisses while Core ML is loading
+        // and iOS kills the backgrounded extension afterward (no finishLoad ever runs).
+        for _ in 0..<4 {
+            loadGuard.beginLoad()
+            loadGuard.recordDiagnostic("Loading (40 MB used, 95 MB free / 135 MB limit)")
+            loadGuard.markCleanDismissal()
+            loadGuard.noteLaunch()
+            #expect(loadGuard.lastLoadWasInterrupted == false)
+        }
+        #expect(loadGuard.lastDiagnostic?.contains("Loading") == true)
+        loadGuard.reset()
+        #expect(loadGuard.lastDiagnostic == nil)
+    }
+
+    @Test("Cached ANE plan verification is scoped to release SHA and clears on reset")
+    func anePlanVerificationCacheLifecycle() {
+        let suite = "test.cleardictation.ane.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { UserDefaults.standard.removePersistentDomain(forName: suite) }
+
+        #expect(CohereNanoModelStore.isANEPlanVerified(for: "sha-v1", defaults: defaults) == false)
+        CohereNanoModelStore.markANEPlanVerified(for: "sha-v1", defaults: defaults)
+        #expect(CohereNanoModelStore.isANEPlanVerified(for: "sha-v1", defaults: defaults) == true)
+        #expect(CohereNanoModelStore.isANEPlanVerified(for: "sha-v2", defaults: defaults) == false)
+
+        CohereNanoModelStore.clearANEPlanVerification(defaults: defaults)
+        #expect(CohereNanoModelStore.isANEPlanVerified(for: "sha-v1", defaults: defaults) == false)
+    }
 }
