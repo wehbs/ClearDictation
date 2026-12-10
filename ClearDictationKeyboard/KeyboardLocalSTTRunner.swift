@@ -36,6 +36,8 @@ final class KeyboardLocalSTTRunner {
     private var setAsideInProcess = false
     private var loadTask: Task<Void, Never>?
     private var liveSession: LiveChunkSession?
+    private var liveAppleSpeechSession: AppleSpeechLiveSession?
+    private var liveAppleSpeechLanguage: String?
     private var lastRuntimeWorkTask: Task<Void, Never>?
     private var isTranscribing = false
     private var releaseAfterTranscription = false
@@ -192,7 +194,7 @@ final class KeyboardLocalSTTRunner {
         loadGeneration &+= 1
         loadTask?.cancel()
         loadTask = nil
-        cancelLiveChunking()
+        cancelLiveTranscription()
         if isTranscribing {
             releaseAfterTranscription = true
         } else {
@@ -203,36 +205,52 @@ final class KeyboardLocalSTTRunner {
         }
     }
 
-    /// Starts observing live 16 kHz mono PCM chunks so long recordings (`>= 18 s`) transcribe
-    /// completed chunks in the background while the user is still speaking.
-    /// Short recordings (`< 18 s`) never split and stay 100% single-pass.
-    func beginLiveChunking(config: DictationConfig) {
-        cancelLiveChunking()
-        guard config.transcriptionEngine == .cohereNano,
-              cachedRuntime != nil,
-              !isTranscribing,
-              CohereNanoModelStore.allowsKeyboardTranscription(audioSeconds: 32) else {
+    /// Starts live background transcription while the user is speaking:
+    /// - When Cohere Nano is active and loaded, observes 16 kHz PCM for overlapped `>= 18 s` chunking
+    ///   (keeping `< 18 s` clips 100% single-pass in memory).
+    /// - When Apple Speech is active (or Cohere Nano is not yet loaded in memory), streams PCM directly
+    ///   into `SpeechAnalyzer` in real time so post-Done wait only finalizes the trailing audio window.
+    func beginLiveTranscription(config: DictationConfig) {
+        cancelLiveTranscription()
+        let languageCode = DictationLanguage.resolved(from: config.language).rawValue
+
+        if config.transcriptionEngine == .cohereNano,
+           cachedRuntime != nil,
+           !isTranscribing,
+           CohereNanoModelStore.allowsKeyboardTranscription(audioSeconds: 32) {
+            let tokenID = CohereNanoModelStore.tokenID(for: languageCode)
+            liveSessionGeneration &+= 1
+            liveSession = LiveChunkSession(
+                generation: liveSessionGeneration,
+                languageTokenID: tokenID
+            )
             return
         }
-        let languageCode = DictationLanguage.resolved(from: config.language).rawValue
-        let tokenID = CohereNanoModelStore.tokenID(for: languageCode)
-        liveSessionGeneration &+= 1
-        liveSession = LiveChunkSession(
-            generation: liveSessionGeneration,
-            languageTokenID: tokenID
-        )
+
+        let vocabTerms = config.effectiveVocabulary.keys.sorted()
+        if let appleSession = AppleOnDeviceTranscriber.makeLiveSession(
+            languageCode: languageCode,
+            vocabularyTerms: vocabTerms
+        ) {
+            liveAppleSpeechSession = appleSession
+            liveAppleSpeechLanguage = languageCode
+        }
     }
 
-    /// Feeds live PCM16 audio captured during recording; if a natural speech pause (after `>= 18 s`)
-    /// or the `32 s` safety ceiling triggers a chunk boundary, dispatches serialized background STT.
+    /// Feeds live PCM16 audio captured during recording into either Cohere Nano's live chunker
+    /// or Apple Speech's real-time `SpeechAnalyzer` stream.
     func appendLivePCM16(_ pcm16Data: Data, sampleRate: Double) {
+        if let appleSession = liveAppleSpeechSession {
+            appleSession.append(pcm16Data: pcm16Data, sampleRate: sampleRate)
+            return
+        }
         guard var session = liveSession, !session.failed else { return }
         guard abs(sampleRate - CohereNanoFrontend.sampleRate) < 1.0 else {
-            cancelLiveChunking()
+            cancelLiveTranscription()
             return
         }
         guard let runtime = cachedRuntime else {
-            cancelLiveChunking()
+            cancelLiveTranscription()
             return
         }
 
@@ -274,11 +292,14 @@ final class KeyboardLocalSTTRunner {
         liveSession = session
     }
 
-    func cancelLiveChunking() {
+    func cancelLiveTranscription() {
         liveSessionGeneration &+= 1
         liveSession?.inFlightTask?.cancel()
         liveSession?.chunker.reset()
         liveSession = nil
+        liveAppleSpeechSession?.cancel()
+        liveAppleSpeechSession = nil
+        liveAppleSpeechLanguage = nil
     }
 
     func transcribe(wavURL: URL, config: DictationConfig) async throws -> String {
@@ -290,6 +311,10 @@ final class KeyboardLocalSTTRunner {
         let languageCode = DictationLanguage.resolved(from: config.language).rawValue
         let activeLiveSession = liveSession
         liveSession = nil
+        let activeAppleSession = liveAppleSpeechSession
+        let activeAppleLanguage = liveAppleSpeechLanguage
+        liveAppleSpeechSession = nil
+        liveAppleSpeechLanguage = nil
 
         if config.transcriptionEngine == .cohereNano,
            let runtime = cachedRuntime,
@@ -336,6 +361,7 @@ final class KeyboardLocalSTTRunner {
                             priorTask?.cancel()
                             work.cancel()
                         }
+                        activeAppleSession?.cancel()
                         return LocalTranscriptionOutput(
                             text: text.trimmingCharacters(in: .whitespacesAndNewlines),
                             engine: .cohereNano
@@ -384,6 +410,7 @@ final class KeyboardLocalSTTRunner {
                         work.cancel()
                     }
                     // Cohere Nano succeeded cleanly; do not double-run Apple Speech on silence/empty output.
+                    activeAppleSession?.cancel()
                     return LocalTranscriptionOutput(
                         text: text.trimmingCharacters(in: .whitespacesAndNewlines),
                         engine: .cohereNano
@@ -400,6 +427,31 @@ final class KeyboardLocalSTTRunner {
             }
         } else {
             activeLiveSession?.inFlightTask?.cancel()
+        }
+
+        try Task.checkCancellation()
+
+        // Fast path C: Live-streaming Apple SpeechAnalyzer already processed audio during recording.
+        if let appleSession = activeAppleSession {
+            if activeAppleLanguage == languageCode {
+                do {
+                    let streamedText = try await appleSession.finish()
+                    let trimmed = streamedText.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !trimmed.isEmpty {
+                        return LocalTranscriptionOutput(text: trimmed, engine: .appleSpeech)
+                    }
+                    Self.logger.notice("apple-speech: live stream returned empty text; retrying batch file transcription")
+                } catch is CancellationError {
+                    throw CancellationError()
+                } catch {
+                    if Task.isCancelled {
+                        throw CancellationError()
+                    }
+                    Self.logger.error("apple-speech: live stream failed, falling back to batch WAV: \(error.localizedDescription, privacy: .public)")
+                }
+            } else {
+                appleSession.cancel()
+            }
         }
 
         try Task.checkCancellation()

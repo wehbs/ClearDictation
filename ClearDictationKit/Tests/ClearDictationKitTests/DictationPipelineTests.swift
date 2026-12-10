@@ -1,3 +1,4 @@
+import AVFAudio
 import Foundation
 import os
 import Testing
@@ -412,5 +413,102 @@ struct DictationPipelineTests {
         #expect(nonstopChunks[0].count <= 32 * 16_000)
         let nonstopTail = nonstopChunker.flushTail()
         #expect(nonstopChunks[0].count + nonstopTail.count == 350 * 1_600)
+    }
+
+    @Test("AppleSpeechPCMBufferBuilder converts 16 kHz Int16 PCM across fast-path, Float32, and resampled targets")
+    func appleSpeechPCMBufferBuilderConversion() {
+        // Generate 200 ms of 440 Hz sine wave at 16 kHz Int16 mono (two 100 ms chunks).
+        func makeSinePCM16(startFrame: Int, count: Int, amplitude: Double = 0.5) -> Data {
+            var ints = [Int16](repeating: 0, count: count)
+            for i in 0..<count {
+                let sample = sin(2.0 * .pi * 440.0 * Double(startFrame + i) / 16_000.0) * amplitude
+                ints[i] = Int16((sample * 32767.0).rounded())
+            }
+            return ints.withUnsafeBytes { Data($0) }
+        }
+
+        let chunk1 = makeSinePCM16(startFrame: 0, count: 1_600)
+        let chunk2 = makeSinePCM16(startFrame: 1_600, count: 1_600)
+
+        // Empty / invalid inputs return nil cleanly.
+        #expect(AppleSpeechPCMBufferBuilder.makePCM16Buffer(from: Data(), sampleRate: 16_000) == nil)
+        #expect(AppleSpeechPCMBufferBuilder.makePCM16Buffer(from: chunk1, sampleRate: 0) == nil)
+
+        // 1. Zero-conversion fast path: 16 kHz mono Int16 (non-interleaved target).
+        let targetInt16 = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 16_000, channels: 1, interleaved: false)!
+        var converter: AVAudioConverter?
+        var cachedRate: Double = 0
+        let fastBuf = AppleSpeechPCMBufferBuilder.makeConvertedBuffer(
+            from: chunk1,
+            sampleRate: 16_000,
+            targetFormat: targetInt16,
+            cachedConverter: &converter,
+            cachedSourceRate: &cachedRate
+        )
+        #expect(fastBuf?.frameLength == 1_600)
+        #expect(converter == nil) // Confirmed zero-copy fast path did not allocate a converter.
+
+        // 2. Format conversion path: 16 kHz mono Int16 -> 16 kHz mono Float32 across consecutive chunks.
+        let targetFloat16k = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 16_000, channels: 1, interleaved: false)!
+        converter = nil
+        cachedRate = 0
+        let f1 = AppleSpeechPCMBufferBuilder.makeConvertedBuffer(
+            from: chunk1,
+            sampleRate: 16_000,
+            targetFormat: targetFloat16k,
+            cachedConverter: &converter,
+            cachedSourceRate: &cachedRate
+        )
+        let firstConverterID = converter.map(ObjectIdentifier.init)
+        let f2 = AppleSpeechPCMBufferBuilder.makeConvertedBuffer(
+            from: chunk2,
+            sampleRate: 16_000,
+            targetFormat: targetFloat16k,
+            cachedConverter: &converter,
+            cachedSourceRate: &cachedRate
+        )
+        #expect(f1?.frameLength == 1_600)
+        #expect(f2?.frameLength == 1_600)
+        #expect(converter.map(ObjectIdentifier.init) == firstConverterID) // Reused converter cleanly.
+        if let samples = f1?.floatChannelData?[0] {
+            var maxAbs: Float = 0
+            for i in 0..<1_600 {
+                maxAbs = max(maxAbs, abs(samples[i]))
+            }
+            #expect(maxAbs > 0.45 && maxAbs < 0.55)
+        } else {
+            Issue.record("Expected floatChannelData on converted Float32 buffer")
+        }
+
+        // 3. Resampling path: 16 kHz mono Int16 -> 48 kHz mono Float32 across consecutive chunks.
+        let targetFloat48k = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 48_000, channels: 1, interleaved: false)!
+        converter = nil
+        cachedRate = 0
+        let r1 = AppleSpeechPCMBufferBuilder.makeConvertedBuffer(
+            from: chunk1,
+            sampleRate: 16_000,
+            targetFormat: targetFloat48k,
+            cachedConverter: &converter,
+            cachedSourceRate: &cachedRate
+        )
+        let r2 = AppleSpeechPCMBufferBuilder.makeConvertedBuffer(
+            from: chunk2,
+            sampleRate: 16_000,
+            targetFormat: targetFloat48k,
+            cachedConverter: &converter,
+            cachedSourceRate: &cachedRate
+        )
+        #expect((r1?.frameLength ?? 0) >= 4_700)
+        #expect((r2?.frameLength ?? 0) >= 4_700)
+
+        // 4. Segment joining and live session cancel safety.
+        #expect(AppleOnDeviceTranscriber.joinFinalSegments(["Hello", " world"]) == "Hello world")
+        #expect(AppleOnDeviceTranscriber.joinFinalSegments(["First sentence.", "Second sentence."]) == "First sentence. Second sentence.")
+        #expect(AppleOnDeviceTranscriber.joinFinalSegments(["Wait", ", really?"]) == "Wait, really?")
+
+        if let session = AppleOnDeviceTranscriber.makeLiveSession(languageCode: "en", vocabularyTerms: ["Oso"]) {
+            session.append(pcm16Data: chunk1, sampleRate: 16_000)
+            session.cancel()
+        }
     }
 }

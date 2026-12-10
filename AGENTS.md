@@ -188,7 +188,7 @@ public struct DictationPipeline: Sendable {
 ```
 
 On-device modules in `ClearDictationKit/Sources/ClearDictationKit/OnDevice/`:
-- `AppleOnDeviceTranscriber` (`SpeechAnalyzer` + `SpeechTranscriber`, with `releaseRetainedModels()`)
+- `AppleOnDeviceTranscriber` (`SpeechAnalyzer` + `SpeechTranscriber`, with `AppleSpeechLiveSession` real-time PCM streaming and `releaseRetainedModels()`)
 - `ApplePrivateCloudCleaner` (`PrivateCloudComputeLanguageModel`)
 - `AppleOnDeviceCleaner` (`SystemLanguageModel`)
 - `CohereNanoModelStore`, `CohereNanoInstaller`, `CohereNanoRuntime`, `CohereNanoFrontend`, `CohereNanoArchive`, `CohereNanoLoadGuard`, `CohereNanoLiveChunker`

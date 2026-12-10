@@ -136,6 +136,7 @@ final class KeyboardViewModel {
     private let webCapture: any KeyboardAudioCapturing
     private let localTranscriber: (@Sendable (URL, DictationConfig) async throws -> String)?
     private let localTranscriberWithEngine: (@Sendable (URL, DictationConfig) async throws -> LocalTranscriptionOutput)?
+    private let usesDefaultLocalSTTRunner: Bool
     private let localCleaner: (@Sendable (String, DictationConfig) async throws -> String)?
     private let privateCloudCleaner: (@Sendable (String, DictationConfig) async throws -> String)?
     private let privateCloudPrewarmer: @Sendable (DictationConfig) -> Void
@@ -189,12 +190,15 @@ final class KeyboardViewModel {
         self.localTranscriber = localTranscriber
         if let localTranscriberWithEngine {
             self.localTranscriberWithEngine = localTranscriberWithEngine
+            self.usesDefaultLocalSTTRunner = false
         } else if localTranscriber == nil {
             self.localTranscriberWithEngine = { url, cfg in
                 try await KeyboardLocalSTTRunner.shared.transcribeWithEngine(wavURL: url, config: cfg)
             }
+            self.usesDefaultLocalSTTRunner = true
         } else {
             self.localTranscriberWithEngine = nil
+            self.usesDefaultLocalSTTRunner = false
         }
         self.localCleaner = localCleaner
         self.privateCloudCleaner = privateCloudCleaner
@@ -360,7 +364,9 @@ final class KeyboardViewModel {
         statusResetTask?.cancel()
         statusResetTask = nil
         privateCloudCacheClearer()
-        KeyboardLocalSTTRunner.shared.cancelLiveChunking()
+        if usesDefaultLocalSTTRunner {
+            KeyboardLocalSTTRunner.shared.cancelLiveTranscription()
+        }
         clearRetryableAudio()
         webCapture.teardown()
     }
@@ -548,6 +554,9 @@ final class KeyboardViewModel {
             sessionID &+= 1
             pipelineTask?.cancel()
             pipelineTask = nil
+            if usesDefaultLocalSTTRunner {
+                KeyboardLocalSTTRunner.shared.cancelLiveTranscription()
+            }
             if webCapture.isBusy {
                 webCapture.cancelCapture()
             }
@@ -759,12 +768,12 @@ final class KeyboardViewModel {
             privateCloudPrewarmer(activeConfig)
         }
         let voiceIsolation = activeConfig.voiceIsolation
-        let useLiveChunking = (localTranscriber == nil)
-        if useLiveChunking {
-            KeyboardLocalSTTRunner.shared.beginLiveChunking(config: activeConfig)
+        let useLiveTranscription = usesDefaultLocalSTTRunner
+        if useLiveTranscription {
+            KeyboardLocalSTTRunner.shared.beginLiveTranscription(config: activeConfig)
         }
 
-        let pcmChunkHandler: (@MainActor (Data, Double) -> Void)? = if useLiveChunking {
+        let pcmChunkHandler: (@MainActor (Data, Double) -> Void)? = if useLiveTranscription {
             { [weak self] pcmData, sampleRate in
                 guard let self, self.sessionID == currentSession else { return }
                 KeyboardLocalSTTRunner.shared.appendLivePCM16(pcmData, sampleRate: sampleRate)
@@ -802,7 +811,9 @@ final class KeyboardViewModel {
                         self.isStartingCapture = false
                         self.pendingReleaseWhileStarting = false
                         self.activeRecordingStartedAt = nil
-                        KeyboardLocalSTTRunner.shared.cancelLiveChunking()
+                        if self.usesDefaultLocalSTTRunner {
+                            KeyboardLocalSTTRunner.shared.cancelLiveTranscription()
+                        }
                         self.triggerNotification(.error)
                         self.showTransientError(message, duration: 4.0)
                     },
@@ -823,7 +834,9 @@ final class KeyboardViewModel {
                 self.isStartingCapture = false
                 self.pendingReleaseWhileStarting = false
                 self.activeRecordingStartedAt = nil
-                KeyboardLocalSTTRunner.shared.cancelLiveChunking()
+                if self.usesDefaultLocalSTTRunner {
+                    KeyboardLocalSTTRunner.shared.cancelLiveTranscription()
+                }
 
                 if let captureError = error as? KeyboardWebCapture.CaptureError,
                    case .cancelled = captureError {
@@ -845,7 +858,9 @@ final class KeyboardViewModel {
         isStartingCapture = false
         pendingReleaseWhileStarting = false
         activeRecordingStartedAt = nil
-        KeyboardLocalSTTRunner.shared.cancelLiveChunking()
+        if usesDefaultLocalSTTRunner {
+            KeyboardLocalSTTRunner.shared.cancelLiveTranscription()
+        }
         webCapture.cancelCapture()
         state = .idle
     }
@@ -870,7 +885,9 @@ final class KeyboardViewModel {
 
             guard let captureResult = await self.webCapture.stopCapture() else {
                 guard self.sessionID == currentSession else { return }
-                KeyboardLocalSTTRunner.shared.cancelLiveChunking()
+                if self.usesDefaultLocalSTTRunner {
+                    KeyboardLocalSTTRunner.shared.cancelLiveTranscription()
+                }
                 self.state = .idle
                 return
             }
@@ -881,7 +898,9 @@ final class KeyboardViewModel {
             }
 
             guard captureResult.frames > 0, captureResult.durationSeconds >= 0.2 else {
-                KeyboardLocalSTTRunner.shared.cancelLiveChunking()
+                if self.usesDefaultLocalSTTRunner {
+                    KeyboardLocalSTTRunner.shared.cancelLiveTranscription()
+                }
                 try? FileManager.default.removeItem(at: captureResult.wavURL)
                 self.showTransientError("Hold a little longer to speak", duration: 2.2)
                 return
@@ -985,10 +1004,16 @@ final class KeyboardViewModel {
                 }
             } catch is CancellationError {
                 if self.sessionID == currentSession {
+                    if self.usesDefaultLocalSTTRunner {
+                        KeyboardLocalSTTRunner.shared.cancelLiveTranscription()
+                    }
                     self.pipelineTask = nil
                 }
             } catch {
                 guard self.sessionID == currentSession, !Task.isCancelled else { return }
+                if self.usesDefaultLocalSTTRunner {
+                    KeyboardLocalSTTRunner.shared.cancelLiveTranscription()
+                }
                 self.pipelineTask = nil
                 self.triggerNotification(.error)
                 // Keep retryableWavURL on network/API errors so user can tap Retry without re-speaking.
