@@ -10,11 +10,11 @@ import Foundation
 /// Cohere Nano can transcribe earlier chunks while the user keeps speaking — cutting post-Done
 /// wait to just the final tail and allowing recordings longer than 35 s to stay on Cohere Nano.
 public struct CohereNanoLiveChunker: Sendable {
-    public static let defaultMinChunkSamples = 18 * 16_000      // 18.0 s
+    public static let defaultMinChunkSamples = 12 * 16_000      // 12.0 s
     public static let defaultForceSplitSamples = 32 * 16_000    // 32.0 s (< 35 s hard encoder cap)
     public static let defaultForceSearchStart = 26 * 16_000     // 26.0 s
     public static let defaultPauseRMSThreshold: Float = 0.006   // Quiet pause floor (well below normal speech)
-    public static let defaultPauseConsecutiveBlocks = 3         // 3 × 100 ms = 300 ms pause
+    public static let defaultPauseConsecutiveBlocks = 4         // 4 × 100 ms = 400 ms natural sentence pause
     public static let defaultBlockSamples = 1_600               // 100 ms at 16 kHz
 
     public let minChunkSamples: Int

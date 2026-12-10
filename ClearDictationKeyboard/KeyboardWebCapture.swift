@@ -604,7 +604,6 @@ extension KeyboardWebCapture: WKNavigationDelegate {
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         isLoadingPage = false
         isPageLoaded = true
-        webView.evaluateJavaScript("void window.clearDictationPrewarm(); true;", completionHandler: nil)
         resumePageReadyWaiters()
         let callback = onPrewarmReady
         onPrewarmReady = nil
@@ -1259,8 +1258,8 @@ private extension KeyboardWebCapture {
         clearInterruptionTimer();
 
         if (wasRecording && !immediate) {
-          // Brief drain so the final syllable in hardware audio buffers (~10–21 ms) is captured before flush.
-          await new Promise((resolve) => setTimeout(resolve, 35));
+          // Brief drain so the final syllable in hardware audio buffers (~8–16 ms) is captured before flush.
+          await new Promise((resolve) => setTimeout(resolve, 20));
 
           if (sessionId === activeSessionId) {
             if (workletNode) {
@@ -1316,6 +1315,9 @@ private extension KeyboardWebCapture {
         });
         return true;
       };
+
+      // Prewarm AudioContext + AudioWorklet immediately on HTML parse (eliminates Swift -> JS IPC round-trip).
+      window.clearDictationPrewarm();
     })();
     </script>
     </body>

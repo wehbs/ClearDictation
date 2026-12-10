@@ -449,8 +449,8 @@ struct KeyboardViewModelTests {
         vm.teardown()
         #expect(counter.clearCount == 3)
 
-        // With autoStartOnOpen enabled, handleAppear kicks off PCC prewarm immediately (once) so it
-        // overlaps with keyboard presentation and mic spin-up without duplicating in startRecording.
+        // With autoStartOnOpen enabled, PCC prewarm fires once active recording starts (after
+        // handleDidAppear), avoiding premature viewWillAppear prewarm calls before the extension is active.
         var autoCfg = store.loadConfig()
         autoCfg.provider = .applePrivateCloud
         autoCfg.autoStartOnOpen = true
@@ -465,7 +465,7 @@ struct KeyboardViewModelTests {
         )
         vmAuto.bind(proxyProvider: { nil }, advanceInputMode: {}, handleInputModeList: { _, _ in }, openURL: { _ in })
         vmAuto.handleAppear(hostView: UIView(), hasFullAccess: true, needsInputModeSwitchKey: true)
-        #expect(autoCounter.prewarmConfigs.count == 1)
+        #expect(autoCounter.prewarmConfigs.isEmpty)
         vmAuto.handleDidAppear()
         #expect(await waitUntil { vmAuto.state.isRecording })
         #expect(autoCounter.prewarmConfigs.count == 1)
@@ -618,5 +618,46 @@ struct KeyboardViewModelTests {
         vm.handleLayoutMetricsChanged(needsInputModeSwitchKey: false, isLandscape: false)
         #expect(!vm.needsInputModeSwitchKey)
         #expect(!vm.isLandscape)
+    }
+
+    @Test("StreamingInsertionSession applies incremental deltas with smart spacing, reconciles divergence, and rolls back cleanly")
+    func streamingInsertionSessionBehavior() {
+        // 1. Happy path: smart spacing at chunk 1, monotonic deltas, exact finalize, late partials ignored.
+        let proxy = MockTextProxy()
+        proxy.documentContextBeforeInput = "Hey"
+        let session = KeyboardViewModel.StreamingInsertionSession()
+
+        session.applyPartial("Alex, please", to: proxy)
+        #expect(proxy.documentContextBeforeInput == "Hey Alex, please")
+        session.applyPartial("Alex, please send the invoice", to: proxy)
+        #expect(proxy.documentContextBeforeInput == "Hey Alex, please send the invoice")
+
+        let finalInserted = session.finalize(with: "Alex, please send the invoice.", on: proxy)
+        #expect(finalInserted == " Alex, please send the invoice.")
+        #expect(proxy.documentContextBeforeInput == "Hey Alex, please send the invoice.")
+
+        // Late partial arriving after finalize must be ignored.
+        session.applyPartial("Alex, please send the invoice. EXTRA", to: proxy)
+        #expect(proxy.documentContextBeforeInput == "Hey Alex, please send the invoice.")
+
+        // 2. Mid-stream divergence / fallback reconciliation replaces differing tail minimally.
+        let fallbackProxy = MockTextProxy()
+        fallbackProxy.documentContextBeforeInput = "Note:"
+        let fallbackSession = KeyboardViewModel.StreamingInsertionSession()
+        fallbackSession.applyPartial("Partial cloud text", to: fallbackProxy)
+        #expect(fallbackProxy.documentContextBeforeInput == "Note: Partial cloud text")
+        let reconciled = fallbackSession.finalize(with: "Raw fallback text", on: fallbackProxy)
+        #expect(reconciled == " Raw fallback text")
+        #expect(fallbackProxy.documentContextBeforeInput == "Note: Raw fallback text")
+
+        // 3. Cancellation rollback deletes everything streamed so far.
+        let cancelProxy = MockTextProxy()
+        cancelProxy.documentContextBeforeInput = "Start"
+        let cancelSession = KeyboardViewModel.StreamingInsertionSession()
+        cancelSession.applyPartial("halfway streamed", to: cancelProxy)
+        #expect(cancelProxy.documentContextBeforeInput == "Start halfway streamed")
+        cancelSession.rollback(on: cancelProxy)
+        #expect(cancelProxy.documentContextBeforeInput == "Start")
+        #expect(!cancelSession.hasInserted)
     }
 }

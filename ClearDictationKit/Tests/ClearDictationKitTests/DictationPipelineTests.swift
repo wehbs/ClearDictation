@@ -368,32 +368,32 @@ struct DictationPipelineTests {
             return ints.withUnsafeBytes { Data($0) }
         }
 
-        // 1. Short/medium clip (< 18 s) with pauses: ZERO mid-recording splits, exact sample count on flushTail.
+        // 1. Short/medium clip (< 12 s) with pauses: ZERO mid-recording splits, exact sample count on flushTail.
         var shortChunker = CohereNanoLiveChunker()
         let loud100ms = makePCM16Block(samples: 1_600, amplitude: 0.25)
         let quiet100ms = makePCM16Block(samples: 1_600, amplitude: 0.0005)
-        for i in 0..<120 { // 12 seconds with a 0.5 s pause at 6 s
-            let emitted = shortChunker.append(pcm16Data: (60..<65).contains(i) ? quiet100ms : loud100ms)
+        for i in 0..<100 { // 10 seconds with a 0.5 s pause at 5 s
+            let emitted = shortChunker.append(pcm16Data: (50..<55).contains(i) ? quiet100ms : loud100ms)
             #expect(emitted.isEmpty)
         }
         #expect(shortChunker.emittedChunkCount == 0)
         let shortTail = shortChunker.flushTail()
-        #expect(shortTail.count == 120 * 1_600)
+        #expect(shortTail.count == 100 * 1_600)
         #expect(shortChunker.pendingSampleCount == 0)
 
-        // 2. Long clip (>= 18 s) hitting a 300 ms natural pause: splits cleanly once and keeps trailing speech.
+        // 2. Medium/long clip (>= 12 s) hitting a 400 ms natural sentence pause: splits cleanly once and keeps trailing speech.
         var pauseChunker = CohereNanoLiveChunker()
         var pauseChunks: [[Float]] = []
-        for _ in 0..<190 { // 19 s of speech
+        for _ in 0..<130 { // 13 s of speech
             pauseChunks.append(contentsOf: pauseChunker.append(pcm16Data: loud100ms))
         }
         #expect(pauseChunks.isEmpty)
-        for _ in 0..<3 { // 300 ms natural silence pause
+        for _ in 0..<4 { // 400 ms natural silence pause
             pauseChunks.append(contentsOf: pauseChunker.append(pcm16Data: quiet100ms))
         }
         #expect(pauseChunks.count == 1)
-        #expect(pauseChunks[0].count >= 18 * 16_000)
-        #expect(pauseChunks[0].count <= 20 * 16_000)
+        #expect(pauseChunks[0].count >= 12 * 16_000)
+        #expect(pauseChunks[0].count <= 14 * 16_000)
         for _ in 0..<40 { // 4 s trailing speech
             pauseChunks.append(contentsOf: pauseChunker.append(pcm16Data: loud100ms))
         }
@@ -510,5 +510,77 @@ struct DictationPipelineTests {
             session.append(pcm16Data: chunk1, sampleRate: 16_000)
             session.cancel()
         }
+    }
+
+    @Test("ApplePrivateCloudCleaner streamingStablePrefix trims outer whitespace and buffers wrapper quotes or tags")
+    func pccStreamingStablePrefixGuardsWrappers() {
+        #expect(
+            ApplePrivateCloudCleaner.streamingStablePrefix(
+                from: "  Hey Alex, please send ",
+                rawTranscript: "hey alex um please send"
+            ) == "Hey Alex, please send"
+        )
+        #expect(
+            ApplePrivateCloudCleaner.streamingStablePrefix(
+                from: "\"Hey Alex, please send",
+                rawTranscript: "hey alex please send"
+            ) == nil
+        )
+        #expect(
+            ApplePrivateCloudCleaner.streamingStablePrefix(
+                from: "<output>Hey Alex",
+                rawTranscript: "hey alex"
+            ) == nil
+        )
+        #expect(
+            ApplePrivateCloudCleaner.streamingStablePrefix(
+                from: "\"Quoted speech",
+                rawTranscript: "\"Quoted speech\""
+            ) == "\"Quoted speech"
+        )
+        #expect(
+            ApplePrivateCloudCleaner.streamingStablePrefix(
+                from: "   \n  ",
+                rawTranscript: "hello"
+            ) == nil
+        )
+    }
+
+    @Test("Vectorized CohereNanoFrontend.extractMel normalizes per-bin mean and variance accurately")
+    func vectorizedExtractMelNormalizationAccuracy() {
+        // 1.0 s multi-frequency synthetic signal at 16 kHz.
+        let samples: [Float] = (0..<16_000).map { i in
+            let t = Float(i) / 16_000.0
+            return 0.25 * sin(2 * .pi * 440 * t) + 0.15 * sin(2 * .pi * 1200 * t + 0.3) * (0.5 + 0.5 * sin(2 * .pi * 3 * t))
+        }
+        // Simple deterministic positive filterbank (257 x 128).
+        var filters = [Float](repeating: 0, count: CohereNanoFrontend.nFreqs * CohereNanoFrontend.nMels)
+        for m in 0..<CohereNanoFrontend.nMels {
+            let fBin = min(CohereNanoFrontend.nFreqs - 1, m * 2 + 1)
+            filters[fBin * CohereNanoFrontend.nMels + m] = 1.0
+        }
+
+        let (mel, validFrames) = CohereNanoFrontend.extractMel(
+            samples: samples[...],
+            melFiltersTransposed: filters
+        )
+        #expect(validFrames == 100)
+        #expect(mel.count == validFrames * CohereNanoFrontend.nMels)
+        let allFinite = mel.allSatisfy(\.isFinite)
+        #expect(allFinite)
+
+        // Check normalized mean ≈ 0 across frames for an active mel bin (440 Hz -> bin ~14 -> m ≈ 6).
+        let activeBin = 6
+        var mean: Float = 0
+        var sumSq: Float = 0
+        for f in 0..<validFrames {
+            let v = mel[f * CohereNanoFrontend.nMels + activeBin]
+            mean += v
+            sumSq += v * v
+        }
+        mean /= Float(validFrames)
+        let std = sqrt(sumSq / Float(validFrames - 1))
+        #expect(abs(mean) < 1e-4)
+        #expect(std > 0.98 && std < 1.02)
     }
 }

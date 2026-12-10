@@ -334,9 +334,20 @@ public enum CohereNanoFrontend {
                 var padded = [Float](repeating: 0, count: count + 2 * pad)
                 samples.withUnsafeBufferPointer { src in
                     guard let sb = src.baseAddress, count > 0 else { return }
-                    padded[pad] = sb[0]
-                    for i in 1..<count {
-                        padded[pad + i] = sb[i] - preEmphasis * sb[i - 1]
+                    padded.withUnsafeMutableBufferPointer { dst in
+                        guard let db = dst.baseAddress else { return }
+                        db[pad] = sb[0]
+                        if count > 1 {
+                            var negPreEmphasis = -preEmphasis
+                            // db[pad + 1 + k] = sb[k] * (-preEmphasis) + sb[k + 1]
+                            vDSP_vsma(
+                                sb, 1,
+                                &negPreEmphasis,
+                                sb + 1, 1,
+                                db + pad + 1, 1,
+                                vDSP_Length(count - 1)
+                            )
+                        }
                     }
                 }
 
@@ -408,39 +419,59 @@ public enum CohereNanoFrontend {
             vvlogf(ptr, ptr, &count32)
         }
 
-        // Per-mel-bin normalization with Bessel variance (validFrames - 1), accumulated row-major.
+        // Per-mel-bin normalization with Bessel variance (validFrames - 1), vectorized row-major via vDSP.
         if validFrames == 1 {
             for i in 0..<totalMel { mel[i] = 0 }
         } else {
-            let invN = 1.0 / Float(validFrames)
-            let invNm1 = 1.0 / Float(validFrames - 1)
+            var invN = 1.0 / Float(validFrames)
+            var invNm1 = 1.0 / Float(validFrames - 1)
             var means = [Float](repeating: 0, count: nMels)
+            var negMeans = [Float](repeating: 0, count: nMels)
             var varSums = [Float](repeating: 0, count: nMels)
             var invStds = [Float](repeating: 0, count: nMels)
+            var diffRow = [Float](repeating: 0, count: nMels)
+            let mLen = vDSP_Length(nMels)
 
-            for f in 0..<validFrames {
-                let row = f * nMels
-                for m in 0..<nMels {
-                    means[m] += mel[row + m]
-                }
-            }
-            for m in 0..<nMels {
-                means[m] *= invN
-            }
-            for f in 0..<validFrames {
-                let row = f * nMels
-                for m in 0..<nMels {
-                    let d = mel[row + m] - means[m]
-                    varSums[m] += d * d
-                }
-            }
-            for m in 0..<nMels {
-                invStds[m] = 1.0 / (sqrt(varSums[m] * invNm1) + normEps)
-            }
-            for f in 0..<validFrames {
-                let row = f * nMels
-                for m in 0..<nMels {
-                    mel[row + m] = (mel[row + m] - means[m]) * invStds[m]
+            mel.withUnsafeMutableBufferPointer { mb in
+                guard let mBase = mb.baseAddress else { return }
+                means.withUnsafeMutableBufferPointer { meansBuf in
+                    negMeans.withUnsafeMutableBufferPointer { negMeansBuf in
+                        varSums.withUnsafeMutableBufferPointer { varBuf in
+                            invStds.withUnsafeMutableBufferPointer { invStdBuf in
+                                diffRow.withUnsafeMutableBufferPointer { diffBuf in
+                                    guard let meansPtr = meansBuf.baseAddress,
+                                          let negMeansPtr = negMeansBuf.baseAddress,
+                                          let varPtr = varBuf.baseAddress,
+                                          let invStdPtr = invStdBuf.baseAddress,
+                                          let diffPtr = diffBuf.baseAddress else { return }
+
+                                    for f in 0..<validFrames {
+                                        vDSP_vadd(meansPtr, 1, mBase + f * nMels, 1, meansPtr, 1, mLen)
+                                    }
+                                    vDSP_vsmul(meansPtr, 1, &invN, meansPtr, 1, mLen)
+                                    vDSP_vneg(meansPtr, 1, negMeansPtr, 1, mLen)
+
+                                    for f in 0..<validFrames {
+                                        vDSP_vadd(mBase + f * nMels, 1, negMeansPtr, 1, diffPtr, 1, mLen)
+                                        vDSP_vma(diffPtr, 1, diffPtr, 1, varPtr, 1, varPtr, 1, mLen)
+                                    }
+                                    vDSP_vsmul(varPtr, 1, &invNm1, varPtr, 1, mLen)
+                                    var countMels32 = Int32(nMels)
+                                    vvsqrtf(invStdPtr, varPtr, &countMels32)
+                                    var eps = normEps
+                                    vDSP_vsadd(invStdPtr, 1, &eps, invStdPtr, 1, mLen)
+                                    var one: Float = 1.0
+                                    vDSP_svdiv(&one, invStdPtr, 1, invStdPtr, 1, mLen)
+
+                                    for f in 0..<validFrames {
+                                        let rowPtr = mBase + f * nMels
+                                        vDSP_vadd(rowPtr, 1, negMeansPtr, 1, rowPtr, 1, mLen)
+                                        vDSP_vmul(rowPtr, 1, invStdPtr, 1, rowPtr, 1, mLen)
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }

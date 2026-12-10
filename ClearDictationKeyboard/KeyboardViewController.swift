@@ -38,6 +38,7 @@ final class KeyboardViewController: UIInputViewController {
         installHeightConstraint()
         installKeyboardView()
         installHostLifecycleObservers()
+        viewModel.handleLoad(hostView: view, hasFullAccess: hasFullAccess)
     }
 
     override func viewWillAppear(_ animated: Bool) {

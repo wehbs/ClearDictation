@@ -140,13 +140,17 @@ private final class PrewarmedPCCSessionStore: Sendable {
 
     let model = PrivateCloudComputeLanguageModel()
     private let cache = OSAllocatedUnfairLock(initialState: SingleUsePrewarmCache<LanguageModelSession>())
+    private static let logger = Logger(subsystem: "wehbellc.ClearDictation", category: "PCC")
 
     func prewarm(instructions: String) {
         let now = ContinuousClock.now
         let needsPrewarm = cache.withLock {
             $0.shouldPrewarm(for: instructions, now: now, reuseWindow: Self.prewarmReuseWindow)
         }
-        guard needsPrewarm else { return }
+        guard needsPrewarm else {
+            Self.logger.debug("prewarm skipped (cached within reuse window)")
+            return
+        }
 
         let session = LanguageModelSession(
             model: model,
@@ -156,13 +160,16 @@ private final class PrewarmedPCCSessionStore: Sendable {
         cache.withLock {
             $0.store(session: session, instructions: instructions, at: ContinuousClock.now)
         }
+        Self.logger.notice("prewarm issued (promptPrefix=<transcript>, instChars=\(instructions.count, privacy: .public))")
     }
 
     func takeSession(matching instructions: String) -> LanguageModelSession? {
         let now = ContinuousClock.now
-        return cache.withLock {
+        let session = cache.withLock {
             $0.take(matching: instructions, now: now, maxAge: Self.prewarmMaxAge)
         }
+        Self.logger.notice("takeSession matched=\(session != nil, privacy: .public)")
+        return session
     }
 
     func clear() {
@@ -191,7 +198,14 @@ public enum ApplePrivateCloudCleaner {
         #if canImport(FoundationModels)
         if #available(iOS 27.0, macOS 27.0, *) {
             let store = PrewarmedPCCSessionStore.shared
-            guard case .available = availability(for: store.model) else { return }
+            // Only skip prewarm for permanent ineligibility or exhausted quota; allow `.systemNotReady`
+            // so a cold keyboard extension wake still kicks off XPC/enclave warmup cleanly.
+            switch availability(for: store.model) {
+            case .deviceNotEligible, .requiresIOS27, .quotaLimitReached:
+                return
+            case .available, .systemNotReady:
+                break
+            }
             let instructions = buildInstructions(config: config)
             store.prewarm(instructions: instructions)
         }
@@ -271,9 +285,42 @@ public enum ApplePrivateCloudCleaner {
         try await cleanWithUsage(rawTranscript, config: config).text
     }
 
+    /// Extracts a safe monotonic prefix from a cumulative `streamResponse` snapshot for live text insertion.
+    /// Returns `nil` when the snapshot starts with a quote or XML wrapper that final normalization may strip,
+    /// allowing the caller to buffer until completion instead of flickering wrapper characters into the host field.
+    static func streamingStablePrefix(from rawSnapshot: String, rawTranscript: String) -> String? {
+        let leadingTrimmed = rawSnapshot.drop(while: { $0.isWhitespace || $0.isNewline })
+        guard let firstChar = leadingTrimmed.first else { return nil }
+        let rawFirst = rawTranscript.drop(while: { $0.isWhitespace || $0.isNewline }).first
+        let potentialWrapperChars: Set<Character> = ["\"", "“", "'", "‘", "<"]
+        if potentialWrapperChars.contains(firstChar) && rawFirst != firstChar {
+            return nil
+        }
+        // Hold back trailing whitespace/newlines until the next chunk confirms they are interior.
+        var end = leadingTrimmed.endIndex
+        while end > leadingTrimmed.startIndex {
+            let prev = leadingTrimmed.index(before: end)
+            if leadingTrimmed[prev].isWhitespace || leadingTrimmed[prev].isNewline {
+                end = prev
+            } else {
+                break
+            }
+        }
+        guard end > leadingTrimmed.startIndex else { return nil }
+        return String(leadingTrimmed[..<end])
+    }
+
     public static func cleanWithUsage(
         _ rawTranscript: String,
         config: DictationConfig
+    ) async throws -> (text: String, cachedTokens: Int?) {
+        try await cleanStreaming(rawTranscript, config: config, onPartialText: nil)
+    }
+
+    public static func cleanStreaming(
+        _ rawTranscript: String,
+        config: DictationConfig,
+        onPartialText: (@Sendable (String) -> Void)?
     ) async throws -> (text: String, cachedTokens: Int?) {
         let trimmed = rawTranscript.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
@@ -310,18 +357,58 @@ public enum ApplePrivateCloudCleaner {
             )
 
             do {
-                let response = try await session.respond(
-                    to: Prompt(prompt),
-                    options: options
-                )
+                let rawContent: String
+                let cachedCount: Int
+
+                if let onPartialText {
+                    var canStreamLive = true
+                    var sawFirstNonEmpty = false
+                    var lastEmitted = ""
+                    var latestRaw = ""
+                    var latestUsage: LanguageModelSession.Usage?
+
+                    let responseStream = session.streamResponse(
+                        to: Prompt(prompt),
+                        options: options
+                    )
+                    for try await snapshot in responseStream {
+                        let content = snapshot.content
+                        latestRaw = content
+                        latestUsage = snapshot.usage
+                        guard canStreamLive else { continue }
+
+                        let hasNonWhitespace = content.contains { !$0.isWhitespace && !$0.isNewline }
+                        guard hasNonWhitespace else { continue }
+
+                        if let stable = streamingStablePrefix(from: content, rawTranscript: trimmed) {
+                            sawFirstNonEmpty = true
+                            if stable.count > lastEmitted.count && stable.hasPrefix(lastEmitted) {
+                                lastEmitted = stable
+                                onPartialText(stable)
+                            }
+                        } else if !sawFirstNonEmpty {
+                            // Output started with a quote/XML wrapper — buffer cleanly until stream finishes.
+                            canStreamLive = false
+                        }
+                    }
+                    rawContent = latestRaw
+                    cachedCount = latestUsage?.input.cachedTokenCount ?? 0
+                } else {
+                    let response = try await session.respond(
+                        to: Prompt(prompt),
+                        options: options
+                    )
+                    rawContent = response.content
+                    cachedCount = response.usage.input.cachedTokenCount
+                }
+
                 let cleaned = ClearDictationConstants.normalizeAppleCleanupOutput(
-                    response.content,
+                    rawContent,
                     rawTranscript: trimmed
                 )
                 guard !cleaned.isEmpty else {
                     throw ApplePrivateCloudCleanupError.recoverableFallback("Private Cloud returned empty text.")
                 }
-                let cachedCount = response.usage.input.cachedTokenCount
                 return (text: cleaned, cachedTokens: cachedCount > 0 ? cachedCount : nil)
             } catch is CancellationError {
                 throw CancellationError()

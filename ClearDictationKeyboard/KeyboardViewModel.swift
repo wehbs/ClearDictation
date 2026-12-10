@@ -126,7 +126,6 @@ final class KeyboardViewModel {
         updated.style = style
         settingsStore.saveConfig(updated)
         config = updated
-        hasPrewarmedForAutoStart = false
         privateCloudCacheClearer()
         triggerImpact(.light)
     }
@@ -150,7 +149,6 @@ final class KeyboardViewModel {
 
     @ObservationIgnored private var isKeyboardVisible = false
     @ObservationIgnored private var hasAutoStartedThisAppearance = false
-    @ObservationIgnored private var hasPrewarmedForAutoStart = false
     @ObservationIgnored private var didSweepOrphanedAudio = false
     @ObservationIgnored private var sessionID: UInt64 = 0
     @ObservationIgnored private var isStartingCapture = false
@@ -158,8 +156,119 @@ final class KeyboardViewModel {
     @ObservationIgnored private var activeRecordingStartedAt: Date?
     @ObservationIgnored private var retryableWavURL: URL?
 
+    @MainActor
+    final class StreamingInsertionSession {
+        private(set) var isFinished = false
+        private(set) var hasInserted = false
+        private(set) var emittedCleanText = ""
+        private(set) var insertedTotal = ""
+
+        func applyPartial(_ partial: String, to proxy: UITextDocumentProxy) {
+            guard !isFinished, !partial.isEmpty else { return }
+            if !hasInserted {
+                let formatted = KeyboardViewModel.formattedInsertion(
+                    for: partial,
+                    contextBeforeInput: proxy.documentContextBeforeInput
+                )
+                guard !formatted.isEmpty else { return }
+                proxy.insertText(formatted)
+                hasInserted = true
+                emittedCleanText = partial
+                insertedTotal = formatted
+                return
+            }
+            guard partial.count > emittedCleanText.count,
+                  partial.hasPrefix(emittedCleanText) else {
+                return
+            }
+            let delta = String(partial.dropFirst(emittedCleanText.count))
+            guard !delta.isEmpty else { return }
+            proxy.insertText(delta)
+            emittedCleanText = partial
+            insertedTotal += delta
+        }
+
+        @discardableResult
+        func finalize(with finalCleaned: String, on proxy: UITextDocumentProxy) -> String? {
+            isFinished = true
+            let trimmed = finalCleaned.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else {
+                rollbackUnlocked(on: proxy)
+                return nil
+            }
+            if !hasInserted {
+                let formatted = KeyboardViewModel.formattedInsertion(
+                    for: trimmed,
+                    contextBeforeInput: proxy.documentContextBeforeInput
+                )
+                guard !formatted.isEmpty else { return nil }
+                proxy.insertText(formatted)
+                hasInserted = true
+                emittedCleanText = trimmed
+                insertedTotal = formatted
+                return formatted
+            }
+            if trimmed == emittedCleanText {
+                return insertedTotal
+            }
+            if trimmed.hasPrefix(emittedCleanText) {
+                let delta = String(trimmed.dropFirst(emittedCleanText.count))
+                if !delta.isEmpty {
+                    proxy.insertText(delta)
+                    emittedCleanText = trimmed
+                    insertedTotal += delta
+                }
+                return insertedTotal
+            }
+            // Rare divergence (e.g., normalization or mid-stream fallback): reconcile minimally.
+            let commonCount = zip(emittedCleanText, trimmed).prefix(while: { $0 == $1 }).count
+            let deleteCount = emittedCleanText.count - commonCount
+            if deleteCount > 0,
+               let before = proxy.documentContextBeforeInput,
+               KeyboardViewModel.contextMatchesInsertedTail(before: before, inserted: insertedTotal) {
+                for _ in 0..<deleteCount {
+                    proxy.deleteBackward()
+                }
+                let leadingPrefixCount = insertedTotal.count - emittedCleanText.count
+                let leadingPrefix = leadingPrefixCount > 0 ? String(insertedTotal.prefix(leadingPrefixCount)) : ""
+                let suffixToInsert = String(trimmed.dropFirst(commonCount))
+                if !suffixToInsert.isEmpty {
+                    proxy.insertText(suffixToInsert)
+                }
+                emittedCleanText = trimmed
+                insertedTotal = leadingPrefix + trimmed
+                return insertedTotal
+            }
+            return insertedTotal
+        }
+
+        func rollback(on proxy: UITextDocumentProxy?) {
+            isFinished = true
+            guard let proxy else { return }
+            rollbackUnlocked(on: proxy)
+        }
+
+        private func rollbackUnlocked(on proxy: UITextDocumentProxy) {
+            guard hasInserted, !insertedTotal.isEmpty else { return }
+            defer {
+                hasInserted = false
+                emittedCleanText = ""
+                insertedTotal = ""
+            }
+            guard let before = proxy.documentContextBeforeInput,
+                  KeyboardViewModel.contextMatchesInsertedTail(before: before, inserted: insertedTotal) else {
+                return
+            }
+            for _ in 0..<insertedTotal.count {
+                proxy.deleteBackward()
+            }
+        }
+    }
+
+    @ObservationIgnored private var activeStreamingSession: StreamingInsertionSession?
     @ObservationIgnored private var autoStartTask: Task<Void, Never>?
     @ObservationIgnored private var startTask: Task<Void, Never>?
+    @ObservationIgnored private var cohereLiveWarmupTask: Task<Void, Never>?
     @ObservationIgnored private var pipelineTask: Task<Void, Never>?
     @ObservationIgnored private var statusResetTask: Task<Void, Never>?
 
@@ -182,7 +291,7 @@ final class KeyboardViewModel {
         privateCloudCacheClearer: @escaping @Sendable () -> Void = {
             ApplePrivateCloudCleaner.clearPrewarmedSession()
         },
-        autoStartDelay: Duration = .milliseconds(20)
+        autoStartDelay: Duration = .zero
     ) {
         self.settingsStore = settingsStore
         self.pipeline = pipeline
@@ -223,6 +332,14 @@ final class KeyboardViewModel {
         self.openURLHandler = openURL
     }
 
+    func handleLoad(hostView: UIView, hasFullAccess: Bool) {
+        if self.hasFullAccess != hasFullAccess {
+            self.hasFullAccess = hasFullAccess
+        }
+        webCapture.attach(to: hostView)
+        webCapture.prewarmIfPermitted(hasFullAccess: hasFullAccess, onReady: nil)
+    }
+
     func handleAppear(
         hostView: UIView,
         hasFullAccess: Bool,
@@ -230,7 +347,6 @@ final class KeyboardViewModel {
     ) {
         isKeyboardVisible = true
         hasAutoStartedThisAppearance = false
-        hasPrewarmedForAutoStart = false
         autoStartTask?.cancel()
         autoStartTask = nil
         if self.hasFullAccess != hasFullAccess {
@@ -240,15 +356,6 @@ final class KeyboardViewModel {
             self.needsInputModeSwitchKey = needsInputModeSwitchKey
         }
         refreshEnvironment()
-        // When auto-start is enabled, begin PCC prewarm immediately on keyboard appear so enclave
-        // KV-cache prefill overlaps with keyboard animation and microphone spin-up (~150-250 ms head start).
-        if config.autoStartOnOpen,
-           setupIssue == nil,
-           heldDictation == nil,
-           config.provider == .applePrivateCloud {
-            hasPrewarmedForAutoStart = true
-            privateCloudPrewarmer(config)
-        }
         webCapture.attach(to: hostView)
         // Sequence warmups so WKWebView settles before Cohere Nano measures memory headroom.
         // Skip loading during active capture/processing (e.g. auto-start) so Core ML doesn't
@@ -282,8 +389,12 @@ final class KeyboardViewModel {
 
         autoStartTask?.cancel()
         autoStartTask = Task { @MainActor [weak self] in
-            // Brief 1-frame settle so the keyboard window finishes presenting; startCapture() awaits WKWebView readiness.
-            try? await Task.sleep(for: self?.autoStartDelay ?? .milliseconds(20))
+            let delay = self?.autoStartDelay ?? .zero
+            if delay > .zero {
+                try? await Task.sleep(for: delay)
+            } else {
+                await Task.yield()
+            }
             guard let self, !Task.isCancelled else { return }
             guard self.isKeyboardVisible,
                   !self.hasAutoStartedThisAppearance,
@@ -328,9 +439,10 @@ final class KeyboardViewModel {
     func handleDisappear() {
         isKeyboardVisible = false
         hasAutoStartedThisAppearance = false
-        hasPrewarmedForAutoStart = false
         autoStartTask?.cancel()
         autoStartTask = nil
+        cohereLiveWarmupTask?.cancel()
+        cohereLiveWarmupTask = nil
         // Do not cancel an in-flight Core ML warm-up on normal dismiss (matches Hex):
         // MLModel loading is non-interruptible and letting it finish prevents redundant cold loads.
         // Mark the dismissal cleanly so routine OS background termination isn't miscounted as OOM.
@@ -344,7 +456,8 @@ final class KeyboardViewModel {
 
     func handleMemoryWarning() {
         KeyboardLocalSTTRunner.shared.handleMemoryWarning()
-        hasPrewarmedForAutoStart = false
+        cohereLiveWarmupTask?.cancel()
+        cohereLiveWarmupTask = nil
         privateCloudCacheClearer()
         if !state.isActiveCapture && !webCapture.isBusy {
             webCapture.teardown()
@@ -354,11 +467,14 @@ final class KeyboardViewModel {
     func teardown() {
         isKeyboardVisible = false
         hasAutoStartedThisAppearance = false
-        hasPrewarmedForAutoStart = false
         autoStartTask?.cancel()
         autoStartTask = nil
         startTask?.cancel()
         startTask = nil
+        cohereLiveWarmupTask?.cancel()
+        cohereLiveWarmupTask = nil
+        activeStreamingSession?.rollback(on: nil)
+        activeStreamingSession = nil
         pipelineTask?.cancel()
         pipelineTask = nil
         statusResetTask?.cancel()
@@ -552,6 +668,8 @@ final class KeyboardViewModel {
             triggerImpact(.light)
         } else if state.isProcessing {
             sessionID &+= 1
+            activeStreamingSession?.rollback(on: proxyProvider?())
+            activeStreamingSession = nil
             pipelineTask?.cancel()
             pipelineTask = nil
             if usesDefaultLocalSTTRunner {
@@ -761,12 +879,13 @@ final class KeyboardViewModel {
         triggerImpact(.soft)
 
         let activeConfig = config
-        let alreadyPrewarmed = hasPrewarmedForAutoStart
-        hasPrewarmedForAutoStart = false
-        if activeConfig.provider == .applePrivateCloud && !alreadyPrewarmed {
-            // Overlap PCC server KV-cache prefill with mic spin-up and speech capture.
+        if activeConfig.provider == .applePrivateCloud {
+            // Overlap PCC server KV-cache prefill with active recording (once the keyboard
+            // extension is foregrounded & active, avoiding premature viewWillAppear misses).
             privateCloudPrewarmer(activeConfig)
         }
+        cohereLiveWarmupTask?.cancel()
+        cohereLiveWarmupTask = nil
         let useLiveTranscription = usesDefaultLocalSTTRunner
         if useLiveTranscription {
             KeyboardLocalSTTRunner.shared.beginLiveTranscription(config: activeConfig)
@@ -791,6 +910,22 @@ final class KeyboardViewModel {
                         self.state = .recording(startedAt: Date(), locked: currentLocked)
                         // Crisp tactile "Go!" cue the instant CoreAudio begins delivering real frames.
                         self.triggerImpact(.rigid)
+                        // Once mic spin-up has completely settled, warm Cohere Nano in the background
+                        // (if selected and not yet loaded) so even the very first Auto-Start clip can
+                        // use Cohere Nano when it finishes loading before Done.
+                        if self.usesDefaultLocalSTTRunner, activeConfig.transcriptionEngine == .cohereNano {
+                            self.cohereLiveWarmupTask?.cancel()
+                            self.cohereLiveWarmupTask = Task { @MainActor [weak self] in
+                                try? await Task.sleep(for: .milliseconds(600))
+                                guard let self,
+                                      !Task.isCancelled,
+                                      self.sessionID == currentSession,
+                                      self.state.isRecording,
+                                      self.isKeyboardVisible,
+                                      self.hasFullAccess else { return }
+                                KeyboardLocalSTTRunner.shared.warmUpIfNeeded(for: .cohereNano)
+                            }
+                        }
                     },
                     onLevel: { [weak self] peak in
                         guard let self, self.sessionID == currentSession else { return }
@@ -853,6 +988,8 @@ final class KeyboardViewModel {
         sessionID &+= 1
         startTask?.cancel()
         startTask = nil
+        cohereLiveWarmupTask?.cancel()
+        cohereLiveWarmupTask = nil
         isStartingCapture = false
         pendingReleaseWhileStarting = false
         activeRecordingStartedAt = nil
@@ -867,6 +1004,8 @@ final class KeyboardViewModel {
         guard state.isRecording else { return }
 
         let currentSession = sessionID
+        cohereLiveWarmupTask?.cancel()
+        cohereLiveWarmupTask = nil
         activeRecordingStartedAt = nil
         isStartingCapture = false
         pendingReleaseWhileStarting = false
@@ -874,7 +1013,6 @@ final class KeyboardViewModel {
         state = .transcribing
         triggerImpact(.light)
 
-        refreshEnvironment()
         let activeConfig = config
 
         pipelineTask?.cancel()
@@ -920,6 +1058,10 @@ final class KeyboardViewModel {
         sessionID currentSession: UInt64
     ) {
         pipelineTask?.cancel()
+        activeStreamingSession?.rollback(on: proxyProvider?())
+        let streamSession = StreamingInsertionSession()
+        activeStreamingSession = streamSession
+
         pipelineTask = Task { @MainActor [weak self] in
             guard let self else { return }
 
@@ -940,24 +1082,65 @@ final class KeyboardViewModel {
                             }
                         }
                     },
+                    onPartialCleanup: { [weak self] partialText in
+                        Task { @MainActor [weak self] in
+                            guard let self,
+                                  self.sessionID == currentSession,
+                                  self.isKeyboardVisible,
+                                  self.state.isProcessing,
+                                  let proxy = self.proxyProvider?() else { return }
+                            streamSession.applyPartial(partialText, to: proxy)
+                        }
+                    },
                     localTranscriber: self.localTranscriber,
                     localTranscriberWithEngine: self.localTranscriberWithEngine,
                     localCleaner: self.localCleaner,
                     privateCloudCleaner: self.privateCloudCleaner
                 )
 
-                guard self.sessionID == currentSession, !Task.isCancelled else { return }
+                guard self.sessionID == currentSession, !Task.isCancelled else {
+                    streamSession.rollback(on: self.proxyProvider?())
+                    return
+                }
                 self.pipelineTask = nil
-
-                // Audio succeeded — remove temp WAV file now.
-                self.clearRetryableAudio()
+                self.activeStreamingSession = nil
 
                 let cleaned = result.cleanedText.trimmingCharacters(in: .whitespacesAndNewlines)
                 guard !cleaned.isEmpty else {
+                    streamSession.rollback(on: self.proxyProvider?())
+                    self.clearRetryableAudio()
                     self.showTransientError("No speech detected", duration: 2.5)
                     return
                 }
 
+                // Insert/finalize into the host text field FIRST so the user sees text immediately,
+                // before persisting history or deleting the temporary WAV file.
+                if self.isKeyboardVisible, let proxy = self.proxyProvider?() {
+                    let inserted = streamSession.finalize(with: cleaned, on: proxy)
+                    self.lastInsertedText = inserted
+                    self.triggerNotification(.success)
+                    let status: InsertionStatus
+                    if result.usedOfflineFallback {
+                        if result.cleanupMs == 0 || result.cleanedText == result.rawTranscript {
+                            status = .rawFallback
+                        } else {
+                            status = .onDeviceFallback
+                        }
+                    } else {
+                        status = .cleaned
+                    }
+                    self.showInsertedStatus(status)
+                    // Now that capture & pipeline are idle, warm Cohere Nano if deferred during auto-start.
+                    KeyboardLocalSTTRunner.shared.warmUpIfNeeded(for: activeConfig.transcriptionEngine)
+                } else {
+                    // Keyboard dismissed mid-flight: preserve cleaned text for one-tap recovery next time.
+                    streamSession.rollback(on: nil)
+                    self.heldDictation = self.settingsStore.saveHeldDictation(cleaned)
+                    self.state = .idle
+                }
+
+                // Persist history and remove temp WAV after text is already on screen.
+                self.clearRetryableAudio()
                 if activeConfig.saveHistory {
                     let historyItem = DictationHistoryItem(
                         id: UUID(),
@@ -977,31 +1160,10 @@ final class KeyboardViewModel {
                     )
                     self.settingsStore.appendHistory(historyItem)
                 }
-
-                if self.isKeyboardVisible, self.proxyProvider?() != nil {
-                    let inserted = self.insertFormattedText(cleaned)
-                    self.lastInsertedText = inserted
-                    self.triggerNotification(.success)
-                    let status: InsertionStatus
-                    if result.usedOfflineFallback {
-                        if result.cleanupMs == 0 || result.cleanedText == result.rawTranscript {
-                            status = .rawFallback
-                        } else {
-                            status = .onDeviceFallback
-                        }
-                    } else {
-                        status = .cleaned
-                    }
-                    self.showInsertedStatus(status)
-                    // Now that capture & pipeline are idle, warm Cohere Nano if deferred during auto-start.
-                    KeyboardLocalSTTRunner.shared.warmUpIfNeeded(for: activeConfig.transcriptionEngine)
-                } else {
-                    // Keyboard dismissed mid-flight: preserve cleaned text for one-tap recovery next time.
-                    self.heldDictation = self.settingsStore.saveHeldDictation(cleaned)
-                    self.state = .idle
-                }
             } catch is CancellationError {
                 if self.sessionID == currentSession {
+                    streamSession.rollback(on: self.proxyProvider?())
+                    self.activeStreamingSession = nil
                     if self.usesDefaultLocalSTTRunner {
                         KeyboardLocalSTTRunner.shared.cancelLiveTranscription()
                     }
@@ -1009,6 +1171,8 @@ final class KeyboardViewModel {
                 }
             } catch {
                 guard self.sessionID == currentSession, !Task.isCancelled else { return }
+                streamSession.rollback(on: self.proxyProvider?())
+                self.activeStreamingSession = nil
                 if self.usesDefaultLocalSTTRunner {
                     KeyboardLocalSTTRunner.shared.cancelLiveTranscription()
                 }

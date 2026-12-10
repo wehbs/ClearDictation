@@ -44,6 +44,7 @@ public struct DictationPipeline: Sendable {
         wavURL: URL,
         config: DictationConfig,
         onStage: (@Sendable (PipelineStage) -> Void)? = nil,
+        onPartialCleanup: (@Sendable (String) -> Void)? = nil,
         localTranscriber: LocalTranscriber? = nil,
         localTranscriberWithEngine: LocalTranscriberWithEngine? = nil,
         localCleaner: LocalCleaner? = nil,
@@ -80,6 +81,14 @@ public struct DictationPipeline: Sendable {
                 if let privateCloudCleaner {
                     cleanedText = try await privateCloudCleaner(trimmedRaw, config)
                     cachedTokens = nil
+                } else if let onPartialCleanup {
+                    let pccResult = try await ApplePrivateCloudCleaner.cleanStreaming(
+                        trimmedRaw,
+                        config: config,
+                        onPartialText: onPartialCleanup
+                    )
+                    cleanedText = pccResult.text
+                    cachedTokens = pccResult.cachedTokens
                 } else {
                     let pccResult = try await ApplePrivateCloudCleaner.cleanWithUsage(trimmedRaw, config: config)
                     cleanedText = pccResult.text
