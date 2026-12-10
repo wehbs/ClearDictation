@@ -12,8 +12,8 @@ struct ContentView: View {
                         DictationSettingsPage(viewModel: viewModel)
                     case .dictionary:
                         DictionaryView(viewModel: viewModel)
-                    case .apiKeys:
-                        APIKeysAndCleanupPage(viewModel: viewModel)
+                    case .cleanup:
+                        CleanupSettingsPage(viewModel: viewModel)
                     case .history:
                         HistoryAndPrivacyPage(viewModel: viewModel)
                     case .scratchpad:
@@ -26,9 +26,9 @@ struct ContentView: View {
         .sheet(isPresented: $viewModel.isOnboardingPresented) {
             OnboardingSheetView(
                 viewModel: viewModel,
-                onOpenAPIKeys: {
+                onOpenCleanup: {
                     viewModel.isOnboardingPresented = false
-                    viewModel.navigationPath = [.apiKeys]
+                    viewModel.navigationPath = [.cleanup]
                 }
             )
             .preferredColorScheme(.dark)

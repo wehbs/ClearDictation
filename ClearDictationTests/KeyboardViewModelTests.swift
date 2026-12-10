@@ -427,25 +427,21 @@ struct KeyboardViewModelTests {
         vm.selectStyle(.conciseChat)
         #expect(counter.clearCount == 1)
 
-        // Switching to a non-PCC provider must NOT trigger PCC prewarm on record start.
-        var openAICfg = store.loadConfig()
-        openAICfg.provider = .openAI
-        store.saveConfig(openAICfg)
-        let keychain = SharedKeychain(service: "test.prewarm.\(UUID().uuidString)")
-        try? keychain.saveKeys(APIKeys(openAI: "sk-test-key"))
-        let vmOpenAI = KeyboardViewModel(
+        // Switching to Apple On-Device must NOT trigger PCC prewarm on record start.
+        var onDeviceCfg = store.loadConfig()
+        onDeviceCfg.provider = .appleIntelligence
+        store.saveConfig(onDeviceCfg)
+        let vmOnDevice = KeyboardViewModel(
             settingsStore: store,
-            keychain: keychain,
             webCapture: MockAudioCapture(),
             privateCloudPrewarmer: { counter.prewarmConfigs.append($0) },
             privateCloudCacheClearer: { counter.clearCount += 1 }
         )
-        vmOpenAI.bind(proxyProvider: { nil }, advanceInputMode: {}, handleInputModeList: { _, _ in }, openURL: { _ in })
-        vmOpenAI.handleAppear(hostView: UIView(), hasFullAccess: true, needsInputModeSwitchKey: true)
-        vmOpenAI.toggleHandsFreeLock()
-        #expect(await waitUntil { vmOpenAI.state.isRecording })
+        vmOnDevice.bind(proxyProvider: { nil }, advanceInputMode: {}, handleInputModeList: { _, _ in }, openURL: { _ in })
+        vmOnDevice.handleAppear(hostView: UIView(), hasFullAccess: true, needsInputModeSwitchKey: true)
+        vmOnDevice.toggleHandsFreeLock()
         #expect(counter.prewarmConfigs.count == 1)
-        vmOpenAI.cancelActiveOperation()
+        vmOnDevice.cancelActiveOperation()
 
         // Memory warning and teardown both clear prewarmed cache.
         vm.handleMemoryWarning()

@@ -36,9 +36,9 @@ public enum AppleOnDeviceAvailability: Equatable, Sendable {
     public var detailMessage: String {
         switch self {
         case .available:
-            "Uses Apple's ~3B on-device model with your Dictionary, Style, and Custom Instructions. Works 100% offline with no API key."
+            "Uses Apple's on-device model with your Dictionary, Style, and Custom Instructions. Works 100% offline."
         case .deviceNotEligible:
-            "This device does not support Apple Intelligence. Select OpenAI, Anthropic, or Google Gemini for cloud cleanup."
+            "This iPhone does not support Apple Intelligence."
         case .appleIntelligenceNotEnabled:
             "Turn on Apple Intelligence in iOS Settings → Apple Intelligence & Siri to use on-device cleanup."
         case .modelNotReady:

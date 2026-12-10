@@ -43,9 +43,9 @@ public enum ApplePrivateCloudAvailability: Equatable, Sendable {
         switch self {
         case .available(let approaching):
             if approaching {
-                return "Uses Apple's server-side Private Cloud Compute model (32K context, no API key). Nearing your daily iCloud limit—\(fallbackLabel) if reached."
+                return "Uses Apple Private Cloud Compute with your Dictionary and Style. Nearing your daily iCloud limit—\(fallbackLabel) if reached."
             }
-            return "Uses Apple's larger server-side Private Cloud Compute model (32K context) with your full prompt, Dictionary, and Style. No API key needed; \(fallbackLabel) when offline."
+            return "Uses Apple Private Cloud Compute with your Dictionary and Style. \(fallbackLabel.prefix(1).uppercased() + fallbackLabel.dropFirst()) when offline."
         case .quotaLimitReached(let resetDate):
             if let resetDate {
                 let formatted = resetDate.formatted(date: .omitted, time: .shortened)
@@ -53,7 +53,7 @@ public enum ApplePrivateCloudAvailability: Equatable, Sendable {
             }
             return "Daily Private Cloud limit reached. Dictations will \(fallbackToOnDevice ? "fall back to Apple On-Device" : "insert your raw local transcript") until your quota resets."
         case .deviceNotEligible:
-            return "This device does not support Apple Private Cloud Compute. Choose a cloud API provider (OpenAI, Anthropic, or Google Gemini) instead."
+            return "This iPhone does not support Apple Private Cloud Compute."
         case .systemNotReady:
             return "Apple Intelligence / Private Cloud Compute isn't ready yet. Check iOS Settings → Apple Intelligence & Siri and your internet connection."
         case .requiresIOS27:

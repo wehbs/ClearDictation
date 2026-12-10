@@ -3,7 +3,7 @@ import SwiftUI
 
 struct OnboardingSheetView: View {
     @Bindable var viewModel: AppViewModel
-    let onOpenAPIKeys: () -> Void
+    let onOpenCleanup: () -> Void
 
     @Environment(\.dismiss) private var dismiss
     @Environment(\.openURL) private var openURL
@@ -53,21 +53,21 @@ struct OnboardingSheetView: View {
                     .padding(16)
                 }
 
-                // Step 2: Cleanup Model / API Key
+                // Step 2: Apple Cleanup
                 PlainCard {
                     VStack(alignment: .leading, spacing: 12) {
                         stepHeader(
                             number: 2,
-                            title: "Cleanup Model",
-                            subtitle: apiKeySubtitle,
+                            title: "Apple Cleanup",
+                            subtitle: cleanupSubtitle,
                             done: viewModel.isCleanupReady
                         )
 
                         if !viewModel.isCleanupReady {
                             Button {
-                                onOpenAPIKeys()
+                                onOpenCleanup()
                             } label: {
-                                Text("Configure Cleanup Model")
+                                Text("Check Cleanup Settings")
                                     .font(.subheadline.weight(.semibold))
                                     .foregroundStyle(AppTheme.textContrast)
                                     .frame(maxWidth: .infinity)
@@ -160,18 +160,19 @@ struct OnboardingSheetView: View {
         .accessibilityElement(children: .combine)
     }
 
-    private var apiKeySubtitle: String {
-        if viewModel.config.provider == .applePrivateCloud {
+    private var cleanupSubtitle: String {
+        switch viewModel.config.provider {
+        case .applePrivateCloud:
             return viewModel.pccAvailability.isAvailable
-                ? "Using Apple Private Cloud (32K context) — no API key needed."
-                : viewModel.pccAvailability.detailMessage
-        }
-        if viewModel.config.provider == .appleIntelligence {
+                ? "Apple Private Cloud is ready — built in with zero accounts or setup."
+                : viewModel.pccAvailability.detailMessage(
+                    fallbackToOnDevice: viewModel.config.fallbackToAppleOnDeviceCleanup
+                )
+        case .appleIntelligence:
             return viewModel.appleAvailability.isAvailable
-                ? "Using Apple On-Device (~3B) — 100% offline, no API key needed."
+                ? "Apple On-Device is ready — runs 100% offline on your iPhone."
                 : viewModel.appleAvailability.detailMessage
         }
-        return "Add your \(viewModel.config.provider.displayName) key, or switch to Apple Private Cloud or Apple On-Device for 0-key cleanup."
     }
 
     private func openAppSettings() {

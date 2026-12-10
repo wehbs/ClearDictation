@@ -8,9 +8,5 @@
 	<array>
 		<string>group.wehbellc.ClearDictation</string>
 	</array>
-	<key>keychain-access-groups</key>
-	<array>
-		<string>$(AppIdentifierPrefix)wehbellc.ClearDictation</string>
-	</array>
 </dict>
 </plist>

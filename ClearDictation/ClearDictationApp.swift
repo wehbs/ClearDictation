@@ -17,7 +17,6 @@ struct ClearDictationApp: App {
                         viewModel.refreshLiveState()
                         CohereNanoDownloadManager.shared.refreshStatus()
                     case .inactive, .background:
-                        viewModel.flushPendingKeySave()
                         viewModel.flushPendingConfigSave()
                     @unknown default:
                         break

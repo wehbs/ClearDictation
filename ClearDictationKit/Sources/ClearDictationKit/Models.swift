@@ -3,38 +3,29 @@ import Foundation
 public enum CleanupProvider: String, Codable, CaseIterable, Sendable, Identifiable {
     case applePrivateCloud
     case appleIntelligence
-    case openAI
-    case anthropic
-    case gemini
 
     public var id: String { rawValue }
 
     public var displayName: String {
         switch self {
-        case .openAI: "OpenAI"
-        case .anthropic: "Anthropic"
-        case .gemini: "Google Gemini"
         case .applePrivateCloud: "Apple Private Cloud"
         case .appleIntelligence: "Apple On-Device"
         }
     }
 
-    public var defaultModel: String {
+    public var subtitle: String {
         switch self {
-        case .openAI: "gpt-6.2-sol"
-        case .anthropic: "claude-haiku-5-5"
-        case .gemini: "gemini-4-hydrogen"
-        case .applePrivateCloud: "apple-private-cloud"
-        case .appleIntelligence: "apple-on-device"
+        case .applePrivateCloud:
+            "Best accuracy via Apple Private Cloud Compute · private, zero accounts"
+        case .appleIntelligence:
+            "Runs 100% offline on your iPhone using Apple Intelligence"
         }
     }
 
-    public var isAppleManaged: Bool {
-        self == .appleIntelligence || self == .applePrivateCloud
-    }
-
-    public var requiresAPIKey: Bool {
-        !isAppleManaged
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        let raw = (try? container.decode(String.self)) ?? ""
+        self = CleanupProvider(rawValue: raw) ?? .applePrivateCloud
     }
 }
 
@@ -62,36 +53,6 @@ public enum TranscriptionEngine: String, Codable, CaseIterable, Sendable, Identi
         let container = try decoder.singleValueContainer()
         let raw = (try? container.decode(String.self)) ?? ""
         self = TranscriptionEngine(rawValue: raw) ?? .cohereNano
-    }
-}
-
-public enum ReasoningEffort: String, Codable, CaseIterable, Sendable, Identifiable {
-    case low
-    case medium
-    case high
-
-    public var id: String { rawValue }
-
-    public var displayName: String {
-        switch self {
-        case .low: "Low"
-        case .medium: "Medium"
-        case .high: "High"
-        }
-    }
-}
-
-public enum OpenAIServiceTier: String, Codable, CaseIterable, Sendable, Identifiable {
-    case fast
-    case standard
-
-    public var id: String { rawValue }
-
-    public var displayName: String {
-        switch self {
-        case .fast: "Fast"
-        case .standard: "Standard"
-        }
     }
 }
 
@@ -220,10 +181,6 @@ public struct CustomDictionary: Codable, Identifiable, Equatable, Sendable {
 public struct DictationConfig: Codable, Equatable, Sendable {
     public var transcriptionEngine: TranscriptionEngine
     public var provider: CleanupProvider
-    public var model: String
-    public var openAIServiceTier: OpenAIServiceTier
-    public var reasoningEffort: ReasoningEffort
-    public var enablePromptCache: Bool
     public var language: String
     public var vocabulary: [String: String]
     public var customDictionaries: [CustomDictionary]
@@ -238,10 +195,6 @@ public struct DictationConfig: Codable, Equatable, Sendable {
     public init(
         transcriptionEngine: TranscriptionEngine = .cohereNano,
         provider: CleanupProvider = .applePrivateCloud,
-        model: String = CleanupProvider.applePrivateCloud.defaultModel,
-        openAIServiceTier: OpenAIServiceTier = .fast,
-        reasoningEffort: ReasoningEffort = .low,
-        enablePromptCache: Bool = true,
         language: String = "en",
         vocabulary: [String: String] = ClearDictationConstants.defaultVocabulary,
         customDictionaries: [CustomDictionary] = [.defaultWork],
@@ -255,10 +208,6 @@ public struct DictationConfig: Codable, Equatable, Sendable {
     ) {
         self.transcriptionEngine = transcriptionEngine
         self.provider = provider
-        self.model = model
-        self.openAIServiceTier = openAIServiceTier
-        self.reasoningEffort = reasoningEffort
-        self.enablePromptCache = enablePromptCache
         self.language = language
         self.vocabulary = vocabulary
         self.customDictionaries = customDictionaries
@@ -278,10 +227,6 @@ public struct DictationConfig: Codable, Equatable, Sendable {
         let defaults = DictationConfig.default
         self.transcriptionEngine = (try? container.decodeIfPresent(TranscriptionEngine.self, forKey: .transcriptionEngine)) ?? defaults.transcriptionEngine
         self.provider = (try? container.decodeIfPresent(CleanupProvider.self, forKey: .provider)) ?? defaults.provider
-        self.model = (try? container.decodeIfPresent(String.self, forKey: .model)) ?? self.provider.defaultModel
-        self.openAIServiceTier = (try? container.decodeIfPresent(OpenAIServiceTier.self, forKey: .openAIServiceTier)) ?? defaults.openAIServiceTier
-        self.reasoningEffort = (try? container.decodeIfPresent(ReasoningEffort.self, forKey: .reasoningEffort)) ?? defaults.reasoningEffort
-        self.enablePromptCache = (try? container.decodeIfPresent(Bool.self, forKey: .enablePromptCache)) ?? defaults.enablePromptCache
         self.language = (try? container.decodeIfPresent(String.self, forKey: .language)) ?? defaults.language
         self.vocabulary = (try? container.decodeIfPresent([String: String].self, forKey: .vocabulary)) ?? defaults.vocabulary
         self.customDictionaries = (try? container.decodeIfPresent([CustomDictionary].self, forKey: .customDictionaries)) ?? defaults.customDictionaries
@@ -319,42 +264,6 @@ public struct DictationConfig: Codable, Equatable, Sendable {
     /// Total number of terms across the General dictionary and all custom dictionaries.
     public var totalVocabularyCount: Int {
         vocabulary.count + customDictionaries.reduce(0) { $0 + $1.entries.count }
-    }
-}
-
-public struct APIKeys: Sendable, Equatable {
-    public var openAI: String
-    public var anthropic: String
-    public var gemini: String
-
-    public init(openAI: String = "", anthropic: String = "", gemini: String = "") {
-        self.openAI = openAI
-        self.anthropic = anthropic
-        self.gemini = gemini
-    }
-
-    public func cleanupKey(for provider: CleanupProvider) -> String {
-        switch provider {
-        case .openAI: openAI
-        case .anthropic: anthropic
-        case .gemini: gemini
-        case .applePrivateCloud, .appleIntelligence: ""
-        }
-    }
-
-    public func isReady(for provider: CleanupProvider) -> Bool {
-        if !provider.requiresAPIKey {
-            return true
-        }
-        return !cleanupKey(for: provider).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-    }
-
-    public func isReady(for config: DictationConfig) -> Bool {
-        isReady(for: config.provider)
-    }
-
-    public func missingKeyDescription(for config: DictationConfig) -> String? {
-        isReady(for: config) ? nil : config.provider.displayName
     }
 }
 
@@ -465,15 +374,5 @@ public struct DictationResult: Sendable, Equatable {
         self.cleanupMs = cleanupMs
         self.cachedInputTokens = cachedInputTokens
         self.usedOfflineFallback = usedOfflineFallback
-    }
-}
-
-public struct KeyCheckResult: Sendable, Equatable {
-    public let isValid: Bool
-    public let detail: String
-
-    public init(isValid: Bool, detail: String) {
-        self.isValid = isValid
-        self.detail = detail
     }
 }

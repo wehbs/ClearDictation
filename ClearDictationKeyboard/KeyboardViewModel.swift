@@ -47,15 +47,12 @@ final class KeyboardViewModel {
 
     enum SetupIssue: Equatable {
         case fullAccessRequired
-        case missingAPIKey(providerName: String)
         case cleanupUnavailable(detail: String)
 
         var badgeText: String {
             switch self {
             case .fullAccessRequired:
                 return "Allow Full Access"
-            case .missingAPIKey(let providerName):
-                return "Add \(providerName) Key"
             case .cleanupUnavailable(let detail):
                 return detail
             }
@@ -65,10 +62,8 @@ final class KeyboardViewModel {
             switch self {
             case .fullAccessRequired:
                 return "Settings → Clear Dictation → Keyboards → Allow Full Access"
-            case .missingAPIKey(let providerName):
-                return "Open Clear Dictation and add your \(providerName) API key."
             case .cleanupUnavailable(let detail):
-                return "\(detail) — change provider in Clear Dictation."
+                return "\(detail) — check Cleanup settings in Clear Dictation."
             }
         }
 
@@ -76,8 +71,8 @@ final class KeyboardViewModel {
             switch self {
             case .fullAccessRequired:
                 URL(string: "cleardictation://setup")
-            case .missingAPIKey, .cleanupUnavailable:
-                URL(string: "cleardictation://settings")
+            case .cleanupUnavailable:
+                URL(string: "cleardictation://cleanup")
             }
         }
     }
@@ -89,7 +84,6 @@ final class KeyboardViewModel {
     private(set) var state: DictationState = .idle
     private(set) var config: DictationConfig
     private(set) var hasFullAccess: Bool = false
-    private(set) var isAPIReady: Bool = false
     private(set) var appleCleanupUnavailableReason: String?
     private(set) var heldDictation: HeldDictation?
     private(set) var needsInputModeSwitchKey: Bool = true
@@ -107,9 +101,6 @@ final class KeyboardViewModel {
         if !hasFullAccess {
             return .fullAccessRequired
         }
-        if !isAPIReady {
-            return .missingAPIKey(providerName: config.provider.displayName)
-        }
         if let reason = appleCleanupUnavailableReason {
             return .cleanupUnavailable(detail: reason)
         }
@@ -120,14 +111,12 @@ final class KeyboardViewModel {
         if usedOfflineFallback {
             return cleanupMs > 0 ? "Apple On-Device (Fallback)" : "Raw (On-Device)"
         }
-        if config.provider == .applePrivateCloud {
+        switch config.provider {
+        case .applePrivateCloud:
             return "Apple Private Cloud"
-        }
-        if config.provider == .appleIntelligence {
+        case .appleIntelligence:
             return "Apple On-Device"
         }
-        let configured = config.model.trimmingCharacters(in: .whitespacesAndNewlines)
-        return configured.isEmpty ? config.provider.defaultModel : configured
     }
 
     func selectStyle(_ style: DictationStyle) {
@@ -142,7 +131,6 @@ final class KeyboardViewModel {
     }
 
     private let settingsStore: DictationSettingsStore
-    private let keychain: SharedKeychain
     private let pipeline: DictationPipeline
     private let webCapture: any KeyboardAudioCapturing
     private let localTranscriber: (@Sendable (URL, DictationConfig) async throws -> String)?
@@ -177,7 +165,6 @@ final class KeyboardViewModel {
 
     init(
         settingsStore: DictationSettingsStore = .shared,
-        keychain: SharedKeychain = .shared,
         pipeline: DictationPipeline = DictationPipeline(),
         webCapture: any KeyboardAudioCapturing = KeyboardWebCapture(),
         localTranscriber: (@Sendable (URL, DictationConfig) async throws -> String)? = nil,
@@ -195,7 +182,6 @@ final class KeyboardViewModel {
         autoStartDelay: Duration = .milliseconds(120)
     ) {
         self.settingsStore = settingsStore
-        self.keychain = keychain
         self.pipeline = pipeline
         self.webCapture = webCapture
         self.localTranscriber = localTranscriber
@@ -246,7 +232,7 @@ final class KeyboardViewModel {
         if self.needsInputModeSwitchKey != needsInputModeSwitchKey {
             self.needsInputModeSwitchKey = needsInputModeSwitchKey
         }
-        _ = refreshEnvironment()
+        refreshEnvironment()
         webCapture.attach(to: hostView)
         // Sequence warmups so WKWebView settles before Cohere Nano measures memory headroom.
         // Skip loading during active capture/processing (e.g. auto-start) so Core ML doesn't
@@ -363,41 +349,26 @@ final class KeyboardViewModel {
         webCapture.teardown()
     }
 
-    @discardableResult
-    func refreshEnvironment() -> APIKeys {
+    func refreshEnvironment() {
         let latestConfig = settingsStore.loadConfig()
         if config != latestConfig {
             config = latestConfig
         }
-        let keys: APIKeys
-        let ready: Bool
         var appleUnavailable: String? = nil
-        if latestConfig.provider.requiresAPIKey {
-            keys = keychain.loadKeys()
-            ready = keys.isReady(for: latestConfig)
-        } else {
-            keys = APIKeys()
-            ready = true
-            switch latestConfig.provider {
-            case .applePrivateCloud:
-                let status = ApplePrivateCloudCleaner.availability()
-                // Only block on permanent eligibility/OS issues; offline or quota falls back cleanly.
-                if case .deviceNotEligible = status {
-                    appleUnavailable = status.shortStatus
-                } else if case .requiresIOS27 = status {
-                    appleUnavailable = status.shortStatus
-                }
-            case .appleIntelligence:
-                let status = AppleOnDeviceCleaner.availability()
-                if !status.isAvailable {
-                    appleUnavailable = status.shortStatus
-                }
-            case .openAI, .anthropic, .gemini:
-                break
+        switch latestConfig.provider {
+        case .applePrivateCloud:
+            let status = ApplePrivateCloudCleaner.availability()
+            // Only block on permanent eligibility/OS issues; offline or quota falls back cleanly.
+            if case .deviceNotEligible = status {
+                appleUnavailable = status.shortStatus
+            } else if case .requiresIOS27 = status {
+                appleUnavailable = status.shortStatus
             }
-        }
-        if isAPIReady != ready {
-            isAPIReady = ready
+        case .appleIntelligence:
+            let status = AppleOnDeviceCleaner.availability()
+            if !status.isAvailable {
+                appleUnavailable = status.shortStatus
+            }
         }
         if appleCleanupUnavailableReason != appleUnavailable {
             appleCleanupUnavailableReason = appleUnavailable
@@ -406,7 +377,6 @@ final class KeyboardViewModel {
         if heldDictation != latestHeld {
             heldDictation = latestHeld
         }
-        return keys
     }
 
     private func cancelAutoStart() {
@@ -445,7 +415,7 @@ final class KeyboardViewModel {
 
     func beginHoldToTalk() {
         cancelAutoStart()
-        _ = refreshEnvironment()
+        refreshEnvironment()
         guard ensureReadyForDictation() else { return }
 
         switch state {
@@ -540,7 +510,7 @@ final class KeyboardViewModel {
             }
 
         case .idle, .inserted, .error:
-            _ = refreshEnvironment()
+            refreshEnvironment()
             guard ensureReadyForDictation() else { return }
             startRecording(locked: true)
 
@@ -587,7 +557,7 @@ final class KeyboardViewModel {
             return
         }
 
-        let keys = refreshEnvironment()
+        refreshEnvironment()
         guard ensureReadyForDictation() else { return }
 
         statusResetTask?.cancel()
@@ -598,7 +568,7 @@ final class KeyboardViewModel {
         triggerImpact(.light)
 
         let activeConfig = config
-        runPipeline(wavURL: wavURL, config: activeConfig, keys: keys, sessionID: currentSession)
+        runPipeline(wavURL: wavURL, config: activeConfig, sessionID: currentSession)
     }
 
     func openCompanionSettings() {
@@ -615,7 +585,7 @@ final class KeyboardViewModel {
                 return
             }
         }
-        guard let url = URL(string: "cleardictation://settings") else { return }
+        guard let url = URL(string: "cleardictation://cleanup") else { return }
         openURLHandler?(url)
     }
 
@@ -856,7 +826,7 @@ final class KeyboardViewModel {
         state = .transcribing
         triggerImpact(.light)
 
-        let keys = refreshEnvironment()
+        refreshEnvironment()
         let activeConfig = config
 
         pipelineTask?.cancel()
@@ -885,7 +855,6 @@ final class KeyboardViewModel {
             self.runPipeline(
                 wavURL: captureResult.wavURL,
                 config: activeConfig,
-                keys: keys,
                 sessionID: currentSession
             )
         }
@@ -894,7 +863,6 @@ final class KeyboardViewModel {
     private func runPipeline(
         wavURL: URL,
         config activeConfig: DictationConfig,
-        keys: APIKeys,
         sessionID currentSession: UInt64
     ) {
         pipelineTask?.cancel()
@@ -905,7 +873,6 @@ final class KeyboardViewModel {
                 let result = try await self.pipeline.run(
                     wavURL: wavURL,
                     config: activeConfig,
-                    keys: keys,
                     onStage: { [weak self] stage in
                         Task { @MainActor [weak self] in
                             guard let self,
@@ -1067,12 +1034,8 @@ final class KeyboardViewModel {
         }
         if let pipelineError = error as? DictationPipelineError {
             switch pipelineError {
-            case .emptyAudio, .emptyTranscript, .missingCleanupKey:
+            case .emptyAudio, .emptyTranscript:
                 return false
-            case .httpError(_, let code, _):
-                return code != 401 && code != 403
-            case .invalidResponse:
-                return true
             }
         }
         return true
@@ -1107,23 +1070,10 @@ final class KeyboardViewModel {
         }
         if let pipelineError = error as? DictationPipelineError {
             switch pipelineError {
-            case .missingCleanupKey(let provider):
-                return "Add \(provider.displayName) API key in Clear Dictation"
             case .emptyAudio:
                 return "No audio captured — try again"
             case .emptyTranscript:
                 return "No speech detected"
-            case .httpError(let stage, let statusCode, let message):
-                if statusCode == 401 || statusCode == 403 {
-                    return "Invalid API key (\(stage))"
-                }
-                if statusCode == 429 {
-                    return "Rate limited (\(stage)) — retry shortly"
-                }
-                let trimmed = message.trimmingCharacters(in: .whitespacesAndNewlines)
-                return trimmed.isEmpty ? "\(stage) failed (HTTP \(statusCode))" : trimmed
-            case .invalidResponse(let stage):
-                return "Unexpected response from \(stage)"
             }
         }
         return error.localizedDescription

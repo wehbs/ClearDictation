@@ -8,7 +8,7 @@ import UIKit
 enum AppRoute: String, Hashable {
     case dictation
     case dictionary
-    case apiKeys
+    case cleanup
     case history
     case scratchpad
 }
@@ -18,76 +18,34 @@ enum DictionarySelection: Hashable {
     case custom(UUID)
 }
 
-struct ModelPreset: Identifiable, Hashable {
-    let id: String
-    let modelID: String
-    let provider: CleanupProvider
-
-    init(modelID: String, provider: CleanupProvider) {
-        self.id = "\(provider.rawValue)-\(modelID)"
-        self.modelID = modelID
-        self.provider = provider
-    }
-
-    static let all: [ModelPreset] = [
-        ModelPreset(modelID: "gpt-6.2-sol", provider: .openAI),
-        ModelPreset(modelID: "gpt-6.1-terra", provider: .openAI),
-        ModelPreset(modelID: "gpt-6.1-sol", provider: .openAI),
-        ModelPreset(modelID: "claude-haiku-5-5", provider: .anthropic),
-        ModelPreset(modelID: "claude-sonnet-5-5", provider: .anthropic),
-        ModelPreset(modelID: "gemini-4-hydrogen", provider: .gemini),
-    ]
-
-    static func presets(for provider: CleanupProvider) -> [ModelPreset] {
-        all.filter { $0.provider == provider }
-    }
-}
-
 @MainActor
 @Observable
 final class AppViewModel {
     private let settingsStore: DictationSettingsStore
-    private let keychain: SharedKeychain
-    private let pipeline: DictationPipeline
-    @ObservationIgnored private var keySaveTask: Task<Void, Never>?
     @ObservationIgnored private var configSaveTask: Task<Void, Never>?
     @ObservationIgnored private var toastTask: Task<Void, Never>?
-    @ObservationIgnored private var keyCheckTask: Task<KeyCheckResult, Never>?
-    @ObservationIgnored private var keyCheckGeneration: UInt64 = 0
     @ObservationIgnored private var lastPersistedConfig: DictationConfig
 
     var navigationPath: [AppRoute] = []
     var isOnboardingPresented = false
     var config: DictationConfig
-    var keys: APIKeys
-    private(set) var savedKeysSnapshot: APIKeys
     private(set) var history: [DictationHistoryItem]
     private(set) var heldDictation: HeldDictation?
     private(set) var micPermission: AVAudioApplication.recordPermission
     private(set) var isKeyboardEnabled: Bool
     private(set) var appleAvailability: AppleOnDeviceAvailability
     private(set) var pccAvailability: ApplePrivateCloudAvailability
-    private(set) var keychainSaveError: String?
-    private(set) var isTestingConnections = false
-    private(set) var cleanupCheckResult: KeyCheckResult?
     private(set) var toastMessage: String?
 
     var playgroundText: String = ""
 
     init(
-        settingsStore: DictationSettingsStore = .shared,
-        keychain: SharedKeychain = .shared,
-        pipeline: DictationPipeline = DictationPipeline()
+        settingsStore: DictationSettingsStore = .shared
     ) {
         self.settingsStore = settingsStore
-        self.keychain = keychain
-        self.pipeline = pipeline
         let loadedConfig = settingsStore.loadConfig()
-        let loadedKeys = keychain.loadKeys()
         self.config = loadedConfig
         self.lastPersistedConfig = loadedConfig
-        self.keys = loadedKeys
-        self.savedKeysSnapshot = loadedKeys
         self.history = settingsStore.loadHistory()
         self.heldDictation = settingsStore.loadHeldDictation()
         self.micPermission = AVAudioApplication.shared.recordPermission
@@ -106,19 +64,13 @@ final class AppViewModel {
         micPermission == .denied
     }
 
-    var areKeysConfigured: Bool {
-        sanitizedKeys(keys).isReady(for: config)
-    }
-
-    /// True when the active cleanup provider is both configured (if BYOK) and available on this device.
+    /// True when the active Apple cleanup mode is available on this device.
     var isCleanupReady: Bool {
         switch config.provider {
         case .applePrivateCloud:
             pccAvailability.isAvailable
         case .appleIntelligence:
             appleAvailability.isAvailable
-        case .openAI, .anthropic, .gemini:
-            areKeysConfigured
         }
     }
 
@@ -145,11 +97,6 @@ final class AppViewModel {
 
     func customDictionary(for id: UUID) -> CustomDictionary? {
         config.customDictionaries.first { $0.id == id }
-    }
-
-    func isKeySaved(_ value: String, comparedTo savedValue: String) -> Bool {
-        let cleaned = trimmed(value)
-        return !cleaned.isEmpty && cleaned == trimmed(savedValue) && keychainSaveError == nil
     }
 
     // MARK: - Toast Feedback
@@ -215,9 +162,9 @@ final class AppViewModel {
         }
         let target = rawTarget.lowercased()
         switch target {
-        case "settings", "keys":
+        case "settings", "keys", "cleanup":
             isOnboardingPresented = false
-            navigationPath = [.apiKeys]
+            navigationPath = [.cleanup]
         case "setup", "onboarding":
             isOnboardingPresented = true
         case "dictionary", "vocab", "vocabulary":
@@ -270,77 +217,6 @@ final class AppViewModel {
         saveConfig()
     }
 
-    func saveKeys() {
-        keySaveTask?.cancel()
-        keySaveTask = nil
-        let cleaned = sanitizedKeys(keys)
-        do {
-            try keychain.saveKeys(cleaned)
-            savedKeysSnapshot = cleaned
-            keychainSaveError = nil
-        } catch {
-            keychainSaveError = error.localizedDescription
-        }
-    }
-
-    func scheduleSaveKeys() {
-        cancelConnectionTest()
-        cleanupCheckResult = nil
-        keySaveTask?.cancel()
-        keySaveTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(for: .milliseconds(350))
-            guard let self, !Task.isCancelled else { return }
-            self.saveKeys()
-        }
-    }
-
-    func flushPendingKeySave() {
-        guard keySaveTask != nil else { return }
-        saveKeys()
-    }
-
-    func cancelConnectionTest() {
-        keyCheckGeneration &+= 1
-        keyCheckTask?.cancel()
-        keyCheckTask = nil
-        if isTestingConnections {
-            isTestingConnections = false
-        }
-    }
-
-    func testConnections() async {
-        guard !isTestingConnections else { return }
-        saveKeys()
-        keyCheckGeneration &+= 1
-        let gen = keyCheckGeneration
-        isTestingConnections = true
-        cleanupCheckResult = nil
-
-        let activeProvider = config.provider
-        let testedKey = sanitizedKeys(keys).cleanupKey(for: activeProvider)
-        let pipeline = self.pipeline
-
-        let task = Task {
-            await pipeline.verifyCleanupKey(provider: activeProvider, apiKey: testedKey)
-        }
-        keyCheckTask = task
-        let cleanupResult = await task.value
-
-        guard !Task.isCancelled,
-              keyCheckGeneration == gen,
-              config.provider == activeProvider,
-              sanitizedKeys(keys).cleanupKey(for: activeProvider) == testedKey else {
-            return
-        }
-
-        keyCheckTask = nil
-        cleanupCheckResult = cleanupResult
-        if cleanupResult.isValid {
-            showToast("\(activeProvider.displayName) key verified")
-        }
-        isTestingConnections = false
-    }
-
     func selectTranscriptionEngine(_ engine: TranscriptionEngine) {
         guard config.transcriptionEngine != engine else { return }
         config.transcriptionEngine = engine
@@ -351,27 +227,10 @@ final class AppViewModel {
 
     func selectProvider(_ newProvider: CleanupProvider) {
         guard config.provider != newProvider else { return }
-        cancelConnectionTest()
         config.provider = newProvider
-        cleanupCheckResult = nil
-        let currentModel = trimmed(config.model)
-        let matchesNewProviderPreset = ModelPreset.presets(for: newProvider).contains {
-            $0.modelID == currentModel
-        }
-        if !matchesNewProviderPreset {
-            config.model = newProvider.defaultModel
-        }
         saveConfig()
-    }
-
-    func applyPreset(_ preset: ModelPreset) {
-        if config.provider != preset.provider {
-            cancelConnectionTest()
-            cleanupCheckResult = nil
-        }
-        config.provider = preset.provider
-        config.model = preset.modelID
-        saveConfig()
+        triggerLightHaptic()
+        showToast("Cleanup: \(newProvider.displayName)")
     }
 
     func selectStyle(_ style: DictationStyle) {
@@ -553,14 +412,6 @@ final class AppViewModel {
 
     private func trimmed(_ string: String) -> String {
         string.trimmingCharacters(in: .whitespacesAndNewlines)
-    }
-
-    private func sanitizedKeys(_ raw: APIKeys) -> APIKeys {
-        APIKeys(
-            openAI: trimmed(raw.openAI),
-            anthropic: trimmed(raw.anthropic),
-            gemini: trimmed(raw.gemini)
-        )
     }
 
     private static func detectKeyboardEnabled() -> Bool {

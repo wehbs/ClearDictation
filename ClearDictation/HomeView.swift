@@ -46,7 +46,7 @@ struct HomeView: View {
 
                     PlainDivider(leading: 52)
 
-                    NavigationLink(value: AppRoute.apiKeys) {
+                    NavigationLink(value: AppRoute.cleanup) {
                         PlainLinkRow(
                             title: "Cleanup",
                             icon: "sparkles",

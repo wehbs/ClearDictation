@@ -25,7 +25,7 @@ struct OutputExtractorTests {
         #expect(OutputExtractor.extract(from: raw) == "Tell Sophie I am leaving at 10:30am.")
     }
 
-    @Test("Handles Anthropic stop-sequence response without closing tag")
+    @Test("Handles response without closing tag")
     func missingClosingTag() {
         let raw = "Applying rules...\n<output>\n  Schedule a meeting with Tom for Monday at 2pm.  "
         #expect(OutputExtractor.extract(from: raw) == "Schedule a meeting with Tom for Monday at 2pm.")
@@ -61,14 +61,8 @@ struct OutputExtractorTests {
         #expect(OutputExtractor.extract(from: raw) == "Cleaned text here.")
     }
 
-    @Test("Provider-tailored prompts match cloud SOTA, Apple Private Cloud, and Apple On-Device contracts")
+    @Test("Provider-tailored prompts match Apple Private Cloud and Apple On-Device contracts")
     func providerTailoredPrompts() {
-        let cloudPrompt = ClearDictationConstants.systemPrompt(for: .openAI)
-        #expect(cloudPrompt == ClearDictationConstants.defaultSystemPrompt)
-        #expect(cloudPrompt.contains("<output></output>"))
-        #expect(cloudPrompt.contains("word or short phrase"))
-        #expect(cloudPrompt.contains("Execute Self-Corrections"))
-
         let pccPrompt = ClearDictationConstants.systemPrompt(for: .applePrivateCloud)
         #expect(pccPrompt == ClearDictationConstants.applePrivateCloudSystemPrompt)
         #expect(!pccPrompt.contains("<output>"))
@@ -81,7 +75,7 @@ struct OutputExtractorTests {
         #expect(!applePrompt.contains("<output>"))
         #expect(applePrompt.contains("<transcript>"))
         #expect(applePrompt.contains("word or short phrase"))
-        #expect(applePrompt.count < cloudPrompt.count / 2)
+        #expect(applePrompt.count < pccPrompt.count / 2)
     }
 
     @Test("normalizeAppleCleanupOutput strips single outer wrapper without corrupting internal quotes or literal tags")

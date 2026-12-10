@@ -452,189 +452,74 @@ struct DictationSettingsPage: View {
     }
 }
 
-// MARK: - Cleanup Model Page
+// MARK: - Cleanup Page
 
-struct APIKeysAndCleanupPage: View {
+struct CleanupSettingsPage: View {
     @Bindable var viewModel: AppViewModel
 
     var body: some View {
         PlainPageScaffold(title: "Cleanup") {
-            PlainSectionHeader(title: "Cleanup Model")
+            PlainSectionHeader(title: "Cleanup Mode")
 
             PlainCard {
-                HStack(spacing: 12) {
-                    Text("Provider")
-                        .foregroundStyle(AppTheme.textBase)
-                    Spacer(minLength: 12)
-                    Menu {
-                        ForEach(CleanupProvider.allCases) { provider in
-                            Button {
-                                viewModel.selectProvider(provider)
-                            } label: {
-                                if viewModel.config.provider == provider {
-                                    Label(provider.displayName, systemImage: "checkmark")
-                                } else {
-                                    Text(provider.displayName)
-                                }
-                            }
-                        }
-                    } label: {
-                        HStack(spacing: 5) {
-                            Text(viewModel.config.provider.displayName)
-                                .font(.body)
-                                .lineLimit(1)
-                            Image(systemName: "chevron.up.chevron.down")
-                                .font(.system(size: 11, weight: .semibold))
-                        }
-                        .foregroundStyle(AppTheme.textMuted)
-                    }
-                    .accessibilityLabel("Provider: \(viewModel.config.provider.displayName)")
-                }
-                .padding(.horizontal, 16)
-                .padding(.vertical, 12)
-
-                if viewModel.config.provider == .applePrivateCloud {
-                    PlainDivider()
-
-                    HStack(spacing: 10) {
-                        PlainStatusDot(
-                            color: viewModel.pccAvailability.isAvailable ? AppTheme.success : AppTheme.warning,
-                            size: 8
-                        )
-                        Text(viewModel.pccAvailability.shortStatus)
-                            .font(.subheadline)
-                            .foregroundStyle(viewModel.pccAvailability.isAvailable ? AppTheme.textMuted : AppTheme.warning)
-                        Spacer()
-                        Text("Built-in")
-                            .font(.caption.weight(.medium))
-                            .foregroundStyle(AppTheme.textMuted)
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 4)
-                            .background(AppTheme.layer02, in: Capsule())
-                    }
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 12)
-                } else if viewModel.config.provider == .appleIntelligence {
-                    PlainDivider()
-
-                    HStack(spacing: 10) {
-                        PlainStatusDot(
-                            color: viewModel.appleAvailability.isAvailable ? AppTheme.success : AppTheme.warning,
-                            size: 8
-                        )
-                        Text(viewModel.appleAvailability.shortStatus)
-                            .font(.subheadline)
-                            .foregroundStyle(viewModel.appleAvailability.isAvailable ? AppTheme.textMuted : AppTheme.warning)
-                        Spacer()
-                        Text("Built-in")
-                            .font(.caption.weight(.medium))
-                            .foregroundStyle(AppTheme.textMuted)
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 4)
-                            .background(AppTheme.layer02, in: Capsule())
-                    }
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 12)
-                } else {
-                    PlainDivider()
-
-                    VStack(alignment: .leading, spacing: 10) {
-                        Text("Model ID")
-                            .font(.footnote)
-                            .foregroundStyle(AppTheme.textMuted)
-
-                        TextField(
-                            "",
-                            text: $viewModel.config.model,
-                            prompt: Text(viewModel.config.provider.defaultModel).foregroundStyle(AppTheme.textFaint)
-                        )
-                        .font(.system(.body, design: .monospaced))
-                        .foregroundStyle(AppTheme.textBase)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                        .accessibilityLabel("Model ID")
-
-                        ScrollView(.horizontal, showsIndicators: false) {
-                            HStack(spacing: 8) {
-                                ForEach(ModelPreset.presets(for: viewModel.config.provider)) { preset in
-                                    let isSelected = viewModel.config.model == preset.modelID
-                                    Button {
-                                        viewModel.applyPreset(preset)
-                                    } label: {
-                                        Text(preset.modelID)
-                                            .font(.caption.monospaced().weight(isSelected ? .semibold : .regular))
-                                            .padding(.horizontal, 10)
-                                            .padding(.vertical, 6)
-                                            .background(
-                                                isSelected ? AppTheme.bgContrast : AppTheme.layer02,
-                                                in: Capsule()
-                                            )
-                                            .foregroundStyle(isSelected ? AppTheme.textContrast : AppTheme.textBase)
-                                    }
-                                    .buttonStyle(.plain)
-                                    .accessibilityAddTraits(isSelected ? .isSelected : [])
-                                }
-                            }
-                        }
-                    }
-                    .padding(16)
-
-                    if viewModel.config.provider == .openAI {
+                ForEach(CleanupProvider.allCases) { provider in
+                    if provider != CleanupProvider.allCases.first {
                         PlainDivider()
+                    }
+                    let isSelected = viewModel.config.provider == provider
+                    let status = statusInfo(for: provider)
+                    Button {
+                        viewModel.selectProvider(provider)
+                    } label: {
                         HStack(spacing: 12) {
-                            Text("OpenAI Service Tier")
-                                .foregroundStyle(AppTheme.textBase)
-                            Spacer(minLength: 12)
-                            Menu {
-                                ForEach(OpenAIServiceTier.allCases) { tier in
-                                    Button {
-                                        viewModel.config.openAIServiceTier = tier
-                                    } label: {
-                                        if viewModel.config.openAIServiceTier == tier {
-                                            Label(tier.displayName, systemImage: "checkmark")
-                                        } else {
-                                            Text(tier.displayName)
-                                        }
-                                    }
-                                }
-                            } label: {
-                                HStack(spacing: 5) {
-                                    Text(viewModel.config.openAIServiceTier.displayName)
+                            VStack(alignment: .leading, spacing: 4) {
+                                HStack(spacing: 6) {
+                                    Text(provider.displayName)
                                         .font(.body)
                                         .lineLimit(1)
-                                    Image(systemName: "chevron.up.chevron.down")
-                                        .font(.system(size: 11, weight: .semibold))
+                                        .layoutPriority(1)
+                                        .foregroundStyle(AppTheme.textBase)
+
+                                    if provider == .applePrivateCloud {
+                                        Text("Recommended")
+                                            .font(.caption2.weight(.medium))
+                                            .foregroundStyle(AppTheme.textMuted)
+                                            .padding(.horizontal, 7)
+                                            .padding(.vertical, 2)
+                                            .background(AppTheme.layer02, in: Capsule())
+                                    }
                                 }
-                                .foregroundStyle(AppTheme.textMuted)
+
+                                Text(provider.subtitle)
+                                    .font(.footnote)
+                                    .foregroundStyle(AppTheme.textMuted)
+
+                                HStack(spacing: 6) {
+                                    PlainStatusDot(
+                                        color: status.isAvailable ? AppTheme.success : AppTheme.warning,
+                                        size: 6
+                                    )
+                                    Text(status.label)
+                                        .font(.caption)
+                                        .foregroundStyle(status.isAvailable ? AppTheme.textFaint : AppTheme.warning)
+                                }
+                                .padding(.top, 2)
                             }
-                            .accessibilityLabel("OpenAI Service Tier: \(viewModel.config.openAIServiceTier.displayName)")
+
+                            Spacer(minLength: 8)
+
+                            if isSelected {
+                                Image(systemName: "checkmark")
+                                    .font(.system(size: 13, weight: .semibold))
+                                    .foregroundStyle(AppTheme.textBase)
+                            }
                         }
                         .padding(.horizontal, 16)
                         .padding(.vertical, 12)
+                        .contentShape(Rectangle())
                     }
-
-                    if viewModel.config.provider == .openAI || viewModel.config.provider == .anthropic {
-                        PlainDivider()
-                        VStack(alignment: .leading, spacing: 8) {
-                            Text("Reasoning Effort")
-                                .font(.footnote)
-                                .foregroundStyle(AppTheme.textMuted)
-                            Picker("Reasoning Effort", selection: $viewModel.config.reasoningEffort) {
-                                ForEach(ReasoningEffort.allCases) { effort in
-                                    Text(effort.displayName).tag(effort)
-                                }
-                            }
-                            .pickerStyle(.segmented)
-                        }
-                        .padding(16)
-
-                        PlainDivider()
-                        Toggle("Prompt Caching", isOn: $viewModel.config.enablePromptCache)
-                            .foregroundStyle(AppTheme.textBase)
-                            .tint(AppTheme.success)
-                            .padding(.horizontal, 16)
-                            .padding(.vertical, 12)
-                    }
+                    .buttonStyle(.plain)
+                    .accessibilityAddTraits(isSelected ? .isSelected : [])
                 }
             }
 
@@ -642,7 +527,7 @@ struct APIKeysAndCleanupPage: View {
                 PlainSectionFooter(text: warningFooter)
             }
 
-            if viewModel.config.provider != .appleIntelligence {
+            if viewModel.config.provider == .applePrivateCloud {
                 PlainSectionHeader(title: "Offline Fallback")
 
                 PlainCard {
@@ -665,101 +550,30 @@ struct APIKeysAndCleanupPage: View {
                     }
                 }
             }
-
-            if viewModel.config.provider.requiresAPIKey {
-                PlainSectionHeader(title: "API Key")
-
-                PlainCard {
-                    switch viewModel.config.provider {
-                    case .openAI:
-                        PlainAPIKeyRow(
-                            title: "OpenAI",
-                            placeholder: "sk-…",
-                            text: $viewModel.keys.openAI,
-                            isSaved: viewModel.isKeySaved(viewModel.keys.openAI, comparedTo: viewModel.savedKeysSnapshot.openAI)
-                        )
-                    case .anthropic:
-                        PlainAPIKeyRow(
-                            title: "Anthropic",
-                            placeholder: "sk-ant-…",
-                            text: $viewModel.keys.anthropic,
-                            isSaved: viewModel.isKeySaved(viewModel.keys.anthropic, comparedTo: viewModel.savedKeysSnapshot.anthropic)
-                        )
-                    case .gemini:
-                        PlainAPIKeyRow(
-                            title: "Google Gemini",
-                            placeholder: "AIza…",
-                            text: $viewModel.keys.gemini,
-                            isSaved: viewModel.isKeySaved(viewModel.keys.gemini, comparedTo: viewModel.savedKeysSnapshot.gemini)
-                        )
-                    case .applePrivateCloud, .appleIntelligence:
-                        EmptyView()
-                    }
-
-                    if let error = viewModel.keychainSaveError {
-                        PlainDivider()
-                        HStack(spacing: 6) {
-                            Image(systemName: "exclamationmark.triangle.fill")
-                            Text(error)
-                        }
-                        .font(.footnote)
-                        .foregroundStyle(AppTheme.danger)
-                        .padding(16)
-                    }
-
-                    PlainDivider()
-
-                    VStack(alignment: .leading, spacing: 10) {
-                        Button {
-                            Task {
-                                await viewModel.testConnections()
-                            }
-                        } label: {
-                            HStack(spacing: 8) {
-                                if viewModel.isTestingConnections {
-                                    ProgressView()
-                                        .controlSize(.small)
-                                    Text("Testing connection…")
-                                } else {
-                                    Image(systemName: "antenna.radiowaves.left.and.right")
-                                    Text("Test API Key")
-                                }
-                            }
-                            .font(.subheadline.weight(.medium))
-                            .foregroundStyle(viewModel.areKeysConfigured ? AppTheme.textBase : AppTheme.textFaint)
-                            .frame(maxWidth: .infinity)
-                            .frame(height: 38)
-                            .background(AppTheme.layer02, in: RoundedRectangle(cornerRadius: AppTheme.controlRadius, style: .continuous))
-                        }
-                        .buttonStyle(.plain)
-                        .disabled(viewModel.isTestingConnections || !viewModel.areKeysConfigured)
-
-                        if let result = viewModel.cleanupCheckResult {
-                            PlainConnectionBadge(name: viewModel.config.provider.displayName, result: result)
-                        }
-                    }
-                    .padding(16)
-                }
-            }
         }
         .onAppear {
             viewModel.refreshLiveState()
-        }
-        .onChange(of: viewModel.keys) { _, _ in
-            viewModel.scheduleSaveKeys()
         }
         .onChange(of: viewModel.config) { _, _ in
             viewModel.scheduleSaveConfig()
         }
         .onDisappear {
-            viewModel.flushPendingKeySave()
             viewModel.flushPendingConfigSave()
-            viewModel.cancelConnectionTest()
+        }
+    }
+
+    private func statusInfo(for provider: CleanupProvider) -> (isAvailable: Bool, label: String) {
+        switch provider {
+        case .applePrivateCloud:
+            (viewModel.pccAvailability.isAvailable, viewModel.pccAvailability.shortStatus)
+        case .appleIntelligence:
+            (viewModel.appleAvailability.isAvailable, viewModel.appleAvailability.shortStatus)
         }
     }
 
     private var cleanupWarningFooter: String? {
-        if viewModel.config.provider == .applePrivateCloud {
+        switch viewModel.config.provider {
+        case .applePrivateCloud:
             switch viewModel.pccAvailability {
             case .available(let approaching) where !approaching:
                 return nil
@@ -768,11 +582,9 @@ struct APIKeysAndCleanupPage: View {
                     fallbackToOnDevice: viewModel.config.fallbackToAppleOnDeviceCleanup
                 )
             }
+        case .appleIntelligence:
+            return viewModel.appleAvailability.isAvailable ? nil : viewModel.appleAvailability.detailMessage
         }
-        if viewModel.config.provider == .appleIntelligence, !viewModel.appleAvailability.isAvailable {
-            return viewModel.appleAvailability.detailMessage
-        }
-        return nil
     }
 }
 
@@ -917,80 +729,6 @@ struct HistoryAndPrivacyPage: View {
 }
 
 // MARK: - Shared Plain Components
-
-private struct PlainAPIKeyRow: View {
-    let title: String
-    let placeholder: String
-    @Binding var text: String
-    let isSaved: Bool
-
-    @State private var isRevealed = false
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 6) {
-                Text(title)
-                    .font(.subheadline.weight(.medium))
-                    .foregroundStyle(AppTheme.textBase)
-
-                Spacer()
-
-                if isSaved {
-                    HStack(spacing: 4) {
-                        PlainStatusDot(color: AppTheme.success, size: 6)
-                        Text("Saved")
-                    }
-                    .font(.caption.weight(.medium))
-                    .foregroundStyle(AppTheme.success)
-                }
-            }
-
-            HStack(spacing: 8) {
-                Group {
-                    if isRevealed {
-                        TextField("", text: $text, prompt: Text(placeholder).foregroundStyle(AppTheme.textFaint))
-                    } else {
-                        SecureField("", text: $text, prompt: Text(placeholder).foregroundStyle(AppTheme.textFaint))
-                    }
-                }
-                .font(.system(.subheadline, design: .monospaced))
-                .foregroundStyle(AppTheme.textBase)
-                .textInputAutocapitalization(.never)
-                .autocorrectionDisabled()
-                .accessibilityLabel("\(title) API key")
-
-                Button {
-                    isRevealed.toggle()
-                } label: {
-                    Image(systemName: isRevealed ? "eye.slash" : "eye")
-                        .font(.system(size: 14))
-                        .foregroundStyle(AppTheme.textMuted)
-                        .frame(width: 36, height: 36)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel(isRevealed ? "Hide \(title) API key" : "Show \(title) API key")
-            }
-        }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 12)
-    }
-}
-
-private struct PlainConnectionBadge: View {
-    let name: String
-    let result: KeyCheckResult
-
-    var body: some View {
-        HStack(spacing: 5) {
-            PlainStatusDot(color: result.isValid ? AppTheme.success : AppTheme.danger, size: 6)
-            Text(result.isValid ? "\(name) OK" : "\(name): \(result.detail)")
-                .font(.caption)
-                .foregroundStyle(result.isValid ? AppTheme.textMuted : AppTheme.danger)
-                .lineLimit(2)
-        }
-    }
-}
 
 private struct HistoryDetailSheet: View {
     private enum CopiedKind: Equatable {

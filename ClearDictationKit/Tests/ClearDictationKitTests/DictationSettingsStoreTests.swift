@@ -21,8 +21,6 @@ struct DictationSettingsStoreTests {
         #expect(store.loadConfig() == .default)
         #expect(DictationConfig.default.transcriptionEngine == .cohereNano)
         #expect(DictationConfig.default.provider == .applePrivateCloud)
-        #expect(DictationConfig.default.model == CleanupProvider.applePrivateCloud.defaultModel)
-        #expect(APIKeys().isReady(for: .default) == true)
         #expect(DictationLanguage.resolved(from: "en") == .english)
         #expect(DictationLanguage.resolved(from: "es") == .spanish)
         #expect(DictationLanguage.resolved(from: "es-MX") == .spanish)
@@ -36,11 +34,7 @@ struct DictationSettingsStoreTests {
 
         let custom = DictationConfig(
             transcriptionEngine: .appleSpeech,
-            provider: .anthropic,
-            model: "claude-sonnet-5-5",
-            openAIServiceTier: .standard,
-            reasoningEffort: .high,
-            enablePromptCache: false,
+            provider: .appleIntelligence,
             language: "es",
             vocabulary: ["Oso": "My dog", "Shamir": "My first name"],
             customDictionaries: [workDict],
@@ -55,17 +49,14 @@ struct DictationSettingsStoreTests {
         #expect(store.loadConfig() == custom)
     }
 
-    @Test("Partial config JSON decodes with sensible defaults")
+    @Test("Partial and legacy BYOK config JSON migrates cleanly to Apple Private Cloud")
     func partialConfigDecode() throws {
-        let partialJSON = Data(#"{"provider":"gemini","language":"fr"}"#.utf8)
-        let decoded = try JSONDecoder().decode(DictationConfig.self, from: partialJSON)
+        let legacyBYOKJSON = Data(#"{"provider":"gemini","model":"gemini-4-hydrogen","reasoningEffort":"high","openAIServiceTier":"fast","enablePromptCache":false,"language":"es"}"#.utf8)
+        let decoded = try JSONDecoder().decode(DictationConfig.self, from: legacyBYOKJSON)
 
         #expect(decoded.transcriptionEngine == .cohereNano)
-        #expect(decoded.provider == .gemini)
-        #expect(decoded.model == CleanupProvider.gemini.defaultModel)
-        #expect(decoded.language == "fr")
-        #expect(decoded.enablePromptCache == true)
-        #expect(decoded.reasoningEffort == .low)
+        #expect(decoded.provider == .applePrivateCloud)
+        #expect(decoded.language == "es")
         #expect(decoded.saveHistory == true)
         #expect(decoded.autoStartOnOpen == false)
         #expect(decoded.fallbackToAppleOnDeviceCleanup == false)
@@ -197,13 +188,15 @@ struct DictationSettingsStoreTests {
         #expect(futureItem.transcriptionEngine == nil)
     }
 
-    @Test("Legacy cloud STT engine rawValues migrate cleanly to Cohere Nano")
+    @Test("Legacy cloud STT and BYOK provider rawValues migrate cleanly to Cohere Nano and Apple Private Cloud")
     func legacyCloudSTTMigration() throws {
-        for legacy in ["groqWhisper", "openAITranscribe", "geminiTranscribe", "geminiNativeAudio"] {
-            let json = Data(#"{"transcriptionEngine":"\#(legacy)","provider":"openAI","language":"en"}"#.utf8)
-            let decoded = try JSONDecoder().decode(DictationConfig.self, from: json)
-            #expect(decoded.transcriptionEngine == .cohereNano)
-            #expect(decoded.provider == .openAI)
+        for legacySTT in ["groqWhisper", "openAITranscribe", "geminiTranscribe", "geminiNativeAudio"] {
+            for legacyProvider in ["openAI", "anthropic", "gemini"] {
+                let json = Data(#"{"transcriptionEngine":"\#(legacySTT)","provider":"\#(legacyProvider)","language":"en"}"#.utf8)
+                let decoded = try JSONDecoder().decode(DictationConfig.self, from: json)
+                #expect(decoded.transcriptionEngine == .cohereNano)
+                #expect(decoded.provider == .applePrivateCloud)
+            }
         }
     }
 
@@ -218,8 +211,8 @@ struct DictationSettingsStoreTests {
             rawTranscript: "um first",
             cleanedText: "First.",
             transcriptionEngine: .cohereNano,
-            provider: .openAI,
-            model: "gpt-6.2-sol",
+            provider: .applePrivateCloud,
+            model: "Apple Private Cloud",
             transcriptionMs: 420,
             cleanupMs: 850,
             cachedInputTokens: 1080
@@ -228,8 +221,8 @@ struct DictationSettingsStoreTests {
             rawTranscript: "uh second",
             cleanedText: "Second.",
             transcriptionEngine: .appleSpeech,
-            provider: .anthropic,
-            model: "claude-sonnet-5-5",
+            provider: .appleIntelligence,
+            model: "Apple On-Device",
             transcriptionMs: 390,
             cleanupMs: 1120,
             cachedInputTokens: nil
@@ -292,30 +285,5 @@ struct DictationSettingsStoreTests {
 
         store.clearHeldDictation()
         #expect(store.loadHeldDictation() == nil)
-    }
-
-    @Test("APIKeys resolves 1-key cleanup readiness per provider")
-    func apiKeysReadiness() {
-        let keys = APIKeys(openAI: "sk_oa", anthropic: "   ", gemini: "AIza_gm")
-
-        #expect(keys.cleanupKey(for: .openAI) == "sk_oa")
-        #expect(keys.cleanupKey(for: .anthropic) == "   ")
-        #expect(keys.cleanupKey(for: .gemini) == "AIza_gm")
-
-        #expect(keys.isReady(for: .openAI) == true)
-        #expect(keys.isReady(for: .anthropic) == false)
-        #expect(keys.isReady(for: .gemini) == true)
-        #expect(APIKeys().isReady(for: .applePrivateCloud) == true)
-        #expect(APIKeys().isReady(for: .appleIntelligence) == true)
-
-        var openAIConfig = DictationConfig.default
-        openAIConfig.provider = .openAI
-        #expect(keys.isReady(for: openAIConfig) == true)
-        #expect(keys.missingKeyDescription(for: openAIConfig) == nil)
-
-        var anthropicConfig = DictationConfig.default
-        anthropicConfig.provider = .anthropic
-        #expect(keys.isReady(for: anthropicConfig) == false)
-        #expect(keys.missingKeyDescription(for: anthropicConfig) == "Anthropic")
     }
 }
