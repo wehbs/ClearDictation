@@ -56,12 +56,33 @@ targets:
     dependencies:
       - package: ClearDictationKit
 
+  ClearDictationTests:
+    type: bundle.unit-test
+    platform: iOS
+    sources:
+      - path: ClearDictationTests
+      - path: ClearDictationKeyboard/KeyboardWebCapture.swift
+      - path: ClearDictationKeyboard/KeyboardViewModel.swift
+      - path: ClearDictationKeyboard/KeyboardLocalSTTRunner.swift
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: wehbellc.ClearDictation.Tests
+        DEVELOPMENT_TEAM: 2JRPLKN666
+        SWIFT_VERSION: "6.0"
+        TARGETED_DEVICE_FAMILY: "1,2"
+        GENERATE_INFOPLIST_FILE: YES
+        CODE_SIGN_STYLE: Automatic
+    dependencies:
+      - target: ClearDictation
+      - package: ClearDictationKit
+
 schemes:
   ClearDictation:
     build:
       targets:
         ClearDictation: all
         ClearDictationKeyboard: all
+        ClearDictationTests: [test]
     run:
       config: Debug
     test:

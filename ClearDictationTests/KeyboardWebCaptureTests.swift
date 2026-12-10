@@ -1,0 +1,225 @@
+import ClearDictationKit
+import Foundation
+import Testing
+import UIKit
+import WebKit
+
+/// End-to-end `WKWebView` capture regression tests running on iOS Simulator.
+/// Exercises the real HTML/JS capture engine, `WKScriptMessageHandler` generation filtering,
+/// `AudioWorkletNode` + `ScriptProcessorNode` downsampling, `AudioWAVWriter`, and timeout cancellation.
+@Suite("KeyboardWebCapture")
+@MainActor
+struct KeyboardWebCaptureTests {
+
+    private func makeHostContainer() -> UIView {
+        let container = UIView(frame: CGRect(x: 0, y: 0, width: 320, height: 154))
+        if let window = UIApplication.shared.connectedScenes
+            .compactMap({ $0 as? UIWindowScene })
+            .flatMap(\.windows)
+            .first(where: \.isKeyWindow)
+            ?? UIApplication.shared.connectedScenes
+            .compactMap({ $0 as? UIWindowScene })
+            .flatMap(\.windows)
+            .first {
+            window.addSubview(container)
+        }
+        return container
+    }
+
+    private func waitUntil(
+        timeout: Duration = .seconds(6),
+        condition: @MainActor () -> Bool
+    ) async -> Bool {
+        let deadline = ContinuousClock.now + timeout
+        while ContinuousClock.now < deadline {
+            if condition() { return true }
+            try? await Task.sleep(for: .milliseconds(25))
+        }
+        return condition()
+    }
+
+    /// Returns a document-start JS script that replaces `navigator.mediaDevices.getUserMedia`
+    /// with a deterministic 440 Hz WebAudio sine stream (and optionally disables `AudioWorklet`
+    /// before page prewarm so the `ScriptProcessorNode` fallback path is genuinely exercised).
+    private func syntheticMicScript(disableAudioWorklet: Bool = false) -> String {
+        """
+        (function () {
+          const disableWorklet = \(disableAudioWorklet ? "true" : "false");
+          if (disableWorklet) {
+            try { window.AudioWorkletNode = undefined; } catch (_) {}
+            if (typeof AudioContext !== 'undefined') {
+              try {
+                Object.defineProperty(AudioContext.prototype, 'audioWorklet', {
+                  get: function () { return undefined; },
+                  configurable: true
+                });
+              } catch (_) {}
+            }
+          }
+          if (!navigator.mediaDevices) {
+            try {
+              Object.defineProperty(navigator, 'mediaDevices', {
+                value: {},
+                configurable: true
+              });
+            } catch (_) {}
+          }
+          navigator.mediaDevices.getUserMedia = async function () {
+            const Ctx = window.AudioContext || window.webkitAudioContext;
+            const srcCtx = new Ctx();
+            if (srcCtx.state === 'suspended') {
+              try { await srcCtx.resume(); } catch (_) {}
+            }
+            const osc = srcCtx.createOscillator();
+            osc.type = 'sine';
+            osc.frequency.value = 440;
+            const gain = srcCtx.createGain();
+            gain.gain.value = 0.25;
+            const dest = srcCtx.createMediaStreamDestination();
+            osc.connect(gain);
+            gain.connect(dest);
+            osc.start();
+            const stream = dest.stream;
+            stream.getTracks().forEach((t) => {
+              const origStop = t.stop.bind(t);
+              t.stop = function () {
+                try { osc.stop(); } catch (_) {}
+                try { srcCtx.close(); } catch (_) {}
+                origStop();
+              };
+            });
+            return stream;
+          };
+        })();
+        """
+    }
+
+    @Test("Start does not self-abort after startTimeoutTask cancels, produces audible 16 kHz WAV via AudioWorklet")
+    func startLiveAndStopViaAudioWorklet() async throws {
+        let host = makeHostContainer()
+        defer { host.removeFromSuperview() }
+
+        let capture = KeyboardWebCapture()
+        capture.debugAtDocumentStartScript = syntheticMicScript(disableAudioWorklet: false)
+        defer { capture.teardown() }
+
+        capture.attach(to: host)
+        var prewarmDone = false
+        capture.prewarmIfPermitted(hasFullAccess: true) {
+            prewarmDone = true
+        }
+        #expect(await waitUntil(timeout: .seconds(6)) { prewarmDone && capture.debugIsPageLoaded })
+
+        var didGoLive = false
+        var peakCount = 0
+        var receivedError: String?
+
+        try await capture.startCapture(
+            voiceIsolation: true,
+            onLive: { didGoLive = true },
+            onLevel: { _ in peakCount += 1 },
+            onError: { receivedError = $0 }
+        )
+
+        // Regression guard: `finishStart(.success)` cancels `startTimeoutTask`.
+        // Previously missing `!Task.isCancelled` caused `abortStart(stopJS: true)` 2 ms later!
+        let genAfterStart = capture.debugCaptureGeneration
+        try? await Task.sleep(for: .milliseconds(450))
+        #expect(receivedError == nil)
+        #expect(capture.isBusy == true)
+        #expect(capture.debugCaptureGeneration == genAfterStart)
+        #expect(didGoLive == true)
+        #expect(peakCount > 0)
+
+        let result = try #require(await capture.stopCapture())
+        defer { try? FileManager.default.removeItem(at: result.wavURL) }
+
+        #expect(capture.isBusy == false)
+        #expect(result.frames > 1_600)
+        #expect(result.durationSeconds >= 0.2)
+        let energy = try AudioWAVWriter.analyzeEnergy(at: result.wavURL)
+        #expect(energy.hasAudibleAudio == true)
+    }
+
+    @Test("Falls back seamlessly to ScriptProcessorNode when AudioWorklet is unavailable")
+    func scriptProcessorFallbackCapturesAudibleAudio() async throws {
+        let host = makeHostContainer()
+        defer { host.removeFromSuperview() }
+
+        let capture = KeyboardWebCapture()
+        capture.debugAtDocumentStartScript = syntheticMicScript(disableAudioWorklet: true)
+        defer { capture.teardown() }
+
+        capture.attach(to: host)
+        var loaded = false
+        capture.prewarmIfPermitted(hasFullAccess: true) {
+            loaded = true
+        }
+        #expect(await waitUntil(timeout: .seconds(6)) { loaded && capture.debugIsPageLoaded })
+
+        let webView = try #require(capture.debugWebView)
+        let workletUndefined = try await webView.evaluateJavaScript("typeof AudioWorkletNode === 'undefined'") as? Bool
+        #expect(workletUndefined == true)
+
+        var didGoLive = false
+        var receivedError: String?
+        try await capture.startCapture(
+            voiceIsolation: false,
+            onLive: { didGoLive = true },
+            onLevel: { _ in },
+            onError: { receivedError = $0 }
+        )
+
+        try? await Task.sleep(for: .milliseconds(450))
+        #expect(receivedError == nil)
+        #expect(didGoLive == true)
+
+        let result = try #require(await capture.stopCapture())
+        defer { try? FileManager.default.removeItem(at: result.wavURL) }
+        #expect(result.frames > 1_600)
+        let energy = try AudioWAVWriter.analyzeEnergy(at: result.wavURL)
+        #expect(energy.hasAudibleAudio == true)
+    }
+
+    @Test("Cancel immediately invalidates generation and leaves capture idle for next session")
+    func cancelAndRestartSucceedsCleanly() async throws {
+        let host = makeHostContainer()
+        defer { host.removeFromSuperview() }
+
+        let capture = KeyboardWebCapture()
+        capture.debugAtDocumentStartScript = syntheticMicScript()
+        defer { capture.teardown() }
+
+        capture.attach(to: host)
+        var loaded = false
+        capture.prewarmIfPermitted(hasFullAccess: true) {
+            loaded = true
+        }
+        #expect(await waitUntil(timeout: .seconds(6)) { loaded && capture.debugIsPageLoaded })
+
+        try await capture.startCapture(
+            voiceIsolation: true,
+            onLive: {},
+            onLevel: { _ in },
+            onError: { _ in }
+        )
+        let firstGen = capture.debugCaptureGeneration
+        capture.cancelCapture()
+        #expect(capture.isBusy == false)
+        #expect(capture.debugCaptureGeneration > firstGen)
+
+        // Second session after cancel starts and finishes cleanly.
+        var secondLive = false
+        try await capture.startCapture(
+            voiceIsolation: true,
+            onLive: { secondLive = true },
+            onLevel: { _ in },
+            onError: { _ in }
+        )
+        try? await Task.sleep(for: .milliseconds(350))
+        #expect(secondLive == true)
+        let result = try #require(await capture.stopCapture())
+        defer { try? FileManager.default.removeItem(at: result.wavURL) }
+        #expect(result.frames > 800)
+    }
+}

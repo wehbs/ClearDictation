@@ -18,6 +18,13 @@
         "identifier" : "ClearDictationKitTests",
         "name" : "ClearDictationKitTests"
       }
+    },
+    {
+      "target" : {
+        "containerPath" : "container:ClearDictation.xcodeproj",
+        "identifier" : "4A093C9F2B9A994F773422CC",
+        "name" : "ClearDictationTests"
+      }
     }
   ],
   "version" : 1

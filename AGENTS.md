@@ -7,7 +7,7 @@ Voice-first iOS custom keyboard (`ClearDictationKeyboard`) + SwiftUI companion a
 - **Bundle IDs:** `wehbellc.ClearDictation` (app), `wehbellc.ClearDictation.Keyboard` (keyboard extension)
 - **App Group:** `group.wehbellc.ClearDictation`
 - **Keychain Service:** `wehbellc.ClearDictation.secrets` (`AfterFirstUnlockThisDeviceOnly` on iOS, Access Group `$(AppIdentifierPrefix)wehbellc.ClearDictation` when signed; graceful fallback without access group on unsigned simulator builds)
-- **Project Generator:** `xcodegen generate` from `project.yml` (includes `ClearDictation.xctestplan` running `ClearDictationKitTests`)
+- **Project Generator:** `xcodegen generate` from `project.yml` (includes `ClearDictation.xctestplan` running `ClearDictationKitTests` + `ClearDictationTests` on iOS Simulator)
 - **In-Keyboard Mic Capture:** Invisible `2×2 px` `WKWebView` (`WKUIDelegate` granting `.microphone`) using `getUserMedia` + `AudioWorkletNode` with anti-aliased boxcar 16 kHz mono PCM downsampling streamed via `WKScriptMessageHandler` to Swift WAV writer — avoids app-switching on iOS 27+.
 - **Pipeline:**
   1. **On-Device Speech-to-Text:** Cohere Transcribe 2.0 Nano (418 MB Core ML Neural Engine model stored in the App Group container) or built-in Apple Speech (`SpeechAnalyzer` + `SpeechTranscriber`), with local silence-energy gating (`AudioWAVWriter.analyzeEnergy`).

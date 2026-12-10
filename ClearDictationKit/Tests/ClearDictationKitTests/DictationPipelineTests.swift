@@ -651,7 +651,7 @@ struct DictationPipelineTests {
         }
     }
 
-    @Test("CohereNanoModelStore language token mapping and LoadGuard crash detection")
+    @Test("CohereNanoModelStore language token mapping, memory budgets, and 2-strike per-build LoadGuard")
     func cohereNanoStoreAndLoadGuard() {
         #expect(CohereNanoModelStore.tokenID(for: "en") == 62)
         #expect(CohereNanoModelStore.tokenID(for: "en-US") == 62)
@@ -659,16 +659,55 @@ struct DictationPipelineTests {
         #expect(CohereNanoModelStore.tokenID(for: "auto") == CohereNanoModelStore.autoLanguageTokenID)
         #expect(CohereNanoModelStore.tokenID(for: "sv") == CohereNanoModelStore.autoLanguageTokenID)
 
-        let guardPrefix = "test.cohereNano.guard.\(UUID().uuidString)"
-        let loadGuard = CohereNanoLoadGuard(suiteName: nil, keyPrefix: guardPrefix)
-        defer { loadGuard.reset() }
+        // Memory budget gates (mirrors Hex's 131 MB limit / 58 MB load / 24 MB + 128 KB/s transcribe).
+        let mb: UInt64 = 1 << 20
+        #expect(CohereNanoModelStore.allowsKeyboardModelLoad(
+            snapshot: .init(footprint: 90 * mb, available: 60 * mb, neural: 0)
+        ) == true)
+        #expect(CohereNanoModelStore.allowsKeyboardModelLoad(
+            snapshot: .init(footprint: 90 * mb, available: 45 * mb, neural: 0)
+        ) == false) // available < 58 MB
+        #expect(CohereNanoModelStore.allowsKeyboardModelLoad(
+            snapshot: .init(footprint: 60 * mb, available: 60 * mb, neural: 0)
+        ) == false) // limit 120 MB < 131 MB
+        #expect(CohereNanoModelStore.allowsKeyboardModelLoad(
+            snapshot: .init(footprint: 0, available: 0, neural: 0)
+        ) == true) // simulator / unlimited
 
-        #expect(!loadGuard.lastLoadWasInterrupted)
-        loadGuard.beginLoad()
-        loadGuard.noteLaunch()
-        #expect(loadGuard.lastLoadWasInterrupted)
-        loadGuard.finishLoad(succeeded: true)
-        #expect(!loadGuard.lastLoadWasInterrupted)
+        #expect(CohereNanoModelStore.allowsKeyboardTranscription(
+            audioSeconds: 10,
+            snapshot: .init(footprint: 110 * mb, available: 30 * mb, neural: 250 * mb)
+        ) == true)
+        #expect(CohereNanoModelStore.allowsKeyboardTranscription(
+            audioSeconds: 40,
+            snapshot: .init(footprint: 80 * mb, available: 90 * mb, neural: 250 * mb)
+        ) == false) // > 35s single-window cap
+        #expect(CohereNanoModelStore.allowsKeyboardTranscription(
+            audioSeconds: 20,
+            snapshot: .init(footprint: 115 * mb, available: 25 * mb, neural: 250 * mb)
+        ) == false) // needs 24 MB + 2.5 MB = 26.5 MB
+
+        // 2-strike per-build LoadGuard.
+        let guardPrefix = "test.cohereNano.guard.\(UUID().uuidString)"
+        let build24 = CohereNanoLoadGuard(suiteName: nil, keyPrefix: guardPrefix, build: "24")
+        defer { build24.reset() }
+
+        #expect(!build24.lastLoadWasInterrupted)
+        // First interruption alone does not lock out.
+        build24.beginLoad()
+        build24.noteLaunch()
+        #expect(!build24.lastLoadWasInterrupted)
+        // Second consecutive interruption sets aside for this build.
+        build24.beginLoad()
+        build24.noteLaunch()
+        #expect(build24.lastLoadWasInterrupted)
+        // Updating to a newer build automatically clears the prior build's lockout.
+        let build25 = CohereNanoLoadGuard(suiteName: nil, keyPrefix: guardPrefix, build: "25")
+        #expect(!build25.lastLoadWasInterrupted)
+        // Successful load clears any interruption state.
+        build25.beginLoad()
+        build25.finishLoad(succeeded: true)
+        #expect(!build25.lastLoadWasInterrupted)
     }
 
     @Test("Apple On-Device provider runs with zero API keys, builds compact budgeted instructions, and falls back cleanly on guardrail")

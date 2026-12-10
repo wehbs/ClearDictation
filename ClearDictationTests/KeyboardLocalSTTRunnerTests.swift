@@ -1,0 +1,81 @@
+import ClearDictationKit
+import Foundation
+import Testing
+
+/// Regression tests for `CohereNanoLoadGuard` leak prevention and `KeyboardLocalSTTRunner`
+/// memory/duration gating.
+@Suite("KeyboardLocalSTTRunner & LoadGuard")
+struct KeyboardLocalSTTRunnerTests {
+
+    @Test("Cancelled or failed load never leaks loading flag into a false memory lockout")
+    func cancelledLoadDoesNotTriggerFalseMemoryLockout() {
+        let prefix = "test.cleardictation.runner.guard.\(UUID().uuidString)"
+        let loadGuard = CohereNanoLoadGuard(suiteName: nil, keyPrefix: prefix, build: "25")
+        defer { loadGuard.reset() }
+
+        // Simulate 5 repeated cancelled/failed loads that properly unwind via defer { finishLoad(succeeded: false) }.
+        for _ in 0..<5 {
+            loadGuard.beginLoad()
+            loadGuard.finishLoad(succeeded: false)
+            // Next process launch must see loading == false and never trip lockout.
+            loadGuard.noteLaunch()
+            #expect(loadGuard.lastLoadWasInterrupted == false)
+        }
+    }
+
+    @Test("Two consecutive genuine process kills trip lockout, and a newer build auto-clears it")
+    func twoStrikeLockoutAndBuildAutoReset() {
+        let prefix = "test.cleardictation.runner.lockout.\(UUID().uuidString)"
+        let build25 = CohereNanoLoadGuard(suiteName: nil, keyPrefix: prefix, build: "25")
+        defer { build25.reset() }
+
+        // Strike 1: process killed mid-load (no finishLoad).
+        build25.beginLoad()
+        build25.noteLaunch()
+        #expect(build25.lastLoadWasInterrupted == false)
+
+        // Strike 2: second consecutive kill mid-load -> paused for this build.
+        build25.beginLoad()
+        build25.noteLaunch()
+        #expect(build25.lastLoadWasInterrupted == true)
+
+        // New build automatically gets a clean slate.
+        let build26 = CohereNanoLoadGuard(suiteName: nil, keyPrefix: prefix, build: "26")
+        #expect(build26.lastLoadWasInterrupted == false)
+    }
+
+    @Test("Memory budget rejects constrained host keyboards and clips over 35 seconds")
+    func keyboardMemoryBudgetGates() {
+        let mb: UInt64 = 1 << 20
+
+        // Typical 8 GB+ iPhone keyboard (177 MB limit, 110 MB free): safe to load & transcribe.
+        let healthy = CohereNanoModelStore.KeyboardMemorySnapshot(
+            footprint: 67 * mb,
+            available: 110 * mb,
+            neural: 0
+        )
+        #expect(CohereNanoModelStore.allowsKeyboardModelLoad(snapshot: healthy) == true)
+        #expect(CohereNanoModelStore.allowsKeyboardTranscription(audioSeconds: 15, snapshot: healthy) == true)
+        #expect(CohereNanoModelStore.allowsKeyboardTranscription(audioSeconds: 35, snapshot: healthy) == true)
+        #expect(CohereNanoModelStore.allowsKeyboardTranscription(audioSeconds: 35.1, snapshot: healthy) == false)
+
+        // Constrained keyboard (70 MB limit — e.g. 6 GB iPhone or strict host): must never attempt load.
+        let constrained = CohereNanoModelStore.KeyboardMemorySnapshot(
+            footprint: 20 * mb,
+            available: 50 * mb,
+            neural: 0
+        )
+        #expect(CohereNanoModelStore.allowsKeyboardModelLoad(snapshot: constrained) == false)
+        #expect(CohereNanoModelStore.allowsKeyboardTranscription(audioSeconds: 5, snapshot: constrained) == false)
+
+        // Healthy limit (160 MB) but currently only 35 MB free: do not start a 42 MB load spike,
+        // yet an already-loaded model can still transcribe a short 10s clip (needs 25.25 MB).
+        let busy = CohereNanoModelStore.KeyboardMemorySnapshot(
+            footprint: 125 * mb,
+            available: 35 * mb,
+            neural: 220 * mb
+        )
+        #expect(CohereNanoModelStore.allowsKeyboardModelLoad(snapshot: busy) == false)
+        #expect(CohereNanoModelStore.allowsKeyboardTranscription(audioSeconds: 10, snapshot: busy) == true)
+    }
+}

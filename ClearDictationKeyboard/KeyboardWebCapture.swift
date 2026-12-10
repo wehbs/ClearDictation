@@ -4,10 +4,29 @@ import os
 import UIKit
 import WebKit
 
-/// Captures 16-bit mono PCM audio inside the keyboard extension using an invisible `WKWebView`
-/// (`getUserMedia` + `AudioWorkletNode`) and streams chunks directly into `AudioWAVWriter`.
+/// Abstraction over in-keyboard audio capture so `KeyboardViewModel` can be deterministically
+/// unit-tested while `KeyboardWebCapture` drives real `WKWebView` capture in production & integration tests.
 @MainActor
-final class KeyboardWebCapture: NSObject {
+protocol KeyboardAudioCapturing: AnyObject {
+    var isBusy: Bool { get }
+    func attach(to view: UIView)
+    func prewarmIfPermitted(hasFullAccess: Bool, onReady: (@MainActor () -> Void)?)
+    func startCapture(
+        voiceIsolation: Bool,
+        onLive: @escaping @MainActor () -> Void,
+        onLevel: @escaping @MainActor (Float) -> Void,
+        onError: @escaping @MainActor (String) -> Void
+    ) async throws
+    func stopCapture() async -> KeyboardWebCapture.CaptureResult?
+    func cancelCapture()
+    func teardown()
+}
+
+/// Captures 16-bit mono PCM audio inside the keyboard extension using an invisible `WKWebView`
+/// (`getUserMedia` + `AudioWorkletNode`, with `ScriptProcessorNode` fallback) and streams chunks
+/// directly into `AudioWAVWriter`.
+@MainActor
+final class KeyboardWebCapture: NSObject, KeyboardAudioCapturing {
     struct CaptureResult: Sendable {
         let wavURL: URL
         let frames: Int64
@@ -43,6 +62,7 @@ final class KeyboardWebCapture: NSObject {
         }
     }
 
+    private static let logger = Logger(subsystem: "wehbellc.ClearDictation", category: "WebCapture")
     private static let messageHandlerName = "capture"
     private static let captureBaseURL = URL(string: "https://keyboard.cleardictation.local/")!
 
@@ -74,6 +94,14 @@ final class KeyboardWebCapture: NSObject {
     var isBusy: Bool {
         isCapturing || wavWriter != nil || startContinuation != nil || stopContinuation != nil
     }
+
+    #if DEBUG
+    /// Exposes the underlying `WKWebView` and document-start script hook in debug/test builds.
+    var debugWebView: WKWebView? { webView }
+    var debugIsPageLoaded: Bool { isPageLoaded }
+    var debugCaptureGeneration: UInt64 { captureGeneration }
+    var debugAtDocumentStartScript: String?
+    #endif
 
     /// Attaches the invisible `2x2 px` `WKWebView` to the keyboard's root view.
     func attach(to view: UIView) {
@@ -143,6 +171,7 @@ final class KeyboardWebCapture: NSObject {
         isCapturing = true
 
         let jsCommand = "void window.clearDictationStart({ generation: \(generation), voiceIsolation: \(voiceIsolation ? "true" : "false") }); true;"
+        Self.logger.notice("startCapture gen=\(generation, privacy: .public) pageLoaded=\(self.isPageLoaded, privacy: .public)")
 
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
             startContinuation = continuation
@@ -150,7 +179,10 @@ final class KeyboardWebCapture: NSObject {
             startTimeoutTask?.cancel()
             startTimeoutTask = Task { @MainActor [weak self] in
                 try? await Task.sleep(for: .seconds(8))
-                guard let self, self.captureGeneration == generation else { return }
+                guard let self,
+                      !Task.isCancelled,
+                      self.captureGeneration == generation,
+                      self.startContinuation != nil else { return }
                 self.abortStart(with: CaptureError.startTimedOut, stopJS: true)
             }
 
@@ -181,7 +213,10 @@ final class KeyboardWebCapture: NSObject {
                 stopTimeoutTask?.cancel()
                 stopTimeoutTask = Task { @MainActor [weak self] in
                     try? await Task.sleep(for: .milliseconds(900))
-                    guard let self, self.captureGeneration == generation else { return }
+                    guard let self,
+                          !Task.isCancelled,
+                          self.captureGeneration == generation,
+                          self.stopContinuation != nil else { return }
                     self.finishStop()
                 }
 
@@ -225,6 +260,7 @@ final class KeyboardWebCapture: NSObject {
 
     /// Immediately cancels active capture and discards any buffered audio file.
     func cancelCapture() {
+        Self.logger.notice("cancelCapture gen=\(self.captureGeneration, privacy: .public) capturing=\(self.isCapturing, privacy: .public) hasStart=\(self.startContinuation != nil, privacy: .public)")
         captureGeneration &+= 1
         isCapturing = false
         didNotifyLive = false
@@ -288,6 +324,15 @@ final class KeyboardWebCapture: NSObject {
             let controller = WKUserContentController()
             let weakHandler = WeakScriptMessageHandler(delegate: self)
             controller.add(weakHandler, name: Self.messageHandlerName)
+            #if DEBUG
+            if let script = debugAtDocumentStartScript {
+                controller.addUserScript(WKUserScript(
+                    source: script,
+                    injectionTime: .atDocumentStart,
+                    forMainFrameOnly: true
+                ))
+            }
+            #endif
 
             let config = WKWebViewConfiguration()
             config.userContentController = controller
@@ -334,7 +379,8 @@ final class KeyboardWebCapture: NSObject {
         let waiterID = UUID()
         let timeoutTask = Task { @MainActor [weak self] in
             try? await Task.sleep(for: .seconds(7))
-            self?.failPageReadyWaiter(id: waiterID, with: CaptureError.startTimedOut)
+            guard let self, !Task.isCancelled else { return }
+            self.failPageReadyWaiter(id: waiterID, with: CaptureError.startTimedOut)
         }
         defer { timeoutTask.cancel() }
 
@@ -380,6 +426,7 @@ final class KeyboardWebCapture: NSObject {
     }
 
     private func abortStart(with error: Error, stopJS: Bool) {
+        Self.logger.error("abortStart gen=\(self.captureGeneration, privacy: .public) stopJS=\(stopJS, privacy: .public) err=\(error.localizedDescription, privacy: .public)")
         captureGeneration &+= 1
         isCapturing = false
         if stopJS, let webView, isPageLoaded {
@@ -444,8 +491,12 @@ extension KeyboardWebCapture: WKScriptMessageHandler {
 
         // Ignore stale JS messages belonging to a superseded or cancelled capture generation.
         if let genNumber = payload["generation"] as? NSNumber {
+            if type != "pcm" {
+                Self.logger.notice("didReceive type=\(type, privacy: .public) msgGen=\(genNumber.uint64Value, privacy: .public) curGen=\(self.captureGeneration, privacy: .public) payload=\(String(describing: payload), privacy: .public)")
+            }
             guard genNumber.uint64Value == captureGeneration else { return }
         } else {
+            Self.logger.error("didReceive missing generation type=\(type, privacy: .public)")
             return
         }
 
@@ -465,7 +516,7 @@ extension KeyboardWebCapture: WKScriptMessageHandler {
                 liveFallbackTask?.cancel()
                 liveFallbackTask = Task { @MainActor [weak self] in
                     try? await Task.sleep(for: .milliseconds(350))
-                    guard let self, self.captureGeneration == generation else { return }
+                    guard let self, !Task.isCancelled, self.captureGeneration == generation else { return }
                     self.notifyLiveIfNeeded()
                 }
                 finishStart(with: .success(()))
@@ -617,6 +668,8 @@ private extension KeyboardWebCapture {
       let sourceNode = null;
       let sinkNode = null;
       let workletNode = null;
+      let scriptNode = null;
+      let scriptFlushFn = null;
       let workletBlobURL = null;
       let interruptionTimer = null;
       let flushResolver = null;
@@ -827,6 +880,12 @@ private extension KeyboardWebCapture {
           try { workletNode.disconnect(); } catch (_) {}
           workletNode = null;
         }
+        if (scriptNode) {
+          try { scriptNode.onaudioprocess = null; } catch (_) {}
+          try { scriptNode.disconnect(); } catch (_) {}
+          scriptNode = null;
+        }
+        scriptFlushFn = null;
         if (sourceNode) {
           try { sourceNode.disconnect(); } catch (_) {}
           sourceNode = null;
@@ -962,41 +1021,113 @@ private extension KeyboardWebCapture {
             sinkNode.connect(activeCtx.destination);
           }
 
-          if (!workletModuleLoaded) {
-            throw new Error('AudioWorklet could not initialize.');
-          }
-
-          const node = new AudioWorkletNode(activeCtx, 'cleardictation-processor', {
-            numberOfInputs: 1,
-            numberOfOutputs: 1,
-            channelCount: 1,
-            processorOptions: {
-              inputRate: activeCtx.sampleRate,
-              targetRate: outputRate,
-              chunkSize: CHUNK_SAMPLES
-            }
-          });
-
-          node.port.onmessage = (event) => {
-            if (sessionId !== activeSessionId) return;
-            const data = event.data;
-            if (!data) return;
-            if (data.type === 'live') {
-              post({ type: 'live' }, generation);
-            } else if (data.type === 'chunk' && data.buffer) {
-              postPCM(new Int16Array(data.buffer), data.peak, generation);
-            } else if (data.type === 'flushed') {
-              if (flushResolver) {
-                const resolve = flushResolver;
-                flushResolver = null;
-                resolve();
+          if (workletModuleLoaded) {
+            const node = new AudioWorkletNode(activeCtx, 'cleardictation-processor', {
+              numberOfInputs: 1,
+              numberOfOutputs: 1,
+              channelCount: 1,
+              processorOptions: {
+                inputRate: activeCtx.sampleRate,
+                targetRate: outputRate,
+                chunkSize: CHUNK_SAMPLES
               }
-            }
-          };
+            });
 
-          sourceNode.connect(node);
-          node.connect(sinkNode);
-          workletNode = node;
+            node.port.onmessage = (event) => {
+              if (sessionId !== activeSessionId) return;
+              const data = event.data;
+              if (!data) return;
+              if (data.type === 'live') {
+                post({ type: 'live' }, generation);
+              } else if (data.type === 'chunk' && data.buffer) {
+                postPCM(new Int16Array(data.buffer), data.peak, generation);
+              } else if (data.type === 'flushed') {
+                if (flushResolver) {
+                  const resolve = flushResolver;
+                  flushResolver = null;
+                  resolve();
+                }
+              }
+            };
+
+            sourceNode.connect(node);
+            node.connect(sinkNode);
+            workletNode = node;
+          } else if (typeof activeCtx.createScriptProcessor === 'function') {
+            // Fallback for WebKit contexts where blob AudioWorklet modules are unavailable.
+            const ratio = activeCtx.sampleRate / outputRate;
+            const invRatio = 1.0 / ratio;
+            const bufferFrames = activeCtx.sampleRate <= 24000 ? 1024 : 4096;
+            const outBuffer = new Int16Array(CHUNK_SAMPLES);
+            let outIndex = 0;
+            let peak = 0;
+            let accum = 0;
+            let weightRemaining = ratio;
+            let sentLive = false;
+
+            const pushSample = (sample) => {
+              const abs = sample < 0 ? -sample : sample;
+              if (abs > peak) peak = abs;
+              const clamped = Math.max(-1, Math.min(1, sample));
+              outBuffer[outIndex++] = clamped < 0 ? Math.round(clamped * 32768) : Math.round(clamped * 32767);
+              if (outIndex >= CHUNK_SAMPLES) {
+                const payload = outBuffer.slice(0, outIndex);
+                const currentPeak = peak;
+                outIndex = 0;
+                peak = 0;
+                postPCM(payload, currentPeak, generation);
+              }
+            };
+
+            const processor = activeCtx.createScriptProcessor(bufferFrames, 1, 1);
+            processor.onaudioprocess = (event) => {
+              if (sessionId !== activeSessionId) return;
+              const channel = event.inputBuffer.getChannelData(0);
+              if (!channel || channel.length === 0) return;
+              if (!sentLive) {
+                sentLive = true;
+                post({ type: 'live' }, generation);
+              }
+              if (ratio <= 1.0 + 1e-6) {
+                for (let i = 0; i < channel.length; i++) {
+                  pushSample(channel[i]);
+                }
+                return;
+              }
+              for (let i = 0; i < channel.length; i++) {
+                const sample = channel[i];
+                let sampleWeight = 1.0;
+                while (sampleWeight > 0) {
+                  if (sampleWeight >= weightRemaining) {
+                    accum += sample * weightRemaining;
+                    pushSample(accum * invRatio);
+                    sampleWeight -= weightRemaining;
+                    accum = 0;
+                    weightRemaining = ratio;
+                  } else {
+                    accum += sample * sampleWeight;
+                    weightRemaining -= sampleWeight;
+                    sampleWeight = 0;
+                  }
+                }
+              }
+            };
+
+            sourceNode.connect(processor);
+            processor.connect(sinkNode);
+            scriptNode = processor;
+            scriptFlushFn = () => {
+              if (outIndex > 0) {
+                const payload = outBuffer.slice(0, outIndex);
+                const currentPeak = peak;
+                outIndex = 0;
+                peak = 0;
+                postPCM(payload, currentPeak, generation);
+              }
+            };
+          } else {
+            throw new Error('Audio capture processor is unavailable.');
+          }
 
           isRecording = true;
 
@@ -1101,6 +1232,8 @@ private extension KeyboardWebCapture {
                   }
                 }
               });
+            } else if (scriptFlushFn) {
+              try { scriptFlushFn(); } catch (_) {}
             }
           }
         }

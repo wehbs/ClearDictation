@@ -4,6 +4,7 @@
 // See THIRD_PARTY_NOTICES.md for full license terms.
 
 import CryptoKit
+import Darwin
 import Foundation
 #if !os(macOS)
 import os
@@ -201,11 +202,70 @@ public enum CohereNanoModelStore {
 
     // MARK: - Hardware & Memory Gates
 
+    /// Live process memory snapshot measured via `task_info(TASK_VM_INFO)` + `os_proc_available_memory()`.
+    /// Mirrors Hex's `KeyboardParakeet.memory()` so Neural Engine allocations (which live outside the
+    /// keyboard extension's Jetsam footprint ledger) can be distinguished from process RAM.
+    public struct KeyboardMemorySnapshot: Equatable, Sendable {
+        public let footprint: UInt64
+        public let available: UInt64
+        public let neural: UInt64
+
+        public var limit: UInt64 {
+            footprint &+ available
+        }
+
+        public init(footprint: UInt64, available: UInt64, neural: UInt64) {
+            self.footprint = footprint
+            self.available = available
+            self.neural = neural
+        }
+
+        public static func current() -> KeyboardMemorySnapshot {
+            #if os(macOS)
+            return KeyboardMemorySnapshot(footprint: 0, available: 0, neural: 0)
+            #else
+            var info = task_vm_info_data_t()
+            var count = mach_msg_type_number_t(
+                MemoryLayout<task_vm_info_data_t>.size / MemoryLayout<natural_t>.size
+            )
+            let result = withUnsafeMutablePointer(to: &info) {
+                $0.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
+                    task_info(mach_task_self_, task_flavor_t(TASK_VM_INFO), $0, &count)
+                }
+            }
+            let avail = UInt64(max(0, os_proc_available_memory()))
+            guard result == KERN_SUCCESS else {
+                return KeyboardMemorySnapshot(footprint: 0, available: avail, neural: 0)
+            }
+            let neuralBytes = UInt64(max(0, info.ledger_tag_neural_nofootprint))
+                &+ UInt64(max(0, info.ledger_tag_neural_nofootprint_compressed))
+            return KeyboardMemorySnapshot(
+                footprint: info.phys_footprint,
+                available: avail,
+                neural: neuralBytes
+            )
+            #endif
+        }
+    }
+
     /// 8 GB+ iPhones only inside the keyboard extension to avoid 6 GB jetsam limits.
     public static let minimumKeyboardPhysicalMemory: UInt64 = 7_000_000_000
 
-    /// Minimum free memory inside the keyboard extension before loading Core ML ANE models.
+    /// Minimum free memory inside the keyboard extension before pre-warming `WKWebView`.
     public static let minimumKeyboardAvailableMemory: UInt64 = 24 << 20
+
+    /// Keyboard process budget matching Hex's `KeyboardParakeetBudget`:
+    /// - Recording footprint (~91 MB) + transcription spike (~16 MB) + margin (24 MB) = 131 MB limit.
+    /// - Cold/warm model load spike (~42 MB) + margin (16 MB) = 58 MB available headroom.
+    /// - Transcription spike (~16 MB) + margin (8 MB) + ~128 KB/s audio working headroom.
+    public static let minimumKeyboardProcessLimit: UInt64 = 131 << 20
+    public static let minimumKeyboardLoadHeadroom: UInt64 = 58 << 20
+    public static let minimumKeyboardTranscribeHeadroom: UInt64 = 24 << 20
+    public static let keyboardAudioCostPerSecondBytes: UInt64 = (1 << 20) / 8
+    /// Single-window limit for Cohere Nano in the keyboard; longer clips stream on Apple Speech.
+    public static let maxKeyboardAudioDuration: TimeInterval = 35.0
+    /// Minimum Neural Engine ledger delta confirming Core ML loaded onto ANE rather than CPU.
+    public static let minimumNeuralEngineLedgerDelta: UInt64 = 20 << 20
 
     public static func currentAvailableMemory() -> UInt64 {
         #if os(macOS)
@@ -232,6 +292,47 @@ public enum CohereNanoModelStore {
         #else
         return currentAvailableMemory() >= minimumKeyboardAvailableMemory
         #endif
+    }
+
+    /// True when the keyboard extension has enough Jetsam budget (`limit >= 131 MB`) and free
+    /// headroom (`available >= 58 MB`) to load Cohere Nano safely without risking an OOM kill.
+    public static func allowsKeyboardModelLoad(
+        snapshot: KeyboardMemorySnapshot? = nil
+    ) -> Bool {
+        let mem: KeyboardMemorySnapshot
+        if let snapshot {
+            mem = snapshot
+        } else {
+            #if os(macOS) || targetEnvironment(simulator)
+            return true
+            #else
+            mem = .current()
+            #endif
+        }
+        guard mem.available > 0 else { return true }
+        return mem.limit >= minimumKeyboardProcessLimit && mem.available >= minimumKeyboardLoadHeadroom
+    }
+
+    /// True when a recording of `audioSeconds` can safely run through Cohere Nano inside the keyboard.
+    public static func allowsKeyboardTranscription(
+        audioSeconds: Double,
+        snapshot: KeyboardMemorySnapshot? = nil
+    ) -> Bool {
+        guard audioSeconds >= 0, audioSeconds <= maxKeyboardAudioDuration else { return false }
+        let mem: KeyboardMemorySnapshot
+        if let snapshot {
+            mem = snapshot
+        } else {
+            #if os(macOS) || targetEnvironment(simulator)
+            return true
+            #else
+            mem = .current()
+            #endif
+        }
+        guard mem.available > 0 else { return true }
+        let audioHeadroom = UInt64(max(0, audioSeconds) * Double(keyboardAudioCostPerSecondBytes))
+        let requiredAvailable = minimumKeyboardTranscribeHeadroom &+ audioHeadroom
+        return mem.limit >= minimumKeyboardProcessLimit && mem.available >= requiredAvailable
     }
 
     // MARK: - File & Checksum Utilities
@@ -327,9 +428,10 @@ public enum CohereNanoModelStore {
     }
 }
 
-/// Crash/Jetsam guard stored in App Group UserDefaults.
-/// If iOS terminates the keyboard extension mid-load, `lastLoadWasInterrupted` stays true on the
-/// next launch so the keyboard automatically falls back to Apple Speech instead of boot-looping.
+/// Crash/Jetsam guard stored in App Group UserDefaults (mirrors Hex's `ParakeetLoadGuard`).
+/// Requires two consecutive process-ending loads before setting Cohere Nano aside for 24 hours,
+/// and automatically resets when the user installs a new app build so a transient OS kill never
+/// permanently locks out the local model.
 public struct CohereNanoLoadGuard: Sendable {
     private final class DefaultsBox: @unchecked Sendable {
         let defaults: UserDefaults
@@ -340,10 +442,12 @@ public struct CohereNanoLoadGuard: Sendable {
 
     private let store: DefaultsBox
     private let keyPrefix: String
+    private let currentBuild: String
 
     public init(
         suiteName: String? = ClearDictationConstants.appGroupID,
-        keyPrefix: String = "cleardictation.cohereNano.loadGuard"
+        keyPrefix: String = "cleardictation.cohereNano.loadGuard",
+        build: String = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? ""
     ) {
         let resolved: UserDefaults
         if let suiteName, let suite = UserDefaults(suiteName: suiteName) {
@@ -353,37 +457,53 @@ public struct CohereNanoLoadGuard: Sendable {
         }
         self.store = DefaultsBox(resolved)
         self.keyPrefix = keyPrefix
+        self.currentBuild = build
     }
 
     /// Auto-clears a previous Jetsam interruption after 24 hours so one transient memory spike
     /// doesn't permanently disable Cohere Nano until reinstall.
     public static let interruptionCooldown: TimeInterval = 24 * 60 * 60
+    /// Number of consecutive interrupted loads required before pausing Cohere Nano in keyboard.
+    public static let interruptionThreshold = 2
 
     private var defaults: UserDefaults { store.defaults }
 
     private var loadingKey: String { "\(keyPrefix).loading" }
+    private var interruptionsKey: String { "\(keyPrefix).interruptions" }
     private var interruptedKey: String { "\(keyPrefix).interrupted" }
     private var interruptedAtKey: String { "\(keyPrefix).interruptedAt" }
+    private var interruptedBuildKey: String { "\(keyPrefix).interruptedBuild" }
 
     public var lastLoadWasInterrupted: Bool {
         let store = defaults
         guard store.bool(forKey: interruptedKey) else { return false }
+
+        // A new build (or legacy pre-build-tagged lockout) gets a fresh try automatically.
+        let storedBuild = store.string(forKey: interruptedBuildKey)
+        if !currentBuild.isEmpty, storedBuild != currentBuild {
+            clearInterruptionState()
+            return false
+        }
+
         let timestamp = store.double(forKey: interruptedAtKey)
         if timestamp > 0, Date().timeIntervalSince1970 - timestamp >= Self.interruptionCooldown {
-            store.set(false, forKey: interruptedKey)
-            store.removeObject(forKey: interruptedAtKey)
+            clearInterruptionState()
             return false
         }
         return true
     }
 
-    /// Call once on keyboard extension launch to convert any lingering `loading` flag into `interrupted`.
+    /// Call once on keyboard extension launch to count any lingering `loading` flag from a terminated process.
     public func noteLaunch() {
         let store = defaults
-        if store.bool(forKey: loadingKey) {
+        guard store.bool(forKey: loadingKey) else { return }
+        store.set(false, forKey: loadingKey)
+        let count = store.integer(forKey: interruptionsKey) + 1
+        store.set(count, forKey: interruptionsKey)
+        if count >= Self.interruptionThreshold {
             store.set(true, forKey: interruptedKey)
             store.set(Date().timeIntervalSince1970, forKey: interruptedAtKey)
-            store.set(false, forKey: loadingKey)
+            store.set(currentBuild, forKey: interruptedBuildKey)
         }
     }
 
@@ -395,15 +515,21 @@ public struct CohereNanoLoadGuard: Sendable {
         let store = defaults
         store.set(false, forKey: loadingKey)
         if succeeded {
-            store.set(false, forKey: interruptedKey)
-            store.removeObject(forKey: interruptedAtKey)
+            clearInterruptionState()
         }
     }
 
     public func reset() {
         let store = defaults
         store.removeObject(forKey: loadingKey)
+        clearInterruptionState()
+    }
+
+    private func clearInterruptionState() {
+        let store = defaults
+        store.removeObject(forKey: interruptionsKey)
         store.removeObject(forKey: interruptedKey)
         store.removeObject(forKey: interruptedAtKey)
+        store.removeObject(forKey: interruptedBuildKey)
     }
 }

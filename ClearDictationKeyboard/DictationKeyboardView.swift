@@ -428,7 +428,9 @@ struct DictationKeyboardView: View {
                 }
             }
             .opacity(showIdle ? 1 : 0)
-            .allowsHitTesting(showIdle)
+            // Keep hit testing active while a Hold-to-Talk finger is still down so SwiftUI
+            // does not cancel the DragGesture the moment `state` enters `.connecting`.
+            .allowsHitTesting(showIdle || isPressingDictate)
 
             // Active controls: Cancel (left) and Spinner / Done (right)
             if showCancel {

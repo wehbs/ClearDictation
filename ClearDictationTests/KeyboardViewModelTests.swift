@@ -1,0 +1,387 @@
+import ClearDictationKit
+import Foundation
+import Testing
+import UIKit
+
+/// Deterministic state-machine regression tests for `KeyboardViewModel`.
+@Suite("KeyboardViewModel")
+@MainActor
+struct KeyboardViewModelTests {
+
+    private final class MockTextProxy: NSObject, UITextDocumentProxy {
+        var insertedTexts: [String] = []
+        var deletedCount = 0
+        var documentContextBeforeInput: String? = ""
+        var documentContextAfterInput: String? = nil
+        var selectedText: String? = nil
+        var documentInputMode: UITextInputMode? = nil
+        var documentIdentifier: UUID = UUID()
+        var hasText: Bool { !(documentContextBeforeInput ?? "").isEmpty }
+
+        func insertText(_ text: String) {
+            insertedTexts.append(text)
+            documentContextBeforeInput = (documentContextBeforeInput ?? "") + text
+        }
+
+        func deleteBackward() {
+            deletedCount += 1
+            if var before = documentContextBeforeInput, !before.isEmpty {
+                before.removeLast()
+                documentContextBeforeInput = before
+            }
+        }
+
+        func adjustTextPosition(byCharacterOffset offset: Int) {}
+        func setMarkedText(_ markedText: String, selectedRange: NSRange) {}
+        func unmarkText() {}
+    }
+
+    @MainActor
+    private final class MockAudioCapture: KeyboardAudioCapturing {
+        var isBusy: Bool = false
+        var attachedView: UIView?
+        var prewarmCalls = 0
+        var startCalls = 0
+        var stopCalls = 0
+        var cancelCalls = 0
+        var teardownCalls = 0
+
+        var startError: Error?
+        var autoFireLive = true
+        var stopDurationSeconds: Double = 1.2
+        var holdStartUntilResumed = false
+
+        private var pendingStartResume: CheckedContinuation<Void, Error>?
+        private var storedOnLive: (@MainActor () -> Void)?
+        private var storedOnError: (@MainActor (String) -> Void)?
+
+        func attach(to view: UIView) {
+            attachedView = view
+        }
+
+        func prewarmIfPermitted(hasFullAccess: Bool, onReady: (@MainActor () -> Void)?) {
+            prewarmCalls += 1
+            onReady?()
+        }
+
+        func startCapture(
+            voiceIsolation: Bool,
+            onLive: @escaping @MainActor () -> Void,
+            onLevel: @escaping @MainActor (Float) -> Void,
+            onError: @escaping @MainActor (String) -> Void
+        ) async throws {
+            startCalls += 1
+            isBusy = true
+            storedOnLive = onLive
+            storedOnError = onError
+
+            if holdStartUntilResumed {
+                try await withCheckedThrowingContinuation { cont in
+                    pendingStartResume = cont
+                }
+            }
+
+            if let startError {
+                isBusy = false
+                throw startError
+            }
+
+            if autoFireLive {
+                onLive()
+            }
+        }
+
+        func resumePendingStart(with result: Result<Void, Error>) {
+            guard let cont = pendingStartResume else { return }
+            pendingStartResume = nil
+            if case .failure = result {
+                isBusy = false
+            }
+            cont.resume(with: result)
+        }
+
+        func triggerLive() {
+            storedOnLive?()
+        }
+
+        func stopCapture() async -> KeyboardWebCapture.CaptureResult? {
+            stopCalls += 1
+            isBusy = false
+            let url = FileManager.default.temporaryDirectory
+                .appendingPathComponent("mock-capture-\(UUID().uuidString).wav")
+            guard let writer = try? AudioWAVWriter(url: url, sampleRate: 16_000) else {
+                return nil
+            }
+            // Write non-silent 16 kHz sine wave so AudioWAVWriter.analyzeEnergy passes the silence gate.
+            let frames = max(1, Int(16_000 * stopDurationSeconds))
+            var pcm = Data(capacity: frames * 2)
+            for i in 0..<frames {
+                let sample = Int16(sin(Double(i) * 2.0 * .pi * 440.0 / 16_000.0) * 12_000.0)
+                var le = sample.littleEndian
+                Swift.withUnsafeBytes(of: &le) { pcm.append(contentsOf: $0) }
+            }
+            writer.append(pcm16Data: pcm)
+            let stats = writer.finish()
+            return KeyboardWebCapture.CaptureResult(
+                wavURL: url,
+                frames: stats.frames,
+                durationSeconds: stats.durationSeconds
+            )
+        }
+
+        func cancelCapture() {
+            cancelCalls += 1
+            isBusy = false
+            resumePendingStart(with: .failure(KeyboardWebCapture.CaptureError.cancelled))
+        }
+
+        func teardown() {
+            teardownCalls += 1
+            isBusy = false
+        }
+    }
+
+    private func makeIsolatedStore() -> (store: DictationSettingsStore, suiteName: String) {
+        let suite = "test.cleardictation.vm.\(UUID().uuidString)"
+        let store = DictationSettingsStore(suiteName: suite)
+        var cfg = DictationConfig.default
+        cfg.provider = .applePrivateCloud
+        cfg.hapticsEnabled = false
+        cfg.saveHistory = false
+        cfg.autoStartOnOpen = false
+        store.saveConfig(cfg)
+        return (store, suite)
+    }
+
+    private func waitUntil(
+        timeout: Duration = .seconds(3),
+        condition: @MainActor () -> Bool
+    ) async -> Bool {
+        let deadline = ContinuousClock.now + timeout
+        while ContinuousClock.now < deadline {
+            if condition() { return true }
+            try? await Task.sleep(for: .milliseconds(15))
+        }
+        return condition()
+    }
+
+    @Test("Quick tap locks into hands-free recording, finishes cleanly, and inserts cleaned text")
+    func quickTapHandsFreeEndToEnd() async {
+        let (store, suite) = makeIsolatedStore()
+        defer { UserDefaults.standard.removePersistentDomain(forName: suite) }
+
+        let capture = MockAudioCapture()
+        capture.autoFireLive = false
+        let proxy = MockTextProxy()
+
+        let vm = KeyboardViewModel(
+            settingsStore: store,
+            webCapture: capture,
+            localTranscriber: { _, _ in "hello um world" },
+            privateCloudCleaner: { _, _ in "Hello, world." }
+        )
+        vm.bind(
+            proxyProvider: { proxy },
+            advanceInputMode: {},
+            handleInputModeList: { _, _ in },
+            openURL: { _ in }
+        )
+        vm.handleAppear(hostView: UIView(), hasFullAccess: true, needsInputModeSwitchKey: true)
+
+        // Quick tap: press down and release immediately (< 0.35 s) while still connecting.
+        vm.beginHoldToTalk()
+        #expect(vm.state == .connecting(locked: false))
+        vm.endHoldToTalk()
+        #expect(vm.state == .connecting(locked: true))
+
+        // Capture reaches live state -> must enter locked recording.
+        #expect(await waitUntil { capture.startCalls == 1 })
+        capture.triggerLive()
+        if case .recording(_, let locked) = vm.state {
+            #expect(locked == true)
+        } else {
+            Issue.record("Expected locked recording, got \(vm.state)")
+        }
+
+        // User taps Done -> transcribes, cleans up, inserts text.
+        vm.finishRecording()
+        #expect(await waitUntil {
+            if case .inserted(.cleaned) = vm.state { return true }
+            return false
+        })
+        #expect(proxy.insertedTexts == ["Hello, world."])
+        #expect(vm.canUndoLastDictation == true)
+
+        vm.undoLastDictation()
+        #expect(proxy.documentContextBeforeInput == "")
+        #expect(vm.state == .idle)
+    }
+
+    @Test("Hold-to-Talk stays unlocked while held and stops automatically on release")
+    func holdToTalkReleaseStopsAndInserts() async {
+        let (store, suite) = makeIsolatedStore()
+        defer { UserDefaults.standard.removePersistentDomain(forName: suite) }
+
+        let capture = MockAudioCapture()
+        let proxy = MockTextProxy()
+
+        let vm = KeyboardViewModel(
+            settingsStore: store,
+            webCapture: capture,
+            localTranscriber: { _, _ in "testing hold to talk" },
+            privateCloudCleaner: { _, _ in "Testing hold to talk." }
+        )
+        vm.bind(
+            proxyProvider: { proxy },
+            advanceInputMode: {},
+            handleInputModeList: { _, _ in },
+            openURL: { _ in }
+        )
+        vm.handleAppear(hostView: UIView(), hasFullAccess: true, needsInputModeSwitchKey: true)
+
+        vm.beginHoldToTalk()
+        #expect(await waitUntil {
+            if case .recording(_, let locked) = vm.state { return !locked }
+            return false
+        })
+
+        // Hold past the 0.35s quick-tap threshold, then release.
+        try? await Task.sleep(for: .milliseconds(400))
+        vm.endHoldToTalk()
+
+        #expect(await waitUntil {
+            if case .inserted(.cleaned) = vm.state { return true }
+            return false
+        })
+        #expect(proxy.insertedTexts == ["Testing hold to talk."])
+    }
+
+    @Test("Cancelled capture never leaves keyboard frozen on Starting…")
+    func cancelledCaptureResetsToIdle() async {
+        let (store, suite) = makeIsolatedStore()
+        defer { UserDefaults.standard.removePersistentDomain(forName: suite) }
+
+        let capture = MockAudioCapture()
+        capture.startError = KeyboardWebCapture.CaptureError.cancelled
+
+        let vm = KeyboardViewModel(settingsStore: store, webCapture: capture)
+        vm.bind(proxyProvider: { nil }, advanceInputMode: {}, handleInputModeList: { _, _ in }, openURL: { _ in })
+        vm.handleAppear(hostView: UIView(), hasFullAccess: true, needsInputModeSwitchKey: true)
+
+        vm.toggleHandsFreeLock()
+        #expect(await waitUntil { vm.state == .idle })
+    }
+
+    @Test("Capture timeout surfaces an error instead of hanging on Starting…")
+    func captureTimeoutTransitionsToError() async {
+        let (store, suite) = makeIsolatedStore()
+        defer { UserDefaults.standard.removePersistentDomain(forName: suite) }
+
+        let capture = MockAudioCapture()
+        capture.startError = KeyboardWebCapture.CaptureError.startTimedOut
+
+        let vm = KeyboardViewModel(settingsStore: store, webCapture: capture)
+        vm.bind(proxyProvider: { nil }, advanceInputMode: {}, handleInputModeList: { _, _ in }, openURL: { _ in })
+        vm.handleAppear(hostView: UIView(), hasFullAccess: true, needsInputModeSwitchKey: true)
+
+        vm.toggleHandsFreeLock()
+        #expect(await waitUntil {
+            if case .error(let msg) = vm.state {
+                return msg.contains("Microphone")
+            }
+            return false
+        })
+    }
+
+    @Test("Auto-start on keyboard open starts locked recording and skips when held dictation exists")
+    func autoStartBehavior() async {
+        let (store, suite) = makeIsolatedStore()
+        defer { UserDefaults.standard.removePersistentDomain(forName: suite) }
+
+        var cfg = store.loadConfig()
+        cfg.autoStartOnOpen = true
+        store.saveConfig(cfg)
+
+        let capture = MockAudioCapture()
+        let vm = KeyboardViewModel(
+            settingsStore: store,
+            webCapture: capture,
+            autoStartDelay: .milliseconds(20)
+        )
+        vm.bind(proxyProvider: { nil }, advanceInputMode: {}, handleInputModeList: { _, _ in }, openURL: { _ in })
+        vm.handleAppear(hostView: UIView(), hasFullAccess: true, needsInputModeSwitchKey: true)
+        vm.handleDidAppear()
+
+        #expect(await waitUntil {
+            if case .recording(_, let locked) = vm.state { return locked }
+            return false
+        })
+
+        // Dismiss cancels active capture cleanly.
+        vm.handleDisappear()
+        #expect(vm.state == .idle)
+        #expect(capture.cancelCalls == 1)
+
+        // When a held dictation exists, auto-start must NOT hijack the screen.
+        store.saveHeldDictation("Previous unsent text")
+        vm.handleAppear(hostView: UIView(), hasFullAccess: true, needsInputModeSwitchKey: true)
+        vm.handleDidAppear()
+        try? await Task.sleep(for: .milliseconds(80))
+        #expect(vm.state == .idle)
+        #expect(vm.heldDictation?.text == "Previous unsent text")
+    }
+
+    @Test("Dismissing mid-transcription preserves cleaned result as HeldDictation")
+    func dismissDuringProcessingSavesHeldDictation() async {
+        let (store, suite) = makeIsolatedStore()
+        defer { UserDefaults.standard.removePersistentDomain(forName: suite) }
+
+        let capture = MockAudioCapture()
+        let proxy = MockTextProxy()
+
+        let vm = KeyboardViewModel(
+            settingsStore: store,
+            webCapture: capture,
+            localTranscriber: { _, _ in
+                try await Task.sleep(for: .milliseconds(120))
+                return "saved while dismissed"
+            },
+            privateCloudCleaner: { _, _ in "Saved while dismissed." }
+        )
+        vm.bind(proxyProvider: { proxy }, advanceInputMode: {}, handleInputModeList: { _, _ in }, openURL: { _ in })
+        vm.handleAppear(hostView: UIView(), hasFullAccess: true, needsInputModeSwitchKey: true)
+
+        vm.toggleHandsFreeLock()
+        #expect(await waitUntil { vm.state.isRecording })
+        vm.finishRecording()
+        #expect(vm.state.isProcessing)
+
+        // Dismiss keyboard while pipeline is in flight.
+        vm.handleDisappear()
+
+        #expect(await waitUntil { vm.heldDictation?.text == "Saved while dismissed." })
+        #expect(proxy.insertedTexts.isEmpty)
+        #expect(store.loadHeldDictation()?.text == "Saved while dismissed.")
+    }
+
+    @Test("Memory warning tears down idle capture but preserves active recording")
+    func memoryWarningRespectsActiveCapture() async {
+        let (store, suite) = makeIsolatedStore()
+        defer { UserDefaults.standard.removePersistentDomain(forName: suite) }
+
+        let capture = MockAudioCapture()
+        let vm = KeyboardViewModel(settingsStore: store, webCapture: capture)
+        vm.bind(proxyProvider: { nil }, advanceInputMode: {}, handleInputModeList: { _, _ in }, openURL: { _ in })
+        vm.handleAppear(hostView: UIView(), hasFullAccess: true, needsInputModeSwitchKey: true)
+
+        // Idle -> teardown allowed.
+        vm.handleMemoryWarning()
+        #expect(capture.teardownCalls == 1)
+
+        // Active capture -> teardown must NOT kill the live microphone.
+        vm.toggleHandsFreeLock()
+        #expect(await waitUntil { vm.state.isRecording })
+        vm.handleMemoryWarning()
+        #expect(capture.teardownCalls == 1)
+    }
+}
