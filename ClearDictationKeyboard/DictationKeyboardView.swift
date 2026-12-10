@@ -21,8 +21,6 @@ struct DictationKeyboardView: View {
     private static let wellInset: CGFloat = 5
     private static let cancelWidth: CGFloat = 34
     private static let doneWidth: CGFloat = 66
-    private static let keyHeight: CGFloat = 42
-    private static let sideInset: CGFloat = 12
 
     private var palette: KeyboardChromePalette {
         KeyboardChromePalette(isDark: colorScheme == .dark)
@@ -33,15 +31,30 @@ struct DictationKeyboardView: View {
     }
 
     var body: some View {
-        VStack(spacing: 4) {
-            topBar
-            primaryStage
-                .padding(.horizontal, Self.sideInset)
-            utilityRow
-                .padding(.horizontal, Self.sideInset)
+        GeometryReader { proxy in
+            let layout = KeyboardUtilityLayout.resolve(
+                containerWidth: proxy.size.width,
+                needsInputModeSwitchKey: viewModel.needsInputModeSwitchKey,
+                isLandscape: viewModel.isLandscape
+            )
+            VStack(spacing: 0) {
+                topBar(horizontalInset: layout.stageHorizontalInset)
+                    .padding(.top, 4)
+
+                Spacer(minLength: 4)
+
+                primaryStage
+                    .padding(.horizontal, layout.stageHorizontalInset)
+
+                Spacer(minLength: 4)
+
+                utilityRow(layout: layout)
+                    .padding(.horizontal, layout.outerHorizontalInset)
+                    .padding(.bottom, layout.bottomPadding)
+            }
+            .frame(width: proxy.size.width, height: proxy.size.height, alignment: .top)
         }
-        .padding(.top, 4)
-        .padding(.bottom, 8)
+        .ignoresSafeArea(.container, edges: viewModel.needsInputModeSwitchKey ? .bottom : [])
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(Color.clear)
         .onChange(of: viewModel.state) { _, newState in
@@ -61,14 +74,14 @@ struct DictationKeyboardView: View {
 
     // MARK: - Top Bar (40 pt, Hex-style status + inline Style chip tray)
 
-    private var topBar: some View {
+    private func topBar(horizontalInset: CGFloat) -> some View {
         let p = palette
         return ZStack {
-            defaultTopBar(palette: p)
+            defaultTopBar(palette: p, horizontalInset: horizontalInset)
                 .opacity(showStyleTray ? 0 : 1)
                 .allowsHitTesting(!showStyleTray)
 
-            styleTrayBar(palette: p)
+            styleTrayBar(palette: p, horizontalInset: horizontalInset)
                 .opacity(showStyleTray ? 1 : 0)
                 .allowsHitTesting(showStyleTray)
         }
@@ -76,7 +89,7 @@ struct DictationKeyboardView: View {
         .animation(reduceMotion ? .easeInOut(duration: 0.16) : .spring(duration: 0.24, bounce: 0), value: showStyleTray)
     }
 
-    private func defaultTopBar(palette p: KeyboardChromePalette) -> some View {
+    private func defaultTopBar(palette p: KeyboardChromePalette, horizontalInset: CGFloat) -> some View {
         HStack(spacing: 8) {
             Button {
                 if viewModel.setupIssue != nil {
@@ -100,7 +113,7 @@ struct DictationKeyboardView: View {
 
             trailingActions(palette: p)
         }
-        .padding(.horizontal, Self.sideInset)
+        .padding(.horizontal, horizontalInset)
         .frame(height: Self.topBarHeight)
     }
 
@@ -245,7 +258,7 @@ struct DictationKeyboardView: View {
                         .buttonStyle(.plain)
                         .accessibilityLabel("Dismiss held dictation")
                     }
-                } else if viewModel.canUndoLastDictation && !isStageActive {
+                } else if !viewModel.needsInputModeSwitchKey && viewModel.canUndoLastDictation && !isStageActive {
                     Button {
                         viewModel.undoLastDictation()
                     } label: {
@@ -280,7 +293,7 @@ struct DictationKeyboardView: View {
         }
     }
 
-    private func styleTrayBar(palette p: KeyboardChromePalette) -> some View {
+    private func styleTrayBar(palette p: KeyboardChromePalette, horizontalInset: CGFloat) -> some View {
         HStack(spacing: 6) {
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 6) {
@@ -300,7 +313,7 @@ struct DictationKeyboardView: View {
                         .buttonStyle(.plain)
                     }
                 }
-                .padding(.leading, Self.sideInset)
+                .padding(.leading, horizontalInset)
                 .padding(.trailing, 4)
             }
 
@@ -314,7 +327,7 @@ struct DictationKeyboardView: View {
                     .background(p.chipIdleFill, in: Circle())
             }
             .buttonStyle(.plain)
-            .padding(.trailing, Self.sideInset)
+            .padding(.trailing, horizontalInset)
             .accessibilityLabel("Close styles")
         }
         .frame(height: Self.topBarHeight)
@@ -474,16 +487,33 @@ struct DictationKeyboardView: View {
         .clipShape(Capsule())
     }
 
-    // MARK: - Bottom Utility Row (42 pt native-style keycaps)
+    // MARK: - Bottom Utility Row (pose-aligned native-style keycaps)
 
-    private var utilityRow: some View {
+    private func utilityRow(layout: KeyboardUtilityLayout) -> some View {
         let p = palette
-        return HStack(spacing: 6) {
-            if viewModel.needsInputModeSwitchKey {
-                InputModeSwitchKey(isDark: p.isDark) { fromView, event in
+        let canUndo = viewModel.canUndoLastDictation && !isStageActive
+        return HStack(spacing: layout.keySpacing) {
+            if layout.showsBottomUndoAndGlobe {
+                Button {
+                    viewModel.undoLastDictation()
+                } label: {
+                    Image(systemName: "arrow.uturn.backward")
+                        .font(.system(size: max(14, layout.glyphPointSize - 1), weight: .medium))
+                        .foregroundStyle(canUndo ? p.textBase : p.textMuted.opacity(0.42))
+                        .frame(width: layout.undoWidth, height: layout.keyHeight)
+                }
+                .buttonStyle(PlainKeycapStyle(palette: p, cornerRadius: layout.cornerRadius, isDimmed: !canUndo))
+                .disabled(!canUndo)
+                .accessibilityLabel("Undo last dictation")
+
+                InputModeSwitchKey(
+                    isDark: p.isDark,
+                    glyphPointSize: layout.glyphPointSize,
+                    cornerRadius: layout.cornerRadius
+                ) { fromView, event in
                     viewModel.handleInputModeList(from: fromView, with: event)
                 }
-                .frame(width: 44, height: Self.keyHeight)
+                .frame(width: layout.globeWidth, height: layout.keyHeight)
             }
 
             Button {
@@ -493,27 +523,33 @@ struct DictationKeyboardView: View {
                     .font(.system(size: 15, weight: .regular))
                     .foregroundStyle(p.textMuted)
                     .frame(maxWidth: .infinity)
-                    .frame(height: Self.keyHeight)
+                    .frame(height: layout.keyHeight)
             }
-            .buttonStyle(PlainKeycapStyle(palette: p))
+            .buttonStyle(PlainKeycapStyle(palette: p, cornerRadius: layout.cornerRadius))
             .accessibilityLabel("Space")
 
             Button {
                 viewModel.insertReturn()
             } label: {
                 Image(systemName: "return")
-                    .font(.system(size: 15, weight: .medium))
+                    .font(.system(size: max(15, layout.glyphPointSize - 1), weight: .medium))
                     .foregroundStyle(p.textBase)
-                    .frame(width: 56, height: Self.keyHeight)
+                    .frame(width: layout.returnWidth, height: layout.keyHeight)
             }
-            .buttonStyle(PlainKeycapStyle(palette: p))
+            .buttonStyle(PlainKeycapStyle(palette: p, cornerRadius: layout.cornerRadius))
             .accessibilityLabel("Return")
 
-            RepeatingBackspaceKey(palette: p, height: Self.keyHeight) { isRepeat in
+            RepeatingBackspaceKey(
+                palette: p,
+                width: layout.backspaceWidth,
+                height: layout.keyHeight,
+                glyphPointSize: max(15, layout.glyphPointSize - 1),
+                cornerRadius: layout.cornerRadius
+            ) { isRepeat in
                 viewModel.deleteBackward(withHaptic: !isRepeat)
             }
         }
-        .frame(height: Self.keyHeight)
+        .frame(height: layout.keyHeight)
     }
 }
 
@@ -585,6 +621,8 @@ private struct KeyboardChromePalette {
 /// so both tap-to-switch and long-press keyboard picker work natively on iPhone and iPad.
 private struct InputModeSwitchKey: UIViewRepresentable {
     let isDark: Bool
+    let glyphPointSize: CGFloat
+    let cornerRadius: CGFloat
     let onTouchEvent: (UIView, UIEvent) -> Void
 
     func makeCoordinator() -> Coordinator {
@@ -599,13 +637,13 @@ private struct InputModeSwitchKey: UIViewRepresentable {
             action: #selector(Coordinator.handleTouch(_:forEvent:)),
             for: .allTouchEvents
         )
-        button.applyStyle(isDark: isDark)
+        button.applyStyle(isDark: isDark, glyphPointSize: glyphPointSize, cornerRadius: cornerRadius)
         return button
     }
 
     func updateUIView(_ uiView: GlobeKeycapButton, context: Context) {
         context.coordinator.onTouchEvent = onTouchEvent
-        uiView.applyStyle(isDark: isDark)
+        uiView.applyStyle(isDark: isDark, glyphPointSize: glyphPointSize, cornerRadius: cornerRadius)
     }
 
     @MainActor
@@ -624,16 +662,16 @@ private struct InputModeSwitchKey: UIViewRepresentable {
 
 private final class GlobeKeycapButton: UIButton {
     private var isDarkAppearance = true
+    private var currentGlyphPointSize: CGFloat = 0
 
     override init(frame: CGRect) {
         super.init(frame: frame)
-        let config = UIImage.SymbolConfiguration(pointSize: 16, weight: .medium)
-        setImage(UIImage(systemName: "globe", withConfiguration: config), for: .normal)
         layer.cornerRadius = 8.5
         layer.cornerCurve = .continuous
         layer.shadowOffset = CGSize(width: 0, height: 1)
         layer.shadowRadius = 0.5
         layer.shadowOpacity = 1
+        applyStyle(isDark: true, glyphPointSize: 16, cornerRadius: 8.5)
     }
 
     @available(*, unavailable)
@@ -647,8 +685,14 @@ private final class GlobeKeycapButton: UIButton {
         }
     }
 
-    func applyStyle(isDark: Bool) {
+    func applyStyle(isDark: Bool, glyphPointSize: CGFloat, cornerRadius: CGFloat) {
         isDarkAppearance = isDark
+        if currentGlyphPointSize != glyphPointSize {
+            currentGlyphPointSize = glyphPointSize
+            let config = UIImage.SymbolConfiguration(pointSize: glyphPointSize, weight: .medium)
+            setImage(UIImage(systemName: "globe", withConfiguration: config), for: .normal)
+        }
+        layer.cornerRadius = cornerRadius
         let ink = isDark ? ClearDictationPalette.textBaseDark : ClearDictationPalette.textBaseLight
         tintColor = UIColor(red: ink.r, green: ink.g, blue: ink.b, alpha: ink.a)
         layer.shadowColor = UIColor.black.withAlphaComponent(isDark ? 0.24 : 0.14).cgColor
@@ -670,21 +714,33 @@ private final class GlobeKeycapButton: UIButton {
 
 private struct PlainKeycapStyle: ButtonStyle {
     let palette: KeyboardChromePalette
+    var cornerRadius: CGFloat = 8.5
+    var isDimmed: Bool = false
 
     func makeBody(configuration: Configuration) -> some View {
-        configuration.label
+        let fill: Color = if configuration.isPressed {
+            palette.keyPressedFill
+        } else if isDimmed {
+            palette.keyFill.opacity(0.65)
+        } else {
+            palette.keyFill
+        }
+        return configuration.label
             .background(
-                configuration.isPressed ? palette.keyPressedFill : palette.keyFill,
-                in: RoundedRectangle(cornerRadius: 8.5, style: .continuous)
+                fill,
+                in: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
             )
-            .shadow(color: palette.keyShadow, radius: 0.5, x: 0, y: 1)
-            .contentShape(RoundedRectangle(cornerRadius: 8.5, style: .continuous))
+            .shadow(color: palette.keyShadow.opacity(isDimmed ? 0.5 : 1), radius: 0.5, x: 0, y: 1)
+            .contentShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
     }
 }
 
 private struct RepeatingBackspaceKey: View {
     let palette: KeyboardChromePalette
+    let width: CGFloat
     let height: CGFloat
+    let glyphPointSize: CGFloat
+    let cornerRadius: CGFloat
     let onDelete: (_ isRepeat: Bool) -> Void
 
     @GestureState private var isPressing = false
@@ -692,15 +748,15 @@ private struct RepeatingBackspaceKey: View {
 
     var body: some View {
         Image(systemName: "delete.left")
-            .font(.system(size: 15, weight: .medium))
+            .font(.system(size: glyphPointSize, weight: .medium))
             .foregroundStyle(palette.textBase)
-            .frame(width: 44, height: height)
+            .frame(width: width, height: height)
             .background(
                 isPressing ? palette.keyPressedFill : palette.keyFill,
-                in: RoundedRectangle(cornerRadius: 8.5, style: .continuous)
+                in: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
             )
             .shadow(color: palette.keyShadow, radius: 0.5, x: 0, y: 1)
-            .contentShape(RoundedRectangle(cornerRadius: 8.5, style: .continuous))
+            .contentShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
             .gesture(
                 DragGesture(minimumDistance: 0)
                     .updating($isPressing) { _, pressing, _ in

@@ -47,16 +47,46 @@ final class KeyboardViewController: UIInputViewController {
             hasFullAccess: hasFullAccess,
             needsInputModeSwitchKey: needsInputModeSwitchKey
         )
+        viewModel.handleLayoutMetricsChanged(
+            needsInputModeSwitchKey: needsInputModeSwitchKey,
+            isLandscape: currentIsLandscape()
+        )
     }
 
     override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
+        viewModel.handleLayoutMetricsChanged(
+            needsInputModeSwitchKey: needsInputModeSwitchKey,
+            isLandscape: currentIsLandscape()
+        )
         viewModel.handleDidAppear()
     }
 
     override func viewWillLayoutSubviews() {
         super.viewWillLayoutSubviews()
-        viewModel.handleInputModeSwitchKeyChanged(needsInputModeSwitchKey)
+        viewModel.handleLayoutMetricsChanged(
+            needsInputModeSwitchKey: needsInputModeSwitchKey,
+            isLandscape: currentIsLandscape()
+        )
+    }
+
+    override func viewDidLayoutSubviews() {
+        super.viewDidLayoutSubviews()
+        viewModel.handleLayoutMetricsChanged(
+            needsInputModeSwitchKey: needsInputModeSwitchKey,
+            isLandscape: currentIsLandscape()
+        )
+    }
+
+    override func viewWillTransition(to size: CGSize, with coordinator: any UIViewControllerTransitionCoordinator) {
+        super.viewWillTransition(to: size, with: coordinator)
+        coordinator.animate(alongsideTransition: nil) { [weak self] _ in
+            guard let self else { return }
+            self.viewModel.handleLayoutMetricsChanged(
+                needsInputModeSwitchKey: self.needsInputModeSwitchKey,
+                isLandscape: self.currentIsLandscape()
+            )
+        }
     }
 
     override func viewWillDisappear(_ animated: Bool) {
@@ -66,7 +96,10 @@ final class KeyboardViewController: UIInputViewController {
 
     override func textDidChange(_ textInput: (any UITextInput)?) {
         super.textDidChange(textInput)
-        viewModel.handleInputModeSwitchKeyChanged(needsInputModeSwitchKey)
+        viewModel.handleLayoutMetricsChanged(
+            needsInputModeSwitchKey: needsInputModeSwitchKey,
+            isLandscape: currentIsLandscape()
+        )
         viewModel.handleTextDidChange()
     }
 
@@ -124,6 +157,24 @@ final class KeyboardViewController: UIInputViewController {
             }
         }
         hostLifecycleObservers = [resignObserver, backgroundObserver]
+    }
+
+    private func currentIsLandscape() -> Bool {
+        if let windowScene = view.window?.windowScene {
+            let orientation = windowScene.effectiveGeometry.interfaceOrientation
+            if orientation.isLandscape {
+                return true
+            }
+            if orientation.isPortrait {
+                return false
+            }
+        }
+        if let screenBounds = view.window?.screen.bounds,
+           screenBounds.width > 0,
+           screenBounds.height > 0 {
+            return screenBounds.width > screenBounds.height
+        }
+        return traitCollection.verticalSizeClass == .compact
     }
 
     private func openURLInHostApp(_ url: URL) {

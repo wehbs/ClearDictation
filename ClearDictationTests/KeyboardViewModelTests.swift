@@ -491,4 +491,114 @@ struct KeyboardViewModelTests {
         #expect(saved[0].transcriptionEngine == .appleSpeech)
         #expect(saved[0].model == "Apple Private Cloud")
     }
+
+    @Test("KeyboardUtilityLayout aligns Globe center to Apple keyboard across all four iPhone Duo poses")
+    func keyboardUtilityLayoutMatchesDuoPoses() {
+        // 1. iPhone Duo Closed Portrait (466x678 screen; view origin x=7, y=491, w=452, h=154)
+        let closedPortrait = KeyboardUtilityLayout.resolve(
+            containerWidth: 452,
+            needsInputModeSwitchKey: true,
+            isLandscape: false
+        )
+        #expect(closedPortrait.pose == .duoClosedPortrait)
+        #expect(closedPortrait.showsBottomUndoAndGlobe)
+        #expect(closedPortrait.globeCenterX == 65.5) // screen cx = 7 + 65.5 = 72.5 (Apple: 72.5)
+        #expect(closedPortrait.keyRowCenterFromBottom == 29.5) // screen cy = 645 - 29.5 = 615.5..616.5
+
+        // 2. iPhone Duo Closed Landscape (678x466 screen; view origin x=75, y=296, w=528, h=154)
+        let closedLandscape = KeyboardUtilityLayout.resolve(
+            containerWidth: 528,
+            needsInputModeSwitchKey: true,
+            isLandscape: true
+        )
+        #expect(closedLandscape.pose == .duoClosedLandscape)
+        #expect(closedLandscape.showsBottomUndoAndGlobe)
+        #expect(closedLandscape.globeCenterX == 80.0) // screen cx = 75 + 80.0 = 155.0 (Apple: 155.0)
+        #expect(closedLandscape.keyRowCenterFromBottom == 21.0) // screen cy = 450 - 21.0 = 429.0 (Apple: 429.0)
+
+        // 3. iPhone Duo Open Portrait (669x951 screen; view origin x=7, y=727, w=655, h=154)
+        let openPortrait = KeyboardUtilityLayout.resolve(
+            containerWidth: 655,
+            needsInputModeSwitchKey: true,
+            isLandscape: false
+        )
+        #expect(openPortrait.pose == .duoOpenPortrait)
+        #expect(openPortrait.showsBottomUndoAndGlobe)
+        #expect(openPortrait.globeCenterX == 96.5) // screen cx = 7 + 96.5 = 103.5 (Apple: 103.5)
+        #expect(openPortrait.keyRowCenterFromBottom == 26.0) // screen cy = 881 - 26.0 = 855.0 (Apple: 855.0)
+
+        // 4. iPhone Duo Open Landscape (951x669 screen; view origin x=75, y=499, w=801, h=154)
+        let openLandscape = KeyboardUtilityLayout.resolve(
+            containerWidth: 801,
+            needsInputModeSwitchKey: true,
+            isLandscape: true
+        )
+        #expect(openLandscape.pose == .duoOpenLandscape)
+        #expect(openLandscape.showsBottomUndoAndGlobe)
+        #expect(openLandscape.globeCenterX == 116.0) // screen cx = 75 + 116.0 = 191.0 (Apple: 191.0)
+        #expect(openLandscape.keyRowCenterFromBottom == 23.5) // screen cy = 653 - 23.5 = 629.5 (Apple: 629.5)
+
+        // Verify generous spacebar width remains in every Duo pose.
+        for (width, layout) in [
+            (CGFloat(452), closedPortrait),
+            (CGFloat(528), closedLandscape),
+            (CGFloat(655), openPortrait),
+            (CGFloat(801), openLandscape),
+        ] {
+            let fixedWidth =
+                (layout.outerHorizontalInset * 2) +
+                layout.undoWidth +
+                layout.globeWidth +
+                layout.returnWidth +
+                layout.backspaceWidth +
+                (layout.keySpacing * 4)
+            let spaceWidth = width - fixedWidth
+            #expect(spaceWidth >= 200)
+        }
+    }
+
+    @Test("KeyboardUtilityLayout preserves compact layout on Face ID slab iPhones without in-keyboard Globe")
+    func keyboardUtilityLayoutPreservesSlabNoGlobeLayout() {
+        let slab = KeyboardUtilityLayout.resolve(
+            containerWidth: 402,
+            needsInputModeSwitchKey: false,
+            isLandscape: false
+        )
+        #expect(slab.pose == .standardNoGlobe)
+        #expect(!slab.showsBottomUndoAndGlobe)
+        #expect(slab.globeCenterX == nil)
+        #expect(slab.outerHorizontalInset == 12)
+        #expect(slab.stageHorizontalInset == 12)
+        #expect(slab.keyHeight == 42)
+        #expect(slab.bottomPadding == 8)
+        #expect(slab.returnWidth == 56)
+        #expect(slab.backspaceWidth == 44)
+
+        let compact = KeyboardUtilityLayout.resolve(
+            containerWidth: 375,
+            needsInputModeSwitchKey: true,
+            isLandscape: false
+        )
+        #expect(compact.pose == .compactPortrait)
+        #expect(compact.showsBottomUndoAndGlobe)
+        #expect(compact.globeCenterX == 67.0)
+    }
+
+    @Test("KeyboardViewModel updates layout metrics across fold and orientation transitions")
+    func layoutMetricsUpdatesTrackOrientationAndGlobeRequirement() {
+        let (store, suite) = makeIsolatedStore()
+        defer { UserDefaults.standard.removePersistentDomain(forName: suite) }
+
+        let vm = KeyboardViewModel(settingsStore: store, webCapture: MockAudioCapture())
+        #expect(vm.needsInputModeSwitchKey)
+        #expect(!vm.isLandscape)
+
+        vm.handleLayoutMetricsChanged(needsInputModeSwitchKey: true, isLandscape: true)
+        #expect(vm.needsInputModeSwitchKey)
+        #expect(vm.isLandscape)
+
+        vm.handleLayoutMetricsChanged(needsInputModeSwitchKey: false, isLandscape: false)
+        #expect(!vm.needsInputModeSwitchKey)
+        #expect(!vm.isLandscape)
+    }
 }

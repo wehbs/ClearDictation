@@ -63,6 +63,7 @@ targets:
       - path: ClearDictationTests
       - path: ClearDictationKeyboard/KeyboardWebCapture.swift
       - path: ClearDictationKeyboard/KeyboardViewModel.swift
+      - path: ClearDictationKeyboard/KeyboardUtilityLayout.swift
       - path: ClearDictationKeyboard/KeyboardLocalSTTRunner.swift
     settings:
       base:

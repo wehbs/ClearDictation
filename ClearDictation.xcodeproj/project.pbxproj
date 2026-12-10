@@ -21,6 +21,8 @@
 		743E0FAA9E8922CDB50F8D59 /* DictionaryView.swift in Sources */ = {isa = PBXBuildFile; fileRef = AC92545C3E83B3E990A8039C /* DictionaryView.swift */; };
 		7609C8ACC30207994E5EC63A /* HomeView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 49C2D4FF34CF5632F983AF1B /* HomeView.swift */; };
 		8E9CF672F3A827F83F164802 /* ScratchpadView.swift in Sources */ = {isa = PBXBuildFile; fileRef = FAA9160597E860572230C438 /* ScratchpadView.swift */; };
+		8EA483A81155890F0576F3D5 /* KeyboardUtilityLayout.swift in Sources */ = {isa = PBXBuildFile; fileRef = E9BC8452096EE9802C724AE6 /* KeyboardUtilityLayout.swift */; };
+		93BB93352250F01BEF46DCCA /* KeyboardUtilityLayout.swift in Sources */ = {isa = PBXBuildFile; fileRef = E9BC8452096EE9802C724AE6 /* KeyboardUtilityLayout.swift */; };
 		960D4BC6881B5C4BFC392577 /* KeyboardWebCapture.swift in Sources */ = {isa = PBXBuildFile; fileRef = 424312026314D94C0B44C22B /* KeyboardWebCapture.swift */; };
 		ABAB475038AEFE8DDBE365AF /* OnboardingSheetView.swift in Sources */ = {isa = PBXBuildFile; fileRef = BD1A398BB062A70D42D32894 /* OnboardingSheetView.swift */; };
 		B2EC55866279088C56424392 /* KeyboardViewModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = F83398C899F69E0166A396B5 /* KeyboardViewModel.swift */; };
@@ -91,6 +93,7 @@
 		D19BBB3B9AB013E5160FE0BC /* KeyboardViewController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KeyboardViewController.swift; sourceTree = "<group>"; };
 		D598E7AA85B66B411133C81C /* ClearDictationKeyboard.appex */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = "wrapper.app-extension"; path = ClearDictationKeyboard.appex; sourceTree = BUILT_PRODUCTS_DIR; };
 		E2FD42708BCE5FDD7747721A /* KeyboardWebCaptureTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KeyboardWebCaptureTests.swift; sourceTree = "<group>"; };
+		E9BC8452096EE9802C724AE6 /* KeyboardUtilityLayout.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KeyboardUtilityLayout.swift; sourceTree = "<group>"; };
 		F83398C899F69E0166A396B5 /* KeyboardViewModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KeyboardViewModel.swift; sourceTree = "<group>"; };
 		F96D15604A8CF63055C82BCF /* ClearDictationKeyboard.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = ClearDictationKeyboard.entitlements; sourceTree = "<group>"; };
 		FAA9160597E860572230C438 /* ScratchpadView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ScratchpadView.swift; sourceTree = "<group>"; };
@@ -172,6 +175,7 @@
 				935007DDF1803DD8D425AF69 /* DictationKeyboardView.swift */,
 				6C32CA55A2339963D520FDC0 /* Info.plist */,
 				2E59679927A8E114262FE451 /* KeyboardLocalSTTRunner.swift */,
+				E9BC8452096EE9802C724AE6 /* KeyboardUtilityLayout.swift */,
 				D19BBB3B9AB013E5160FE0BC /* KeyboardViewController.swift */,
 				F83398C899F69E0166A396B5 /* KeyboardViewModel.swift */,
 				424312026314D94C0B44C22B /* KeyboardWebCapture.swift */,
@@ -326,6 +330,7 @@
 			files = (
 				21500C4F7A9C409F7DB2FEE0 /* DictationKeyboardView.swift in Sources */,
 				B69C5FC0E01D2C0179EC83B2 /* KeyboardLocalSTTRunner.swift in Sources */,
+				8EA483A81155890F0576F3D5 /* KeyboardUtilityLayout.swift in Sources */,
 				DF03BE920CF31171999DF68C /* KeyboardViewController.swift in Sources */,
 				34306842B61ED33D1BA3AACE /* KeyboardViewModel.swift in Sources */,
 				BCA47A5EE343972A1BBE2D92 /* KeyboardWebCapture.swift in Sources */,
@@ -355,6 +360,7 @@
 			files = (
 				D93BFD7691530E296AC7A56C /* KeyboardLocalSTTRunner.swift in Sources */,
 				BD00E4981162BA49A300DAD6 /* KeyboardLocalSTTRunnerTests.swift in Sources */,
+				93BB93352250F01BEF46DCCA /* KeyboardUtilityLayout.swift in Sources */,
 				B2EC55866279088C56424392 /* KeyboardViewModel.swift in Sources */,
 				EBABD89B98003E23F9ECCEB5 /* KeyboardViewModelTests.swift in Sources */,
 				960D4BC6881B5C4BFC392577 /* KeyboardWebCapture.swift in Sources */,

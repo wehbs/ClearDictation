@@ -93,6 +93,7 @@ final class KeyboardViewModel {
     private(set) var appleCleanupUnavailableReason: String?
     private(set) var heldDictation: HeldDictation?
     private(set) var needsInputModeSwitchKey: Bool = true
+    private(set) var isLandscape: Bool = false
     private(set) var lastInsertedText: String?
     private(set) var recentAudioLevels: [Float] = Array(repeating: 0.08, count: waveformBarCount)
     private(set) var canRetryLastCapture: Bool = false
@@ -300,6 +301,15 @@ final class KeyboardViewModel {
     func handleInputModeSwitchKeyChanged(_ needsSwitchKey: Bool) {
         if needsInputModeSwitchKey != needsSwitchKey {
             needsInputModeSwitchKey = needsSwitchKey
+        }
+    }
+
+    func handleLayoutMetricsChanged(needsInputModeSwitchKey needsSwitchKey: Bool, isLandscape landscape: Bool) {
+        if needsInputModeSwitchKey != needsSwitchKey {
+            needsInputModeSwitchKey = needsSwitchKey
+        }
+        if isLandscape != landscape {
+            isLandscape = landscape
         }
     }
 
