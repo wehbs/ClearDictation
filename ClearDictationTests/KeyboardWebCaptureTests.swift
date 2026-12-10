@@ -282,4 +282,56 @@ struct KeyboardWebCaptureTests {
         defer { try? FileManager.default.removeItem(at: result2.wavURL) }
         #expect(result2.frames > 800)
     }
+
+    @Test("First-frame watchdog recovers automatically from a stalled AudioWorklet instead of recording 0 frames")
+    func stalledWorkletSelfHealsAndCapturesAudio() async throws {
+        let host = makeHostContainer()
+        defer { host.removeFromSuperview() }
+
+        // Replace AudioWorkletNode with a silent dummy that connects cleanly but NEVER emits 'live' or PCM.
+        let stalledWorkletPatch = """
+        (function () {
+          window.AudioWorkletNode = function StalledWorkletNode(ctx) {
+            const gain = ctx.createGain();
+            gain.port = { onmessage: null, postMessage: function () {} };
+            return gain;
+          };
+        })();
+        """
+
+        let capture = KeyboardWebCapture()
+        capture.debugAtDocumentStartScript = syntheticMicScript() + "\n" + stalledWorkletPatch
+        defer { capture.teardown() }
+
+        capture.attach(to: host)
+        var loaded = false
+        capture.prewarmIfPermitted(hasFullAccess: true) {
+            loaded = true
+        }
+        #expect(await waitUntil(timeout: .seconds(6)) { loaded && capture.debugIsPageLoaded })
+
+        var didGoLive = false
+        var receivedError: String?
+        try await capture.startCapture(
+            onLive: { didGoLive = true },
+            onLevel: { _ in },
+            onError: { receivedError = $0 }
+        )
+
+        // Must NOT falsely fire onLive before the 450 ms watchdog recovers onto ScriptProcessorNode.
+        try? await Task.sleep(for: .milliseconds(250))
+        #expect(didGoLive == false)
+
+        // After the 450 ms watchdog fires, real audio must flow and trigger onLive cleanly.
+        #expect(await waitUntil(timeout: .seconds(2)) { didGoLive })
+        try? await Task.sleep(for: .milliseconds(350))
+        #expect(receivedError == nil)
+
+        let result = try #require(await capture.stopCapture())
+        defer { try? FileManager.default.removeItem(at: result.wavURL) }
+        #expect(result.frames > 1_600)
+        #expect(result.durationSeconds >= 0.2)
+        let energy = try AudioWAVWriter.analyzeEnergy(at: result.wavURL)
+        #expect(energy.hasAudibleAudio == true)
+    }
 }

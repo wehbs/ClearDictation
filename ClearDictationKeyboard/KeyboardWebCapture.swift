@@ -532,10 +532,28 @@ extension KeyboardWebCapture: WKScriptMessageHandler {
                 wavWriter = try AudioWAVWriter(url: url, sampleRate: sampleRate)
                 let generation = captureGeneration
                 liveFallbackTask?.cancel()
+                // Never fake `.recording` before CoreAudio delivers real frames; instead, if no audio
+                // arrives within 3 s (even after JS auto-recovery), fail loudly instead of silently
+                // recording 0 bytes and losing the user's speech.
                 liveFallbackTask = Task { @MainActor [weak self] in
-                    try? await Task.sleep(for: .milliseconds(350))
-                    guard let self, !Task.isCancelled, self.captureGeneration == generation else { return }
-                    self.notifyLiveIfNeeded()
+                    try? await Task.sleep(for: .seconds(3))
+                    guard let self,
+                          !Task.isCancelled,
+                          self.captureGeneration == generation,
+                          self.isCapturing,
+                          !self.didNotifyLive else { return }
+                    Self.logger.error("liveWatchdog fired gen=\(generation, privacy: .public): 0 audio frames after 3s")
+                    self.isCapturing = false
+                    let errorCallback = self.onErrorCallback
+                    let writer = self.wavWriter
+                    self.clearSessionReferences()
+                    if let webView = self.webView, self.isPageLoaded {
+                        _ = try? await webView.evaluateJavaScript("void window.clearDictationStop(true); true;")
+                    }
+                    if let writer {
+                        Task.detached(priority: .utility) { writer.discard() }
+                    }
+                    errorCallback?("Microphone didn't receive audio — try again.")
                 }
                 finishStart(with: .success(()))
             } catch {
@@ -690,6 +708,7 @@ private extension KeyboardWebCapture {
       let scriptFlushFn = null;
       let workletBlobURL = null;
       let interruptionTimer = null;
+      let firstFrameWatchdog = null;
       let flushResolver = null;
       let pendingSuspendPromise = null;
 
@@ -829,6 +848,28 @@ private extension KeyboardWebCapture {
         `;
       }
 
+      function ensureWorkletBlobURL() {
+        if (!workletBlobURL && typeof Blob !== 'undefined' && typeof URL !== 'undefined' && URL.createObjectURL) {
+          try {
+            const blob = new Blob([makeWorkletSource()], { type: 'application/javascript' });
+            workletBlobURL = URL.createObjectURL(blob);
+          } catch (_) {}
+        }
+        return workletBlobURL;
+      }
+
+      async function resumeWithTimeout(ctx, timeoutMs) {
+        if (!ctx) return false;
+        if (ctx.state === 'running') return true;
+        try {
+          await Promise.race([
+            ctx.resume(),
+            new Promise((resolve) => setTimeout(resolve, timeoutMs))
+          ]);
+        } catch (_) {}
+        return ctx.state === 'running';
+      }
+
       function ensureAudioContext() {
         if (audioCtxInitPromise) {
           return audioCtxInitPromise;
@@ -849,12 +890,11 @@ private extension KeyboardWebCapture {
 
           if (!workletModuleLoaded && audioCtx.audioWorklet && typeof AudioWorkletNode !== 'undefined') {
             try {
-              if (!workletBlobURL) {
-                const blob = new Blob([makeWorkletSource()], { type: 'application/javascript' });
-                workletBlobURL = URL.createObjectURL(blob);
+              const url = ensureWorkletBlobURL();
+              if (url) {
+                await audioCtx.audioWorklet.addModule(url);
+                workletModuleLoaded = true;
               }
-              await audioCtx.audioWorklet.addModule(workletBlobURL);
-              workletModuleLoaded = true;
             } catch (_) {
               workletModuleLoaded = false;
             }
@@ -869,14 +909,10 @@ private extension KeyboardWebCapture {
       }
 
       window.clearDictationPrewarm = function () {
-        const prewarmSession = activeSessionId;
-        ensureAudioContext()
-          .then((ctx) => {
-            if (ctx && ctx.state === 'running' && !isRecording && activeSessionId === prewarmSession) {
-              return suspendAudioContextAsync(prewarmSession);
-            }
-          })
-          .catch(() => {});
+        // Prepare the worklet Blob URL eagerly without instantiating AudioContext before
+        // getUserMedia activates iOS's audio session (creating AudioContext while backgrounded
+        // or pre-presentation can wedge it in 'suspended'/'interrupted' on iOS WebKit).
+        ensureWorkletBlobURL();
         return true;
       };
 
@@ -887,8 +923,16 @@ private extension KeyboardWebCapture {
         }
       }
 
-      function disconnectAndStopTracks() {
+      function clearFirstFrameWatchdog() {
+        if (firstFrameWatchdog) {
+          clearTimeout(firstFrameWatchdog);
+          firstFrameWatchdog = null;
+        }
+      }
+
+      function disconnectAudioNodes() {
         clearInterruptionTimer();
+        clearFirstFrameWatchdog();
         if (flushResolver) {
           const resolve = flushResolver;
           flushResolver = null;
@@ -909,6 +953,13 @@ private extension KeyboardWebCapture {
           try { sourceNode.disconnect(); } catch (_) {}
           sourceNode = null;
         }
+        if (audioCtx) {
+          try { audioCtx.onstatechange = null; } catch (_) {}
+        }
+      }
+
+      function disconnectAndStopTracks() {
+        disconnectAudioNodes();
         if (mediaStream) {
           try {
             mediaStream.getTracks().forEach((track) => {
@@ -917,9 +968,6 @@ private extension KeyboardWebCapture {
             });
           } catch (_) {}
           mediaStream = null;
-        }
-        if (audioCtx) {
-          try { audioCtx.onstatechange = null; } catch (_) {}
         }
       }
 
@@ -974,13 +1022,8 @@ private extension KeyboardWebCapture {
             throw new Error('Microphone capture is unavailable in this keyboard.');
           }
 
-          // Kick off AudioContext + Worklet prep (after any in-flight suspend settles) in parallel with getUserMedia.
-          const ctxPromise = (async () => {
-            if (pendingSuspendPromise) {
-              try { await pendingSuspendPromise; } catch (_) {}
-            }
-            return ensureAudioContext();
-          })();
+          // Obtain microphone stream FIRST so iOS activates the recording audio session before
+          // creating/resuming AudioContext (prevents WebKit from parking AudioContext in 'suspended').
           const stream = await navigator.mediaDevices.getUserMedia({
             audio: {
               channelCount: 1,
@@ -1012,52 +1055,54 @@ private extension KeyboardWebCapture {
             };
           }
 
-          const ctx = await ctxPromise;
-
+          if (pendingSuspendPromise) {
+            try { await pendingSuspendPromise; } catch (_) {}
+          }
           if (sessionId !== activeSessionId) {
             await teardownSessionAudio();
             return;
           }
 
-          if (ctx.state === 'suspended' || ctx.state === 'interrupted') {
-            try {
-              await ctx.resume();
-            } catch (_) {
-              if (sessionId !== activeSessionId) {
-                await teardownSessionAudio();
-                return;
-              }
-              try { await ctx.close(); } catch (_) {}
-              audioCtx = null;
-              sinkNode = null;
-              workletModuleLoaded = false;
-              const freshCtx = await ensureAudioContext();
-              if (sessionId !== activeSessionId) {
-                await teardownSessionAudio();
-                return;
-              }
-              if (freshCtx.state === 'suspended' || freshCtx.state === 'interrupted') {
-                await freshCtx.resume();
-              }
+          let ctx = await ensureAudioContext();
+          if (sessionId !== activeSessionId) {
+            await teardownSessionAudio();
+            return;
+          }
+
+          // Verify AudioContext ACTUALLY reaches 'running' (on iOS WebKit, resume() can resolve
+          // silently while leaving a pre-existing context wedged in 'suspended'/'interrupted').
+          let isRunning = await resumeWithTimeout(ctx, 350);
+          if (sessionId !== activeSessionId) {
+            await teardownSessionAudio();
+            return;
+          }
+          if (!isRunning) {
+            try { await ctx.close(); } catch (_) {}
+            audioCtx = null;
+            sinkNode = null;
+            workletModuleLoaded = false;
+            ctx = await ensureAudioContext();
+            if (sessionId !== activeSessionId) {
+              await teardownSessionAudio();
+              return;
             }
-          }
-
-          if (sessionId !== activeSessionId) {
-            await teardownSessionAudio();
-            return;
+            await resumeWithTimeout(ctx, 350);
+            if (sessionId !== activeSessionId) {
+              await teardownSessionAudio();
+              return;
+            }
           }
 
           const activeCtx = audioCtx || ctx;
 
-          // If prewarm ran before gesture and worklet failed to load while suspended, retry once now.
+          // If worklet didn't load earlier while suspended, retry once now that the context is running.
           if (!workletModuleLoaded && activeCtx.audioWorklet && typeof AudioWorkletNode !== 'undefined') {
             try {
-              if (!workletBlobURL) {
-                const blob = new Blob([makeWorkletSource()], { type: 'application/javascript' });
-                workletBlobURL = URL.createObjectURL(blob);
+              const url = ensureWorkletBlobURL();
+              if (url) {
+                await activeCtx.audioWorklet.addModule(url);
+                workletModuleLoaded = true;
               }
-              await activeCtx.audioWorklet.addModule(workletBlobURL);
-              workletModuleLoaded = true;
             } catch (_) {
               workletModuleLoaded = false;
             }
@@ -1068,121 +1113,136 @@ private extension KeyboardWebCapture {
             return;
           }
 
-          const outputRate = activeCtx.sampleRate > TARGET_RATE ? TARGET_RATE : activeCtx.sampleRate;
-          sourceNode = activeCtx.createMediaStreamSource(stream);
-          if (!sinkNode) {
-            sinkNode = activeCtx.createGain();
-            sinkNode.gain.value = 0;
-            sinkNode.connect(activeCtx.destination);
-          }
+          let receivedFirstAudio = false;
+          const markFirstAudio = () => {
+            if (!receivedFirstAudio) {
+              receivedFirstAudio = true;
+              clearFirstFrameWatchdog();
+            }
+          };
 
-          if (workletModuleLoaded) {
-            const node = new AudioWorkletNode(activeCtx, 'cleardictation-processor', {
-              numberOfInputs: 1,
-              numberOfOutputs: 1,
-              channelCount: 1,
-              processorOptions: {
-                inputRate: activeCtx.sampleRate,
-                targetRate: outputRate,
-                chunkSize: CHUNK_SAMPLES
-              }
-            });
+          const attachProcessor = (targetCtx, outputRate, forceScriptProcessor) => {
+            sourceNode = targetCtx.createMediaStreamSource(stream);
+            if (!sinkNode) {
+              sinkNode = targetCtx.createGain();
+              sinkNode.gain.value = 0;
+              sinkNode.connect(targetCtx.destination);
+            }
 
-            node.port.onmessage = (event) => {
-              if (sessionId !== activeSessionId) return;
-              const data = event.data;
-              if (!data) return;
-              if (data.type === 'live') {
-                post({ type: 'live' }, generation);
-              } else if (data.type === 'chunk' && data.buffer) {
-                postPCM(new Int16Array(data.buffer), data.peak, generation);
-              } else if (data.type === 'flushed') {
-                if (flushResolver) {
-                  const resolve = flushResolver;
-                  flushResolver = null;
-                  resolve();
+            if (workletModuleLoaded && !forceScriptProcessor) {
+              const node = new AudioWorkletNode(targetCtx, 'cleardictation-processor', {
+                numberOfInputs: 1,
+                numberOfOutputs: 1,
+                channelCount: 1,
+                processorOptions: {
+                  inputRate: targetCtx.sampleRate,
+                  targetRate: outputRate,
+                  chunkSize: CHUNK_SAMPLES
                 }
-              }
-            };
+              });
 
-            sourceNode.connect(node);
-            node.connect(sinkNode);
-            workletNode = node;
-          } else if (typeof activeCtx.createScriptProcessor === 'function') {
-            // Fallback for WebKit contexts where blob AudioWorklet modules are unavailable.
-            const ratio = activeCtx.sampleRate / outputRate;
-            const invRatio = 1.0 / ratio;
-            const bufferFrames = activeCtx.sampleRate <= 24000 ? 1024 : 4096;
-            const outBuffer = new Int16Array(CHUNK_SAMPLES);
-            let outIndex = 0;
-            let peak = 0;
-            let accum = 0;
-            let weightRemaining = ratio;
-            let sentLive = false;
-
-            const pushSample = (sample) => {
-              const abs = sample < 0 ? -sample : sample;
-              if (abs > peak) peak = abs;
-              const clamped = Math.max(-1, Math.min(1, sample));
-              outBuffer[outIndex++] = clamped < 0 ? Math.round(clamped * 32768) : Math.round(clamped * 32767);
-              if (outIndex >= CHUNK_SAMPLES) {
-                const payload = outBuffer.slice(0, outIndex);
-                const currentPeak = peak;
-                outIndex = 0;
-                peak = 0;
-                postPCM(payload, currentPeak, generation);
-              }
-            };
-
-            const processor = activeCtx.createScriptProcessor(bufferFrames, 1, 1);
-            processor.onaudioprocess = (event) => {
-              if (sessionId !== activeSessionId) return;
-              const channel = event.inputBuffer.getChannelData(0);
-              if (!channel || channel.length === 0) return;
-              if (!sentLive) {
-                sentLive = true;
-                post({ type: 'live' }, generation);
-              }
-              if (ratio <= 1.0 + 1e-6) {
-                for (let i = 0; i < channel.length; i++) {
-                  pushSample(channel[i]);
-                }
-                return;
-              }
-              for (let i = 0; i < channel.length; i++) {
-                const sample = channel[i];
-                let sampleWeight = 1.0;
-                while (sampleWeight > 0) {
-                  if (sampleWeight >= weightRemaining) {
-                    accum += sample * weightRemaining;
-                    pushSample(accum * invRatio);
-                    sampleWeight -= weightRemaining;
-                    accum = 0;
-                    weightRemaining = ratio;
-                  } else {
-                    accum += sample * sampleWeight;
-                    weightRemaining -= sampleWeight;
-                    sampleWeight = 0;
+              node.port.onmessage = (event) => {
+                if (sessionId !== activeSessionId) return;
+                const data = event.data;
+                if (!data) return;
+                if (data.type === 'live') {
+                  markFirstAudio();
+                  post({ type: 'live' }, generation);
+                } else if (data.type === 'chunk' && data.buffer) {
+                  markFirstAudio();
+                  postPCM(new Int16Array(data.buffer), data.peak, generation);
+                } else if (data.type === 'flushed') {
+                  if (flushResolver) {
+                    const resolve = flushResolver;
+                    flushResolver = null;
+                    resolve();
                   }
                 }
-              }
-            };
+              };
 
-            sourceNode.connect(processor);
-            processor.connect(sinkNode);
-            scriptNode = processor;
-            scriptFlushFn = () => {
-              if (outIndex > 0) {
-                const payload = outBuffer.slice(0, outIndex);
-                const currentPeak = peak;
-                outIndex = 0;
-                peak = 0;
-                postPCM(payload, currentPeak, generation);
-              }
-            };
-          } else {
-            throw new Error('Audio capture processor is unavailable.');
-          }
+              sourceNode.connect(node);
+              node.connect(sinkNode);
+              workletNode = node;
+            } else if (typeof targetCtx.createScriptProcessor === 'function') {
+              // Fallback for WebKit contexts where blob AudioWorklet modules stall or are unavailable.
+              const ratio = targetCtx.sampleRate / outputRate;
+              const invRatio = 1.0 / ratio;
+              const bufferFrames = targetCtx.sampleRate <= 24000 ? 1024 : 4096;
+              const outBuffer = new Int16Array(CHUNK_SAMPLES);
+              let outIndex = 0;
+              let peak = 0;
+              let accum = 0;
+              let weightRemaining = ratio;
+              let sentLive = false;
+
+              const pushSample = (sample) => {
+                const abs = sample < 0 ? -sample : sample;
+                if (abs > peak) peak = abs;
+                const clamped = Math.max(-1, Math.min(1, sample));
+                outBuffer[outIndex++] = clamped < 0 ? Math.round(clamped * 32768) : Math.round(clamped * 32767);
+                if (outIndex >= CHUNK_SAMPLES) {
+                  const payload = outBuffer.slice(0, outIndex);
+                  const currentPeak = peak;
+                  outIndex = 0;
+                  peak = 0;
+                  postPCM(payload, currentPeak, generation);
+                }
+              };
+
+              const processor = targetCtx.createScriptProcessor(bufferFrames, 1, 1);
+              processor.onaudioprocess = (event) => {
+                if (sessionId !== activeSessionId) return;
+                const channel = event.inputBuffer.getChannelData(0);
+                if (!channel || channel.length === 0) return;
+                if (!sentLive) {
+                  sentLive = true;
+                  markFirstAudio();
+                  post({ type: 'live' }, generation);
+                }
+                if (ratio <= 1.0 + 1e-6) {
+                  for (let i = 0; i < channel.length; i++) {
+                    pushSample(channel[i]);
+                  }
+                  return;
+                }
+                for (let i = 0; i < channel.length; i++) {
+                  const sample = channel[i];
+                  let sampleWeight = 1.0;
+                  while (sampleWeight > 0) {
+                    if (sampleWeight >= weightRemaining) {
+                      accum += sample * weightRemaining;
+                      pushSample(accum * invRatio);
+                      sampleWeight -= weightRemaining;
+                      accum = 0;
+                      weightRemaining = ratio;
+                    } else {
+                      accum += sample * sampleWeight;
+                      weightRemaining -= sampleWeight;
+                      sampleWeight = 0;
+                    }
+                  }
+                }
+              };
+
+              sourceNode.connect(processor);
+              processor.connect(sinkNode);
+              scriptNode = processor;
+              scriptFlushFn = () => {
+                if (outIndex > 0) {
+                  const payload = outBuffer.slice(0, outIndex);
+                  const currentPeak = peak;
+                  outIndex = 0;
+                  peak = 0;
+                  postPCM(payload, currentPeak, generation);
+                }
+              };
+            } else {
+              throw new Error('Audio capture processor is unavailable.');
+            }
+          };
+
+          const outputRate = activeCtx.sampleRate > TARGET_RATE ? TARGET_RATE : activeCtx.sampleRate;
+          attachProcessor(activeCtx, outputRate, false);
 
           isRecording = true;
 
@@ -1203,22 +1263,56 @@ private extension KeyboardWebCapture {
             }, 250);
           };
 
-          activeCtx.onstatechange = () => {
-            if (!isRecording || sessionId !== activeSessionId || !audioCtx) {
-              clearInterruptionTimer();
-              return;
-            }
-            if (audioCtx.state === 'running') {
-              clearInterruptionTimer();
-            } else if (audioCtx.state === 'suspended' || audioCtx.state === 'interrupted') {
-              audioCtx.resume().catch(() => {});
-              startRecoveryTimer();
-            }
+          const bindStateChange = (targetCtx) => {
+            targetCtx.onstatechange = () => {
+              if (!isRecording || sessionId !== activeSessionId || !audioCtx) {
+                clearInterruptionTimer();
+                return;
+              }
+              if (audioCtx.state === 'running') {
+                clearInterruptionTimer();
+              } else if (audioCtx.state === 'suspended' || audioCtx.state === 'interrupted') {
+                audioCtx.resume().catch(() => {});
+                startRecoveryTimer();
+              }
+            };
           };
+
+          bindStateChange(activeCtx);
 
           if (activeCtx.state !== 'running') {
             startRecoveryTimer();
           }
+
+          // Self-healing watchdog: if AudioWorklet hasn't produced its first audio block within 450 ms,
+          // rebuild a fresh AudioContext on the already-open MediaStream and fall back to ScriptProcessor.
+          firstFrameWatchdog = setTimeout(async () => {
+            firstFrameWatchdog = null;
+            if (!isRecording || sessionId !== activeSessionId || receivedFirstAudio || !mediaStream) {
+              return;
+            }
+            const stalledWorklet = Boolean(workletNode);
+            disconnectAudioNodes();
+            if (audioCtx) {
+              try { await audioCtx.close(); } catch (_) {}
+              audioCtx = null;
+              sinkNode = null;
+              workletModuleLoaded = false;
+            }
+            if (!isRecording || sessionId !== activeSessionId || !mediaStream) return;
+            try {
+              const recoveredCtx = await ensureAudioContext();
+              await resumeWithTimeout(recoveredCtx, 350);
+              if (!isRecording || sessionId !== activeSessionId || !mediaStream) return;
+              const recoveredRate = recoveredCtx.sampleRate > TARGET_RATE ? TARGET_RATE : recoveredCtx.sampleRate;
+              // Preserve the WAV writer's negotiated output rate by keeping TARGET_RATE when possible.
+              attachProcessor(recoveredCtx, outputRate <= recoveredCtx.sampleRate ? outputRate : recoveredRate, stalledWorklet);
+              bindStateChange(recoveredCtx);
+              if (recoveredCtx.state !== 'running') {
+                startRecoveryTimer();
+              }
+            } catch (_) {}
+          }, 450);
 
           post({ type: 'started', rate: outputRate }, generation);
         } catch (err) {
