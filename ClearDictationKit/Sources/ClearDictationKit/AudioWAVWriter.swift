@@ -1,3 +1,4 @@
+import Accelerate
 import Foundation
 
 public enum AudioWAVWriterError: LocalizedError, Equatable, Sendable {
@@ -172,41 +173,81 @@ public final class AudioWAVWriter: @unchecked Sendable {
         let windowSize = min(sampleCount, targetWindow)
         var peak: Float = 0
         var maxWindowRMS: Float = 0
-        var windowSumSquares: Double = 0
-        var windowFrames = 0
 
-        wavData.withUnsafeBytes { rawBuffer in
-            let bytes = rawBuffer.bindMemory(to: UInt8.self)
-            var offset = headerSize
-            for _ in 0..<sampleCount {
-                let lo = UInt16(bytes[offset])
-                let hi = UInt16(bytes[offset + 1])
-                let sampleInt = Int16(bitPattern: lo | (hi << 8))
-                let normalized = abs(Float(sampleInt)) / 32768.0
-                if normalized > peak {
-                    peak = normalized
-                }
-                windowSumSquares += Double(normalized * normalized)
-                windowFrames += 1
-                if windowFrames >= windowSize {
-                    let rms = Float(sqrt(windowSumSquares / Double(windowFrames)))
+        let usedVectorized: Bool = wavData.withUnsafeBytes { rawBuffer -> Bool in
+            guard let base = rawBuffer.baseAddress else { return false }
+            let pcmAddress = base.advanced(by: headerSize)
+            guard Int(bitPattern: pcmAddress) % MemoryLayout<Int16>.alignment == 0 else {
+                return false
+            }
+            let int16Ptr = pcmAddress.assumingMemoryBound(to: Int16.self)
+            var scratch = [Float](repeating: 0, count: windowSize)
+            var invScale: Float = 1.0 / 32768.0
+            var offset = 0
+
+            scratch.withUnsafeMutableBufferPointer { dst in
+                guard let dstBase = dst.baseAddress else { return }
+                while offset < sampleCount {
+                    let count = min(windowSize, sampleCount - offset)
+                    vDSP_vflt16(int16Ptr + offset, 1, dstBase, 1, vDSP_Length(count))
+                    vDSP_vsmul(dstBase, 1, &invScale, dstBase, 1, vDSP_Length(count))
+
+                    var windowPeak: Float = 0
+                    vDSP_maxmgv(dstBase, 1, &windowPeak, vDSP_Length(count))
+                    if windowPeak > peak {
+                        peak = windowPeak
+                    }
+
+                    var sumSq: Float = 0
+                    vDSP_svesq(dstBase, 1, &sumSq, vDSP_Length(count))
+                    // Divide partial tail by the full window size when >= 1 full window existed so a tiny
+                    // boundary click in a 1-sample tail cannot artificially inflate RMS above the gate.
+                    let denominator = (count < windowSize && sampleCount >= targetWindow)
+                        ? Float(windowSize)
+                        : Float(count)
+                    let rms = sqrt(sumSq / denominator)
                     if rms > maxWindowRMS {
                         maxWindowRMS = rms
                     }
-                    windowSumSquares = 0
-                    windowFrames = 0
+                    offset += count
                 }
-                offset += 2
             }
+            return true
         }
 
-        if windowFrames > 0 {
-            // Divide partial tail by the full window size when >= 1 full window existed so a tiny
-            // boundary click in a 1-sample tail cannot artificially inflate RMS above the gate.
-            let denominator = sampleCount >= targetWindow ? Double(windowSize) : Double(windowFrames)
-            let rms = Float(sqrt(windowSumSquares / denominator))
-            if rms > maxWindowRMS {
-                maxWindowRMS = rms
+        if !usedVectorized {
+            var windowSumSquares: Double = 0
+            var windowFrames = 0
+            wavData.withUnsafeBytes { rawBuffer in
+                let bytes = rawBuffer.bindMemory(to: UInt8.self)
+                var offset = headerSize
+                for _ in 0..<sampleCount {
+                    let lo = UInt16(bytes[offset])
+                    let hi = UInt16(bytes[offset + 1])
+                    let sampleInt = Int16(bitPattern: lo | (hi << 8))
+                    let normalized = abs(Float(sampleInt)) / 32768.0
+                    if normalized > peak {
+                        peak = normalized
+                    }
+                    windowSumSquares += Double(normalized * normalized)
+                    windowFrames += 1
+                    if windowFrames >= windowSize {
+                        let rms = Float(sqrt(windowSumSquares / Double(windowFrames)))
+                        if rms > maxWindowRMS {
+                            maxWindowRMS = rms
+                        }
+                        windowSumSquares = 0
+                        windowFrames = 0
+                    }
+                    offset += 2
+                }
+            }
+            if windowFrames > 0 {
+                let denominator = sampleCount >= targetWindow ? Double(windowSize) : Double(windowFrames)
+                let rms = Float(sqrt(windowSumSquares / denominator))
+                if rms > maxWindowRMS {
+                    maxWindowRMS = rms
+                }
             }
         }
 

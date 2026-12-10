@@ -355,4 +355,62 @@ struct DictationPipelineTests {
         #expect(onDeviceWork.contains("- QBR: Quarterly Business Review"))
         #expect(onDeviceWork.contains("- Oso: My dog"))
     }
+
+    @Test("CohereNanoLiveChunker never splits short clips, splits long clips on natural pauses, and caps nonstop speech below 35s")
+    func cohereNanoLiveChunkerBehavior() {
+        func makePCM16Block(samples: Int, amplitude: Float) -> Data {
+            var ints = [Int16](repeating: 0, count: samples)
+            for i in 0..<samples {
+                let s = sin(Float(i) * 0.15) * amplitude
+                ints[i] = Int16(max(-32767, min(32767, Int(s * 32767))))
+            }
+            return ints.withUnsafeBytes { Data($0) }
+        }
+
+        // 1. Short/medium clip (< 18 s) with pauses: ZERO mid-recording splits, exact sample count on flushTail.
+        var shortChunker = CohereNanoLiveChunker()
+        let loud100ms = makePCM16Block(samples: 1_600, amplitude: 0.25)
+        let quiet100ms = makePCM16Block(samples: 1_600, amplitude: 0.0005)
+        for i in 0..<120 { // 12 seconds with a 0.5 s pause at 6 s
+            let emitted = shortChunker.append(pcm16Data: (60..<65).contains(i) ? quiet100ms : loud100ms)
+            #expect(emitted.isEmpty)
+        }
+        #expect(shortChunker.emittedChunkCount == 0)
+        let shortTail = shortChunker.flushTail()
+        #expect(shortTail.count == 120 * 1_600)
+        #expect(shortChunker.pendingSampleCount == 0)
+
+        // 2. Long clip (>= 18 s) hitting a 300 ms natural pause: splits cleanly once and keeps trailing speech.
+        var pauseChunker = CohereNanoLiveChunker()
+        var pauseChunks: [[Float]] = []
+        for _ in 0..<190 { // 19 s of speech
+            pauseChunks.append(contentsOf: pauseChunker.append(pcm16Data: loud100ms))
+        }
+        #expect(pauseChunks.isEmpty)
+        for _ in 0..<3 { // 300 ms natural silence pause
+            pauseChunks.append(contentsOf: pauseChunker.append(pcm16Data: quiet100ms))
+        }
+        #expect(pauseChunks.count == 1)
+        #expect(pauseChunks[0].count >= 18 * 16_000)
+        #expect(pauseChunks[0].count <= 20 * 16_000)
+        for _ in 0..<40 { // 4 s trailing speech
+            pauseChunks.append(contentsOf: pauseChunker.append(pcm16Data: loud100ms))
+        }
+        let pauseTail = pauseChunker.flushTail()
+        #expect(pauseTail.count >= 4 * 16_000)
+
+        // 3. Nonstop speech with zero pauses for 35 s: force-splits at lowest-RMS valley before 35 s encoder limit.
+        var nonstopChunker = CohereNanoLiveChunker()
+        var nonstopChunks: [[Float]] = []
+        let softer100ms = makePCM16Block(samples: 1_600, amplitude: 0.04) // dipped speech valley at ~28 s
+        for i in 0..<350 {
+            let block = (280..<283).contains(i) ? softer100ms : loud100ms
+            nonstopChunks.append(contentsOf: nonstopChunker.append(pcm16Data: block))
+        }
+        #expect(nonstopChunks.count == 1)
+        #expect(nonstopChunks[0].count >= 26 * 16_000)
+        #expect(nonstopChunks[0].count <= 32 * 16_000)
+        let nonstopTail = nonstopChunker.flushTail()
+        #expect(nonstopChunks[0].count + nonstopTail.count == 350 * 1_600)
+    }
 }

@@ -126,6 +126,7 @@ final class KeyboardViewModel {
         updated.style = style
         settingsStore.saveConfig(updated)
         config = updated
+        hasPrewarmedForAutoStart = false
         privateCloudCacheClearer()
         triggerImpact(.light)
     }
@@ -148,6 +149,7 @@ final class KeyboardViewModel {
 
     @ObservationIgnored private var isKeyboardVisible = false
     @ObservationIgnored private var hasAutoStartedThisAppearance = false
+    @ObservationIgnored private var hasPrewarmedForAutoStart = false
     @ObservationIgnored private var didSweepOrphanedAudio = false
     @ObservationIgnored private var sessionID: UInt64 = 0
     @ObservationIgnored private var isStartingCapture = false
@@ -179,7 +181,7 @@ final class KeyboardViewModel {
         privateCloudCacheClearer: @escaping @Sendable () -> Void = {
             ApplePrivateCloudCleaner.clearPrewarmedSession()
         },
-        autoStartDelay: Duration = .milliseconds(120)
+        autoStartDelay: Duration = .milliseconds(20)
     ) {
         self.settingsStore = settingsStore
         self.pipeline = pipeline
@@ -224,6 +226,7 @@ final class KeyboardViewModel {
     ) {
         isKeyboardVisible = true
         hasAutoStartedThisAppearance = false
+        hasPrewarmedForAutoStart = false
         autoStartTask?.cancel()
         autoStartTask = nil
         if self.hasFullAccess != hasFullAccess {
@@ -233,6 +236,15 @@ final class KeyboardViewModel {
             self.needsInputModeSwitchKey = needsInputModeSwitchKey
         }
         refreshEnvironment()
+        // When auto-start is enabled, begin PCC prewarm immediately on keyboard appear so enclave
+        // KV-cache prefill overlaps with keyboard animation and microphone spin-up (~150-250 ms head start).
+        if config.autoStartOnOpen,
+           setupIssue == nil,
+           heldDictation == nil,
+           config.provider == .applePrivateCloud {
+            hasPrewarmedForAutoStart = true
+            privateCloudPrewarmer(config)
+        }
         webCapture.attach(to: hostView)
         // Sequence warmups so WKWebView settles before Cohere Nano measures memory headroom.
         // Skip loading during active capture/processing (e.g. auto-start) so Core ML doesn't
@@ -266,8 +278,8 @@ final class KeyboardViewModel {
 
         autoStartTask?.cancel()
         autoStartTask = Task { @MainActor [weak self] in
-            // Let the keyboard window & prewarmed WKWebView settle before opening the mic.
-            try? await Task.sleep(for: self?.autoStartDelay ?? .milliseconds(120))
+            // Brief 1-frame settle so the keyboard window finishes presenting; startCapture() awaits WKWebView readiness.
+            try? await Task.sleep(for: self?.autoStartDelay ?? .milliseconds(20))
             guard let self, !Task.isCancelled else { return }
             guard self.isKeyboardVisible,
                   !self.hasAutoStartedThisAppearance,
@@ -312,6 +324,7 @@ final class KeyboardViewModel {
     func handleDisappear() {
         isKeyboardVisible = false
         hasAutoStartedThisAppearance = false
+        hasPrewarmedForAutoStart = false
         autoStartTask?.cancel()
         autoStartTask = nil
         // Do not cancel an in-flight Core ML warm-up on normal dismiss (matches Hex):
@@ -327,6 +340,7 @@ final class KeyboardViewModel {
 
     func handleMemoryWarning() {
         KeyboardLocalSTTRunner.shared.handleMemoryWarning()
+        hasPrewarmedForAutoStart = false
         privateCloudCacheClearer()
         if !state.isActiveCapture && !webCapture.isBusy {
             webCapture.teardown()
@@ -336,6 +350,7 @@ final class KeyboardViewModel {
     func teardown() {
         isKeyboardVisible = false
         hasAutoStartedThisAppearance = false
+        hasPrewarmedForAutoStart = false
         autoStartTask?.cancel()
         autoStartTask = nil
         startTask?.cancel()
@@ -345,6 +360,7 @@ final class KeyboardViewModel {
         statusResetTask?.cancel()
         statusResetTask = nil
         privateCloudCacheClearer()
+        KeyboardLocalSTTRunner.shared.cancelLiveChunking()
         clearRetryableAudio()
         webCapture.teardown()
     }
@@ -736,11 +752,26 @@ final class KeyboardViewModel {
         triggerImpact(.soft)
 
         let activeConfig = config
-        if activeConfig.provider == .applePrivateCloud {
+        let alreadyPrewarmed = hasPrewarmedForAutoStart
+        hasPrewarmedForAutoStart = false
+        if activeConfig.provider == .applePrivateCloud && !alreadyPrewarmed {
             // Overlap PCC server KV-cache prefill with mic spin-up and speech capture.
             privateCloudPrewarmer(activeConfig)
         }
         let voiceIsolation = activeConfig.voiceIsolation
+        let useLiveChunking = (localTranscriber == nil)
+        if useLiveChunking {
+            KeyboardLocalSTTRunner.shared.beginLiveChunking(config: activeConfig)
+        }
+
+        let pcmChunkHandler: (@MainActor (Data, Double) -> Void)? = if useLiveChunking {
+            { [weak self] pcmData, sampleRate in
+                guard let self, self.sessionID == currentSession else { return }
+                KeyboardLocalSTTRunner.shared.appendLivePCM16(pcmData, sampleRate: sampleRate)
+            }
+        } else {
+            nil
+        }
 
         startTask = Task { @MainActor [weak self] in
             guard let self else { return }
@@ -771,9 +802,11 @@ final class KeyboardViewModel {
                         self.isStartingCapture = false
                         self.pendingReleaseWhileStarting = false
                         self.activeRecordingStartedAt = nil
+                        KeyboardLocalSTTRunner.shared.cancelLiveChunking()
                         self.triggerNotification(.error)
                         self.showTransientError(message, duration: 4.0)
-                    }
+                    },
+                    onPCMChunk: pcmChunkHandler
                 )
 
                 guard self.sessionID == currentSession else { return }
@@ -790,6 +823,7 @@ final class KeyboardViewModel {
                 self.isStartingCapture = false
                 self.pendingReleaseWhileStarting = false
                 self.activeRecordingStartedAt = nil
+                KeyboardLocalSTTRunner.shared.cancelLiveChunking()
 
                 if let captureError = error as? KeyboardWebCapture.CaptureError,
                    case .cancelled = captureError {
@@ -811,6 +845,7 @@ final class KeyboardViewModel {
         isStartingCapture = false
         pendingReleaseWhileStarting = false
         activeRecordingStartedAt = nil
+        KeyboardLocalSTTRunner.shared.cancelLiveChunking()
         webCapture.cancelCapture()
         state = .idle
     }
@@ -835,6 +870,7 @@ final class KeyboardViewModel {
 
             guard let captureResult = await self.webCapture.stopCapture() else {
                 guard self.sessionID == currentSession else { return }
+                KeyboardLocalSTTRunner.shared.cancelLiveChunking()
                 self.state = .idle
                 return
             }
@@ -845,6 +881,7 @@ final class KeyboardViewModel {
             }
 
             guard captureResult.frames > 0, captureResult.durationSeconds >= 0.2 else {
+                KeyboardLocalSTTRunner.shared.cancelLiveChunking()
                 try? FileManager.default.removeItem(at: captureResult.wavURL)
                 self.showTransientError("Hold a little longer to speak", duration: 2.2)
                 return

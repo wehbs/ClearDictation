@@ -68,7 +68,8 @@ struct KeyboardViewModelTests {
             voiceIsolation: Bool,
             onLive: @escaping @MainActor () -> Void,
             onLevel: @escaping @MainActor (Float) -> Void,
-            onError: @escaping @MainActor (String) -> Void
+            onError: @escaping @MainActor (String) -> Void,
+            onPCMChunk: (@MainActor (Data, Double) -> Void)?
         ) async throws {
             startCalls += 1
             isBusy = true
@@ -448,6 +449,28 @@ struct KeyboardViewModelTests {
         #expect(counter.clearCount == 2)
         vm.teardown()
         #expect(counter.clearCount == 3)
+
+        // With autoStartOnOpen enabled, handleAppear kicks off PCC prewarm immediately (once) so it
+        // overlaps with keyboard presentation and mic spin-up without duplicating in startRecording.
+        var autoCfg = store.loadConfig()
+        autoCfg.provider = .applePrivateCloud
+        autoCfg.autoStartOnOpen = true
+        store.saveConfig(autoCfg)
+        let autoCounter = Counter()
+        let vmAuto = KeyboardViewModel(
+            settingsStore: store,
+            webCapture: MockAudioCapture(),
+            privateCloudPrewarmer: { autoCounter.prewarmConfigs.append($0) },
+            privateCloudCacheClearer: { autoCounter.clearCount += 1 },
+            autoStartDelay: .milliseconds(10)
+        )
+        vmAuto.bind(proxyProvider: { nil }, advanceInputMode: {}, handleInputModeList: { _, _ in }, openURL: { _ in })
+        vmAuto.handleAppear(hostView: UIView(), hasFullAccess: true, needsInputModeSwitchKey: true)
+        #expect(autoCounter.prewarmConfigs.count == 1)
+        vmAuto.handleDidAppear()
+        #expect(await waitUntil { vmAuto.state.isRecording })
+        #expect(autoCounter.prewarmConfigs.count == 1)
+        vmAuto.cancelActiveOperation()
     }
 
     @Test("Saved history records the actual dictation engine used, including Apple Speech fallback")

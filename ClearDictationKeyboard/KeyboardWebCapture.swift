@@ -15,11 +15,29 @@ protocol KeyboardAudioCapturing: AnyObject {
         voiceIsolation: Bool,
         onLive: @escaping @MainActor () -> Void,
         onLevel: @escaping @MainActor (Float) -> Void,
-        onError: @escaping @MainActor (String) -> Void
+        onError: @escaping @MainActor (String) -> Void,
+        onPCMChunk: (@MainActor (Data, Double) -> Void)?
     ) async throws
     func stopCapture() async -> KeyboardWebCapture.CaptureResult?
     func cancelCapture()
     func teardown()
+}
+
+extension KeyboardAudioCapturing {
+    func startCapture(
+        voiceIsolation: Bool,
+        onLive: @escaping @MainActor () -> Void,
+        onLevel: @escaping @MainActor (Float) -> Void,
+        onError: @escaping @MainActor (String) -> Void
+    ) async throws {
+        try await startCapture(
+            voiceIsolation: voiceIsolation,
+            onLive: onLive,
+            onLevel: onLevel,
+            onError: onError,
+            onPCMChunk: nil
+        )
+    }
 }
 
 /// Captures 16-bit mono PCM audio inside the keyboard extension using an invisible `WKWebView`
@@ -89,6 +107,7 @@ final class KeyboardWebCapture: NSObject, KeyboardAudioCapturing {
     private var onLiveCallback: (@MainActor () -> Void)?
     private var onLevelCallback: (@MainActor (Float) -> Void)?
     private var onErrorCallback: (@MainActor (String) -> Void)?
+    private var onPCMChunkCallback: (@MainActor (Data, Double) -> Void)?
 
     /// True whenever capture is live, starting, draining on stop, or still holds an open WAV writer.
     var isBusy: Bool {
@@ -136,7 +155,8 @@ final class KeyboardWebCapture: NSObject, KeyboardAudioCapturing {
         voiceIsolation: Bool,
         onLive: @escaping @MainActor () -> Void,
         onLevel: @escaping @MainActor (Float) -> Void,
-        onError: @escaping @MainActor (String) -> Void
+        onError: @escaping @MainActor (String) -> Void,
+        onPCMChunk: (@MainActor (Data, Double) -> Void)? = nil
     ) async throws {
         guard hostView != nil else {
             throw CaptureError.notAttached
@@ -168,6 +188,7 @@ final class KeyboardWebCapture: NSObject, KeyboardAudioCapturing {
         onLiveCallback = onLive
         onLevelCallback = onLevel
         onErrorCallback = onError
+        onPCMChunkCallback = onPCMChunk
         isCapturing = true
 
         let jsCommand = "void window.clearDictationStart({ generation: \(generation), voiceIsolation: \(voiceIsolation ? "true" : "false") }); true;"
@@ -468,6 +489,7 @@ final class KeyboardWebCapture: NSObject, KeyboardAudioCapturing {
         onLiveCallback = nil
         onLevelCallback = nil
         onErrorCallback = nil
+        onPCMChunkCallback = nil
     }
 
     private func notifyLiveIfNeeded() {
@@ -534,6 +556,7 @@ extension KeyboardWebCapture: WKScriptMessageHandler {
                let pcmData = Data(base64Encoded: base64),
                !pcmData.isEmpty {
                 writer.append(pcm16Data: pcmData)
+                onPCMChunkCallback?(pcmData, writer.sampleRate)
             }
             if isCapturing {
                 let peakDouble = (payload["peak"] as? Double) ?? 0
@@ -855,7 +878,7 @@ private extension KeyboardWebCapture {
         ensureAudioContext()
           .then((ctx) => {
             if (ctx && ctx.state === 'running' && !isRecording && activeSessionId === prewarmSession) {
-              return ctx.suspend();
+              return suspendAudioContextAsync(prewarmSession);
             }
           })
           .catch(() => {});
@@ -943,7 +966,9 @@ private extension KeyboardWebCapture {
         const generation = Number(options && options.generation) || 0;
         activeGeneration = generation;
         isRecording = false;
-        await teardownSessionAudio();
+        // Synchronously detach any prior nodes/tracks without waiting for a redundant suspend()
+        // right before we resume AudioContext; overlap any prior pendingSuspendPromise with getUserMedia.
+        disconnectAndStopTracks();
 
         if (sessionId !== activeSessionId) return;
 
@@ -955,8 +980,13 @@ private extension KeyboardWebCapture {
             throw new Error('Microphone capture is unavailable in this keyboard.');
           }
 
-          // Kick off AudioContext + Worklet prep in parallel with getUserMedia hardware spinup.
-          const ctxPromise = ensureAudioContext();
+          // Kick off AudioContext + Worklet prep (after any in-flight suspend settles) in parallel with getUserMedia.
+          const ctxPromise = (async () => {
+            if (pendingSuspendPromise) {
+              try { await pendingSuspendPromise; } catch (_) {}
+            }
+            return ensureAudioContext();
+          })();
           const stream = await navigator.mediaDevices.getUserMedia({
             audio: {
               channelCount: 1,

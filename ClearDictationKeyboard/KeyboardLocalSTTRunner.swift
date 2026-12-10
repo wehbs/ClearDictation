@@ -19,12 +19,24 @@ final class KeyboardLocalSTTRunner {
     private static let logger = Logger(subsystem: "wehbellc.ClearDictation", category: "LocalSTT")
     private static let reloadCooldownAfterMemoryWarning: TimeInterval = 300
 
+    private struct LiveChunkSession {
+        let generation: UInt64
+        let languageTokenID: Int32
+        var chunker = CohereNanoLiveChunker()
+        var inFlightTask: Task<[String], Error>?
+        var emittedAnyChunk = false
+        var failed = false
+    }
+
     private let loadGuard = CohereNanoLoadGuard()
     private var notedLaunch = false
     private var loadGeneration: UInt64 = 0
+    private var liveSessionGeneration: UInt64 = 0
     private var cachedRuntime: CohereNanoRuntime?
     private var setAsideInProcess = false
     private var loadTask: Task<Void, Never>?
+    private var liveSession: LiveChunkSession?
+    private var lastRuntimeWorkTask: Task<Void, Never>?
     private var isTranscribing = false
     private var releaseAfterTranscription = false
     private var lastMemoryWarningAt: Date?
@@ -180,6 +192,7 @@ final class KeyboardLocalSTTRunner {
         loadGeneration &+= 1
         loadTask?.cancel()
         loadTask = nil
+        cancelLiveChunking()
         if isTranscribing {
             releaseAfterTranscription = true
         } else {
@@ -190,6 +203,84 @@ final class KeyboardLocalSTTRunner {
         }
     }
 
+    /// Starts observing live 16 kHz mono PCM chunks so long recordings (`>= 18 s`) transcribe
+    /// completed chunks in the background while the user is still speaking.
+    /// Short recordings (`< 18 s`) never split and stay 100% single-pass.
+    func beginLiveChunking(config: DictationConfig) {
+        cancelLiveChunking()
+        guard config.transcriptionEngine == .cohereNano,
+              cachedRuntime != nil,
+              !isTranscribing,
+              CohereNanoModelStore.allowsKeyboardTranscription(audioSeconds: 32) else {
+            return
+        }
+        let languageCode = DictationLanguage.resolved(from: config.language).rawValue
+        let tokenID = CohereNanoModelStore.tokenID(for: languageCode)
+        liveSessionGeneration &+= 1
+        liveSession = LiveChunkSession(
+            generation: liveSessionGeneration,
+            languageTokenID: tokenID
+        )
+    }
+
+    /// Feeds live PCM16 audio captured during recording; if a natural speech pause (after `>= 18 s`)
+    /// or the `32 s` safety ceiling triggers a chunk boundary, dispatches serialized background STT.
+    func appendLivePCM16(_ pcm16Data: Data, sampleRate: Double) {
+        guard var session = liveSession, !session.failed else { return }
+        guard abs(sampleRate - CohereNanoFrontend.sampleRate) < 1.0 else {
+            cancelLiveChunking()
+            return
+        }
+        guard let runtime = cachedRuntime else {
+            cancelLiveChunking()
+            return
+        }
+
+        let readyChunks = session.chunker.append(pcm16Data: pcm16Data)
+        guard !readyChunks.isEmpty else {
+            liveSession = session
+            return
+        }
+
+        let tokenID = session.languageTokenID
+        for chunk in readyChunks {
+            guard !CohereNanoFrontend.isSilent(chunk[...]) else { continue }
+            guard CohereNanoModelStore.allowsKeyboardTranscription(
+                audioSeconds: Double(chunk.count) / CohereNanoFrontend.sampleRate
+            ) else {
+                session.failed = true
+                session.inFlightTask?.cancel()
+                session.inFlightTask = nil
+                liveSession = session
+                return
+            }
+            session.emittedAnyChunk = true
+            let previousTask = session.inFlightTask
+            let priorRuntimeWork = lastRuntimeWorkTask
+            let nextTask = Task.detached(priority: .userInitiated) { () async throws -> [String] in
+                await priorRuntimeWork?.value
+                var accumulated = try await (previousTask?.value ?? [])
+                try Task.checkCancellation()
+                let text = try runtime.transcribe(samples: chunk, languageTokenID: tokenID)
+                let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmed.isEmpty {
+                    accumulated.append(trimmed)
+                }
+                return accumulated
+            }
+            session.inFlightTask = nextTask
+            lastRuntimeWorkTask = Task { _ = try? await nextTask.value }
+        }
+        liveSession = session
+    }
+
+    func cancelLiveChunking() {
+        liveSessionGeneration &+= 1
+        liveSession?.inFlightTask?.cancel()
+        liveSession?.chunker.reset()
+        liveSession = nil
+    }
+
     func transcribe(wavURL: URL, config: DictationConfig) async throws -> String {
         try await transcribeWithEngine(wavURL: wavURL, config: config).text
     }
@@ -197,8 +288,75 @@ final class KeyboardLocalSTTRunner {
     func transcribeWithEngine(wavURL: URL, config: DictationConfig) async throws -> LocalTranscriptionOutput {
         noteLaunchOnce()
         let languageCode = DictationLanguage.resolved(from: config.language).rawValue
+        let activeLiveSession = liveSession
+        liveSession = nil
 
-        if config.transcriptionEngine == .cohereNano {
+        if config.transcriptionEngine == .cohereNano,
+           let runtime = cachedRuntime,
+           !isTranscribing {
+            // Fast path A: Live chunk session captured PCM in memory (and may already have
+            // finished earlier chunks in the background on long >= 18s recordings!).
+            if var session = activeLiveSession, !session.failed {
+                let tailSamples = session.chunker.flushTail()
+                let tailSeconds = Double(tailSamples.count) / CohereNanoFrontend.sampleRate
+                let tailAllowed = tailSamples.isEmpty || CohereNanoModelStore.allowsKeyboardTranscription(audioSeconds: tailSeconds)
+                let canUseLivePath = tailAllowed && (session.emittedAnyChunk || !tailSamples.isEmpty)
+
+                if canUseLivePath {
+                    isTranscribing = true
+                    defer {
+                        isTranscribing = false
+                        if releaseAfterTranscription {
+                            releaseAfterTranscription = false
+                            releaseCachedRuntime()
+                        }
+                    }
+                    let tokenID = session.languageTokenID
+                    let priorTask = session.inFlightTask
+                    let priorRuntimeWork = lastRuntimeWorkTask
+                    let work = Task.detached(priority: .userInitiated) { () async throws -> String in
+                        await priorRuntimeWork?.value
+                        var parts = try await (priorTask?.value ?? [])
+                        try Task.checkCancellation()
+                        if !tailSamples.isEmpty,
+                           !CohereNanoFrontend.isSilent(tailSamples[...]) {
+                            let tailText = try runtime.transcribe(samples: tailSamples, languageTokenID: tokenID)
+                            let trimmedTail = tailText.trimmingCharacters(in: .whitespacesAndNewlines)
+                            if !trimmedTail.isEmpty {
+                                parts.append(trimmedTail)
+                            }
+                        }
+                        return CohereNanoFrontend.joinTranscripts(parts)
+                    }
+                    lastRuntimeWorkTask = Task { _ = try? await work.value }
+                    do {
+                        let text = try await withTaskCancellationHandler {
+                            try await work.value
+                        } onCancel: {
+                            priorTask?.cancel()
+                            work.cancel()
+                        }
+                        return LocalTranscriptionOutput(
+                            text: text.trimmingCharacters(in: .whitespacesAndNewlines),
+                            engine: .cohereNano
+                        )
+                    } catch is CancellationError {
+                        throw CancellationError()
+                    } catch {
+                        if Task.isCancelled {
+                            throw CancellationError()
+                        }
+                        Self.logger.error("cohere-nano: live chunk transcribe failed, falling back: \(error.localizedDescription, privacy: .public)")
+                        releaseCachedRuntime()
+                    }
+                } else {
+                    session.inFlightTask?.cancel()
+                }
+            } else {
+                activeLiveSession?.inFlightTask?.cancel()
+            }
+
+            // Fast path B: Disk WAV transcription (used on retryLastDictation or if live chunking didn't run).
             let estimatedSeconds = Self.estimatedPCM16DurationSeconds(at: wavURL)
             if let runtime = cachedRuntime,
                !isTranscribing,
@@ -212,9 +370,13 @@ final class KeyboardLocalSTTRunner {
                     }
                 }
                 let tokenID = CohereNanoModelStore.tokenID(for: languageCode)
+                let priorRuntimeWork = lastRuntimeWorkTask
                 let work = Task.detached(priority: .userInitiated) {
-                    try runtime.transcribe(audioURL: wavURL, languageTokenID: tokenID)
+                    await priorRuntimeWork?.value
+                    try Task.checkCancellation()
+                    return try runtime.transcribe(audioURL: wavURL, languageTokenID: tokenID)
                 }
+                lastRuntimeWorkTask = Task { _ = try? await work.value }
                 do {
                     let text = try await withTaskCancellationHandler {
                         try await work.value
@@ -236,6 +398,8 @@ final class KeyboardLocalSTTRunner {
                     releaseCachedRuntime()
                 }
             }
+        } else {
+            activeLiveSession?.inFlightTask?.cancel()
         }
 
         try Task.checkCancellation()

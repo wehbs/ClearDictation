@@ -146,10 +146,39 @@ public final class CohereNanoRuntime: @unchecked Sendable {
             let emArr = try MLMultiArray(shape: [1, NSNumber(value: Self.tEnc)], dataType: .float16)
 
             let melPtr = melArr.dataPointer.bindMemory(to: Float16.self, capacity: Self.tMel * Self.melBins)
-            memset(melPtr, 0, Self.tMel * Self.melBins * MemoryLayout<Float16>.size)
             let activeMelCount = validMel * Self.melBins
-            for i in 0..<activeMelCount {
-                melPtr[i] = Float16(melF32[i])
+            let totalMelCount = Self.tMel * Self.melBins
+            if activeMelCount < totalMelCount {
+                memset(
+                    melPtr.advanced(by: activeMelCount),
+                    0,
+                    (totalMelCount - activeMelCount) * MemoryLayout<Float16>.size
+                )
+            }
+            var convertedMel = false
+            if activeMelCount > 0 {
+                let status: vImage_Error = melF32.withUnsafeBytes { srcRaw in
+                    guard let srcBase = srcRaw.baseAddress else { return kvImageNullPointerArgument }
+                    var src = vImage_Buffer(
+                        data: UnsafeMutableRawPointer(mutating: srcBase),
+                        height: 1,
+                        width: vImagePixelCount(activeMelCount),
+                        rowBytes: activeMelCount * MemoryLayout<Float>.size
+                    )
+                    var dst = vImage_Buffer(
+                        data: UnsafeMutableRawPointer(melPtr),
+                        height: 1,
+                        width: vImagePixelCount(activeMelCount),
+                        rowBytes: activeMelCount * MemoryLayout<Float16>.size
+                    )
+                    return vImageConvert_PlanarFtoPlanar16F(&src, &dst, 0)
+                }
+                convertedMel = (status == kvImageNoError)
+            }
+            if !convertedMel {
+                for i in 0..<activeMelCount {
+                    melPtr[i] = Float16(melF32[i])
+                }
             }
 
             let (l1, l2, l3) = CohereNanoFrontend.subsamplingStepLens(validMel)
@@ -234,6 +263,13 @@ public final class CohereNanoRuntime: @unchecked Sendable {
             "cross_attn_bias": MLFeatureValue(multiArray: cbArr),
         ])
         var logitsScratch = [Float](repeating: 0, count: Self.vocabSize)
+        var embedScratch = [Float](repeating: 0, count: Self.embedDim)
+
+        // Pre-fill self-attention bias once with maskNegInf and unmask one past slot per decode step.
+        for i in 0..<Self.maxDecodeTokens {
+            sbPtr[i] = Self.maskNegInf
+        }
+        sbPtr[Self.maxDecodeTokens] = Float16(0.0)
 
         func runStep(tokenID: Int, step: Int, computeNextToken: Bool) throws -> Int? {
             try Task.checkCancellation()
@@ -241,7 +277,7 @@ public final class CohereNanoRuntime: @unchecked Sendable {
                 throw CohereNanoRuntimeError.nonFiniteLogits
             }
             return try autoreleasepool {
-                fillTokenEmbedding(tokenID: tokenID, into: tokEmbPtr)
+                fillTokenEmbedding(tokenID: tokenID, into: tokEmbPtr, scratch: &embedScratch)
                 let ropeByteOffset = step * Self.headDim * MemoryLayout<Float16>.size
                 let ropeBytes = Self.headDim * MemoryLayout<Float16>.size
                 _ = ropeCosData.withUnsafeBytes { raw in
@@ -250,10 +286,9 @@ public final class CohereNanoRuntime: @unchecked Sendable {
                 _ = ropeSinData.withUnsafeBytes { raw in
                     memcpy(sinPtr, raw.baseAddress!.advanced(by: ropeByteOffset), ropeBytes)
                 }
-                for i in 0..<Self.maxDecodeTokens {
-                    sbPtr[i] = i < step ? Float16(0.0) : Self.maskNegInf
+                if step > 0 {
+                    sbPtr[step - 1] = Float16(0.0)
                 }
-                sbPtr[Self.maxDecodeTokens] = Float16(0.0)
 
                 let decOut = try decoder.prediction(from: decProvider)
                 guard let nkArr = decOut.featureValue(for: "new_self_k")?.multiArrayValue,
@@ -300,16 +335,38 @@ public final class CohereNanoRuntime: @unchecked Sendable {
     }
 
     /// Reads one 1,024-byte row from the mmap'd `int8` table and dequantizes it with its `fp16` scale.
-    private func fillTokenEmbedding(tokenID: Int, into dest: UnsafeMutablePointer<Float16>) {
-        let scale: Float = embedScalesData.withUnsafeBytes { raw in
+    private func fillTokenEmbedding(tokenID: Int, into dest: UnsafeMutablePointer<Float16>, scratch: inout [Float]) {
+        var scale: Float = embedScalesData.withUnsafeBytes { raw in
             Float(raw.bindMemory(to: Float16.self)[tokenID])
         }
         embedTokensData.withUnsafeBytes { raw in
             let row = raw.baseAddress!
                 .advanced(by: tokenID * Self.embedDim)
                 .assumingMemoryBound(to: Int8.self)
-            for j in 0..<Self.embedDim {
-                dest[j] = Float16(Float(row[j]) * scale)
+            let count = Self.embedDim
+            var vectorized = false
+            scratch.withUnsafeMutableBufferPointer { buf in
+                guard let dstF32 = buf.baseAddress else { return }
+                vDSP_vflt8(row, 1, dstF32, 1, vDSP_Length(count))
+                vDSP_vsmul(dstF32, 1, &scale, dstF32, 1, vDSP_Length(count))
+                var src = vImage_Buffer(
+                    data: UnsafeMutableRawPointer(dstF32),
+                    height: 1,
+                    width: vImagePixelCount(count),
+                    rowBytes: count * MemoryLayout<Float>.size
+                )
+                var dst = vImage_Buffer(
+                    data: UnsafeMutableRawPointer(dest),
+                    height: 1,
+                    width: vImagePixelCount(count),
+                    rowBytes: count * MemoryLayout<Float16>.size
+                )
+                vectorized = (vImageConvert_PlanarFtoPlanar16F(&src, &dst, 0) == kvImageNoError)
+            }
+            if !vectorized {
+                for j in 0..<count {
+                    dest[j] = Float16(Float(row[j]) * scale)
+                }
             }
         }
     }

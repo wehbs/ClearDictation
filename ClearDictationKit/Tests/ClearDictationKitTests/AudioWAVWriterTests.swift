@@ -173,6 +173,16 @@ struct AudioWAVWriterTests {
         let audibleMetrics = try AudioWAVWriter.analyzeEnergy(at: audibleURL)
         #expect(audibleMetrics.sampleCount == 8_000)
         #expect(audibleMetrics.hasAudibleAudio == true)
+
+        // Verify vectorized aligned path and unaligned scalar fallback produce identical metrics.
+        let alignedData = try Data(contentsOf: audibleURL)
+        var prefixed = Data([0xFF])
+        prefixed.append(alignedData)
+        let unalignedSlice = prefixed.dropFirst()
+        let unalignedMetrics = AudioWAVWriter.analyzeEnergy(wavData: unalignedSlice)
+        #expect(unalignedMetrics.sampleCount == audibleMetrics.sampleCount)
+        #expect(abs(unalignedMetrics.peak - audibleMetrics.peak) < 1e-6)
+        #expect(abs(unalignedMetrics.maxWindowRMS - audibleMetrics.maxWindowRMS) < 1e-5)
     }
 
     @Test("CohereNanoFrontend fast-path loads 16 kHz mono Int16 WAV with exact Float32 values")

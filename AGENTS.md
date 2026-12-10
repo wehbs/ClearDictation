@@ -191,7 +191,7 @@ On-device modules in `ClearDictationKit/Sources/ClearDictationKit/OnDevice/`:
 - `AppleOnDeviceTranscriber` (`SpeechAnalyzer` + `SpeechTranscriber`, with `releaseRetainedModels()`)
 - `ApplePrivateCloudCleaner` (`PrivateCloudComputeLanguageModel`)
 - `AppleOnDeviceCleaner` (`SystemLanguageModel`)
-- `CohereNanoModelStore`, `CohereNanoInstaller`, `CohereNanoRuntime`, `CohereNanoFrontend`, `CohereNanoArchive`, `CohereNanoLoadGuard`
+- `CohereNanoModelStore`, `CohereNanoInstaller`, `CohereNanoRuntime`, `CohereNanoFrontend`, `CohereNanoArchive`, `CohereNanoLoadGuard`, `CohereNanoLiveChunker`
 
 ## Build & Verify
 ```sh

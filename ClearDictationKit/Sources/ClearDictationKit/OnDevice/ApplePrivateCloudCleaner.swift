@@ -135,8 +135,8 @@ private final class PrewarmedPCCSessionStore: Sendable {
 
     /// Avoids duplicate burst prewarm calls when the user cancels and immediately restarts recording.
     static let prewarmReuseWindow: Duration = .seconds(20)
-    /// Maximum age for consuming an unused prewarmed session.
-    static let prewarmMaxAge: Duration = .seconds(90)
+    /// Maximum age for consuming an unused prewarmed session (covers long 2-3 minute dictations).
+    static let prewarmMaxAge: Duration = .seconds(180)
 
     let model = PrivateCloudComputeLanguageModel()
     private let cache = OSAllocatedUnfairLock(initialState: SingleUsePrewarmCache<LanguageModelSession>())
