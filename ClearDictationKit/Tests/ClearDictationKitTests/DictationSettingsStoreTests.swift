@@ -39,7 +39,6 @@ struct DictationSettingsStoreTests {
             vocabulary: ["Oso": "My dog", "Shamir": "My first name"],
             customDictionaries: [workDict],
             style: .work,
-            voiceIsolation: false,
             hapticsEnabled: false,
             autoStartOnOpen: true,
             fallbackToAppleOnDeviceCleanup: true
@@ -51,7 +50,7 @@ struct DictationSettingsStoreTests {
 
     @Test("Partial and legacy BYOK config JSON migrates cleanly to Apple Private Cloud")
     func partialConfigDecode() throws {
-        let legacyBYOKJSON = Data(#"{"provider":"gemini","model":"gemini-4-hydrogen","reasoningEffort":"high","openAIServiceTier":"fast","enablePromptCache":false,"language":"es"}"#.utf8)
+        let legacyBYOKJSON = Data(#"{"provider":"gemini","model":"gemini-4-hydrogen","reasoningEffort":"high","openAIServiceTier":"fast","enablePromptCache":false,"voiceIsolation":true,"language":"es"}"#.utf8)
         let decoded = try JSONDecoder().decode(DictationConfig.self, from: legacyBYOKJSON)
 
         #expect(decoded.transcriptionEngine == .cohereNano)

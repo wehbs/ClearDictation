@@ -77,7 +77,6 @@ public struct DictationConfig: Codable, Equatable, Sendable {
     public var customDictionaries: [CustomDictionary]
     public var style: DictationStyle
     public var customInstructions: String
-    public var voiceIsolation: Bool
     public var hapticsEnabled: Bool
     public var saveHistory: Bool
     public var autoStartOnOpen: Bool

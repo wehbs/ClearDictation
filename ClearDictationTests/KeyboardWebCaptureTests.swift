@@ -115,7 +115,6 @@ struct KeyboardWebCaptureTests {
         var receivedError: String?
 
         try await capture.startCapture(
-            voiceIsolation: true,
             onLive: { didGoLive = true },
             onLevel: { _ in peakCount += 1 },
             onError: { receivedError = $0 }
@@ -164,7 +163,6 @@ struct KeyboardWebCaptureTests {
         var didGoLive = false
         var receivedError: String?
         try await capture.startCapture(
-            voiceIsolation: false,
             onLive: { didGoLive = true },
             onLevel: { _ in },
             onError: { receivedError = $0 }
@@ -198,7 +196,6 @@ struct KeyboardWebCaptureTests {
         #expect(await waitUntil(timeout: .seconds(6)) { loaded && capture.debugIsPageLoaded })
 
         try await capture.startCapture(
-            voiceIsolation: true,
             onLive: {},
             onLevel: { _ in },
             onError: { _ in }
@@ -211,7 +208,6 @@ struct KeyboardWebCaptureTests {
         // Second session after cancel starts and finishes cleanly.
         var secondLive = false
         try await capture.startCapture(
-            voiceIsolation: true,
             onLive: { secondLive = true },
             onLevel: { _ in },
             onError: { _ in }
@@ -257,7 +253,6 @@ struct KeyboardWebCaptureTests {
 
         var didGoLive = false
         try await capture.startCapture(
-            voiceIsolation: false,
             onLive: { didGoLive = true },
             onLevel: { _ in },
             onError: { _ in }
@@ -277,7 +272,6 @@ struct KeyboardWebCaptureTests {
         // Rapid follow-up capture while previous suspend is still in flight must recover cleanly.
         var secondLive = false
         try await capture.startCapture(
-            voiceIsolation: false,
             onLive: { secondLive = true },
             onLevel: { _ in },
             onError: { _ in }

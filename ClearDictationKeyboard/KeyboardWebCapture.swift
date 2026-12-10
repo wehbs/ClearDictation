@@ -12,7 +12,6 @@ protocol KeyboardAudioCapturing: AnyObject {
     func attach(to view: UIView)
     func prewarmIfPermitted(hasFullAccess: Bool, onReady: (@MainActor () -> Void)?)
     func startCapture(
-        voiceIsolation: Bool,
         onLive: @escaping @MainActor () -> Void,
         onLevel: @escaping @MainActor (Float) -> Void,
         onError: @escaping @MainActor (String) -> Void,
@@ -25,13 +24,11 @@ protocol KeyboardAudioCapturing: AnyObject {
 
 extension KeyboardAudioCapturing {
     func startCapture(
-        voiceIsolation: Bool,
         onLive: @escaping @MainActor () -> Void,
         onLevel: @escaping @MainActor (Float) -> Void,
         onError: @escaping @MainActor (String) -> Void
     ) async throws {
         try await startCapture(
-            voiceIsolation: voiceIsolation,
             onLive: onLive,
             onLevel: onLevel,
             onError: onError,
@@ -152,7 +149,6 @@ final class KeyboardWebCapture: NSObject, KeyboardAudioCapturing {
     /// Starts microphone capture inside the `WKWebView` and streams PCM chunks to a temp `.wav`.
     /// `onLive` fires the instant the first real hardware audio frame arrives from CoreAudio.
     func startCapture(
-        voiceIsolation: Bool,
         onLive: @escaping @MainActor () -> Void,
         onLevel: @escaping @MainActor (Float) -> Void,
         onError: @escaping @MainActor (String) -> Void,
@@ -191,7 +187,7 @@ final class KeyboardWebCapture: NSObject, KeyboardAudioCapturing {
         onPCMChunkCallback = onPCMChunk
         isCapturing = true
 
-        let jsCommand = "void window.clearDictationStart({ generation: \(generation), voiceIsolation: \(voiceIsolation ? "true" : "false") }); true;"
+        let jsCommand = "void window.clearDictationStart({ generation: \(generation) }); true;"
         Self.logger.notice("startCapture gen=\(generation, privacy: .public) pageLoaded=\(self.isPageLoaded, privacy: .public)")
 
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
@@ -972,7 +968,6 @@ private extension KeyboardWebCapture {
 
         if (sessionId !== activeSessionId) return;
 
-        const voiceIsolation = Boolean(options && options.voiceIsolation);
         let acquiredStream = null;
 
         try {
@@ -990,8 +985,8 @@ private extension KeyboardWebCapture {
           const stream = await navigator.mediaDevices.getUserMedia({
             audio: {
               channelCount: 1,
-              echoCancellation: voiceIsolation,
-              noiseSuppression: voiceIsolation,
+              echoCancellation: false,
+              noiseSuppression: false,
               autoGainControl: false
             }
           });

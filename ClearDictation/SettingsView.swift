@@ -597,17 +597,9 @@ struct HistoryAndPrivacyPage: View {
 
     var body: some View {
         PlainPageScaffold(title: "History & Privacy") {
-            PlainSectionHeader(title: "Capture & Privacy")
+            PlainSectionHeader(title: "Preferences & Privacy")
 
             PlainCard {
-                Toggle("Voice Isolation", isOn: $viewModel.config.voiceIsolation)
-                    .foregroundStyle(AppTheme.textBase)
-                    .tint(AppTheme.success)
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 12)
-
-                PlainDivider()
-
                 Toggle("Haptics", isOn: $viewModel.config.hapticsEnabled)
                     .foregroundStyle(AppTheme.textBase)
                     .tint(AppTheme.success)

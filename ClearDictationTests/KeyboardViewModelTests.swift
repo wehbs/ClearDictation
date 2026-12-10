@@ -65,7 +65,6 @@ struct KeyboardViewModelTests {
         }
 
         func startCapture(
-            voiceIsolation: Bool,
             onLive: @escaping @MainActor () -> Void,
             onLevel: @escaping @MainActor (Float) -> Void,
             onError: @escaping @MainActor (String) -> Void,

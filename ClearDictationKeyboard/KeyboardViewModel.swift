@@ -767,7 +767,6 @@ final class KeyboardViewModel {
             // Overlap PCC server KV-cache prefill with mic spin-up and speech capture.
             privateCloudPrewarmer(activeConfig)
         }
-        let voiceIsolation = activeConfig.voiceIsolation
         let useLiveTranscription = usesDefaultLocalSTTRunner
         if useLiveTranscription {
             KeyboardLocalSTTRunner.shared.beginLiveTranscription(config: activeConfig)
@@ -786,7 +785,6 @@ final class KeyboardViewModel {
             guard let self else { return }
             do {
                 try await self.webCapture.startCapture(
-                    voiceIsolation: voiceIsolation,
                     onLive: { [weak self] in
                         guard let self, self.sessionID == currentSession else { return }
                         guard case .connecting(let currentLocked) = self.state else { return }

@@ -186,7 +186,6 @@ public struct DictationConfig: Codable, Equatable, Sendable {
     public var customDictionaries: [CustomDictionary]
     public var style: DictationStyle
     public var customInstructions: String
-    public var voiceIsolation: Bool
     public var hapticsEnabled: Bool
     public var saveHistory: Bool
     public var autoStartOnOpen: Bool
@@ -200,7 +199,6 @@ public struct DictationConfig: Codable, Equatable, Sendable {
         customDictionaries: [CustomDictionary] = [.defaultWork],
         style: DictationStyle = .naturalClean,
         customInstructions: String = "",
-        voiceIsolation: Bool = true,
         hapticsEnabled: Bool = true,
         saveHistory: Bool = true,
         autoStartOnOpen: Bool = false,
@@ -213,7 +211,6 @@ public struct DictationConfig: Codable, Equatable, Sendable {
         self.customDictionaries = customDictionaries
         self.style = style
         self.customInstructions = customInstructions
-        self.voiceIsolation = voiceIsolation
         self.hapticsEnabled = hapticsEnabled
         self.saveHistory = saveHistory
         self.autoStartOnOpen = autoStartOnOpen
@@ -232,7 +229,6 @@ public struct DictationConfig: Codable, Equatable, Sendable {
         self.customDictionaries = (try? container.decodeIfPresent([CustomDictionary].self, forKey: .customDictionaries)) ?? defaults.customDictionaries
         self.style = (try? container.decodeIfPresent(DictationStyle.self, forKey: .style)) ?? defaults.style
         self.customInstructions = (try? container.decodeIfPresent(String.self, forKey: .customInstructions)) ?? defaults.customInstructions
-        self.voiceIsolation = (try? container.decodeIfPresent(Bool.self, forKey: .voiceIsolation)) ?? defaults.voiceIsolation
         self.hapticsEnabled = (try? container.decodeIfPresent(Bool.self, forKey: .hapticsEnabled)) ?? defaults.hapticsEnabled
         self.saveHistory = (try? container.decodeIfPresent(Bool.self, forKey: .saveHistory)) ?? defaults.saveHistory
         self.autoStartOnOpen = (try? container.decodeIfPresent(Bool.self, forKey: .autoStartOnOpen)) ?? defaults.autoStartOnOpen
