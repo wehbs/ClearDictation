@@ -108,5 +108,58 @@ struct OutputExtractorTests {
                 rawTranscript: "write slash output to finish"
             ) == "Write </output> to finish."
         )
+        #expect(
+            ClearDictationConstants.normalizeAppleCleanupOutput(
+                "<transcript>\nClean plain text.\n</transcript>",
+                rawTranscript: "clean plain text"
+            ) == "Clean plain text."
+        )
+        #expect(
+            ClearDictationConstants.normalizeAppleCleanupOutput(
+                "\u{201C}Smart quoted text.\u{201D}",
+                rawTranscript: "smart quoted text"
+            ) == "Smart quoted text."
+        )
+        #expect(
+            ClearDictationConstants.normalizeAppleCleanupOutput(
+                "\u{201C}First\u{201D} and \u{201C}second\u{201D}",
+                rawTranscript: "first and second"
+            ) == "\u{201C}First\u{201D} and \u{201C}second\u{201D}"
+        )
+    }
+
+    @Test("SingleUsePrewarmCache deduplicates within reuseWindow, enforces single-use, and expires stale slots")
+    func singleUsePrewarmCacheLifecycle() {
+        var cache = SingleUsePrewarmCache<String>()
+        let t0 = ContinuousClock.now
+
+        // Empty cache needs prewarm.
+        #expect(cache.shouldPrewarm(for: "inst-A", now: t0, reuseWindow: .seconds(20)) == true)
+        cache.store(session: "session-1", instructions: "inst-A", at: t0)
+
+        // Same instructions within reuseWindow -> skip redundant burst prewarm.
+        #expect(cache.shouldPrewarm(for: "inst-A", now: t0.advanced(by: .seconds(5)), reuseWindow: .seconds(20)) == false)
+        // Past reuseWindow -> allow refresh.
+        #expect(cache.shouldPrewarm(for: "inst-A", now: t0.advanced(by: .seconds(21)), reuseWindow: .seconds(20)) == true)
+        // Different instructions -> must prewarm fresh.
+        #expect(cache.shouldPrewarm(for: "inst-B", now: t0.advanced(by: .seconds(1)), reuseWindow: .seconds(20)) == true)
+
+        // Single-use consumption: first take hits, second take misses (never leaks prior turn).
+        #expect(cache.take(matching: "inst-A", now: t0.advanced(by: .seconds(10)), maxAge: .seconds(90)) == "session-1")
+        #expect(cache.take(matching: "inst-A", now: t0.advanced(by: .seconds(11)), maxAge: .seconds(90)) == nil)
+
+        // Mismatched instructions clears the stale slot.
+        cache.store(session: "session-2", instructions: "inst-A", at: t0)
+        #expect(cache.take(matching: "inst-B", now: t0.advanced(by: .seconds(2)), maxAge: .seconds(90)) == nil)
+        #expect(cache.take(matching: "inst-A", now: t0.advanced(by: .seconds(3)), maxAge: .seconds(90)) == nil)
+
+        // Expired slot returns nil and clears.
+        cache.store(session: "session-3", instructions: "inst-A", at: t0)
+        #expect(cache.take(matching: "inst-A", now: t0.advanced(by: .seconds(91)), maxAge: .seconds(90)) == nil)
+
+        // Explicit clear drops cached session.
+        cache.store(session: "session-4", instructions: "inst-A", at: t0)
+        cache.clear()
+        #expect(cache.take(matching: "inst-A", now: t0.advanced(by: .seconds(1)), maxAge: .seconds(90)) == nil)
     }
 }

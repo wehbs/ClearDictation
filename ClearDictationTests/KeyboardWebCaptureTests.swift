@@ -222,4 +222,70 @@ struct KeyboardWebCaptureTests {
         defer { try? FileManager.default.removeItem(at: result.wavURL) }
         #expect(result.frames > 800)
     }
+
+    @Test("Stop returns immediately after flush without blocking on slow AudioContext.suspend, and follow-up start still works")
+    func nonBlockingAudioContextSuspendOnStop() async throws {
+        let host = makeHostContainer()
+        defer { host.removeFromSuperview() }
+
+        let slowSuspendPatch = """
+        (function () {
+          const Ctx = window.AudioContext || window.webkitAudioContext;
+          if (Ctx && Ctx.prototype && Ctx.prototype.suspend) {
+            const origSuspend = Ctx.prototype.suspend;
+            Ctx.prototype.suspend = function () {
+              return new Promise((resolve) => {
+                setTimeout(() => {
+                  Promise.resolve(origSuspend.call(this)).then(resolve, resolve);
+                }, 600);
+              });
+            };
+          }
+        })();
+        """
+
+        let capture = KeyboardWebCapture()
+        capture.debugAtDocumentStartScript = syntheticMicScript() + "\n" + slowSuspendPatch
+        defer { capture.teardown() }
+
+        capture.attach(to: host)
+        var loaded = false
+        capture.prewarmIfPermitted(hasFullAccess: true) {
+            loaded = true
+        }
+        #expect(await waitUntil(timeout: .seconds(6)) { loaded && capture.debugIsPageLoaded })
+
+        var didGoLive = false
+        try await capture.startCapture(
+            voiceIsolation: false,
+            onLive: { didGoLive = true },
+            onLevel: { _ in },
+            onError: { _ in }
+        )
+        try? await Task.sleep(for: .milliseconds(350))
+        #expect(didGoLive == true)
+
+        let stopStart = ContinuousClock.now
+        let result = try #require(await capture.stopCapture())
+        let stopElapsed = stopStart.duration(to: .now)
+        defer { try? FileManager.default.removeItem(at: result.wavURL) }
+
+        #expect(result.frames > 800)
+        // Must complete well before the 600 ms mocked AudioContext.suspend() resolves.
+        #expect(stopElapsed < .milliseconds(400))
+
+        // Rapid follow-up capture while previous suspend is still in flight must recover cleanly.
+        var secondLive = false
+        try await capture.startCapture(
+            voiceIsolation: false,
+            onLive: { secondLive = true },
+            onLevel: { _ in },
+            onError: { _ in }
+        )
+        try? await Task.sleep(for: .milliseconds(300))
+        #expect(secondLive == true)
+        let result2 = try #require(await capture.stopCapture())
+        defer { try? FileManager.default.removeItem(at: result2.wavURL) }
+        #expect(result2.frames > 800)
+    }
 }

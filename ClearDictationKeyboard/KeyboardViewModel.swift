@@ -136,6 +136,7 @@ final class KeyboardViewModel {
         updated.style = style
         settingsStore.saveConfig(updated)
         config = updated
+        privateCloudCacheClearer()
         triggerImpact(.light)
     }
 
@@ -146,6 +147,8 @@ final class KeyboardViewModel {
     private let localTranscriber: @Sendable (URL, DictationConfig) async throws -> String
     private let localCleaner: (@Sendable (String, DictationConfig) async throws -> String)?
     private let privateCloudCleaner: (@Sendable (String, DictationConfig) async throws -> String)?
+    private let privateCloudPrewarmer: @Sendable (DictationConfig) -> Void
+    private let privateCloudCacheClearer: @Sendable () -> Void
     private let autoStartDelay: Duration
 
     @ObservationIgnored private var proxyProvider: (() -> UITextDocumentProxy?)?
@@ -180,6 +183,14 @@ final class KeyboardViewModel {
         },
         localCleaner: (@Sendable (String, DictationConfig) async throws -> String)? = nil,
         privateCloudCleaner: (@Sendable (String, DictationConfig) async throws -> String)? = nil,
+        privateCloudPrewarmer: @escaping @Sendable (DictationConfig) -> Void = { config in
+            Task.detached(priority: .userInitiated) {
+                ApplePrivateCloudCleaner.prewarm(config: config)
+            }
+        },
+        privateCloudCacheClearer: @escaping @Sendable () -> Void = {
+            ApplePrivateCloudCleaner.clearPrewarmedSession()
+        },
         autoStartDelay: Duration = .milliseconds(120)
     ) {
         self.settingsStore = settingsStore
@@ -189,6 +200,8 @@ final class KeyboardViewModel {
         self.localTranscriber = localTranscriber
         self.localCleaner = localCleaner
         self.privateCloudCleaner = privateCloudCleaner
+        self.privateCloudPrewarmer = privateCloudPrewarmer
+        self.privateCloudCacheClearer = privateCloudCacheClearer
         self.autoStartDelay = autoStartDelay
         self.config = settingsStore.loadConfig()
         self.heldDictation = settingsStore.loadHeldDictation()
@@ -300,6 +313,7 @@ final class KeyboardViewModel {
 
     func handleMemoryWarning() {
         KeyboardLocalSTTRunner.shared.handleMemoryWarning()
+        privateCloudCacheClearer()
         if !state.isActiveCapture && !webCapture.isBusy {
             webCapture.teardown()
         }
@@ -316,6 +330,7 @@ final class KeyboardViewModel {
         pipelineTask = nil
         statusResetTask?.cancel()
         statusResetTask = nil
+        privateCloudCacheClearer()
         clearRetryableAudio()
         webCapture.teardown()
     }
@@ -722,7 +737,12 @@ final class KeyboardViewModel {
         state = .connecting(locked: locked)
         triggerImpact(.soft)
 
-        let voiceIsolation = config.voiceIsolation
+        let activeConfig = config
+        if activeConfig.provider == .applePrivateCloud {
+            // Overlap PCC server KV-cache prefill with mic spin-up and speech capture.
+            privateCloudPrewarmer(activeConfig)
+        }
+        let voiceIsolation = activeConfig.voiceIsolation
 
         startTask = Task { @MainActor [weak self] in
             guard let self else { return }

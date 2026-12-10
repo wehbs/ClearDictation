@@ -2,6 +2,7 @@
 // Copyright (c) 2026 Christopher Langton — MIT License.
 // See THIRD_PARTY_NOTICES.md for full license terms.
 
+import Accelerate
 import CoreML
 import Foundation
 
@@ -232,6 +233,7 @@ public final class CohereNanoRuntime: @unchecked Sendable {
             "cross_v": MLFeatureValue(multiArray: cvArr),
             "cross_attn_bias": MLFeatureValue(multiArray: cbArr),
         ])
+        var logitsScratch = [Float](repeating: 0, count: Self.vocabSize)
 
         func runStep(tokenID: Int, step: Int, computeNextToken: Bool) throws -> Int? {
             try Task.checkCancellation()
@@ -262,7 +264,7 @@ public final class CohereNanoRuntime: @unchecked Sendable {
                 try Self.scatterSelfKV(from: nkArr, into: skPtr, step: step)
                 try Self.scatterSelfKV(from: nvArr, into: svPtr, step: step)
                 guard computeNextToken else { return nil }
-                return try Self.argmaxFinite(logits)
+                return try Self.argmaxFinite(logits, scratch: &logitsScratch)
             }
         }
 
@@ -440,7 +442,7 @@ public final class CohereNanoRuntime: @unchecked Sendable {
         }
     }
 
-    private static func argmaxFinite(_ logits: MLMultiArray) throws -> Int {
+    static func argmaxFinite(_ logits: MLMultiArray, scratch: inout [Float]) throws -> Int {
         let shape = logits.shape.map(\.intValue)
         guard let n = shape.last,
               n == Self.vocabSize,
@@ -451,9 +453,41 @@ public final class CohereNanoRuntime: @unchecked Sendable {
         guard stride > 0 else { throw CohereNanoRuntimeError.invalidModelShape }
         let span = (n - 1) * stride + 1
 
-        var bestIdx = 0
-        var bestVal = -Float.infinity
         if logits.dataType == .float16 {
+            if stride == 1 {
+                if scratch.count != n {
+                    scratch = [Float](repeating: 0, count: n)
+                }
+                let convertStatus: vImage_Error = scratch.withUnsafeMutableBytes { dstRaw in
+                    var src = vImage_Buffer(
+                        data: logits.dataPointer,
+                        height: 1,
+                        width: vImagePixelCount(n),
+                        rowBytes: n * MemoryLayout<Float16>.size
+                    )
+                    var dst = vImage_Buffer(
+                        data: dstRaw.baseAddress!,
+                        height: 1,
+                        width: vImagePixelCount(n),
+                        rowBytes: n * MemoryLayout<Float>.size
+                    )
+                    return vImageConvert_Planar16FtoPlanarF(&src, &dst, 0)
+                }
+                if convertStatus == kvImageNoError {
+                    // Any NaN or ±Inf in Float16 propagates to a non-finite Float32 sum;
+                    // max finite sum is 16,384 * 65,504 (~1.07e9), which can never overflow Float32.
+                    var sum: Float = 0
+                    vDSP_sve(scratch, 1, &sum, vDSP_Length(n))
+                    guard sum.isFinite else { throw CohereNanoRuntimeError.nonFiniteLogits }
+                    var maxVal: Float = 0
+                    var maxIdx: vDSP_Length = 0
+                    vDSP_maxvi(scratch, 1, &maxVal, &maxIdx, vDSP_Length(n))
+                    return Int(maxIdx)
+                }
+            }
+
+            var bestIdx = 0
+            var bestVal = -Float.infinity
             let ptr = logits.dataPointer.bindMemory(to: Float16.self, capacity: span)
             for i in 0..<n {
                 let v = Float(ptr[i * stride])
@@ -466,6 +500,8 @@ public final class CohereNanoRuntime: @unchecked Sendable {
             return bestIdx
         }
         if logits.dataType == .float32 {
+            var bestIdx = 0
+            var bestVal = -Float.infinity
             let ptr = logits.dataPointer.bindMemory(to: Float.self, capacity: span)
             for i in 0..<n {
                 let v = ptr[i * stride]

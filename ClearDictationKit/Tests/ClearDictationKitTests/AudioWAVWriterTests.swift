@@ -1,4 +1,5 @@
 import AVFoundation
+import CoreML
 import Foundation
 import Testing
 @testable import ClearDictationKit
@@ -172,5 +173,62 @@ struct AudioWAVWriterTests {
         let audibleMetrics = try AudioWAVWriter.analyzeEnergy(at: audibleURL)
         #expect(audibleMetrics.sampleCount == 8_000)
         #expect(audibleMetrics.hasAudibleAudio == true)
+    }
+
+    @Test("CohereNanoFrontend fast-path loads 16 kHz mono Int16 WAV with exact Float32 values")
+    func cohereFastPathWAVLoaderAccuracy() throws {
+        let url = temporaryWAVURL()
+        defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+
+        let writer = try AudioWAVWriter(url: url, sampleRate: 16_000)
+        let rawInt16: [Int16] = [0, 16_384, -16_384, 32_767, -32_768, 4_096, -8_192, 1_024]
+        var pcm = Data(capacity: rawInt16.count * 2)
+        for sample in rawInt16 {
+            var le = sample.littleEndian
+            withUnsafeBytes(of: &le) { pcm.append(contentsOf: $0) }
+        }
+        writer.append(pcm16Data: pcm)
+        _ = writer.finish()
+
+        let loaded = try CohereNanoFrontend.loadAudio16kMono(from: url)
+        #expect(loaded.count == rawInt16.count)
+        for (idx, expectedInt) in rawInt16.enumerated() {
+            let expected = Float(expectedInt) / 32_768.0
+            #expect(abs(loaded[idx] - expected) < 1e-6)
+        }
+    }
+
+    @Test("CohereNanoRuntime vectorized argmaxFinite matches exact max, breaks ties on first index, and rejects NaN/Inf")
+    func cohereArgmaxFiniteVectorized() throws {
+        let vocab = 16_384
+        let arr = try MLMultiArray(shape: [1, 1, NSNumber(value: vocab)], dataType: .float16)
+        let ptr = arr.dataPointer.bindMemory(to: Float16.self, capacity: vocab)
+        for i in 0..<vocab {
+            ptr[i] = Float16(-2.5)
+        }
+        ptr[9_123] = Float16(12.25)
+        ptr[14_000] = Float16(12.25) // Tie: must return first max index (9,123).
+
+        var scratch = [Float](repeating: 0, count: vocab)
+        let idx = try CohereNanoRuntime.argmaxFinite(arr, scratch: &scratch)
+        #expect(idx == 9_123)
+
+        // NaN must throw nonFiniteLogits.
+        ptr[42] = Float16.nan
+        #expect(throws: CohereNanoRuntimeError.nonFiniteLogits) {
+            _ = try CohereNanoRuntime.argmaxFinite(arr, scratch: &scratch)
+        }
+
+        // +Inf must throw nonFiniteLogits.
+        ptr[42] = Float16.infinity
+        #expect(throws: CohereNanoRuntimeError.nonFiniteLogits) {
+            _ = try CohereNanoRuntime.argmaxFinite(arr, scratch: &scratch)
+        }
+
+        // -Inf must throw nonFiniteLogits.
+        ptr[42] = -Float16.infinity
+        #expect(throws: CohereNanoRuntimeError.nonFiniteLogits) {
+            _ = try CohereNanoRuntime.argmaxFinite(arr, scratch: &scratch)
+        }
     }
 }

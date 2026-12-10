@@ -1,4 +1,5 @@
 import Foundation
+import os
 #if canImport(FoundationModels)
 import FoundationModels
 #endif
@@ -75,12 +76,98 @@ public enum ApplePrivateCloudCleanupError: LocalizedError, Equatable, Sendable {
     }
 }
 
+/// Pure single-slot prewarmed session cache with explicit deduplication and TTL rules.
+/// Generic over `Session` so lifecycle invariants can be verified deterministically in unit tests.
+struct SingleUsePrewarmCache<Session: Sendable>: Sendable {
+    private struct Slot: Sendable {
+        let instructions: String
+        let session: Session
+        let createdAt: ContinuousClock.Instant
+    }
+
+    private var slot: Slot?
+
+    init() {}
+
+    /// Returns `true` if a fresh prewarm should be initiated for `instructions`, or `false` if an
+    /// unexpired unconsumed session with identical instructions is already cached within `reuseWindow`.
+    func shouldPrewarm(
+        for instructions: String,
+        now: ContinuousClock.Instant,
+        reuseWindow: Duration
+    ) -> Bool {
+        guard let existing = slot else { return true }
+        guard existing.instructions == instructions else { return true }
+        return existing.createdAt.duration(to: now) >= reuseWindow
+    }
+
+    mutating func store(
+        session: Session,
+        instructions: String,
+        at now: ContinuousClock.Instant
+    ) {
+        slot = Slot(instructions: instructions, session: session, createdAt: now)
+    }
+
+    /// Consumes and returns the cached session if it matches `instructions` and is younger than `maxAge`.
+    /// Always clears mismatched or expired slots so dictations never reuse a spent session or hold stale state.
+    mutating func take(
+        matching instructions: String,
+        now: ContinuousClock.Instant,
+        maxAge: Duration
+    ) -> Session? {
+        guard let existing = slot else { return nil }
+        slot = nil
+        guard existing.instructions == instructions else { return nil }
+        guard existing.createdAt.duration(to: now) < maxAge else { return nil }
+        return existing.session
+    }
+
+    mutating func clear() {
+        slot = nil
+    }
+}
+
 #if canImport(FoundationModels)
 @available(iOS 27.0, macOS 27.0, *)
-@Generable
-private struct ApplePrivateCloudDictation {
-    @Guide(description: "The final cleaned dictation text only, with no quotes, XML tags, labels, or commentary.")
-    var cleanedText: String
+private final class PrewarmedPCCSessionStore: Sendable {
+    static let shared = PrewarmedPCCSessionStore()
+
+    /// Avoids duplicate burst prewarm calls when the user cancels and immediately restarts recording.
+    static let prewarmReuseWindow: Duration = .seconds(20)
+    /// Maximum age for consuming an unused prewarmed session.
+    static let prewarmMaxAge: Duration = .seconds(90)
+
+    let model = PrivateCloudComputeLanguageModel()
+    private let cache = OSAllocatedUnfairLock(initialState: SingleUsePrewarmCache<LanguageModelSession>())
+
+    func prewarm(instructions: String) {
+        let now = ContinuousClock.now
+        let needsPrewarm = cache.withLock {
+            $0.shouldPrewarm(for: instructions, now: now, reuseWindow: Self.prewarmReuseWindow)
+        }
+        guard needsPrewarm else { return }
+
+        let session = LanguageModelSession(
+            model: model,
+            instructions: Instructions(instructions)
+        )
+        session.prewarm(promptPrefix: Prompt("<transcript>\n"))
+        cache.withLock {
+            $0.store(session: session, instructions: instructions, at: ContinuousClock.now)
+        }
+    }
+
+    func takeSession(matching instructions: String) -> LanguageModelSession? {
+        let now = ContinuousClock.now
+        return cache.withLock {
+            $0.take(matching: instructions, now: now, maxAge: Self.prewarmMaxAge)
+        }
+    }
+
+    func clear() {
+        cache.withLock { $0.clear() }
+    }
 }
 #endif
 
@@ -88,11 +175,36 @@ public enum ApplePrivateCloudCleaner {
     public static func availability() -> ApplePrivateCloudAvailability {
         #if canImport(FoundationModels)
         if #available(iOS 27.0, macOS 27.0, *) {
-            let model = PrivateCloudComputeLanguageModel()
-            return availability(for: model)
+            return availability(for: PrewarmedPCCSessionStore.shared.model)
         }
         #endif
         return .requiresIOS27
+    }
+
+    /// Prewarms a single-use Private Cloud Compute session with the active instructions and
+    /// `<transcript>\n` prompt prefix so server KV-cache prefill overlaps with speech capture.
+    ///
+    /// Call only when recording actually starts (not on passive keyboard appearance) to respect
+    /// Apple's per-device burst rate limits.
+    public static func prewarm(config: DictationConfig) {
+        guard config.provider == .applePrivateCloud else { return }
+        #if canImport(FoundationModels)
+        if #available(iOS 27.0, macOS 27.0, *) {
+            let store = PrewarmedPCCSessionStore.shared
+            guard case .available = availability(for: store.model) else { return }
+            let instructions = buildInstructions(config: config)
+            store.prewarm(instructions: instructions)
+        }
+        #endif
+    }
+
+    /// Releases any cached prewarmed PCC session (e.g. on memory warning, teardown, or style change).
+    public static func clearPrewarmedSession() {
+        #if canImport(FoundationModels)
+        if #available(iOS 27.0, macOS 27.0, *) {
+            PrewarmedPCCSessionStore.shared.clear()
+        }
+        #endif
     }
 
     #if canImport(FoundationModels)
@@ -170,7 +282,8 @@ public enum ApplePrivateCloudCleaner {
 
         #if canImport(FoundationModels)
         if #available(iOS 27.0, macOS 27.0, *) {
-            let model = PrivateCloudComputeLanguageModel()
+            let store = PrewarmedPCCSessionStore.shared
+            let model = store.model
             let status = availability(for: model)
             switch status {
             case .available:
@@ -186,7 +299,7 @@ public enum ApplePrivateCloudCleaner {
             let instructions = buildInstructions(config: config)
             let escapedTranscript = ClearDictationConstants.escapeDelimiterTags(trimmed, tags: ["transcript"])
             let prompt = "<transcript>\n\(escapedTranscript)\n</transcript>"
-            let session = LanguageModelSession(
+            let session = store.takeSession(matching: instructions) ?? LanguageModelSession(
                 model: model,
                 instructions: Instructions(instructions)
             )
@@ -199,11 +312,10 @@ public enum ApplePrivateCloudCleaner {
             do {
                 let response = try await session.respond(
                     to: Prompt(prompt),
-                    generating: ApplePrivateCloudDictation.self,
                     options: options
                 )
                 let cleaned = ClearDictationConstants.normalizeAppleCleanupOutput(
-                    response.content.cleanedText,
+                    response.content,
                     rawTranscript: trimmed
                 )
                 guard !cleaned.isEmpty else {

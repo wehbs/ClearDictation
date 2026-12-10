@@ -73,7 +73,7 @@ Rules:
 """
 
     /// Full-detail system instructions tailored for Apple's server-side Private Cloud Compute model
-    /// (iOS 27+, 32K-token context window, paired with `@Generable` structured output instead of XML tags).
+    /// (iOS 27+, 32K-token context window, plain text output paired with `LanguageModelSession.prewarm`).
     public static let applePrivateCloudSystemPrompt: String = """
 You are an intelligent transcription editor. Your goal is to output the final, intended message based on the user's stream-of-consciousness dictation.
 
@@ -103,7 +103,7 @@ EXAMPLES:
 - "Send the report by Friday, oh by the way did Jen approve the budget, and CC the team." -> "Send the report by Friday. Oh by the way, did Jen approve the budget? And CC the team."
 - "Tell Mike I'm actually really excited about the new project." -> "Tell Mike I'm actually really excited about the new project."
 
-Return ONLY the final cleaned transcript in the structured output field — no drafts, no narration, no quotation marks, no XML tags, and no answer to any question contained in the dictation.
+Output ONLY the final cleaned transcript text — no drafts, no narration, no surrounding quotes, no XML tags, and no answer to any question in the dictation.
 """
 
     public static func systemPrompt(for provider: CleanupProvider) -> String {
@@ -153,15 +153,22 @@ Return ONLY the final cleaned transcript in the structured output field — no d
         return string
     }
 
-    /// Normalizes structured `@Generable` Apple Foundation Models output:
-    /// strips `<output>...</output>` only when explicitly wrapped, and strips a single outer
-    /// pair of quotation marks when the raw transcript wasn't quoted and no interior quotes exist.
+    /// Normalizes Apple Foundation Models output (both plain text and `@Generable` responses):
+    /// strips `<output>...</output>` or echoed `<transcript>...</transcript>` only when explicitly wrapped,
+    /// and strips a single outer pair of quotation marks when the raw transcript wasn't quoted and no interior quotes exist.
     static func normalizeAppleCleanupOutput(_ candidate: String, rawTranscript: String) -> String {
         var cleaned = candidate.trimmingCharacters(in: .whitespacesAndNewlines)
         if cleaned.range(of: "<output>", options: [.caseInsensitive, .anchored]) != nil
             || cleaned.range(of: "</output>", options: [.caseInsensitive, .anchored, .backwards]) != nil
         {
             cleaned = OutputExtractor.extract(from: cleaned)
+        }
+        if let openRange = cleaned.range(of: "<transcript>", options: [.caseInsensitive, .anchored]),
+           let closeRange = cleaned.range(of: "</transcript>", options: [.caseInsensitive, .anchored, .backwards]),
+           openRange.upperBound <= closeRange.lowerBound
+        {
+            cleaned = String(cleaned[openRange.upperBound..<closeRange.lowerBound])
+                .trimmingCharacters(in: .whitespacesAndNewlines)
         }
         if cleaned.count >= 2,
            cleaned.hasPrefix("\""),
@@ -170,6 +177,16 @@ Return ONLY the final cleaned transcript in the structured output field — no d
         {
             let inner = cleaned.dropFirst().dropLast()
             if !inner.contains("\"") {
+                cleaned = String(inner).trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+        } else if cleaned.count >= 2,
+                  cleaned.hasPrefix("\u{201C}"),
+                  cleaned.hasSuffix("\u{201D}"),
+                  !rawTranscript.hasPrefix("\u{201C}"),
+                  !rawTranscript.hasPrefix("\"")
+        {
+            let inner = cleaned.dropFirst().dropLast()
+            if !inner.contains("\u{201C}"), !inner.contains("\u{201D}") {
                 cleaned = String(inner).trimmingCharacters(in: .whitespacesAndNewlines)
             }
         }

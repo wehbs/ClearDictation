@@ -384,4 +384,73 @@ struct KeyboardViewModelTests {
         vm.handleMemoryWarning()
         #expect(capture.teardownCalls == 1)
     }
+
+    @Test("PCC prewarm triggers only on active PCC recording and clears on style change, memory warning, and teardown")
+    func pccPrewarmAndInvalidationLifecycle() async {
+        let (store, suite) = makeIsolatedStore()
+        defer { UserDefaults.standard.removePersistentDomain(forName: suite) }
+
+        var cfg = store.loadConfig()
+        cfg.provider = .applePrivateCloud
+        cfg.autoStartOnOpen = false
+        store.saveConfig(cfg)
+
+        final class Counter: @unchecked Sendable {
+            var prewarmConfigs: [DictationConfig] = []
+            var clearCount = 0
+        }
+        let counter = Counter()
+        let capture = MockAudioCapture()
+
+        let vm = KeyboardViewModel(
+            settingsStore: store,
+            webCapture: capture,
+            privateCloudPrewarmer: { counter.prewarmConfigs.append($0) },
+            privateCloudCacheClearer: { counter.clearCount += 1 }
+        )
+        vm.bind(proxyProvider: { nil }, advanceInputMode: {}, handleInputModeList: { _, _ in }, openURL: { _ in })
+
+        // Passive appear without auto-start must NOT prewarm (protects Apple PCC burst rate limit).
+        vm.handleAppear(hostView: UIView(), hasFullAccess: true, needsInputModeSwitchKey: true)
+        vm.handleDidAppear()
+        try? await Task.sleep(for: .milliseconds(40))
+        #expect(counter.prewarmConfigs.isEmpty)
+
+        // Starting active recording with PCC triggers prewarm once.
+        vm.toggleHandsFreeLock()
+        #expect(await waitUntil { vm.state.isRecording })
+        #expect(counter.prewarmConfigs.count == 1)
+        #expect(counter.prewarmConfigs.first?.provider == .applePrivateCloud)
+        vm.cancelActiveOperation()
+
+        // Style change clears cached session.
+        vm.selectStyle(.conciseChat)
+        #expect(counter.clearCount == 1)
+
+        // Switching to a non-PCC provider must NOT trigger PCC prewarm on record start.
+        var openAICfg = store.loadConfig()
+        openAICfg.provider = .openAI
+        store.saveConfig(openAICfg)
+        let keychain = SharedKeychain(service: "test.prewarm.\(UUID().uuidString)")
+        try? keychain.saveKeys(APIKeys(openAI: "sk-test-key"))
+        let vmOpenAI = KeyboardViewModel(
+            settingsStore: store,
+            keychain: keychain,
+            webCapture: MockAudioCapture(),
+            privateCloudPrewarmer: { counter.prewarmConfigs.append($0) },
+            privateCloudCacheClearer: { counter.clearCount += 1 }
+        )
+        vmOpenAI.bind(proxyProvider: { nil }, advanceInputMode: {}, handleInputModeList: { _, _ in }, openURL: { _ in })
+        vmOpenAI.handleAppear(hostView: UIView(), hasFullAccess: true, needsInputModeSwitchKey: true)
+        vmOpenAI.toggleHandsFreeLock()
+        #expect(await waitUntil { vmOpenAI.state.isRecording })
+        #expect(counter.prewarmConfigs.count == 1)
+        vmOpenAI.cancelActiveOperation()
+
+        // Memory warning and teardown both clear prewarmed cache.
+        vm.handleMemoryWarning()
+        #expect(counter.clearCount == 2)
+        vm.teardown()
+        #expect(counter.clearCount == 3)
+    }
 }

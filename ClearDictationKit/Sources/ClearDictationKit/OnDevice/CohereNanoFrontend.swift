@@ -46,8 +46,93 @@ public enum CohereNanoFrontend {
         FFTRadix(kFFTRadix2)
     )
 
+    /// Fast-path loader for standard 16 kHz mono 16-bit little-endian PCM WAV files produced by
+    /// `AudioWAVWriter`: avoids `AVAudioFile` + `AVAudioConverter` overhead via Accelerate `vDSP_vflt16`.
+    private static func loadPCM16WAV16kMonoFastPath(from url: URL) -> [Float]? {
+        guard let data = try? Data(contentsOf: url, options: [.mappedIfSafe]),
+              data.count >= 44 else {
+            return nil
+        }
+
+        return data.withUnsafeBytes { raw -> [Float]? in
+            guard let base = raw.baseAddress else { return nil }
+            let total = raw.count
+
+            func readU16(_ offset: Int) -> UInt16 {
+                UInt16(littleEndian: base.loadUnaligned(fromByteOffset: offset, as: UInt16.self))
+            }
+            func readU32(_ offset: Int) -> UInt32 {
+                UInt32(littleEndian: base.loadUnaligned(fromByteOffset: offset, as: UInt32.self))
+            }
+            func tagMatches(_ offset: Int, _ a: UInt8, _ b: UInt8, _ c: UInt8, _ d: UInt8) -> Bool {
+                raw[offset] == a && raw[offset + 1] == b && raw[offset + 2] == c && raw[offset + 3] == d
+            }
+
+            // "RIFF" ... "WAVE"
+            guard tagMatches(0, 0x52, 0x49, 0x46, 0x46),
+                  tagMatches(8, 0x57, 0x41, 0x56, 0x45) else {
+                return nil
+            }
+
+            var offset = 12
+            var formatValid = false
+            var dataRange: Range<Int>?
+
+            while offset + 8 <= total {
+                let chunkSize = Int(readU32(offset + 4))
+                let chunkStart = offset + 8
+                let chunkEnd = chunkStart + chunkSize
+                guard chunkSize >= 0, chunkEnd <= total else { return nil }
+
+                if tagMatches(offset, 0x66, 0x6D, 0x74, 0x20), chunkSize >= 16 {
+                    // "fmt ": PCM (1), mono (1), 16000 Hz, 16-bit
+                    let audioFormat = readU16(chunkStart)
+                    let channels = readU16(chunkStart + 2)
+                    let rate = readU32(chunkStart + 4)
+                    let bitsPerSample = readU16(chunkStart + 14)
+                    formatValid = (audioFormat == 1 && channels == 1 && rate == UInt32(sampleRate) && bitsPerSample == 16)
+                    if !formatValid { return nil }
+                } else if tagMatches(offset, 0x64, 0x61, 0x74, 0x61) {
+                    // "data"
+                    dataRange = chunkStart..<chunkEnd
+                    if formatValid { break }
+                }
+
+                // RIFF chunks are word-aligned (padded by 1 byte if odd size).
+                offset = chunkEnd + (chunkSize & 1)
+            }
+
+            guard formatValid, let range = dataRange else { return nil }
+            let byteCount = range.count
+            if byteCount == 0 { return [] }
+            guard byteCount % 2 == 0 else { return nil }
+            let sampleCount = byteCount / 2
+            guard sampleCount < 32_000_000 else { return nil }
+
+            let pcmAddress = base.advanced(by: range.lowerBound)
+            // vDSP_vflt16 requires 2-byte aligned Int16 pointer (standard 44-byte WAV header is 4-byte aligned).
+            guard Int(bitPattern: pcmAddress) % MemoryLayout<Int16>.alignment == 0 else {
+                return nil
+            }
+
+            var samples = [Float](repeating: 0, count: sampleCount)
+            var scale: Float = 1.0 / 32768.0
+            let int16Ptr = pcmAddress.assumingMemoryBound(to: Int16.self)
+            samples.withUnsafeMutableBufferPointer { dst in
+                guard let dstBase = dst.baseAddress else { return }
+                vDSP_vflt16(int16Ptr, 1, dstBase, 1, vDSP_Length(sampleCount))
+                vDSP_vsmul(dstBase, 1, &scale, dstBase, 1, vDSP_Length(sampleCount))
+            }
+            return samples
+        }
+    }
+
     /// Loads any `AVAudioFile`-readable recording into 16 kHz mono float32 PCM samples.
     public static func loadAudio16kMono(from url: URL) throws -> [Float] {
+        if let fastSamples = loadPCM16WAV16kMonoFastPath(from: url) {
+            return fastSamples
+        }
+
         let file = try AVAudioFile(forReading: url)
         let totalSourceFrames = file.length
         guard totalSourceFrames > 0 else { return [] }

@@ -241,7 +241,7 @@ final class KeyboardWebCapture: NSObject, KeyboardAudioCapturing {
         clearSessionReferences()
 
         if let writer {
-            // Offload WAV header flush + fsync off @MainActor so keyboard UI stays responsive.
+            // Offload WAV header flush off @MainActor so keyboard UI stays responsive.
             let stats = await Task.detached(priority: .userInitiated) {
                 writer.finish()
             }.value
@@ -673,6 +673,7 @@ private extension KeyboardWebCapture {
       let workletBlobURL = null;
       let interruptionTimer = null;
       let flushResolver = null;
+      let pendingSuspendPromise = null;
 
       function post(payload, generation) {
         try {
@@ -868,7 +869,7 @@ private extension KeyboardWebCapture {
         }
       }
 
-      async function teardownSessionAudio() {
+      function disconnectAndStopTracks() {
         clearInterruptionTimer();
         if (flushResolver) {
           const resolve = flushResolver;
@@ -901,10 +902,40 @@ private extension KeyboardWebCapture {
         }
         if (audioCtx) {
           try { audioCtx.onstatechange = null; } catch (_) {}
-          if (audioCtx.state === 'running') {
-            try { await audioCtx.suspend(); } catch (_) {}
-          }
         }
+      }
+
+      function suspendAudioContextAsync(expectedSessionId) {
+        if (!audioCtx || audioCtx.state !== 'running') {
+          return Promise.resolve();
+        }
+        if (expectedSessionId !== undefined && expectedSessionId !== activeSessionId) {
+          return Promise.resolve();
+        }
+        const ctx = audioCtx;
+        const p = Promise.resolve()
+          .then(() => {
+            if (expectedSessionId !== undefined && expectedSessionId !== activeSessionId) return;
+            if (ctx && ctx.state === 'running') {
+              return ctx.suspend();
+            }
+          })
+          .catch(() => {})
+          .finally(() => {
+            if (pendingSuspendPromise === p) {
+              pendingSuspendPromise = null;
+            }
+          });
+        pendingSuspendPromise = p;
+        return p;
+      }
+
+      async function teardownSessionAudio() {
+        disconnectAndStopTracks();
+        if (pendingSuspendPromise) {
+          try { await pendingSuspendPromise; } catch (_) {}
+        }
+        await suspendAudioContextAsync();
       }
 
       async function startCaptureAsync(options) {
@@ -1203,8 +1234,8 @@ private extension KeyboardWebCapture {
         clearInterruptionTimer();
 
         if (wasRecording && !immediate) {
-          // Brief drain so the final syllable in hardware audio buffers is captured before flush.
-          await new Promise((resolve) => setTimeout(resolve, 90));
+          // Brief drain so the final syllable in hardware audio buffers (~10–21 ms) is captured before flush.
+          await new Promise((resolve) => setTimeout(resolve, 35));
 
           if (sessionId === activeSessionId) {
             if (workletNode) {
@@ -1216,7 +1247,7 @@ private extension KeyboardWebCapture {
                     flushResolver = null;
                     r();
                   }
-                }, 160);
+                }, 90);
                 const originalResolve = flushResolver;
                 flushResolver = () => {
                   clearTimeout(safety);
@@ -1239,10 +1270,15 @@ private extension KeyboardWebCapture {
         }
 
         if (sessionId === activeSessionId) {
-          await teardownSessionAudio();
+          // Synchronously disconnect audio nodes and release mic tracks before notifying Swift,
+          // then suspend AudioContext asynchronously so STT starts immediately.
+          disconnectAndStopTracks();
         }
         if (!immediate) {
           post({ type: 'stopped' }, effectiveGen);
+        }
+        if (sessionId === activeSessionId) {
+          suspendAudioContextAsync(sessionId);
         }
       }
 

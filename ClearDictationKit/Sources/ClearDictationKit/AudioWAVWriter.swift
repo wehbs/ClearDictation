@@ -112,9 +112,8 @@ public final class AudioWAVWriter: @unchecked Sendable {
                 do {
                     try handle.seek(toOffset: 0)
                     try handle.write(contentsOf: header)
-                    try handle.synchronize()
                 } catch {
-                    // Best-effort flush before closing.
+                    // Best-effort header rewrite before closing temporary scratch WAV.
                 }
                 try? handle.close()
                 fileHandle = nil

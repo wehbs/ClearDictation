@@ -12,11 +12,11 @@ Voice-first iOS custom keyboard (`ClearDictationKeyboard`) + SwiftUI companion a
 - **Pipeline:**
   1. **On-Device Speech-to-Text:** Cohere Transcribe 2.0 Nano (418 MB Core ML Neural Engine model stored in the App Group container) or built-in Apple Speech (`SpeechAnalyzer` + `SpeechTranscriber`), with local silence-energy gating (`AudioWAVWriter.analyzeEnergy`).
   2. **Cleanup LLM:**
-     - **Apple Private Cloud** (default, iOS 27+, `PrivateCloudComputeLanguageModel`, 0 API keys, `com.apple.developer.private-cloud-compute` entitlement, captures cached input token telemetry)
+     - **Apple Private Cloud** (default, iOS 27+, `PrivateCloudComputeLanguageModel`, 0 API keys, `com.apple.developer.private-cloud-compute` entitlement, plain-text output + single-use `LanguageModelSession.prewarm(promptPrefix:)` triggered on active recording start, captures cached input token telemetry)
      - **Apple On-Device** (`SystemLanguageModel`, 0 API keys, 100% offline, ~3B)
      - **Cloud BYOK:** OpenAI Responses API (`gpt-6.2-sol`, `service_tier=fast`, `reasoning.effort=low`, `store=false`, dynamic prompt cache key), Anthropic (`claude-haiku-5-5` default; `claude-sonnet-5-5` falls back once to `claude-sonnet-5` on transient error/truncation; adaptive thinking gated to Claude 4.5+/5+), or Google Gemini (`gemini-4-hydrogen`).
      - Offline/transient cloud or Private Cloud failures fall back cleanly to the raw local transcript (or optionally Apple On-Device cleanup when `fallbackToAppleOnDeviceCleanup` is enabled).
-  3. **Extraction & Insertion:** `<output>...</output>` extraction (cloud providers) or structured `@Generable` output normalization (Apple providers) + direct `textDocumentProxy.insertText(...)` (or `HeldDictation` fallback if the host field lost focus).
+  3. **Extraction & Insertion:** `<output>...</output>` extraction (cloud providers), plain-text normalization (Apple Private Cloud), or structured `@Generable` output normalization (Apple On-Device) + direct `textDocumentProxy.insertText(...)` (or `HeldDictation` fallback if the host field lost focus).
 
 ## Shared Public API Contract (`ClearDictationKit`)
 
