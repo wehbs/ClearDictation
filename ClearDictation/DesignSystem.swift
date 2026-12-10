@@ -121,42 +121,40 @@ struct PlainSectionFooter: View {
     }
 }
 
-/// Single clean navigation or action row inside a `PlainCard`.
+/// Single clean navigation or action row inside a `PlainCard` (matches Hex's 54 pt `SettingsLinkLabel`).
 struct PlainLinkRow: View {
     let title: String
-    var subtitle: String? = nil
-    var subtitleColor: Color = AppTheme.textMuted
     let icon: String
     var trailingIcon: String = "chevron.right"
+    var badgeColor: Color? = nil
+
+    @ScaledMetric(relativeTo: .body) private var iconWidth: CGFloat = 24
+    @ScaledMetric(relativeTo: .body) private var minHeight: CGFloat = 54
 
     var body: some View {
         HStack(spacing: 12) {
             Image(systemName: icon)
-                .font(.system(size: 15, weight: .medium))
+                .font(.body)
                 .foregroundStyle(AppTheme.textMuted)
-                .frame(width: 24, alignment: .center)
+                .frame(width: iconWidth, alignment: .center)
 
-            VStack(alignment: .leading, spacing: 2) {
-                Text(title)
-                    .font(.body)
-                    .foregroundStyle(AppTheme.textBase)
-
-                if let subtitle, !subtitle.isEmpty {
-                    Text(subtitle)
-                        .font(.footnote)
-                        .foregroundStyle(subtitleColor)
-                        .lineLimit(1)
-                }
-            }
+            Text(title)
+                .font(.body)
+                .foregroundStyle(AppTheme.textBase)
 
             Spacer(minLength: 8)
 
+            if let badgeColor {
+                PlainStatusDot(color: badgeColor, size: 7)
+            }
+
             Image(systemName: trailingIcon)
-                .font(.system(size: 12, weight: .semibold))
-                .foregroundStyle(AppTheme.textFaint)
+                .font(.subheadline.weight(.medium))
+                .foregroundStyle(AppTheme.textMuted)
         }
         .padding(.horizontal, 16)
-        .padding(.vertical, 13)
+        .padding(.vertical, 10)
+        .frame(minHeight: minHeight)
         .contentShape(Rectangle())
     }
 }

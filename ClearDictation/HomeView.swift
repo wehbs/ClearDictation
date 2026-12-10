@@ -23,14 +23,13 @@ struct HomeView: View {
                     modelStatusCard
                 }
 
-                // Main 4 navigation pages (mirroring Hex's 4-row home list).
+                // Main 4 navigation pages (mirroring Hex's uniform 54 pt home rows).
                 PlainCard {
                     NavigationLink(value: AppRoute.dictation) {
                         PlainLinkRow(
                             title: "Dictation",
-                            subtitle: dictationSummary,
-                            subtitleColor: needsCohereDownload ? AppTheme.warning : AppTheme.textMuted,
-                            icon: "waveform"
+                            icon: "waveform",
+                            badgeColor: needsCohereDownload ? AppTheme.warning : nil
                         )
                     }
                     .buttonStyle(.plain)
@@ -40,7 +39,6 @@ struct HomeView: View {
                     NavigationLink(value: AppRoute.dictionary) {
                         PlainLinkRow(
                             title: "Dictionary",
-                            subtitle: dictionarySummary,
                             icon: "text.book.closed"
                         )
                     }
@@ -51,9 +49,8 @@ struct HomeView: View {
                     NavigationLink(value: AppRoute.apiKeys) {
                         PlainLinkRow(
                             title: "Cleanup",
-                            subtitle: apiSummary,
-                            subtitleColor: viewModel.isCleanupReady ? AppTheme.textMuted : AppTheme.warning,
-                            icon: "sparkles"
+                            icon: "sparkles",
+                            badgeColor: viewModel.isCleanupReady ? nil : AppTheme.warning
                         )
                     }
                     .buttonStyle(.plain)
@@ -63,7 +60,6 @@ struct HomeView: View {
                     NavigationLink(value: AppRoute.history) {
                         PlainLinkRow(
                             title: "History & Privacy",
-                            subtitle: historySummary,
                             icon: "clock"
                         )
                     }
@@ -345,51 +341,11 @@ struct HomeView: View {
         }
     }
 
-    // MARK: - Row Summaries
+    // MARK: - Status Helpers
 
     private var needsCohereDownload: Bool {
         viewModel.config.transcriptionEngine == .cohereNano
             && !localModels.isInstalled
             && !localModels.isBusy
-    }
-
-    private var dictationSummary: String {
-        if needsCohereDownload {
-            return "\(viewModel.config.transcriptionEngine.shortName) · Download needed"
-        }
-        return "\(viewModel.config.transcriptionEngine.shortName) · \(viewModel.activeStyleDisplay)"
-    }
-
-    private var dictionarySummary: String {
-        let total = viewModel.config.totalVocabularyCount
-        let dictCount = 1 + viewModel.config.customDictionaries.count
-        let termLabel = total == 1 ? "1 term" : "\(total) terms"
-        if dictCount > 1 {
-            return "\(termLabel) · \(dictCount) dictionaries"
-        }
-        return termLabel
-    }
-
-    private var apiSummary: String {
-        if viewModel.config.provider == .applePrivateCloud {
-            return viewModel.pccAvailability.isAvailable
-                ? "Apple Private Cloud · Built-in"
-                : "Apple Private Cloud · \(viewModel.pccAvailability.shortStatus)"
-        }
-        if viewModel.config.provider == .appleIntelligence {
-            return viewModel.appleAvailability.isAvailable
-                ? "Apple On-Device · Built-in"
-                : "Apple On-Device · \(viewModel.appleAvailability.shortStatus)"
-        }
-        if !viewModel.areKeysConfigured {
-            return "Add API key"
-        }
-        return "\(viewModel.config.provider.displayName) · \(viewModel.activeModelDisplay)"
-    }
-
-    private var historySummary: String {
-        let count = viewModel.history.count
-        if count == 0 { return "No recordings yet" }
-        return count == 1 ? "1 recording" : "\(count) recordings"
     }
 }

@@ -122,21 +122,6 @@ final class AppViewModel {
         }
     }
 
-    var activeModelDisplay: String {
-        if config.provider == .applePrivateCloud {
-            return "Apple Private Cloud"
-        }
-        if config.provider == .appleIntelligence {
-            return "Apple On-Device"
-        }
-        let configured = trimmed(config.model)
-        return configured.isEmpty ? config.provider.defaultModel : configured
-    }
-
-    var activeStyleDisplay: String {
-        config.style.displayName
-    }
-
     var completedSetupSteps: Int {
         (isMicGranted ? 1 : 0) + (isCleanupReady ? 1 : 0) + (isKeyboardEnabled ? 1 : 0)
     }
