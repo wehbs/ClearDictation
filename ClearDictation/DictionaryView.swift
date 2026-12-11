@@ -433,7 +433,11 @@ struct DictionaryView: View {
             }
         }
 
-        if !viewModel.isAppleCleanupSupported {
+        if viewModel.config.provider == .off {
+            PlainSectionFooter(
+                text: "Voice snippets expand automatically when AI cleanup is enabled in Cleanup settings."
+            )
+        } else if !viewModel.isAppleCleanupSupported {
             PlainSectionFooter(
                 text: "Voice snippets expand automatically when AI cleanup is available on an Apple Intelligence–compatible device."
             )

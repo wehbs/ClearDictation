@@ -46,6 +46,8 @@ public struct DictationPipeline: Sendable {
                 cursorContext: cursorContext
             )
             return (text: cleaned, cachedTokens: nil)
+        case .off:
+            return (text: trimmedTranscript, cachedTokens: nil)
         }
     }
 
@@ -236,6 +238,17 @@ public struct DictationPipeline: Sendable {
                     )
                 }
             }
+
+        case .off:
+            return DictationResult(
+                rawTranscript: trimmedRaw,
+                cleanedText: trimmedRaw,
+                transcriptionEngine: actualEngine,
+                transcriptionMs: transcriptionMs,
+                cleanupMs: 0,
+                cachedInputTokens: nil,
+                usedOfflineFallback: false
+            )
         }
     }
 

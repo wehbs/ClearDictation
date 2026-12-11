@@ -76,17 +76,18 @@ struct DictationKeyboardView: View {
 
     private func topBar(horizontalInset: CGFloat) -> some View {
         let p = palette
+        let trayVisible = showStyleTray && viewModel.config.provider != .off
         return ZStack {
             defaultTopBar(palette: p, horizontalInset: horizontalInset)
-                .opacity(showStyleTray ? 0 : 1)
-                .allowsHitTesting(!showStyleTray)
+                .opacity(trayVisible ? 0 : 1)
+                .allowsHitTesting(!trayVisible)
 
             styleTrayBar(palette: p, horizontalInset: horizontalInset)
-                .opacity(showStyleTray ? 1 : 0)
-                .allowsHitTesting(showStyleTray)
+                .opacity(trayVisible ? 1 : 0)
+                .allowsHitTesting(trayVisible)
         }
         .frame(height: Self.topBarHeight)
-        .animation(reduceMotion ? .easeInOut(duration: 0.16) : .spring(duration: 0.24, bounce: 0), value: showStyleTray)
+        .animation(reduceMotion ? .easeInOut(duration: 0.16) : .spring(duration: 0.24, bounce: 0), value: trayVisible)
     }
 
     private func defaultTopBar(palette p: KeyboardChromePalette, horizontalInset: CGFloat) -> some View {
@@ -272,60 +273,73 @@ struct DictationKeyboardView: View {
                     .buttonStyle(.plain)
                 }
 
-                Button {
-                    showStyleTray = true
-                } label: {
-                    HStack(spacing: 4) {
-                        if viewModel.activeLanguage != .english {
-                            Text(viewModel.activeLanguage.rawValue.uppercased())
-                                .font(.system(size: 11, weight: .semibold))
-                                .foregroundStyle(p.textBase)
-                                .padding(.horizontal, 5)
-                                .padding(.vertical, 2)
-                                .background(p.chipActiveFill, in: Capsule())
+                if viewModel.config.provider == .off {
+                    languageSegmentedSwitch(palette: p, closesStyleTray: false)
+                } else {
+                    Button {
+                        showStyleTray = true
+                    } label: {
+                        HStack(spacing: 4) {
+                            if viewModel.activeLanguage != .english {
+                                Text(viewModel.activeLanguage.rawValue.uppercased())
+                                    .font(.system(size: 11, weight: .semibold))
+                                    .foregroundStyle(p.textBase)
+                                    .padding(.horizontal, 5)
+                                    .padding(.vertical, 2)
+                                    .background(p.chipActiveFill, in: Capsule())
+                            }
+                            Text(viewModel.config.style.displayName)
+                                .font(.system(size: 13, weight: .medium))
+                                .lineLimit(1)
+                            Image(systemName: "chevron.down")
+                                .font(.system(size: 10, weight: .medium))
+                                .foregroundStyle(p.textMuted)
                         }
-                        Text(viewModel.config.style.displayName)
-                            .font(.system(size: 13, weight: .medium))
-                            .lineLimit(1)
-                        Image(systemName: "chevron.down")
-                            .font(.system(size: 10, weight: .medium))
-                            .foregroundStyle(p.textMuted)
+                        .foregroundStyle(p.textMuted)
+                        .padding(.horizontal, 8)
+                        .frame(height: 26)
                     }
-                    .foregroundStyle(p.textMuted)
-                    .padding(.horizontal, 8)
-                    .frame(height: 26)
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Style: \(viewModel.config.style.displayName), Language: \(viewModel.activeLanguage.displayName)")
                 }
-                .buttonStyle(.plain)
-                .accessibilityLabel("Style: \(viewModel.config.style.displayName), Language: \(viewModel.activeLanguage.displayName)")
             }
         }
+    }
+
+    private func languageSegmentedSwitch(
+        palette p: KeyboardChromePalette,
+        closesStyleTray: Bool
+    ) -> some View {
+        HStack(spacing: 2) {
+            ForEach(DictationLanguage.allCases, id: \.self) { language in
+                let active = viewModel.activeLanguage == language
+                Button {
+                    viewModel.selectLanguage(language)
+                    if closesStyleTray {
+                        showStyleTray = false
+                    }
+                } label: {
+                    Text(language.rawValue.uppercased())
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(active ? p.textBase : p.textMuted)
+                        .frame(width: 30, height: 22)
+                        .background(active ? p.chipActiveFill : Color.clear, in: Capsule())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(language.displayName)
+                .accessibilityAddTraits(active ? AccessibilityTraits.isSelected : [])
+            }
+        }
+        .padding(2)
+        .background(p.chipIdleFill, in: Capsule())
     }
 
     private func styleTrayBar(palette p: KeyboardChromePalette, horizontalInset: CGFloat) -> some View {
         HStack(spacing: 6) {
             // Compact pinned EN / ES segmented switch so bilingual users can flip language in one tap
             // without scrolling past style presets or leaving the host app.
-            HStack(spacing: 2) {
-                ForEach(DictationLanguage.allCases, id: \.self) { language in
-                    let active = viewModel.activeLanguage == language
-                    Button {
-                        viewModel.selectLanguage(language)
-                        showStyleTray = false
-                    } label: {
-                        Text(language.rawValue.uppercased())
-                            .font(.system(size: 12, weight: .semibold))
-                            .foregroundStyle(active ? p.textBase : p.textMuted)
-                            .frame(width: 30, height: 22)
-                            .background(active ? p.chipActiveFill : Color.clear, in: Capsule())
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel(language.displayName)
-                    .accessibilityAddTraits(active ? AccessibilityTraits.isSelected : [])
-                }
-            }
-            .padding(2)
-            .background(p.chipIdleFill, in: Capsule())
-            .padding(.leading, horizontalInset)
+            languageSegmentedSwitch(palette: p, closesStyleTray: true)
+                .padding(.leading, horizontalInset)
 
             Rectangle()
                 .fill(p.wellBorder)

@@ -80,6 +80,9 @@ public enum CohereNanoTranscriptMode: String, Equatable, Sendable {
 
         case .appleIntelligence:
             return onDeviceAvailability.isAvailable ? .verbatim : .clean
+
+        case .off:
+            return .clean
         }
     }
 }

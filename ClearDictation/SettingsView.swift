@@ -182,7 +182,11 @@ struct DictationSettingsPage: View {
                 .padding(16)
             }
 
-            if !viewModel.isAppleCleanupSupported {
+            if viewModel.config.provider == .off {
+                PlainSectionFooter(
+                    text: "Style presets and custom instructions apply when AI cleanup is enabled in Cleanup settings."
+                )
+            } else if !viewModel.isAppleCleanupSupported {
                 PlainSectionFooter(
                     text: "Style presets and custom instructions apply when AI cleanup is available on an Apple Intelligence–compatible device."
                 )
@@ -606,6 +610,12 @@ struct CleanupSettingsPage: View {
                 isUnsupportedHardware: unsupported,
                 label: viewModel.appleAvailability.shortStatus
             )
+        case .off:
+            return ProviderStatusDisplay(
+                isAvailable: true,
+                isUnsupportedHardware: false,
+                label: "Always ready · 100% offline"
+            )
         }
     }
 
@@ -622,6 +632,8 @@ struct CleanupSettingsPage: View {
             }
         case .appleIntelligence:
             return viewModel.appleAvailability.isAvailable ? nil : viewModel.appleAvailability.detailMessage
+        case .off:
+            return "Style presets, custom instructions, voice snippets, and Cohere Nano dictionary cleanup are skipped while Cleanup is Off."
         }
     }
 }

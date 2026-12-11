@@ -934,6 +934,18 @@ struct DictationPipelineTests {
             ) == .clean
         )
 
+        // Cleanup Off always selects Cohere Nano's native clean mode even when online and AI is ready.
+        var offConfig = DictationConfig.default
+        offConfig.provider = .off
+        #expect(
+            CohereNanoTranscriptMode.recommended(
+                for: offConfig,
+                isDefinitelyOffline: false,
+                privateCloudAvailability: .available(approachingLimit: false),
+                onDeviceAvailability: .available
+            ) == .clean
+        )
+
         // Prompt token sequence swaps only the transcript_mode slot (221 <-> 222).
         #expect(
             CohereNanoRuntime.promptTokens(languageTokenID: 62, transcriptMode: .verbatim)
@@ -963,5 +975,63 @@ struct DictationPipelineTests {
         #expect(tokenizer.specialTokenID(for: "<|clean|>") == 222)
         #expect(tokenizer.specialTokenID(for: "<|missing|>") == nil)
         #expect(tokenizer.decode([222, 100, 221]) == "hello")
+    }
+
+    @Test("CleanupProvider.off skips all LLM cleanup stages and returns local transcript cleanly")
+    func cleanupProviderOffBypassesCleanup() async throws {
+        let wavURL = try makeAudibleWAV(name: "cleanup-off")
+        defer { try? FileManager.default.removeItem(at: wavURL) }
+
+        var config = DictationConfig.default
+        config.provider = .off
+        config.transcriptionEngine = .cohereNano
+
+        actor Recorder {
+            var stages: [PipelineStage] = []
+            var calledCleaner = false
+            func appendStage(_ s: PipelineStage) { stages.append(s) }
+            func markCleanerCalled() { calledCleaner = true }
+        }
+        let recorder = Recorder()
+
+        let pipeline = DictationPipeline()
+        let result = try await pipeline.run(
+            wavURL: wavURL,
+            config: config,
+            onStage: { stage in
+                Task { await recorder.appendStage(stage) }
+            },
+            localTranscriberWithEngine: { _, _ in
+                LocalTranscriptionOutput(text: "  Direct speech text.  ", engine: .cohereNano)
+            },
+            localCleaner: { _, _ in
+                await recorder.markCleanerCalled()
+                return "SHOULD NOT RUN"
+            },
+            privateCloudCleaner: { _, _ in
+                await recorder.markCleanerCalled()
+                return "SHOULD NOT RUN"
+            }
+        )
+
+        // Give the stage Task a moment to flush before checking.
+        try await Task.sleep(for: .milliseconds(10))
+        #expect(result.rawTranscript == "Direct speech text.")
+        #expect(result.cleanedText == "Direct speech text.")
+        #expect(result.cleanupMs == 0)
+        #expect(result.cachedInputTokens == nil)
+        #expect(result.usedOfflineFallback == false)
+        #expect(result.transcriptionEngine == .cohereNano)
+        #expect(await recorder.calledCleaner == false)
+        #expect(await recorder.stages == [.transcribing])
+
+        let directCleanup = try await pipeline.cleanupTranscript("  Keep verbatim  ", config: config)
+        #expect(directCleanup.text == "Keep verbatim")
+        #expect(directCleanup.cachedTokens == nil)
+
+        // JSON round-trip preserves `.off` cleanly.
+        let encoded = try JSONEncoder().encode(config)
+        let decoded = try JSONDecoder().decode(DictationConfig.self, from: encoded)
+        #expect(decoded.provider == .off)
     }
 }
