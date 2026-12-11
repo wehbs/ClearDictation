@@ -16,6 +16,8 @@ struct ContentView: View {
                         HistoryPage(viewModel: viewModel)
                     case .scratchpad:
                         ScratchpadView(viewModel: viewModel)
+                    case .licenses:
+                        ThirdPartyLicensesPage()
                     }
                 }
         }

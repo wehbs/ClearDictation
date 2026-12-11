@@ -1,6 +1,3 @@
-// Minimal dark theme & card primitives adapted from Hex's plain iOS aesthetic
-// (https://github.com/anomalyco/hex — MIT License).
-
 import ClearDictationKit
 import SwiftUI
 
@@ -11,7 +8,7 @@ private extension Color {
 }
 
 enum AppTheme {
-    // Cool-neutral dark palette matching Hex iOS, sourced from ClearDictationPalette.
+    // Cool-neutral dark palette sourced from ClearDictationPalette.
     static let bgDeep = Color(token: ClearDictationPalette.bgDeep)
     static let bgBase = Color(token: ClearDictationPalette.bgBase)
     static let layer01 = Color(token: ClearDictationPalette.layer01)
@@ -121,7 +118,7 @@ struct PlainSectionFooter: View {
     }
 }
 
-/// Single clean navigation or action row inside a `PlainCard` (matches Hex's 54 pt `SettingsLinkLabel`).
+/// Single clean 54 pt navigation or action row inside a `PlainCard`.
 struct PlainLinkRow: View {
     let title: String
     let icon: String
@@ -159,7 +156,7 @@ struct PlainLinkRow: View {
     }
 }
 
-/// Standard single-column settings/subpage scaffold matching Hex's `SettingsPageScaffold`.
+/// Standard single-column settings/subpage scaffold.
 struct PlainPageScaffold<Content: View>: View {
     let title: String
     @ViewBuilder var content: Content

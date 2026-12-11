@@ -10,6 +10,7 @@ enum AppRoute: String, Hashable {
     case dictionary
     case history
     case scratchpad
+    case licenses
 }
 
 enum DictionarySelection: Hashable {
