@@ -170,29 +170,41 @@ public enum AppleOnDeviceCleaner {
             let escapedTranscript = ClearDictationConstants.escapeDelimiterTags(trimmed, tags: ["transcript"])
             let prompt = "<transcript>\n\(escapedTranscript)\n</transcript>"
             let maxResponseTokens = max(512, trimmed.count + 256)
-            let options = GenerationOptions(
-                samplingMode: .greedy,
-                maximumResponseTokens: maxResponseTokens
-            )
 
-            func execute(instructions: String) async throws -> String {
-                let session = LanguageModelSession(
-                    model: model,
-                    instructions: Instructions(instructions)
+            @Sendable func execute(instructions: String) async throws -> String {
+                try await CleanupTimeoutRace.run(
+                    timeout: CleanupStreamTimeoutPolicy.onDeviceSafetyCeiling,
+                    timeoutError: {
+                        AppleOnDeviceCleanupError.recoverableFallback("Apple On-Device cleanup timed out.")
+                    },
+                    operation: {
+                        let localModel = SystemLanguageModel(
+                            useCase: .general,
+                            guardrails: .permissiveContentTransformations
+                        )
+                        let session = LanguageModelSession(
+                            model: localModel,
+                            instructions: Instructions(instructions)
+                        )
+                        let options = GenerationOptions(
+                            samplingMode: .greedy,
+                            maximumResponseTokens: maxResponseTokens
+                        )
+                        let response = try await session.respond(
+                            to: Prompt(prompt),
+                            generating: AppleCleanedDictation.self,
+                            options: options
+                        )
+                        let cleaned = ClearDictationConstants.normalizeAppleCleanupOutput(
+                            response.content.cleanedText,
+                            rawTranscript: trimmed
+                        )
+                        guard !cleaned.isEmpty else {
+                            throw AppleOnDeviceCleanupError.recoverableFallback("On-device model returned empty text.")
+                        }
+                        return cleaned
+                    }
                 )
-                let response = try await session.respond(
-                    to: Prompt(prompt),
-                    generating: AppleCleanedDictation.self,
-                    options: options
-                )
-                let cleaned = ClearDictationConstants.normalizeAppleCleanupOutput(
-                    response.content.cleanedText,
-                    rawTranscript: trimmed
-                )
-                guard !cleaned.isEmpty else {
-                    throw AppleOnDeviceCleanupError.recoverableFallback("On-device model returned empty text.")
-                }
-                return cleaned
             }
 
             let instructions = buildInstructions(config: config, for: trimmed)

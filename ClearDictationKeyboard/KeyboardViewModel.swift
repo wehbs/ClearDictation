@@ -336,6 +336,9 @@ final class KeyboardViewModel {
         if self.hasFullAccess != hasFullAccess {
             self.hasFullAccess = hasFullAccess
         }
+        if hasFullAccess {
+            ApplePrivateCloudCleaner.startNetworkMonitoring()
+        }
         webCapture.attach(to: hostView)
         webCapture.prewarmIfPermitted(hasFullAccess: hasFullAccess, onReady: nil)
     }
@@ -351,6 +354,9 @@ final class KeyboardViewModel {
         autoStartTask = nil
         if self.hasFullAccess != hasFullAccess {
             self.hasFullAccess = hasFullAccess
+        }
+        if hasFullAccess {
+            ApplePrivateCloudCleaner.startNetworkMonitoring()
         }
         if self.needsInputModeSwitchKey != needsInputModeSwitchKey {
             self.needsInputModeSwitchKey = needsInputModeSwitchKey

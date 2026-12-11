@@ -709,6 +709,77 @@ struct KeyboardViewModelTests {
         #expect(saved[0].model == "Raw (On-Device)")
         #expect(saved[0].cleanupMs == 0)
     }
+
+    @Test("Private Cloud timeout falls back to raw transcript or Apple On-Device based on user toggle")
+    func privateCloudTimeoutFallsBackCleanly() async {
+        let (store, suite) = makeIsolatedStore()
+        defer { UserDefaults.standard.removePersistentDomain(forName: suite) }
+
+        // 1. Default toggle OFF -> inserts raw transcript with .rawFallback status.
+        var cfg = store.loadConfig()
+        cfg.provider = .applePrivateCloud
+        cfg.fallbackToAppleOnDeviceCleanup = false
+        cfg.saveHistory = true
+        store.saveConfig(cfg)
+
+        let rawProxy = MockTextProxy()
+        let rawVM = KeyboardViewModel(
+            settingsStore: store,
+            webCapture: MockAudioCapture(),
+            localTranscriberWithEngine: { _, _ in
+                LocalTranscriptionOutput(text: "um checking weak cell fallback", engine: .cohereNano)
+            },
+            localCleaner: { _, _ in "Should not run when toggle is off." },
+            privateCloudCleaner: { _, _ in
+                throw ApplePrivateCloudCleanupError.recoverableFallback("Private Cloud timed out waiting for first token.")
+            },
+            privateCloudPrewarmer: { _ in }
+        )
+        rawVM.bind(proxyProvider: { rawProxy }, advanceInputMode: {}, handleInputModeList: { _, _ in }, openURL: { _ in })
+        rawVM.handleAppear(hostView: UIView(), hasFullAccess: true, needsInputModeSwitchKey: false)
+
+        rawVM.toggleHandsFreeLock()
+        #expect(await waitUntil { rawVM.state.isRecording })
+        rawVM.finishRecording()
+
+        #expect(await waitUntil {
+            if case .inserted(.rawFallback) = rawVM.state { return true }
+            return false
+        })
+        #expect(rawProxy.insertedTexts == ["um checking weak cell fallback"])
+        #expect(store.loadHistory().first?.model == "Raw (On-Device)")
+
+        // 2. Toggle ON -> runs Apple On-Device fallback and reports .onDeviceFallback.
+        cfg.fallbackToAppleOnDeviceCleanup = true
+        store.saveConfig(cfg)
+
+        let onDeviceProxy = MockTextProxy()
+        let onDeviceVM = KeyboardViewModel(
+            settingsStore: store,
+            webCapture: MockAudioCapture(),
+            localTranscriberWithEngine: { _, _ in
+                LocalTranscriptionOutput(text: "um checking weak cell fallback", engine: .cohereNano)
+            },
+            localCleaner: { _, _ in "Checking weak cell fallback." },
+            privateCloudCleaner: { _, _ in
+                throw ApplePrivateCloudCleanupError.recoverableFallback("Private Cloud timed out waiting for first token.")
+            },
+            privateCloudPrewarmer: { _ in }
+        )
+        onDeviceVM.bind(proxyProvider: { onDeviceProxy }, advanceInputMode: {}, handleInputModeList: { _, _ in }, openURL: { _ in })
+        onDeviceVM.handleAppear(hostView: UIView(), hasFullAccess: true, needsInputModeSwitchKey: false)
+
+        onDeviceVM.toggleHandsFreeLock()
+        #expect(await waitUntil { onDeviceVM.state.isRecording })
+        onDeviceVM.finishRecording()
+
+        #expect(await waitUntil {
+            if case .inserted(.onDeviceFallback) = onDeviceVM.state { return true }
+            return false
+        })
+        #expect(onDeviceProxy.insertedTexts == ["Checking weak cell fallback."])
+        #expect(store.loadHistory().first?.model == "Apple On-Device (Fallback)")
+    }
 }
 
 @Suite("AppViewModel")
