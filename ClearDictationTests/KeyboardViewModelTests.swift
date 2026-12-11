@@ -996,4 +996,73 @@ struct AppViewModelCompatibilityTests {
         vm.handleDeepLink(URL(string: "cleardictation://setup")!)
         #expect(vm.isOnboardingPresented)
     }
+
+    @Test("AppViewModel exports and imports .cleardict dictionary and snippet templates cleanly")
+    func templateExportAndImportLifecycle() throws {
+        let suite = "test.cleardictation.templates.\(UUID().uuidString)"
+        let store = DictationSettingsStore(suiteName: suite)
+        defer { UserDefaults.standard.removePersistentDomain(forName: suite) }
+
+        let vm = AppViewModel(
+            settingsStore: store,
+            micPermission: .granted,
+            isKeyboardEnabled: true,
+            appleAvailability: .available,
+            pccAvailability: .available(approachingLimit: false)
+        )
+
+        // Empty selections produce nil export templates.
+        #expect(vm.makeTemplate(for: .general) == nil)
+        #expect(vm.makeTemplate(for: .snippets) == nil)
+
+        // Populate a custom dictionary & export to a temporary .cleardict file.
+        let custom = vm.createCustomDictionary(name: "Legal", linkedStyles: [.work, .polishedEmail])
+        vm.upsertVocabularyTerm(in: .custom(custom.id), term: "Voir Dire", rule: "Jury selection process")
+        vm.upsertVocabularyTerm(in: .custom(custom.id), term: "Amicus Curiae", rule: "Friend of the court brief")
+
+        let exported = try #require(vm.makeTemplate(for: .custom(custom.id)))
+        #expect(exported.name == "Legal")
+        #expect(exported.entries.count == 2)
+        #expect(exported.linkedStyles == [.work, .polishedEmail])
+
+        let fileURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("test-\(UUID().uuidString).cleardict")
+        defer { try? FileManager.default.removeItem(at: fileURL) }
+        try exported.encodeJSON().write(to: fileURL)
+
+        // Opening a .cleardict file via handleDeepLink stages pendingImportTemplate.
+        vm.handleDeepLink(fileURL)
+        let staged = try #require(vm.pendingImportTemplate)
+        #expect(staged.name == "Legal")
+        #expect(staged.entries.count == 2)
+
+        // Import as new dictionary navigates to Dictionary and selects it.
+        let importedDict = vm.importDictionaryAsNew(
+            from: staged,
+            name: "Litigation Team",
+            linkedStyles: [.work]
+        )
+        #expect(importedDict.name == "Litigation Team")
+        #expect(importedDict.entries.count == 2)
+        #expect(vm.navigationPath == [.dictionary])
+        #expect(vm.selectedDictionarySelection == .custom(importedDict.id))
+
+        // Merge into General preserves existing custom rule when overwriteExisting is false.
+        vm.upsertVocabularyTerm(in: .general, term: "voir dire", rule: "Keep my note")
+        let mergeSummary = vm.mergeDictionary(from: staged, into: .general, overwriteExisting: false)
+        #expect(mergeSummary.addedCount == 1)
+        #expect(mergeSummary.unchangedCount == 1)
+        #expect(vm.config.vocabulary["voir dire"] == "Keep my note")
+        #expect(vm.config.vocabulary["Amicus Curiae"] == "Friend of the court brief")
+
+        // Snippets pack export & merge.
+        let snippetsPack = ClearDictTemplate.snippetsPack(
+            name: "Team Snippets",
+            snippets: [DictationSnippet(trigger: "office address", expansion: "123 Main St, Suite 400")]
+        )
+        let snippetSummary = vm.mergeSnippets(from: snippetsPack, overwriteExisting: false)
+        #expect(snippetSummary.addedCount == 1)
+        #expect(vm.selectedDictionarySelection == .snippets)
+        #expect(vm.makeTemplate(for: .snippets)?.snippets.count == 1)
+    }
 }

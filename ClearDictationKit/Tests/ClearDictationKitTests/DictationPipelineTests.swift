@@ -1034,4 +1034,96 @@ struct DictationPipelineTests {
         let decoded = try JSONDecoder().decode(DictationConfig.self, from: encoded)
         #expect(decoded.provider == .off)
     }
+
+    @Test("ClearDictTemplate round-trips dictionaries and snippets, validates errors, and merges safely")
+    func clearDictTemplateCodecAndMerge() throws {
+        // Dictionary round-trip & filename sanitization.
+        let dictTemplate = ClearDictTemplate.dictionary(
+            name: "  Cardiology / ICU  ",
+            linkedStyles: [.work, .polishedEmail, .work],
+            entries: [
+                "  CABG  ": " Coronary artery bypass graft ",
+                "LVEF": "Left ventricular ejection fraction",
+                "   ": "ignored blank key",
+            ]
+        )
+        #expect(dictTemplate.name == "Cardiology / ICU")
+        #expect(dictTemplate.suggestedFileName == "Cardiology-ICU.cleardict")
+        #expect(dictTemplate.entries.count == 2)
+        #expect(dictTemplate.linkedStyles == [.work, .polishedEmail])
+
+        let dictJSON = try dictTemplate.encodeJSON()
+        let decodedDict = try ClearDictTemplate.decode(from: dictJSON)
+        #expect(decodedDict.kind == .dictionary)
+        #expect(decodedDict.name == "Cardiology / ICU")
+        #expect(decodedDict.linkedStyles == [.work, .polishedEmail])
+        #expect(decodedDict.entries == dictTemplate.entries)
+
+        // Merge preview & non-destructive default vs opt-in overwrite (case-insensitive matching).
+        let existingVocab = [
+            "cabg": "My custom CABG note",
+            "EKG": "Electrocardiogram",
+        ]
+        #expect(decodedDict.vocabularyConflictCount(against: existingVocab) == 1)
+
+        let keepSummary = decodedDict.vocabularyMergeSummary(into: existingVocab, overwriteExisting: false)
+        #expect(keepSummary == ClearDictTemplate.MergeSummary(addedCount: 1, updatedCount: 0, unchangedCount: 1))
+        let mergedKeep = decodedDict.mergedVocabulary(into: existingVocab, overwriteExisting: false)
+        #expect(mergedKeep["cabg"] == "My custom CABG note")
+        #expect(mergedKeep["CABG"] == nil)
+        #expect(mergedKeep["LVEF"] == "Left ventricular ejection fraction")
+        #expect(mergedKeep["EKG"] == "Electrocardiogram")
+
+        let overwriteSummary = decodedDict.vocabularyMergeSummary(into: existingVocab, overwriteExisting: true)
+        #expect(overwriteSummary == ClearDictTemplate.MergeSummary(addedCount: 1, updatedCount: 1, unchangedCount: 0))
+        let mergedOverwrite = decodedDict.mergedVocabulary(into: existingVocab, overwriteExisting: true)
+        #expect(mergedOverwrite["cabg"] == nil)
+        #expect(mergedOverwrite["CABG"] == "Coronary artery bypass graft")
+        #expect(mergedOverwrite["LVEF"] == "Left ventricular ejection fraction")
+
+        // Snippets pack round-trip & case-insensitive merge.
+        let snippetsTemplate = ClearDictTemplate.snippetsPack(
+            name: "Sales Shortcuts",
+            snippets: [
+                DictationSnippet(trigger: "my calendar", expansion: "https://cal.com/alex"),
+                DictationSnippet(trigger: "zoom room", expansion: "https://zoom.us/j/12345"),
+            ]
+        )
+        let snippetsJSON = try snippetsTemplate.encodeJSON()
+        let decodedSnippets = try ClearDictTemplate.decode(from: snippetsJSON)
+        #expect(decodedSnippets.kind == .snippets)
+        #expect(decodedSnippets.suggestedFileName == "Sales-Shortcuts.cleardict")
+        #expect(decodedSnippets.snippets.count == 2)
+
+        let existingSnippets = [DictationSnippet(trigger: "MY CALENDAR", expansion: "https://cal.com/old")]
+        #expect(decodedSnippets.snippetsConflictCount(against: existingSnippets) == 1)
+        let mergedSnippetsKeep = decodedSnippets.mergedSnippets(into: existingSnippets, overwriteExisting: false)
+        #expect(mergedSnippetsKeep.count == 2)
+        #expect(mergedSnippetsKeep.first(where: { $0.trigger.lowercased() == "my calendar" })?.expansion == "https://cal.com/old")
+
+        let mergedSnippetsOverwrite = decodedSnippets.mergedSnippets(into: existingSnippets, overwriteExisting: true)
+        #expect(mergedSnippetsOverwrite.count == 2)
+        #expect(mergedSnippetsOverwrite.first(where: { $0.trigger.lowercased() == "my calendar" })?.expansion == "https://cal.com/alex")
+
+        // Defensive error handling: future version, empty template, unknown future style, oversized payload.
+        let futureJSON = Data(#"{"formatVersion":99,"kind":"dictionary","name":"Future","entries":{"A":"B"}}"#.utf8)
+        #expect(throws: ClearDictTemplateError.unsupportedVersion(99)) {
+            _ = try ClearDictTemplate.decode(from: futureJSON)
+        }
+
+        let emptyJSON = Data(#"{"formatVersion":1,"kind":"dictionary","name":"Empty","entries":{}}"#.utf8)
+        #expect(throws: ClearDictTemplateError.emptyTemplate) {
+            _ = try ClearDictTemplate.decode(from: emptyJSON)
+        }
+
+        let unknownStyleJSON = Data(#"{"name":"Team","linkedStyles":["work","futureStyle"],"entries":{"OKR":"Objectives"}}"#.utf8)
+        let decodedWithUnknownStyle = try ClearDictTemplate.decode(from: unknownStyleJSON)
+        #expect(decodedWithUnknownStyle.kind == .dictionary)
+        #expect(decodedWithUnknownStyle.linkedStyles == [.work])
+
+        let oversized = Data(repeating: 0x20, count: ClearDictTemplate.maxImportBytes + 1)
+        #expect(throws: ClearDictTemplateError.fileTooLarge) {
+            _ = try ClearDictTemplate.decode(from: oversized)
+        }
+    }
 }
