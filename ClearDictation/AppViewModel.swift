@@ -28,6 +28,8 @@ final class AppViewModel {
 
     var navigationPath: [AppRoute] = []
     var isOnboardingPresented = false
+    var selectedDictionarySelection: DictionarySelection = .general
+    var pendingImportTemplate: ClearDictTemplate?
     var config: DictationConfig
     private(set) var history: [DictationHistoryItem]
     private(set) var heldDictation: HeldDictation?
@@ -191,6 +193,10 @@ final class AppViewModel {
     }
 
     func handleDeepLink(_ url: URL) {
+        if url.isFileURL {
+            importTemplate(fromFileURL: url)
+            return
+        }
         guard url.scheme?.lowercased() == "cleardictation" else { return }
         let host = url.host?.trimmingCharacters(in: .whitespacesAndNewlines)
         let rawTarget: String
@@ -458,6 +464,158 @@ final class AppViewModel {
         saveConfig()
         triggerLightHaptic()
         showToast("Updated \(config.customDictionaries[index].name)")
+    }
+
+    // MARK: - Dictionary & Snippet Template Sharing
+
+    func makeTemplate(for selection: DictionarySelection) -> ClearDictTemplate? {
+        switch selection {
+        case .general:
+            guard !config.vocabulary.isEmpty else { return nil }
+            return ClearDictTemplate.dictionary(
+                name: "General",
+                linkedStyles: [],
+                entries: config.vocabulary
+            )
+        case .custom(let id):
+            guard let custom = customDictionary(for: id), !custom.entries.isEmpty else { return nil }
+            return ClearDictTemplate.fromCustomDictionary(custom)
+        case .snippets:
+            guard !config.snippets.isEmpty else { return nil }
+            return ClearDictTemplate.snippetsPack(snippets: config.snippets)
+        }
+    }
+
+    func importTemplate(fromFileURL url: URL) {
+        let shouldCleanInboxCopy = url.pathComponents.contains("Inbox")
+        defer {
+            if shouldCleanInboxCopy {
+                try? FileManager.default.removeItem(at: url)
+            }
+        }
+        do {
+            let template = try ClearDictTemplate.decode(fromFileURL: url)
+            isOnboardingPresented = false
+            pendingImportTemplate = template
+        } catch {
+            showToast(error.localizedDescription)
+        }
+    }
+
+    @discardableResult
+    func importDictionaryAsNew(
+        from template: ClearDictTemplate,
+        name: String,
+        linkedStyles: [DictationStyle]
+    ) -> CustomDictionary {
+        let cleanedName = trimmed(name)
+        let finalName = cleanedName.isEmpty ? template.name : cleanedName
+        let dictionary = CustomDictionary(
+            name: finalName,
+            entries: template.entries,
+            linkedStyles: linkedStyles
+        )
+        config.customDictionaries.append(dictionary)
+        selectedDictionarySelection = .custom(dictionary.id)
+        if navigationPath.last != .dictionary {
+            navigationPath = [.dictionary]
+        }
+        saveConfig()
+        triggerLightHaptic()
+        let count = dictionary.entries.count
+        showToast("Imported \(finalName) (\(count) \(count == 1 ? "term" : "terms"))")
+        return dictionary
+    }
+
+    @discardableResult
+    func mergeDictionary(
+        from template: ClearDictTemplate,
+        into destination: DictionarySelection,
+        overwriteExisting: Bool
+    ) -> ClearDictTemplate.MergeSummary {
+        let summary: ClearDictTemplate.MergeSummary
+        let destinationName: String
+
+        switch destination {
+        case .general:
+            summary = template.vocabularyMergeSummary(
+                into: config.vocabulary,
+                overwriteExisting: overwriteExisting
+            )
+            config.vocabulary = template.mergedVocabulary(
+                into: config.vocabulary,
+                overwriteExisting: overwriteExisting
+            )
+            destinationName = "General"
+            selectedDictionarySelection = .general
+
+        case .custom(let id):
+            guard let index = config.customDictionaries.firstIndex(where: { $0.id == id }) else {
+                return ClearDictTemplate.MergeSummary(addedCount: 0, updatedCount: 0, unchangedCount: template.entries.count)
+            }
+            summary = template.vocabularyMergeSummary(
+                into: config.customDictionaries[index].entries,
+                overwriteExisting: overwriteExisting
+            )
+            config.customDictionaries[index].entries = template.mergedVocabulary(
+                into: config.customDictionaries[index].entries,
+                overwriteExisting: overwriteExisting
+            )
+            destinationName = config.customDictionaries[index].name
+            selectedDictionarySelection = .custom(id)
+
+        case .snippets:
+            return ClearDictTemplate.MergeSummary(addedCount: 0, updatedCount: 0, unchangedCount: 0)
+        }
+
+        if navigationPath.last != .dictionary {
+            navigationPath = [.dictionary]
+        }
+        saveConfig()
+        triggerLightHaptic()
+        showToast(Self.mergeToastMessage(summary: summary, noun: "term", target: destinationName))
+        return summary
+    }
+
+    @discardableResult
+    func mergeSnippets(
+        from template: ClearDictTemplate,
+        overwriteExisting: Bool
+    ) -> ClearDictTemplate.MergeSummary {
+        let summary = template.snippetsMergeSummary(
+            into: config.snippets,
+            overwriteExisting: overwriteExisting
+        )
+        config.snippets = template.mergedSnippets(
+            into: config.snippets,
+            overwriteExisting: overwriteExisting
+        )
+        selectedDictionarySelection = .snippets
+        if navigationPath.last != .dictionary {
+            navigationPath = [.dictionary]
+        }
+        saveConfig()
+        triggerLightHaptic()
+        showToast(Self.mergeToastMessage(summary: summary, noun: "snippet", target: "Snippets"))
+        return summary
+    }
+
+    private static func mergeToastMessage(
+        summary: ClearDictTemplate.MergeSummary,
+        noun: String,
+        target: String
+    ) -> String {
+        var parts: [String] = []
+        if summary.addedCount > 0 {
+            parts.append("+\(summary.addedCount) \(summary.addedCount == 1 ? noun : "\(noun)s")")
+        }
+        if summary.updatedCount > 0 {
+            parts.append("\(summary.updatedCount) updated")
+        }
+        if parts.isEmpty {
+            return "\(target) already up to date"
+        }
+        return "Merged into \(target) (\(parts.joined(separator: ", ")))"
     }
 
     func deleteCustomDictionary(id: UUID) {

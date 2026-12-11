@@ -32,6 +32,11 @@ struct ContentView: View {
             .preferredColorScheme(.dark)
             .tint(AppTheme.textBase)
         }
+        .sheet(item: $viewModel.pendingImportTemplate) { template in
+            TemplateImportSheet(viewModel: viewModel, template: template)
+                .preferredColorScheme(.dark)
+                .tint(AppTheme.textBase)
+        }
         .overlay(alignment: .bottom) {
             if let toast = viewModel.toastMessage {
                 PlainToastBanner(message: toast)

@@ -1,10 +1,29 @@
 import ClearDictationKit
 import SwiftUI
+import UniformTypeIdentifiers
+
+extension UTType {
+    static let clearDictTemplate = UTType(exportedAs: ClearDictTemplate.utTypeIdentifier)
+}
+
+struct ShareableClearDictTemplate: Transferable {
+    let template: ClearDictTemplate
+
+    static var transferRepresentation: some TransferRepresentation {
+        FileRepresentation(exportedContentType: .clearDictTemplate) { item in
+            let data = try item.template.encodeJSON()
+            let url = FileManager.default.temporaryDirectory
+                .appendingPathComponent(item.template.suggestedFileName)
+            try data.write(to: url, options: .atomic)
+            return SentTransferredFile(url)
+        }
+        .suggestedFileName { $0.template.suggestedFileName }
+    }
+}
 
 struct DictionaryView: View {
     @Bindable var viewModel: AppViewModel
 
-    @State private var selection: DictionarySelection = .general
     @State private var searchText = ""
     @State private var isAddingWord = false
     @State private var editingEntry: DictionaryEntryItem?
@@ -12,7 +31,13 @@ struct DictionaryView: View {
     @State private var editingSnippet: DictationSnippet?
     @State private var isCreatingDictionary = false
     @State private var editingDictionary: CustomDictionary?
+    @State private var isImportingTemplate = false
     @State private var showClearConfirmation = false
+
+    private var selection: DictionarySelection {
+        get { viewModel.selectedDictionarySelection }
+        nonmutating set { viewModel.selectedDictionarySelection = newValue }
+    }
 
     private var isSnippetsSelected: Bool {
         effectiveSelection == .snippets
@@ -156,7 +181,40 @@ struct DictionaryView: View {
             }
         }
         .toolbar {
-            ToolbarItem(placement: .topBarTrailing) {
+            ToolbarItemGroup(placement: .topBarTrailing) {
+                Menu {
+                    if let exportTemplate = viewModel.makeTemplate(for: effectiveSelection) {
+                        ShareLink(
+                            item: ShareableClearDictTemplate(template: exportTemplate),
+                            preview: SharePreview(
+                                exportTemplate.suggestedFileName,
+                                image: Image(systemName: exportTemplate.kind == .snippets ? "bolt.horizontal" : "text.book.closed")
+                            )
+                        ) {
+                            Label("Share \(activeDictionaryName)…", systemImage: "square.and.arrow.up")
+                        }
+                    }
+
+                    Button {
+                        isImportingTemplate = true
+                    } label: {
+                        Label("Import Template…", systemImage: "square.and.arrow.down")
+                    }
+
+                    if let custom = selectedCustomDictionary {
+                        Divider()
+                        Button {
+                            editingDictionary = custom
+                        } label: {
+                            Label("Edit \(custom.name)…", systemImage: "slider.horizontal.3")
+                        }
+                    }
+                } label: {
+                    Image(systemName: "ellipsis")
+                        .font(.system(size: 16, weight: .semibold))
+                }
+                .accessibilityLabel("Share or import templates")
+
                 Button {
                     if isSnippetsSelected {
                         isAddingSnippet = true
@@ -168,6 +226,17 @@ struct DictionaryView: View {
                         .font(.system(size: 16, weight: .semibold))
                 }
                 .accessibilityLabel(isSnippetsSelected ? "Add voice snippet" : "Add word to \(activeDictionaryName)")
+            }
+        }
+        .fileImporter(
+            isPresented: $isImportingTemplate,
+            allowedContentTypes: [.clearDictTemplate, .json]
+        ) { result in
+            switch result {
+            case .success(let url):
+                viewModel.importTemplate(fromFileURL: url)
+            case .failure(let error):
+                viewModel.showToast(error.localizedDescription)
             }
         }
         .sheet(isPresented: $isAddingSnippet) {
@@ -292,13 +361,29 @@ struct DictionaryView: View {
 
         if entries.isEmpty {
             PlainCard {
-                VStack(alignment: .leading, spacing: 6) {
-                    Text(allEntries.isEmpty ? "No terms in \(activeDictionaryName) yet" : "No matching terms")
-                        .font(.subheadline.weight(.medium))
-                        .foregroundStyle(AppTheme.textBase)
-                    Text(emptyStateSubtitle(hasAnyEntries: !allEntries.isEmpty))
-                        .font(.footnote)
-                        .foregroundStyle(AppTheme.textMuted)
+                VStack(alignment: .leading, spacing: 10) {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text(allEntries.isEmpty ? "No terms in \(activeDictionaryName) yet" : "No matching terms")
+                            .font(.subheadline.weight(.medium))
+                            .foregroundStyle(AppTheme.textBase)
+                        Text(emptyStateSubtitle(hasAnyEntries: !allEntries.isEmpty))
+                            .font(.footnote)
+                            .foregroundStyle(AppTheme.textMuted)
+                    }
+
+                    if allEntries.isEmpty {
+                        Button {
+                            isImportingTemplate = true
+                        } label: {
+                            Label("Import Template", systemImage: "square.and.arrow.down")
+                                .font(.footnote.weight(.medium))
+                                .foregroundStyle(AppTheme.textBase)
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 7)
+                                .background(AppTheme.layer02, in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                    }
                 }
                 .padding(16)
             }
@@ -380,15 +465,31 @@ struct DictionaryView: View {
 
         if snippets.isEmpty {
             PlainCard {
-                VStack(alignment: .leading, spacing: 6) {
-                    Text(allSnippets.isEmpty ? "No voice snippets yet" : "No matching snippets")
-                        .font(.subheadline.weight(.medium))
-                        .foregroundStyle(AppTheme.textBase)
-                    Text(allSnippets.isEmpty
-                        ? "Tap + to expand spoken shortcuts like \"my email\" or \"my calendar link\" into exact text during cleanup."
-                        : "Try a different search term or tap + to add a new snippet.")
-                        .font(.footnote)
-                        .foregroundStyle(AppTheme.textMuted)
+                VStack(alignment: .leading, spacing: 10) {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text(allSnippets.isEmpty ? "No voice snippets yet" : "No matching snippets")
+                            .font(.subheadline.weight(.medium))
+                            .foregroundStyle(AppTheme.textBase)
+                        Text(allSnippets.isEmpty
+                            ? "Tap + to expand spoken shortcuts like \"my email\" or \"my calendar link\" into exact text during cleanup."
+                            : "Try a different search term or tap + to add a new snippet.")
+                            .font(.footnote)
+                            .foregroundStyle(AppTheme.textMuted)
+                    }
+
+                    if allSnippets.isEmpty {
+                        Button {
+                            isImportingTemplate = true
+                        } label: {
+                            Label("Import Template", systemImage: "square.and.arrow.down")
+                                .font(.footnote.weight(.medium))
+                                .foregroundStyle(AppTheme.textBase)
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 7)
+                                .background(AppTheme.layer02, in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                    }
                 }
                 .padding(16)
             }
@@ -871,6 +972,401 @@ private struct SnippetEditorSheet: View {
                     .disabled(!canSave)
                 }
             }
+        }
+    }
+}
+
+// MARK: - Template Import Preview Sheet
+
+struct TemplateImportSheet: View {
+    private enum DictionaryImportMode: String, CaseIterable, Identifiable {
+        case addAsNew = "New Dictionary"
+        case merge = "Merge Existing"
+
+        var id: String { rawValue }
+    }
+
+    @Bindable var viewModel: AppViewModel
+    let template: ClearDictTemplate
+
+    @Environment(\.dismiss) private var dismiss
+    @State private var importMode: DictionaryImportMode = .addAsNew
+    @State private var newDictionaryName: String
+    @State private var selectedStyles: Set<DictationStyle>
+    @State private var mergeDestination: DictionarySelection
+    @State private var overwriteExisting = false
+
+    init(viewModel: AppViewModel, template: ClearDictTemplate) {
+        self.viewModel = viewModel
+        self.template = template
+        _newDictionaryName = State(initialValue: template.name)
+        _selectedStyles = State(initialValue: Set(template.linkedStyles))
+        if let matching = viewModel.config.customDictionaries.first(where: {
+            $0.name.localizedCaseInsensitiveCompare(template.name) == .orderedSame
+        }) {
+            _mergeDestination = State(initialValue: .custom(matching.id))
+        } else {
+            _mergeDestination = State(initialValue: .general)
+        }
+    }
+
+    private var destinationEntries: [String: String] {
+        switch mergeDestination {
+        case .general:
+            return viewModel.config.vocabulary
+        case .custom(let id):
+            return viewModel.customDictionary(for: id)?.entries ?? [:]
+        case .snippets:
+            return [:]
+        }
+    }
+
+    private var dictionaryMergeSummary: ClearDictTemplate.MergeSummary {
+        template.vocabularyMergeSummary(
+            into: destinationEntries,
+            overwriteExisting: overwriteExisting
+        )
+    }
+
+    private var dictionaryConflictCount: Int {
+        template.vocabularyConflictCount(against: destinationEntries)
+    }
+
+    private var snippetsMergeSummary: ClearDictTemplate.MergeSummary {
+        template.snippetsMergeSummary(
+            into: viewModel.config.snippets,
+            overwriteExisting: overwriteExisting
+        )
+    }
+
+    private var snippetsConflictCount: Int {
+        template.snippetsConflictCount(against: viewModel.config.snippets)
+    }
+
+    private var canImport: Bool {
+        switch template.kind {
+        case .dictionary:
+            switch importMode {
+            case .addAsNew:
+                return !newDictionaryName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            case .merge:
+                return dictionaryMergeSummary.totalChanges > 0
+            }
+        case .snippets:
+            return snippetsMergeSummary.totalChanges > 0
+        }
+    }
+
+    var body: some View {
+        NavigationStack {
+            PlainPageScaffold(
+                title: template.kind == .snippets ? "Import Snippets" : "Import Dictionary"
+            ) {
+                headerSummaryCard
+
+                if template.kind == .dictionary {
+                    dictionaryImportOptions
+                } else {
+                    snippetsImportOptions
+                }
+
+                previewSection
+            }
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Cancel") { dismiss() }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Import") {
+                        performImport()
+                        dismiss()
+                    }
+                    .fontWeight(.semibold)
+                    .disabled(!canImport)
+                }
+            }
+        }
+    }
+
+    private var headerSummaryCard: some View {
+        PlainCard {
+            HStack(spacing: 12) {
+                Image(systemName: template.kind == .snippets ? "bolt.horizontal" : "text.book.closed")
+                    .font(.system(size: 16, weight: .semibold))
+                    .foregroundStyle(AppTheme.textBase)
+                    .frame(width: 34, height: 34)
+                    .background(AppTheme.layer02, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(template.name)
+                        .font(.body.weight(.semibold))
+                        .foregroundStyle(AppTheme.textBase)
+                    Text(headerSubtitle)
+                        .font(.footnote)
+                        .foregroundStyle(AppTheme.textMuted)
+                }
+
+                Spacer(minLength: 8)
+            }
+            .padding(16)
+        }
+    }
+
+    private var headerSubtitle: String {
+        let count = template.itemCount
+        switch template.kind {
+        case .dictionary:
+            let noun = count == 1 ? "term" : "terms"
+            if template.linkedStyles.isEmpty {
+                return "\(count) \(noun)"
+            }
+            let styles = template.linkedStyles.map(\.displayName).joined(separator: ", ")
+            return "\(count) \(noun) · \(styles)"
+        case .snippets:
+            let noun = count == 1 ? "voice snippet" : "voice snippets"
+            return "\(count) \(noun)"
+        }
+    }
+
+    @ViewBuilder
+    private var dictionaryImportOptions: some View {
+        PlainCard {
+            HStack(spacing: 6) {
+                ForEach(DictionaryImportMode.allCases) { mode in
+                    let active = importMode == mode
+                    Button {
+                        importMode = mode
+                    } label: {
+                        Text(mode.rawValue)
+                            .font(.subheadline.weight(.medium))
+                            .foregroundStyle(active ? AppTheme.textContrast : AppTheme.textMuted)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 9)
+                            .background(
+                                active ? AppTheme.bgContrast : Color.clear,
+                                in: RoundedRectangle(cornerRadius: 9, style: .continuous)
+                            )
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(4)
+        }
+
+        if importMode == .addAsNew {
+            PlainSectionHeader(title: "Dictionary Name")
+            PlainCard {
+                TextField(
+                    "",
+                    text: $newDictionaryName,
+                    prompt: Text("e.g. Work, Medical, Legal").foregroundStyle(AppTheme.textFaint)
+                )
+                .font(.body)
+                .foregroundStyle(AppTheme.textBase)
+                .padding(16)
+                .accessibilityLabel("Imported dictionary name")
+            }
+
+            PlainSectionHeader(title: "Linked Writing Styles")
+            PlainCard {
+                ForEach(DictationStyle.allCases) { style in
+                    if style != DictationStyle.allCases.first {
+                        PlainDivider()
+                    }
+                    let isLinked = selectedStyles.contains(style)
+                    Button {
+                        if isLinked {
+                            selectedStyles.remove(style)
+                        } else {
+                            selectedStyles.insert(style)
+                        }
+                    } label: {
+                        HStack(spacing: 12) {
+                            Text(style.displayName)
+                                .font(.body)
+                                .foregroundStyle(AppTheme.textBase)
+                            Spacer(minLength: 8)
+                            Image(systemName: isLinked ? "checkmark.circle.fill" : "circle")
+                                .font(.system(size: 18, weight: .medium))
+                                .foregroundStyle(isLinked ? AppTheme.textBase : AppTheme.textFaint)
+                        }
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 11)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+        } else {
+            PlainSectionHeader(title: "Merge Into")
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    mergeDestinationPill(title: "General", target: .general)
+                    ForEach(viewModel.config.customDictionaries) { dict in
+                        mergeDestinationPill(title: dict.name, target: .custom(dict.id))
+                    }
+                }
+                .padding(.vertical, 2)
+            }
+            .scrollEdgeEffectHidden(true, for: .all)
+
+            mergeStatusCard(
+                summary: dictionaryMergeSummary,
+                conflictCount: dictionaryConflictCount,
+                noun: "term"
+            )
+        }
+    }
+
+    @ViewBuilder
+    private var snippetsImportOptions: some View {
+        mergeStatusCard(
+            summary: snippetsMergeSummary,
+            conflictCount: snippetsConflictCount,
+            noun: "snippet"
+        )
+    }
+
+    private func mergeDestinationPill(title: String, target: DictionarySelection) -> some View {
+        let active = mergeDestination == target
+        return Button {
+            mergeDestination = target
+        } label: {
+            Text(title)
+                .font(.subheadline.weight(.medium))
+                .lineLimit(1)
+                .foregroundStyle(active ? AppTheme.textContrast : AppTheme.textMuted)
+                .padding(.horizontal, 14)
+                .padding(.vertical, 8)
+                .background(active ? AppTheme.bgContrast : AppTheme.layer01, in: Capsule())
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func mergeStatusCard(
+        summary: ClearDictTemplate.MergeSummary,
+        conflictCount: Int,
+        noun: String
+    ) -> some View {
+        PlainCard {
+            VStack(alignment: .leading, spacing: 0) {
+                HStack(spacing: 8) {
+                    PlainStatusDot(
+                        color: summary.totalChanges > 0 ? AppTheme.success : AppTheme.textFaint,
+                        size: 7
+                    )
+                    Text(mergeSummaryText(summary: summary, noun: noun))
+                        .font(.subheadline)
+                        .foregroundStyle(AppTheme.textBase)
+                    Spacer(minLength: 8)
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 12)
+
+                if conflictCount > 0 {
+                    PlainDivider()
+                    Toggle(
+                        "Update \(conflictCount) existing \(conflictCount == 1 ? noun : "\(noun)s")",
+                        isOn: $overwriteExisting
+                    )
+                    .foregroundStyle(AppTheme.textBase)
+                    .tint(AppTheme.success)
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 12)
+                }
+            }
+        }
+    }
+
+    private func mergeSummaryText(summary: ClearDictTemplate.MergeSummary, noun: String) -> String {
+        var parts: [String] = []
+        if summary.addedCount > 0 {
+            parts.append("+\(summary.addedCount) new \(summary.addedCount == 1 ? noun : "\(noun)s")")
+        }
+        if summary.updatedCount > 0 {
+            parts.append("\(summary.updatedCount) updated")
+        }
+        if summary.unchangedCount > 0 {
+            parts.append("\(summary.unchangedCount) unchanged")
+        }
+        if parts.isEmpty {
+            return "Nothing new to import"
+        }
+        return parts.joined(separator: " · ")
+    }
+
+    @ViewBuilder
+    private var previewSection: some View {
+        let entries = template.sortedEntries
+        let snippets = template.sortedSnippets
+
+        PlainSectionHeader(title: template.kind == .snippets ? "Snippets Preview" : "Terms Preview")
+
+        PlainCard {
+            if template.kind == .dictionary {
+                ForEach(Array(entries.enumerated()), id: \.element.term) { index, item in
+                    if index > 0 {
+                        PlainDivider()
+                    }
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(item.term)
+                            .font(.body.weight(.medium))
+                            .foregroundStyle(AppTheme.textBase)
+                        if !item.rule.isEmpty {
+                            Text(item.rule)
+                                .font(.footnote)
+                                .foregroundStyle(AppTheme.textMuted)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 11)
+                }
+            } else {
+                ForEach(Array(snippets.enumerated()), id: \.element.id) { index, item in
+                    if index > 0 {
+                        PlainDivider()
+                    }
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(item.trigger)
+                            .font(.body.weight(.medium))
+                            .foregroundStyle(AppTheme.textBase)
+                        Text(item.expansion)
+                            .font(.footnote)
+                            .foregroundStyle(AppTheme.textMuted)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 11)
+                }
+            }
+        }
+    }
+
+    private func performImport() {
+        switch template.kind {
+        case .dictionary:
+            switch importMode {
+            case .addAsNew:
+                viewModel.importDictionaryAsNew(
+                    from: template,
+                    name: newDictionaryName,
+                    linkedStyles: Array(selectedStyles)
+                )
+            case .merge:
+                viewModel.mergeDictionary(
+                    from: template,
+                    into: mergeDestination,
+                    overwriteExisting: overwriteExisting
+                )
+            }
+        case .snippets:
+            viewModel.mergeSnippets(
+                from: template,
+                overwriteExisting: overwriteExisting
+            )
         }
     }
 }
