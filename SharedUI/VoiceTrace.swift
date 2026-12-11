@@ -1,7 +1,7 @@
+import ClearDictationKit
 import SwiftUI
 
-/// A single pen stroke. New syllables lift the loops at the center and travel
-/// out toward both ends. Draw the returning arcs first so the ink crosses itself.
+/// A bright edge and two fans of colored strands respond to each syllable.
 struct VoiceTrace: View {
     enum Phase {
         case resting, listening, processing
@@ -33,83 +33,138 @@ struct VoiceTrace: View {
 
     private func trace(time: Double, fraction: Double) -> some View {
         let dark = colorScheme == .dark
-        let colors: [Color] = dark
-            ? [Color(red: 0.30, green: 0.73, blue: 1), Color(red: 0.50, green: 1, blue: 0.91),
-               Color(red: 0.81, green: 0.97, blue: 1), Color(red: 0.51, green: 0.73, blue: 1),
-               Color(red: 0.72, green: 0.60, blue: 1)]
-            : [Color(red: 0.05, green: 0.29, blue: 0.71), Color(red: 0, green: 0.42, blue: 0.46),
-               Color(red: 0.14, green: 0.27, blue: 0.65), Color(red: 0.37, green: 0.20, blue: 0.70)]
         return Canvas { context, size in
             guard size.width > 8, size.height > 4 else { return }
             let large = size.height > 64
-            let width = size.width
-            let mid = size.height / 2
-            let loops = max(8, min(92, Int(width / (large ? 5.4 : 4.0))))
-            let pitch = width / Double(loops)
-            let travel = time * (phase == .processing ? -1.7 : 1.2)
-            let shift = travel - floor(travel)
-            var back = Path()
-            var front = Path()
-            var previous = CGPoint.zero
-            var previousRadius = 0.0
-
-            for index in -1...loops {
-                let x = (Double(index) + shift) * pitch
-                let u = min(1, max(0, x / width))
-                let height = amplitude(at: u, time: time, fraction: fraction) * (mid - 1)
-                let slant = height * (0.28 + 0.35 * cos(7 * u + time * 1.8))
-                let radius = min(pitch * 3, height * 0.33)
-                let top = CGPoint(x: x + slant, y: mid - height)
-                let bottom = CGPoint(x: x - slant, y: mid + height)
-                if index > -1 {
-                    front.addCurve(to: top,
-                                   control1: CGPoint(x: previous.x - previousRadius, y: previous.y),
-                                   control2: CGPoint(x: top.x - radius, y: top.y))
-                }
-                back.move(to: top)
-                back.addCurve(to: bottom,
-                              control1: CGPoint(x: top.x + radius, y: top.y),
-                              control2: CGPoint(x: bottom.x + radius, y: bottom.y))
-                front.move(to: bottom)
-                previous = bottom
-                previousRadius = radius
+            let depth = large ? 7 : 4
+            let count = large ? 100 : 68
+            let samples = (0...count).map { column in
+                contours(at: Double(column) / Double(count), time: time, fraction: fraction)
             }
 
-            let ink = GraphicsContext.Shading.linearGradient(Gradient(colors: colors),
-                startPoint: .zero, endPoint: CGPoint(x: width, y: 0))
-            let stroke = StrokeStyle(lineWidth: large ? 1.12 : 1.28, lineCap: .round)
-            context.opacity = dark ? 0.40 : 0.32
-            context.stroke(back, with: ink, style: stroke)
-            context.opacity = 1
-            context.stroke(front, with: ink, style: stroke)
+            // Compute the three contours once per column, independent of strand count.
+            let strands = (-depth...depth).map { index in
+                let offset = Double(index) / Double(depth)
+                let path = Self.strand(samples, offset: offset, size: size)
+                let gradient = Spectrum.gradient(offset: offset, dark: dark)
+                let ink = GraphicsContext.Shading.linearGradient(
+                    gradient, startPoint: .zero, endPoint: CGPoint(x: size.width, y: 0)
+                )
+                let alpha = index == 0 ? 1 : (index < 0 ? 0.52 : 0.31)
+                let width = index == 0 ? (large ? 1.85 : 1.25) : (large ? 1.05 : 0.68)
+                return (path, ink, alpha, width)
+            }
+
+            if dark {
+                // Blur one composite, rather than allocating a layer for every strand.
+                var glow = context
+                glow.addFilter(.blur(radius: large ? 6 : 2.3))
+                glow.drawLayer { layer in
+                    for (path, ink, alpha, _) in strands {
+                        layer.opacity = alpha
+                        layer.stroke(path, with: ink, lineWidth: large ? 6 : 2.7)
+                    }
+                }
+                context.blendMode = .plusLighter
+            }
+
+            for (path, ink, alpha, width) in strands {
+                context.opacity = alpha
+                context.stroke(path, with: ink, lineWidth: width)
+            }
         }
         .mask(LinearGradient(stops: [
-            .init(color: .clear, location: 0), .init(color: .white, location: 0.12),
-            .init(color: .white, location: 0.88), .init(color: .clear, location: 1)
+            .init(color: .clear, location: 0), .init(color: .white, location: 0.14),
+            .init(color: .white, location: 0.86), .init(color: .clear, location: 1)
         ], startPoint: .leading, endPoint: .trailing))
     }
 
-    private func amplitude(at u: Double, time: Double, fraction: Double) -> Double {
-        let envelope = sin(.pi * u)
-        switch phase {
-        case .resting:
-            // Three unequal strokes, like the downstrokes in a handwritten word.
-            return envelope * (0.10 + 0.58 * bell(u, center: 0.26, width: 0.092)
-                + 0.87 * bell(u, center: 0.49, width: 0.103)
-                + 0.53 * bell(u, center: 0.73, width: 0.084))
-        case .listening:
-            let age = abs(u - 0.5) * 17
-            let level = Self.energy(levels, age: age, fraction: fraction)
-            return envelope * (0.065 + 0.93 * level)
-        case .processing:
-            let focus = 0.5 + 0.34 * sin(time * 3.2)
-            return envelope * (0.09 + 0.45 * bell(u, center: focus, width: 0.15))
+    private enum Spectrum {
+        static let highlight = gradient([
+            0x5620FF, 0xDA39F5, 0xFFAA48, 0xFFD7FD, 0x92BDFF, 0xB9C8FF, 0xFFBB5C, 0xFE365F, 0x4424FB
+        ])
+        static let outer = gradient([
+            0x4F16EC, 0x8224F8, 0x432AFF, 0xEF31AC, 0x5945FF, 0x472EFF, 0xFF3436, 0xA428FA, 0x4224F0
+        ])
+        static let inner = gradient([
+            0x442ADA, 0xCA37D9, 0xFF4225, 0xB24BFF, 0x833AFF, 0x425BFF, 0xFF408A, 0xFF4B27, 0x4C28C5
+        ])
+        static let onWhite = gradient([
+            0x352496, 0x7D1CC1, 0xD54126, 0x8D2685, 0x3524A7, 0x1841B4, 0xAE194D, 0xB82A79, 0x4522B5
+        ])
+
+        static func gradient(offset: Double, dark: Bool) -> Gradient {
+            guard dark else { return onWhite }
+            if offset == 0 { return highlight }
+            return offset < -0.6 ? outer : inner
+        }
+
+        private static func gradient(_ colors: [UInt32]) -> Gradient {
+            Gradient(colors: colors.map { hex in
+                let token = ClearDictationPalette.RGBA(hex: hex)
+                return Color(red: token.r, green: token.g, blue: token.b)
+            })
         }
     }
 
-    private func bell(_ x: Double, center: Double, width: Double) -> Double {
-        let distance = (x - center) / width
-        return exp(-distance * distance)
+    private static func strand(_ samples: [SIMD3<Double>], offset: Double, size: CGSize) -> Path {
+        let mid = size.height / 2
+        let step = size.width / Double(samples.count - 1)
+        var path = Path()
+        var previous = CGPoint(x: 0, y: mid)
+        path.move(to: previous)
+        for (index, sample) in samples.enumerated() {
+            let edge = offset < 0 ? sample.x : sample.z
+            let value = sample.y + (edge - sample.y) * abs(offset)
+            let point = CGPoint(x: Double(index) * step, y: mid - value * (mid - 1))
+            path.addQuadCurve(to: CGPoint(x: (point.x + previous.x) / 2, y: (point.y + previous.y) / 2),
+                              control: previous)
+            previous = point
+        }
+        path.addLine(to: previous)
+        return path
+    }
+
+    // Each coordinate is a signed displacement from the baseline. Crossing the
+    // leading edge reverses the order of the strands without swapping their colors.
+    private func contours(at x: Double, time: Double, fraction: Double) -> SIMD3<Double> {
+        let fade = min(1, 5 * min(x, 1 - x))
+        switch phase {
+        case .resting:
+            func peak(_ center: Double, _ width: Double) -> Double {
+                let distance = (x - center) / width
+                return exp(-distance * distance)
+            }
+            let upper = 0.94 * peak(0.26, 0.046) - 0.50 * peak(0.37, 0.05)
+                + 0.71 * peak(0.515, 0.042) - 0.46 * peak(0.63, 0.04)
+                + 0.73 * peak(0.69, 0.062) - 0.12 * peak(0.83, 0.07)
+            let lead = -0.22 * peak(0.15, 0.035) + 0.12 * peak(0.38, 0.055)
+                - 0.41 * peak(0.47, 0.04) + 0.49 * peak(0.553, 0.037)
+                - 0.46 * peak(0.604, 0.037) + 0.39 * peak(0.71, 0.043)
+                - 0.79 * peak(0.81, 0.041) + 0.15 * peak(0.89, 0.036)
+            let lower = 0.67 * peak(0.21, 0.045) - 0.39 * peak(0.31, 0.049)
+                + 0.32 * peak(0.37, 0.039) - 0.82 * peak(0.45, 0.04)
+                + 0.28 * peak(0.58, 0.05) - 0.38 * peak(0.68, 0.048)
+                + 0.32 * peak(0.80, 0.09)
+            return SIMD3(upper, lead, lower) * fade
+
+        case .listening:
+            let age = abs(x - 0.5) * 17
+            let level = Self.energy(levels, age: age, fraction: fraction)
+            let angle = 2 * Double.pi * x
+            let wave = SIMD3(
+                sin(3.9 * angle + 3.1 * time),
+                sin(4.6 * angle - 3.8 * time + sin(2 * angle + time)) * 0.76,
+                cos(3.2 * angle - 2.6 * time) * 0.87
+            )
+            return wave * (fade * (0.035 + 0.94 * sqrt(level)))
+
+        case .processing:
+            let delta = x - (0.5 + 0.33 * sin(time * 3.2))
+            let angle = 24 * delta
+            return SIMD3(sin(angle - 1), sin(angle), sin(angle + 1))
+                * (fade * 0.42 * exp(-delta * delta * 38))
+        }
     }
 
     // The input is a rolling buffer of compressed peaks, oldest first, at 10 Hz.

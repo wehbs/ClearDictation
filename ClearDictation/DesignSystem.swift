@@ -115,7 +115,10 @@ enum AppTheme {
         dark: ClearDictationPalette.success
     ))
 
-    static let accent = Color(red: 0.60, green: 0.92, blue: 0.90)
+    static let accent = Color(uiColor: .adaptive(
+        light: ClearDictationPalette.accentLight,
+        dark: ClearDictationPalette.accentDark
+    ))
     static let cardRadius: CGFloat = 16
     static let controlRadius: CGFloat = 14
     static let pageMargin: CGFloat = 20

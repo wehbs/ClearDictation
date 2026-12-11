@@ -25,16 +25,16 @@ public enum ClearDictationPalette {
     }
 
     // Cool-neutral dark surfaces (base)
-    public static let bgDeep = RGBA(hex: 0x000000)
-    public static let bgBase = RGBA(hex: 0x151517)
-    public static let layer01 = RGBA(hex: 0x202023)
-    public static let layer02 = RGBA(hex: 0x29292D)
+    public static let bgDeep = RGBA(hex: 0x050512)
+    public static let bgBase = RGBA(hex: 0x161625)
+    public static let layer01 = RGBA(hex: 0x202033)
+    public static let layer02 = RGBA(hex: 0x29293C)
 
     // Cool-neutral dark surfaces (elevated modal sheets)
-    public static let bgDeepDarkElevated = RGBA(hex: 0x0D0D0F)
-    public static let bgBaseDarkElevated = RGBA(hex: 0x202023)
-    public static let layer01DarkElevated = RGBA(hex: 0x242427)
-    public static let layer02DarkElevated = RGBA(hex: 0x303034)
+    public static let bgDeepDarkElevated = RGBA(hex: 0x0D0D1C)
+    public static let bgBaseDarkElevated = RGBA(hex: 0x202033)
+    public static let layer01DarkElevated = RGBA(hex: 0x25253A)
+    public static let layer02DarkElevated = RGBA(hex: 0x303048)
 
     // Cool-neutral light surfaces
     public static let bgDeepLight = RGBA(hex: 0xF2F4F7)
@@ -42,7 +42,10 @@ public enum ClearDictationPalette {
     public static let layer01Light = RGBA(hex: 0xE9EDF2)
     public static let layer02Light = RGBA(hex: 0xDFE4EB)
 
-    // Dark ink / monochrome accents (WCAG AA/AAA verified on bgDeep..layer02)
+    public static let accentDark = RGBA(hex: 0xDFD5FF)
+    public static let accentLight = RGBA(hex: 0x512AA1)
+
+    // Dark appearance text
     public static let textBaseDark = RGBA(r: 1, g: 1, b: 1, a: 0.95)
     public static let textMutedDark = RGBA(r: 1, g: 1, b: 1, a: 0.71)
     public static let textFaintDark = RGBA(r: 1, g: 1, b: 1, a: 0.60)

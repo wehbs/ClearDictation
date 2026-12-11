@@ -647,11 +647,11 @@ private struct KeyboardChromePalette {
     }
 
     var stageFill: Color {
-        isDark ? Color(white: 0.055) : Color.white
+        isDark ? Color(token: ClearDictationPalette.bgDeep) : Color.white
     }
 
     var accent: Color {
-        isDark ? Color(red: 0.60, green: 0.92, blue: 0.90) : Color(red: 0.02, green: 0.35, blue: 0.40)
+        Color(token: isDark ? ClearDictationPalette.accentDark : ClearDictationPalette.accentLight)
     }
 
     var wellBorder: Color {
