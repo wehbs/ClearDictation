@@ -12,10 +12,12 @@ struct OnboardingSheetView: View {
         NavigationStack {
             PlainPageScaffold(title: "Setup") {
                 VStack(alignment: .leading, spacing: 6) {
-                    Text("Three steps to dictate in any app")
+                    Text(viewModel.isAppleCleanupSupported
+                        ? "Three steps to dictate in any app"
+                        : "Two steps to dictate in any app")
                         .font(.title3.weight(.semibold))
                         .foregroundStyle(AppTheme.textBase)
-                    Text("\(viewModel.completedSetupSteps) of 3 complete.")
+                    Text("\(viewModel.completedSetupSteps) of \(viewModel.totalSetupSteps) complete.")
                         .font(.subheadline)
                         .foregroundStyle(AppTheme.textMuted)
                 }
@@ -53,38 +55,40 @@ struct OnboardingSheetView: View {
                     .padding(16)
                 }
 
-                // Step 2: Apple Cleanup
-                PlainCard {
-                    VStack(alignment: .leading, spacing: 12) {
-                        stepHeader(
-                            number: 2,
-                            title: "Apple Cleanup",
-                            subtitle: cleanupSubtitle,
-                            done: viewModel.isCleanupReady
-                        )
+                // Step 2: Apple Cleanup (shown as a setup step on Apple Intelligence–compatible hardware)
+                if viewModel.isAppleCleanupSupported {
+                    PlainCard {
+                        VStack(alignment: .leading, spacing: 12) {
+                            stepHeader(
+                                number: 2,
+                                title: "Apple Cleanup",
+                                subtitle: cleanupSubtitle,
+                                done: viewModel.isCleanupReady
+                            )
 
-                        if !viewModel.isCleanupReady {
-                            Button {
-                                onOpenCleanup()
-                            } label: {
-                                Text("Check Cleanup Settings")
-                                    .font(.subheadline.weight(.semibold))
-                                    .foregroundStyle(AppTheme.textContrast)
-                                    .frame(maxWidth: .infinity)
-                                    .frame(height: 40)
-                                    .background(AppTheme.bgContrast, in: RoundedRectangle(cornerRadius: AppTheme.controlRadius, style: .continuous))
+                            if !viewModel.isCleanupReady {
+                                Button {
+                                    onOpenCleanup()
+                                } label: {
+                                    Text("Check Cleanup Settings")
+                                        .font(.subheadline.weight(.semibold))
+                                        .foregroundStyle(AppTheme.textContrast)
+                                        .frame(maxWidth: .infinity)
+                                        .frame(height: 40)
+                                        .background(AppTheme.bgContrast, in: RoundedRectangle(cornerRadius: AppTheme.controlRadius, style: .continuous))
+                                }
+                                .buttonStyle(.plain)
                             }
-                            .buttonStyle(.plain)
                         }
+                        .padding(16)
                     }
-                    .padding(16)
                 }
 
-                // Step 3: Keyboard + Full Access
+                // Step 3 (or Step 2 on non-Apple-Intelligence devices): Keyboard + Full Access
                 PlainCard {
                     VStack(alignment: .leading, spacing: 12) {
                         stepHeader(
-                            number: 3,
+                            number: viewModel.isAppleCleanupSupported ? 3 : 2,
                             title: "Enable Keyboard & Full Access",
                             subtitle: viewModel.isKeyboardEnabled
                                 ? "Keyboard added. Verify Allow Full Access is turned on under Settings → Apps → Clear Dictation → Keyboards."
@@ -106,6 +110,24 @@ struct OnboardingSheetView: View {
                         .buttonStyle(.plain)
                     }
                     .padding(16)
+                }
+
+                if !viewModel.isAppleCleanupSupported {
+                    PlainCard {
+                        VStack(alignment: .leading, spacing: 4) {
+                            HStack(spacing: 6) {
+                                PlainStatusDot(color: AppTheme.textFaint, size: 7)
+                                Text("Raw On-Device Dictation")
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(AppTheme.textBase)
+                            }
+                            Text("AI cleanup requires an Apple Intelligence–compatible device (iPhone 15 Pro or newer). Clear Dictation still transcribes locally on this device.")
+                                .font(.footnote)
+                                .foregroundStyle(AppTheme.textMuted)
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(16)
+                    }
                 }
             }
             .toolbar {

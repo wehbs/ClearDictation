@@ -1,7 +1,9 @@
+import AVFAudio
 import ClearDictationKit
 import Foundation
 import Testing
 import UIKit
+@testable import ClearDictation
 
 /// Deterministic state-machine regression tests for `KeyboardViewModel`.
 @Suite("KeyboardViewModel")
@@ -659,5 +661,107 @@ struct KeyboardViewModelTests {
         cancelSession.rollback(on: cancelProxy)
         #expect(cancelProxy.documentContextBeforeInput == "Start")
         #expect(!cancelSession.hasInserted)
+    }
+
+    @Test("Keyboard dictates smoothly and inserts raw transcript when AI cleanup is unavailable on device")
+    func nonAppleIntelligenceDeviceDictatesWithRawFallback() async {
+        let (store, suite) = makeIsolatedStore()
+        defer { UserDefaults.standard.removePersistentDomain(forName: suite) }
+
+        var cfg = store.loadConfig()
+        cfg.provider = .applePrivateCloud
+        cfg.saveHistory = true
+        store.saveConfig(cfg)
+
+        let capture = MockAudioCapture()
+        let proxy = MockTextProxy()
+
+        let vm = KeyboardViewModel(
+            settingsStore: store,
+            webCapture: capture,
+            localTranscriberWithEngine: { _, _ in
+                LocalTranscriptionOutput(text: "Quick note from iPhone 15", engine: .appleSpeech)
+            },
+            privateCloudCleaner: { _, _ in
+                throw ApplePrivateCloudCleanupError.unavailable(.deviceNotEligible)
+            },
+            privateCloudPrewarmer: { _ in }
+        )
+        vm.bind(proxyProvider: { proxy }, advanceInputMode: {}, handleInputModeList: { _, _ in }, openURL: { _ in })
+        vm.handleAppear(hostView: UIView(), hasFullAccess: true, needsInputModeSwitchKey: false)
+
+        // Full Access is enabled -> setupIssue must stay nil even when Apple cleanup isn't eligible.
+        #expect(vm.setupIssue == nil)
+
+        vm.toggleHandsFreeLock()
+        #expect(await waitUntil { vm.state.isRecording })
+        vm.finishRecording()
+
+        #expect(await waitUntil {
+            if case .inserted(.rawFallback) = vm.state { return true }
+            return false
+        })
+        #expect(proxy.insertedTexts == ["Quick note from iPhone 15"])
+
+        let saved = store.loadHistory()
+        #expect(saved.count == 1)
+        #expect(saved[0].transcriptionEngine == .appleSpeech)
+        #expect(saved[0].model == "Raw (On-Device)")
+        #expect(saved[0].cleanupMs == 0)
+    }
+}
+
+@Suite("AppViewModel")
+@MainActor
+struct AppViewModelCompatibilityTests {
+    @Test("Setup completes in two steps without warnings on non-Apple-Intelligence hardware")
+    func nonAppleIntelligenceSetupCompletesCleanly() {
+        let suite = "test.cleardictation.appvm.\(UUID().uuidString)"
+        let store = DictationSettingsStore(suiteName: suite)
+        defer { UserDefaults.standard.removePersistentDomain(forName: suite) }
+
+        let ineligible = AppViewModel(
+            settingsStore: store,
+            micPermission: .granted,
+            isKeyboardEnabled: true,
+            appleAvailability: .deviceNotEligible,
+            pccAvailability: .deviceNotEligible
+        )
+        #expect(!ineligible.isAppleCleanupSupported)
+        #expect(!ineligible.isCleanupReady)
+        #expect(!ineligible.needsCleanupAttention)
+        #expect(ineligible.totalSetupSteps == 2)
+        #expect(ineligible.completedSetupSteps == 2)
+        #expect(ineligible.isSetupComplete)
+
+        // Eligible hardware with Apple Intelligence off still surfaces Cleanup attention while remaining 3-step.
+        let appleOff = AppViewModel(
+            settingsStore: store,
+            micPermission: .granted,
+            isKeyboardEnabled: true,
+            appleAvailability: .appleIntelligenceNotEnabled,
+            pccAvailability: .systemNotReady
+        )
+        #expect(appleOff.isAppleCleanupSupported)
+        #expect(!appleOff.isCleanupReady)
+        #expect(appleOff.needsCleanupAttention)
+        #expect(appleOff.totalSetupSteps == 3)
+        #expect(appleOff.completedSetupSteps == 2)
+        #expect(!appleOff.isSetupComplete)
+
+        // Eligible hardware with PCC ready completes all 3 steps cleanly.
+        let eligibleReady = AppViewModel(
+            settingsStore: store,
+            micPermission: .granted,
+            isKeyboardEnabled: true,
+            appleAvailability: .available,
+            pccAvailability: .available(approachingLimit: false)
+        )
+        #expect(eligibleReady.isAppleCleanupSupported)
+        #expect(eligibleReady.isCleanupReady)
+        #expect(!eligibleReady.needsCleanupAttention)
+        #expect(eligibleReady.totalSetupSteps == 3)
+        #expect(eligibleReady.completedSetupSteps == 3)
+        #expect(eligibleReady.isSetupComplete)
     }
 }

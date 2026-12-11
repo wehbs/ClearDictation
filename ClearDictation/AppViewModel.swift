@@ -40,7 +40,11 @@ final class AppViewModel {
     var playgroundText: String = ""
 
     init(
-        settingsStore: DictationSettingsStore = .shared
+        settingsStore: DictationSettingsStore = .shared,
+        micPermission: AVAudioApplication.recordPermission? = nil,
+        isKeyboardEnabled: Bool? = nil,
+        appleAvailability: AppleOnDeviceAvailability? = nil,
+        pccAvailability: ApplePrivateCloudAvailability? = nil
     ) {
         self.settingsStore = settingsStore
         let loadedConfig = settingsStore.loadConfig()
@@ -48,10 +52,10 @@ final class AppViewModel {
         self.lastPersistedConfig = loadedConfig
         self.history = settingsStore.loadHistory()
         self.heldDictation = settingsStore.loadHeldDictation()
-        self.micPermission = AVAudioApplication.shared.recordPermission
-        self.isKeyboardEnabled = Self.detectKeyboardEnabled()
-        self.appleAvailability = AppleOnDeviceCleaner.availability()
-        self.pccAvailability = ApplePrivateCloudCleaner.availability()
+        self.micPermission = micPermission ?? AVAudioApplication.shared.recordPermission
+        self.isKeyboardEnabled = isKeyboardEnabled ?? Self.detectKeyboardEnabled()
+        self.appleAvailability = appleAvailability ?? AppleOnDeviceCleaner.availability()
+        self.pccAvailability = pccAvailability ?? ApplePrivateCloudCleaner.availability()
     }
 
     // MARK: - Derived Status & Stats
@@ -74,12 +78,34 @@ final class AppViewModel {
         }
     }
 
+    /// False when this device's hardware does not support Apple Intelligence / Private Cloud Compute.
+    /// On unsupported devices, Clear Dictation completes setup with raw on-device transcription.
+    var isAppleCleanupSupported: Bool {
+        switch config.provider {
+        case .applePrivateCloud:
+            pccAvailability != .deviceNotEligible && pccAvailability != .requiresIOS27
+        case .appleIntelligence:
+            appleAvailability != .deviceNotEligible && appleAvailability != .unsupportedPlatform
+        }
+    }
+
+    /// True when the device supports Apple AI cleanup, but user action or readiness is still pending.
+    var needsCleanupAttention: Bool {
+        isAppleCleanupSupported && !isCleanupReady
+    }
+
+    var totalSetupSteps: Int {
+        isAppleCleanupSupported ? 3 : 2
+    }
+
     var completedSetupSteps: Int {
-        (isMicGranted ? 1 : 0) + (isCleanupReady ? 1 : 0) + (isKeyboardEnabled ? 1 : 0)
+        (isMicGranted ? 1 : 0)
+            + (isAppleCleanupSupported && isCleanupReady ? 1 : 0)
+            + (isKeyboardEnabled ? 1 : 0)
     }
 
     var isSetupComplete: Bool {
-        completedSetupSteps == 3
+        completedSetupSteps == totalSetupSteps
     }
 
     func sortedVocabularyEntries(for selection: DictionarySelection) -> [(term: String, rule: String)] {

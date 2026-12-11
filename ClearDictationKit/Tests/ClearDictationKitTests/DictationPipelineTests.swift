@@ -164,6 +164,24 @@ struct DictationPipelineTests {
         )
         #expect(fallbackResult.cleanedText == "Raw dictated text.")
         #expect(fallbackResult.usedOfflineFallback == true)
+
+        // Unavailable statuses (ineligible device, Apple Intelligence off, model not ready) fall back cleanly to raw.
+        for status in [
+            AppleOnDeviceAvailability.deviceNotEligible,
+            .appleIntelligenceNotEnabled,
+            .modelNotReady,
+            .unsupportedPlatform,
+        ] {
+            let unavailableFallback = try await pipeline.run(
+                wavURL: tempURL,
+                config: config,
+                localTranscriber: { _, _ in "Raw on-device fallback text." },
+                localCleaner: { _, _ in throw AppleOnDeviceCleanupError.unavailable(status) }
+            )
+            #expect(unavailableFallback.cleanedText == "Raw on-device fallback text.")
+            #expect(unavailableFallback.usedOfflineFallback == true)
+            #expect(unavailableFallback.cleanupMs == 0)
+        }
     }
 
     @Test("Apple Private Cloud provider builds full PCC instructions and respects offline fallback toggle")
@@ -241,16 +259,22 @@ struct DictationPipelineTests {
         #expect(onDeviceFallback.cleanedText == "Raw local text from Cohere.")
         #expect(onDeviceFallback.usedOfflineFallback == true)
 
-        // Unavailable status surfaces actionable error instead of swallowing it.
-        await #expect(throws: ApplePrivateCloudCleanupError.unavailable(.requiresIOS27)) {
-            _ = try await pipeline.run(
+        // Unavailable hardware/OS status falls back gracefully to raw local transcript instead of losing speech.
+        for status in [
+            ApplePrivateCloudAvailability.deviceNotEligible,
+            .requiresIOS27,
+        ] {
+            let unavailableFallback = try await pipeline.run(
                 wavURL: tempURL,
                 config: config,
-                localTranscriber: { _, _ in "Hello world" },
+                localTranscriber: { _, _ in "Hello from older iPhone" },
                 privateCloudCleaner: { _, _ in
-                    throw ApplePrivateCloudCleanupError.unavailable(.requiresIOS27)
+                    throw ApplePrivateCloudCleanupError.unavailable(status)
                 }
             )
+            #expect(unavailableFallback.cleanedText == "Hello from older iPhone")
+            #expect(unavailableFallback.usedOfflineFallback == true)
+            #expect(unavailableFallback.cleanupMs == 0)
         }
     }
 

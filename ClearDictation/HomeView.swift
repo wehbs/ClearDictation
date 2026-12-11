@@ -50,7 +50,7 @@ struct HomeView: View {
                         PlainLinkRow(
                             title: "Cleanup",
                             icon: "sparkles",
-                            badgeColor: viewModel.isCleanupReady ? nil : AppTheme.warning
+                            badgeColor: viewModel.needsCleanupAttention ? AppTheme.warning : nil
                         )
                     }
                     .buttonStyle(.plain)

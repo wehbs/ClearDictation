@@ -73,6 +73,21 @@ public struct DictationPipeline: Sendable {
 
         switch config.provider {
         case .applePrivateCloud:
+            if privateCloudCleaner == nil {
+                switch ApplePrivateCloudCleaner.availability() {
+                case .deviceNotEligible, .requiresIOS27:
+                    return try await offlineCleanupFallback(
+                        rawTranscript: trimmedRaw,
+                        config: config,
+                        transcriptionEngine: actualEngine,
+                        transcriptionMs: transcriptionMs,
+                        onStage: onStage,
+                        localCleaner: localCleaner
+                    )
+                case .available, .quotaLimitReached, .systemNotReady:
+                    break
+                }
+            }
             onStage?(.cleaningUp)
             let cleanupStart = ContinuousClock.now
             do {
@@ -115,23 +130,32 @@ public struct DictationPipeline: Sendable {
                     cachedInputTokens: cachedTokens,
                     usedOfflineFallback: false
                 )
-            } catch let error as ApplePrivateCloudCleanupError {
-                switch error {
-                case .recoverableFallback, .unavailable(.systemNotReady):
-                    return try await offlineCleanupFallback(
-                        rawTranscript: trimmedRaw,
-                        config: config,
-                        transcriptionEngine: actualEngine,
-                        transcriptionMs: transcriptionMs,
-                        onStage: onStage,
-                        localCleaner: localCleaner
-                    )
-                case .unavailable:
-                    throw error
-                }
+            } catch is ApplePrivateCloudCleanupError {
+                // Any Private Cloud unavailability (ineligible device, Apple Intelligence off,
+                // quota reached, offline, or transient error) falls back cleanly instead of
+                // discarding the user's dictated speech.
+                return try await offlineCleanupFallback(
+                    rawTranscript: trimmedRaw,
+                    config: config,
+                    transcriptionEngine: actualEngine,
+                    transcriptionMs: transcriptionMs,
+                    onStage: onStage,
+                    localCleaner: localCleaner
+                )
             }
 
         case .appleIntelligence:
+            if localCleaner == nil, !AppleOnDeviceCleaner.availability().isAvailable {
+                return DictationResult(
+                    rawTranscript: trimmedRaw,
+                    cleanedText: trimmedRaw,
+                    transcriptionEngine: actualEngine,
+                    transcriptionMs: transcriptionMs,
+                    cleanupMs: 0,
+                    cachedInputTokens: nil,
+                    usedOfflineFallback: true
+                )
+            }
             onStage?(.cleaningUp)
             let cleanupStart = ContinuousClock.now
             do {
@@ -166,8 +190,17 @@ public struct DictationPipeline: Sendable {
                         usedOfflineFallback: true
                     )
                 case .unavailable:
-                    // Apple Intelligence disabled or not eligible: surface clear setup guidance.
-                    throw error
+                    // Non-Apple-Intelligence hardware, Apple Intelligence off, or model downloading:
+                    // keep dictation working seamlessly with the raw local transcript.
+                    return DictationResult(
+                        rawTranscript: trimmedRaw,
+                        cleanedText: trimmedRaw,
+                        transcriptionEngine: actualEngine,
+                        transcriptionMs: transcriptionMs,
+                        cleanupMs: 0,
+                        cachedInputTokens: nil,
+                        usedOfflineFallback: true
+                    )
                 }
             }
         }
