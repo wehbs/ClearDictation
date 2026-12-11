@@ -12,7 +12,7 @@ A voice-first iOS custom keyboard and SwiftUI companion app that transcribes spe
   - **Apple Private Cloud Compute** (default, iOS 27+) — streams cleaned text directly into the active text field with session prewarming and automatic offline fallback.
   - **Apple On-Device** — offline `SystemLanguageModel` cleanup.
   - **Cleanup Off** — raw on-device dictation (with Cohere Nano native filler stripping).
-- **Writing controls:** Style presets (`Natural Clean`, `Concise Chat`, `Work`, `Polished Email`, `very casual`), custom instructions, style-linked custom dictionaries, voice snippets, `.cleardict` dictionary/snippet template sharing, mid-sentence cursor context awareness, and one-tap English/Spanish switching.
+- **Writing controls:** Style presets (`Natural`, `Concise`, `Polished`, `very casual`), custom instructions, style-linked custom dictionaries, voice snippets, `.cleardict` dictionary/snippet template sharing, mid-sentence cursor context awareness, and one-tap English/Spanish switching.
 
 ## Project Structure
 

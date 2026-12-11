@@ -29,7 +29,7 @@ struct DictationSettingsStoreTests {
         let workDict = CustomDictionary(
             name: "Work",
             entries: ["ARR": "Annual Recurring Revenue", "QBR": "Quarterly Business Review"],
-            linkedStyles: [.work, .polishedEmail]
+            linkedStyles: [.conciseChat, .polishedEmail]
         )
 
         let custom = DictationConfig(
@@ -38,7 +38,7 @@ struct DictationSettingsStoreTests {
             language: "es",
             vocabulary: ["Oso": "My dog", "Shamir": "My first name"],
             customDictionaries: [workDict],
-            style: .work,
+            style: .polishedEmail,
             hapticsEnabled: false,
             autoStartOnOpen: true,
             fallbackToAppleOnDeviceCleanup: true
@@ -62,6 +62,37 @@ struct DictationSettingsStoreTests {
         #expect(decoded.customDictionaries == [.defaultWork])
     }
 
+    @Test("The four writing styles keep their saved identifiers and Work remains a dictionary")
+    func writingStylePresets() {
+        #expect(DictationStyle.allCases.map(\.displayName) == ["Natural", "Concise", "Polished", "very casual"])
+        #expect(DictationStyle.allCases.map(\.rawValue) == ["naturalClean", "conciseChat", "polishedEmail", "veryCasual"])
+        #expect(DictationConfig.default.style == .naturalClean)
+        #expect(CustomDictionary.defaultWork.name == "Work")
+        #expect(CustomDictionary.defaultWork.linkedStyles == [.polishedEmail])
+    }
+
+    @Test("Saved Work selections and dictionary links migrate together to Polished")
+    func legacyWorkStyleMigration() throws {
+        let legacy = Data(#"""
+        {
+          "style": "work",
+          "customDictionaries": [
+            {"name": "Work", "entries": {"QBR": "Quarterly review"}, "linkedStyles": ["work"]},
+            {"name": "Clients", "linkedStyles": ["work", "conciseChat", "polishedEmail"]}
+          ]
+        }
+        """#.utf8)
+        let config = try JSONDecoder().decode(DictationConfig.self, from: legacy)
+        #expect(config.style == .polishedEmail)
+        #expect(config.effectiveVocabulary["QBR"] == "Quarterly review")
+        #expect(config.effectiveVocabulary(for: .conciseChat)["QBR"] == nil)
+        #expect(config.customDictionaries.map(\.linkedStyles) == [[.polishedEmail], [.conciseChat, .polishedEmail]])
+
+        let saved = try JSONEncoder().encode(config)
+        #expect(!String(decoding: saved, as: UTF8.self).contains(#""work""#))
+        #expect(try JSONDecoder().decode(DictationConfig.self, from: saved) == config)
+    }
+
     @Test("Style-linked dictionaries merge on top of General only for linked styles and preserve empty custom list")
     func styleLinkedDictionariesMergeAndPersist() throws {
         var config = DictationConfig.default
@@ -76,43 +107,43 @@ struct DictationSettingsStoreTests {
                     "ARR": "Annual Recurring Revenue",
                     "PM": "Product Manager",
                 ],
-                linkedStyles: [.polishedEmail, .work]
+                linkedStyles: [.polishedEmail, .conciseChat]
             ),
             CustomDictionary(
                 name: "Dev",
                 entries: [
                     "gRPC": "RPC framework",
                 ],
-                linkedStyles: [.work]
+                linkedStyles: [.conciseChat]
             ),
         ]
 
         // Style normalization keeps canonical DictationStyle order.
-        #expect(config.customDictionaries[0].linkedStyles == [.work, .polishedEmail])
-        #expect(config.customDictionaries[0].linkedStylesSummary == "Work, Polished Email")
+        #expect(config.customDictionaries[0].linkedStyles == [.conciseChat, .polishedEmail])
+        #expect(config.customDictionaries[0].linkedStylesSummary == "Concise, Polished")
 
         // Unlinked style gets General only (no work jargon).
         let naturalVocab = config.effectiveVocabulary(for: .naturalClean)
         #expect(naturalVocab == ["Oso": "My dog", "PM": "Afternoon time"])
 
-        // Work style merges General + Work + Dev, with Work overriding PM.
-        let workVocab = config.effectiveVocabulary(for: .work)
-        #expect(workVocab == [
+        // Concise merges General + Work + Dev, with Work overriding PM.
+        let conciseVocab = config.effectiveVocabulary(for: .conciseChat)
+        #expect(conciseVocab == [
             "Oso": "My dog",
             "PM": "Product Manager",
             "ARR": "Annual Recurring Revenue",
             "gRPC": "RPC framework",
         ])
 
-        // Polished Email gets General + Work, without Dev.
-        let emailVocab = config.effectiveVocabulary(for: .polishedEmail)
-        #expect(emailVocab == [
+        // Polished gets General + Work, without Dev.
+        let polishedVocab = config.effectiveVocabulary(for: .polishedEmail)
+        #expect(polishedVocab == [
             "Oso": "My dog",
             "PM": "Product Manager",
             "ARR": "Annual Recurring Revenue",
         ])
 
-        #expect(config.linkedDictionaries(for: .work).map(\.name) == ["Work", "Dev"])
+        #expect(config.linkedDictionaries(for: .conciseChat).map(\.name) == ["Work", "Dev"])
         #expect(config.linkedDictionaries(for: .veryCasual).isEmpty)
         #expect(config.totalVocabularyCount == 5)
 
@@ -126,8 +157,8 @@ struct DictationSettingsStoreTests {
 
         // Direct mutation of linkedStyles normalizes order and removes duplicates via didSet.
         var dict = CustomDictionary(name: "Engineering", entries: ["API": "Interface"])
-        dict.linkedStyles = [.veryCasual, .work, .veryCasual, .conciseChat]
-        #expect(dict.linkedStyles == [.conciseChat, .work, .veryCasual])
+        dict.linkedStyles = [.veryCasual, .polishedEmail, .veryCasual, .conciseChat]
+        #expect(dict.linkedStyles == [.conciseChat, .polishedEmail, .veryCasual])
     }
 
     @Test("Unknown enum rawValues in saved config or history preserve user data instead of failing decode")
@@ -155,7 +186,7 @@ struct DictationSettingsStoreTests {
         #expect(decoded.style == .naturalClean)
         #expect(decoded.vocabulary == ["Oso": "My dog"])
         #expect(decoded.customDictionaries.count == 1)
-        #expect(decoded.customDictionaries[0].linkedStyles == [.work])
+        #expect(decoded.customDictionaries[0].linkedStyles == [.polishedEmail])
 
         let historyJSON = Data(#"""
         {

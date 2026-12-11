@@ -51,7 +51,7 @@ public enum DictationLanguage: String, Codable, CaseIterable, Sendable, Identifi
 }
 
 public enum DictationStyle: String, Codable, CaseIterable, Sendable, Identifiable {
-    case naturalClean, conciseChat, work, polishedEmail, veryCasual
+    case naturalClean, conciseChat, polishedEmail, veryCasual
     public var id: String { rawValue }
     public var displayName: String { ... }
     public var subtitle: String { ... }

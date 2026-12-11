@@ -977,7 +977,7 @@ struct KeyboardViewModelTests {
         vm.bind(proxyProvider: { nil }, advanceInputMode: {}, handleInputModeList: { _, _ in })
         vm.handleAppear(hostView: UIView(), hasFullAccess: false, needsInputModeSwitchKey: true)
 
-        vm.selectStyle(.work)
+        vm.selectStyle(.polishedEmail)
         vm.selectLanguage(.spanish)
         #expect(vm.config.style == .naturalClean)
         #expect(vm.activeLanguage == .english)
@@ -1264,14 +1264,14 @@ struct AppViewModelCompatibilityTests {
         #expect(vm.makeSnippetsTemplate() == nil)
 
         // Populate a custom dictionary & export to a temporary .cleardict file.
-        let custom = vm.createCustomDictionary(name: "Legal", linkedStyles: [.work, .polishedEmail])
+        let custom = vm.createCustomDictionary(name: "Legal", linkedStyles: [.conciseChat, .polishedEmail])
         vm.upsertVocabularyTerm(in: .custom(custom.id), term: "Voir Dire", rule: "Jury selection process")
         vm.upsertVocabularyTerm(in: .custom(custom.id), term: "Amicus Curiae", rule: "Friend of the court brief")
 
         let exported = try #require(vm.makeTemplate(for: .custom(custom.id)))
         #expect(exported.name == "Legal")
         #expect(exported.entries.count == 2)
-        #expect(exported.linkedStyles == [.work, .polishedEmail])
+        #expect(exported.linkedStyles == [.conciseChat, .polishedEmail])
 
         let fileURL = FileManager.default.temporaryDirectory
             .appendingPathComponent("test-\(UUID().uuidString).cleardict")
@@ -1288,7 +1288,7 @@ struct AppViewModelCompatibilityTests {
         let importedDict = vm.importDictionaryAsNew(
             from: staged,
             name: "Litigation Team",
-            linkedStyles: [.work]
+            linkedStyles: [.polishedEmail]
         )
         #expect(importedDict.name == "Litigation Team")
         #expect(importedDict.entries.count == 2)
@@ -1360,13 +1360,13 @@ struct AppViewModelCompatibilityTests {
 
         // 2. 3-way config merge: keyboard changes style & language on disk while app edits dictionary.
         var diskConfig = store.loadConfig()
-        diskConfig.style = .work
+        diskConfig.style = .polishedEmail
         diskConfig.language = "es"
         store.saveConfig(diskConfig)
 
         vm.upsertVocabularyTerm(in: .general, term: "PostgreSQL", rule: "Database")
         let afterSave = store.loadConfig()
-        #expect(afterSave.style == .work)
+        #expect(afterSave.style == .polishedEmail)
         #expect(afterSave.language == "es")
         #expect(afterSave.vocabulary["PostgreSQL"] == "Database")
 

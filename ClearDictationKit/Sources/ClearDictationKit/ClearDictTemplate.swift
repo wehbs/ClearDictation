@@ -215,8 +215,7 @@ public struct ClearDictTemplate: Codable, Equatable, Identifiable, Sendable {
             throw ClearDictTemplateError.emptyTemplate
         }
 
-        let rawStyleStrings = (try? container.decodeIfPresent([String].self, forKey: .linkedStyles)) ?? []
-        let decodedStyles = rawStyleStrings.compactMap { DictationStyle(rawValue: $0) }
+        let decodedStyles = try? container.decodeIfPresent(LossyCodableArray<DictationStyle>.self, forKey: .linkedStyles)
         let decodedName = try container.decodeIfPresent(String.self, forKey: .name) ?? ""
 
         self.init(
@@ -224,7 +223,7 @@ public struct ClearDictTemplate: Codable, Equatable, Identifiable, Sendable {
             formatVersion: version,
             kind: decodedKind,
             name: decodedName,
-            linkedStyles: decodedStyles,
+            linkedStyles: decodedStyles?.elements ?? [],
             sanitizedEntries: decodedKind == .dictionary ? cleanEntries : [:],
             sanitizedSnippets: decodedKind == .snippets ? cleanSnippets : []
         )

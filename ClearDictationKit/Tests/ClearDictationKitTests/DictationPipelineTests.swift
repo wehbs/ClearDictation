@@ -357,11 +357,11 @@ struct DictationPipelineTests {
             CustomDictionary(
                 name: "Work",
                 entries: ["QBR": "Quarterly Business Review", "ARR": "Annual Recurring Revenue"],
-                linkedStyles: [.work]
+                linkedStyles: [.polishedEmail]
             ),
         ]
 
-        // Natural Clean: General only, no Work terms.
+        // Natural uses only the General dictionary.
         config.style = .naturalClean
         let pccPersonal = ApplePrivateCloudCleaner.buildInstructions(config: config)
         let onDevicePersonal = AppleOnDeviceCleaner.buildInstructions(config: config, for: "Review QBR and ARR with Oso")
@@ -371,16 +371,24 @@ struct DictationPipelineTests {
         #expect(onDevicePersonal.contains("- Oso: My dog"))
         #expect(!onDevicePersonal.contains("QBR"))
 
-        // Work style: includes Work style instructions + General + Work dictionary terms across both builders.
-        config.style = .work
+        config.style = .conciseChat
+        let pccConcise = ApplePrivateCloudCleaner.buildInstructions(config: config)
+        let onDeviceConcise = AppleOnDeviceCleaner.buildInstructions(config: config, for: "Review QBR and ARR with Oso")
+        #expect(pccConcise.contains("fewer words"))
+        #expect(onDeviceConcise.contains("fewer words"))
+        #expect(!pccConcise.contains("QBR"))
+        #expect(!onDeviceConcise.contains("QBR"))
+
+        // Polished includes both General and Work terms in both prompts.
+        config.style = .polishedEmail
         let pccWork = ApplePrivateCloudCleaner.buildInstructions(config: config)
         let onDeviceWork = AppleOnDeviceCleaner.buildInstructions(config: config, for: "Review QBR and ARR with Oso")
 
-        #expect(pccWork.contains("workplace communication"))
+        #expect(pccWork.contains("professional tone"))
         #expect(pccWork.contains("\"ARR\":\"Annual Recurring Revenue\""))
         #expect(pccWork.contains("\"Oso\":\"My dog\""))
 
-        #expect(onDeviceWork.contains("workplace communication"))
+        #expect(onDeviceWork.contains("professional tone"))
         #expect(onDeviceWork.contains("- QBR: Quarterly Business Review"))
         #expect(onDeviceWork.contains("- Oso: My dog"))
     }
@@ -1044,7 +1052,7 @@ struct DictationPipelineTests {
         // Dictionary round-trip & filename sanitization.
         let dictTemplate = ClearDictTemplate.dictionary(
             name: "  Cardiology / ICU  ",
-            linkedStyles: [.work, .polishedEmail, .work],
+            linkedStyles: [.conciseChat, .polishedEmail, .conciseChat],
             entries: [
                 "  CABG  ": " Coronary artery bypass graft ",
                 "LVEF": "Left ventricular ejection fraction",
@@ -1054,13 +1062,13 @@ struct DictationPipelineTests {
         #expect(dictTemplate.name == "Cardiology / ICU")
         #expect(dictTemplate.suggestedFileName == "Cardiology-ICU.cleardict")
         #expect(dictTemplate.entries.count == 2)
-        #expect(dictTemplate.linkedStyles == [.work, .polishedEmail])
+        #expect(dictTemplate.linkedStyles == [.conciseChat, .polishedEmail])
 
         let dictJSON = try dictTemplate.encodeJSON()
         let decodedDict = try ClearDictTemplate.decode(from: dictJSON)
         #expect(decodedDict.kind == .dictionary)
         #expect(decodedDict.name == "Cardiology / ICU")
-        #expect(decodedDict.linkedStyles == [.work, .polishedEmail])
+        #expect(decodedDict.linkedStyles == [.conciseChat, .polishedEmail])
         #expect(decodedDict.entries == dictTemplate.entries)
 
         // Merge preview & non-destructive default vs opt-in overwrite (case-insensitive matching).
@@ -1120,10 +1128,10 @@ struct DictationPipelineTests {
             _ = try ClearDictTemplate.decode(from: emptyJSON)
         }
 
-        let unknownStyleJSON = Data(#"{"name":"Team","linkedStyles":["work","futureStyle"],"entries":{"OKR":"Objectives"}}"#.utf8)
+        let unknownStyleJSON = Data(#"{"name":"Team","linkedStyles":["work","futureStyle","conciseChat"],"entries":{"OKR":"Objectives"}}"#.utf8)
         let decodedWithUnknownStyle = try ClearDictTemplate.decode(from: unknownStyleJSON)
         #expect(decodedWithUnknownStyle.kind == .dictionary)
-        #expect(decodedWithUnknownStyle.linkedStyles == [.work])
+        #expect(decodedWithUnknownStyle.linkedStyles == [.conciseChat, .polishedEmail])
 
         let oversized = Data(repeating: 0x20, count: ClearDictTemplate.maxImportBytes + 1)
         #expect(throws: ClearDictTemplateError.fileTooLarge) {
@@ -1231,10 +1239,10 @@ struct DictationPipelineTests {
 
         // 4. effectiveVocabulary and effectiveSnippets deduplicate case-insensitively.
         var dupCfg = DictationConfig.default
-        dupCfg.style = .work
+        dupCfg.style = .polishedEmail
         dupCfg.vocabulary = ["pm": "Afternoon time"]
         dupCfg.customDictionaries = [
-            CustomDictionary(name: "Work", entries: ["PM": "Product Manager"], linkedStyles: [.work]),
+            CustomDictionary(name: "Work", entries: ["PM": "Product Manager"], linkedStyles: [.polishedEmail]),
         ]
         let effVocab = dupCfg.effectiveVocabulary
         #expect(effVocab.count == 1)

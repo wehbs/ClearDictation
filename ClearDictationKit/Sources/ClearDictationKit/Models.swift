@@ -83,30 +83,41 @@ public enum DictationLanguage: String, Codable, CaseIterable, Sendable, Identifi
 }
 
 public enum DictationStyle: String, Codable, CaseIterable, Sendable, Identifiable {
+    // Raw values are shared by saved settings and exported .cleardict files.
     case naturalClean
     case conciseChat
-    case work
     case polishedEmail
     case veryCasual
 
     public var id: String { rawValue }
 
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        let raw = try container.decode(String.self)
+        // Keep the former Work selection and its dictionary links together.
+        if raw == "work" {
+            self = .polishedEmail
+        } else if let style = Self(rawValue: raw) {
+            self = style
+        } else {
+            throw DecodingError.dataCorruptedError(in: container, debugDescription: "Unknown dictation style")
+        }
+    }
+
     public var displayName: String {
         switch self {
-        case .naturalClean: "Natural Clean"
-        case .conciseChat: "Concise Chat"
-        case .work: "Work"
-        case .polishedEmail: "Polished Email"
+        case .naturalClean: "Natural"
+        case .conciseChat: "Concise"
+        case .polishedEmail: "Polished"
         case .veryCasual: "very casual"
         }
     }
 
     public var subtitle: String {
         switch self {
-        case .naturalClean: "Self-corrections, filler removal & clean punctuation"
-        case .conciseChat: "Tight, conversational phrasing for Messages & Slack"
-        case .work: "Clear, professional phrasing for work emails, Slack & meetings"
-        case .polishedEmail: "Clear structure, grammar & professional tone"
+        case .naturalClean: "Cleans up speech while keeping your voice"
+        case .conciseChat: "Cuts repetition and unnecessary words"
+        case .polishedEmail: "Refines grammar and structure for a professional tone"
         case .veryCasual: "lowercase, relaxed punctuation"
         }
     }
@@ -116,11 +127,9 @@ public enum DictationStyle: String, Codable, CaseIterable, Sendable, Identifiabl
         case .naturalClean:
             nil
         case .conciseChat:
-            "Keep phrasing tight and conversational for chat apps (Messages, Slack, WhatsApp). Preserve the speaker's exact intent while trimming rambling phrasing and avoiding overly stiff punctuation."
-        case .work:
-            "Use crisp, professional phrasing suited for workplace communication (emails, Slack, Teams, and meeting follow-ups). Keep the speaker's natural voice while accurately preserving technical terms, acronyms, and workplace vocabulary."
+            "Rewrite the message in fewer words. Shorten wordy phrases and remove repetition. Keep all questions and details, using only the final corrected values. Preserve the original language and tone."
         case .polishedEmail:
-            "Use clear paragraph breaks, crisp grammar, and polished punctuation suited for professional email or notes while keeping the speaker's natural voice."
+            "Edit in the original language. Improve grammar, punctuation, and paragraph structure for a professional tone. Keep the speaker's voice, details, and acronyms intact."
         case .veryCasual:
             "Write in a very casual texting style: use lowercase at the start of sentences unless it is a proper noun or 'I', keep question marks, and omit trailing periods."
         }
@@ -134,7 +143,7 @@ public struct CustomDictionary: Codable, Identifiable, Equatable, Sendable {
         id: defaultWorkID,
         name: "Work",
         entries: [:],
-        linkedStyles: [.work]
+        linkedStyles: [.polishedEmail]
     )
 
     public let id: UUID
@@ -166,8 +175,8 @@ public struct CustomDictionary: Codable, Identifiable, Equatable, Sendable {
         self.id = (try? container.decodeIfPresent(UUID.self, forKey: .id)) ?? UUID()
         self.name = (try? container.decodeIfPresent(String.self, forKey: .name)) ?? "Untitled"
         self.entries = (try? container.decodeIfPresent([String: String].self, forKey: .entries)) ?? [:]
-        let rawStyleStrings = (try? container.decodeIfPresent([String].self, forKey: .linkedStyles)) ?? []
-        self.linkedStyles = Self.normalizedStyles(rawStyleStrings.compactMap(DictationStyle.init(rawValue:)))
+        let styles = try? container.decodeIfPresent(LossyCodableArray<DictationStyle>.self, forKey: .linkedStyles)
+        self.linkedStyles = Self.normalizedStyles(styles?.elements ?? [])
     }
 
     public var linkedStylesSummary: String {
