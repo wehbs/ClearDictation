@@ -304,9 +304,14 @@ public struct DictationPipeline: Sendable {
         if config.transcriptionEngine == .cohereNano,
            let installed = CohereNanoModelStore.installed() {
             let tokenID = CohereNanoModelStore.tokenID(for: languageCode)
+            let transcriptMode = CohereNanoTranscriptMode.recommended(for: config)
             let work = Task.detached(priority: .userInitiated) {
                 let runtime = try CohereNanoRuntime(installed: installed)
-                return try runtime.transcribe(audioURL: wavURL, languageTokenID: tokenID)
+                return try runtime.transcribe(
+                    audioURL: wavURL,
+                    languageTokenID: tokenID,
+                    transcriptMode: transcriptMode
+                )
             }
             do {
                 let text = try await withTaskCancellationHandler {

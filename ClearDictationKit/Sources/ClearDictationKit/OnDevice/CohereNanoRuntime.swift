@@ -32,6 +32,58 @@ public enum CohereNanoRuntimeError: Error, LocalizedError, Equatable {
     }
 }
 
+/// Transcript formatting mode supported natively by Cohere Transcribe 2.0 Nano's decoder prompt.
+public enum CohereNanoTranscriptMode: String, Equatable, Sendable {
+    /// `<|verbatim|>` (token 221): keeps fillers ("um", "uh") and spoken self-corrections intact
+    /// so downstream Apple AI cleanup has full context to resolve edits accurately.
+    case verbatim
+    /// `<|clean|>` (token 222): strips disfluencies, fillers, and repeated stutters directly inside
+    /// Cohere Nano at zero extra latency — ideal when no AI cleanup pass will run.
+    case clean
+
+    public var tokenID: Int32 {
+        switch self {
+        case .verbatim: 221
+        case .clean: 222
+        }
+    }
+
+    /// Selects `.verbatim` when an Apple AI cleanup pass is expected to process the transcript,
+    /// or `.clean` when the transcript will be inserted raw without LLM cleanup (offline without
+    /// on-device cleanup fallback, exhausted daily PCC quota without fallback, non-Apple-Intelligence
+    /// hardware, or Apple Intelligence disabled).
+    public static func recommended(
+        for config: DictationConfig,
+        isDefinitelyOffline: Bool = ApplePrivateCloudCleaner.isDefinitelyOffline,
+        privateCloudAvailability: ApplePrivateCloudAvailability = ApplePrivateCloudCleaner.availability(),
+        onDeviceAvailability: AppleOnDeviceAvailability = AppleOnDeviceCleaner.availability()
+    ) -> CohereNanoTranscriptMode {
+        switch config.provider {
+        case .applePrivateCloud:
+            let pccWillBeSkipped: Bool
+            if isDefinitelyOffline {
+                pccWillBeSkipped = true
+            } else {
+                switch privateCloudAvailability {
+                case .deviceNotEligible, .requiresIOS27, .quotaLimitReached:
+                    pccWillBeSkipped = true
+                case .systemNotReady:
+                    pccWillBeSkipped = (onDeviceAvailability == .appleIntelligenceNotEnabled
+                        || onDeviceAvailability == .deviceNotEligible)
+                case .available:
+                    pccWillBeSkipped = false
+                }
+            }
+            guard pccWillBeSkipped else { return .verbatim }
+            let onDeviceFallbackWillRun = config.fallbackToAppleOnDeviceCleanup && onDeviceAvailability.isAvailable
+            return onDeviceFallbackWillRun ? .verbatim : .clean
+
+        case .appleIntelligence:
+            return onDeviceAvailability.isAvailable ? .verbatim : .clean
+        }
+    }
+}
+
 /// Core ML runtime for the 14-language 35 s `int8_pc` encoder + external-embedding decoder.
 /// Runs strictly on `.cpuAndNeuralEngine` (never `.all` / GPU), memory-maps the `int8` token
 /// embedding table (`.mappedIfSafe`), contains ZERO network code and ZERO Core ML package compilation
@@ -50,8 +102,8 @@ public final class CohereNanoRuntime: @unchecked Sendable {
     static let headDim = 128
     static let maxDecodeTokens = 256
     static let eosTokenID = 3
-    /// `[▁, <|startofcontext|>, <|startoftranscript|>, <|pnc|>, <|verbatim|>]`
-    static let promptPrefix: [Int32] = [13764, 7, 4, 5, 221]
+    /// `[▁, <|startofcontext|>, <|startoftranscript|>, <|pnc|>]`
+    static let basePromptPrefix: [Int32] = [13764, 7, 4, 5]
     /// Stops a chunk cleanly if greedy decoding emits the exact same token more than 16 times in a row.
     static let maxConsecutiveRepeat = 16
     private static let maskNegInf = Float16(-10_000.0)
@@ -64,6 +116,8 @@ public final class CohereNanoRuntime: @unchecked Sendable {
     private let ropeSinData: Data
     private let melFiltersTransposed: [Float]
     private let tokenizer: CohereNanoTokenizer
+    private let verbatimTokenID: Int32
+    private let cleanTokenID: Int32
 
     public init(installed: CohereNanoModelStore.Installed) throws {
         try Task.checkCancellation()
@@ -85,6 +139,9 @@ public final class CohereNanoRuntime: @unchecked Sendable {
         )
         melFiltersTransposed = try CohereNanoFrontend.loadTransposedMelFilters(from: installed.melFilters)
         tokenizer = try CohereNanoTokenizer(contentsOf: installed.tokenizer, expectedVocabSize: Self.vocabSize)
+        let resolvedVerbatim = tokenizer.specialTokenID(for: "<|verbatim|>") ?? CohereNanoTranscriptMode.verbatim.tokenID
+        verbatimTokenID = resolvedVerbatim
+        cleanTokenID = tokenizer.specialTokenID(for: "<|clean|>") ?? resolvedVerbatim
 
         try Task.checkCancellation()
         let config = MLModelConfiguration()
@@ -102,17 +159,36 @@ public final class CohereNanoRuntime: @unchecked Sendable {
         }
     }
 
+    static func promptTokens(
+        languageTokenID: Int32,
+        transcriptMode: CohereNanoTranscriptMode,
+        verbatimTokenID: Int32 = CohereNanoTranscriptMode.verbatim.tokenID,
+        cleanTokenID: Int32 = CohereNanoTranscriptMode.clean.tokenID
+    ) -> [Int32] {
+        let modeTokenID: Int32 = switch transcriptMode {
+        case .verbatim: verbatimTokenID
+        case .clean: cleanTokenID
+        }
+        return basePromptPrefix + [modeTokenID, languageTokenID]
+    }
+
     public func transcribe(
         audioURL: URL,
-        languageTokenID: Int32 = CohereNanoModelStore.autoLanguageTokenID
+        languageTokenID: Int32 = CohereNanoModelStore.autoLanguageTokenID,
+        transcriptMode: CohereNanoTranscriptMode = .verbatim
     ) throws -> String {
         let samples = try CohereNanoFrontend.loadAudio16kMono(from: audioURL)
-        return try transcribe(samples: samples, languageTokenID: languageTokenID)
+        return try transcribe(
+            samples: samples,
+            languageTokenID: languageTokenID,
+            transcriptMode: transcriptMode
+        )
     }
 
     public func transcribe(
         samples: [Float],
-        languageTokenID: Int32 = CohereNanoModelStore.autoLanguageTokenID
+        languageTokenID: Int32 = CohereNanoModelStore.autoLanguageTokenID,
+        transcriptMode: CohereNanoTranscriptMode = .verbatim
     ) throws -> String {
         guard !CohereNanoFrontend.isSilent(samples[...]) else { return "" }
         let chunks = CohereNanoFrontend.splitChunks(samples)
@@ -122,7 +198,11 @@ public final class CohereNanoRuntime: @unchecked Sendable {
             try Task.checkCancellation()
             guard !CohereNanoFrontend.isSilent(chunk) else { continue }
             let text = try autoreleasepool {
-                try transcribeChunk(chunk, languageTokenID: languageTokenID)
+                try transcribeChunk(
+                    chunk,
+                    languageTokenID: languageTokenID,
+                    transcriptMode: transcriptMode
+                )
             }
             if !text.isEmpty {
                 parts.append(text)
@@ -214,7 +294,11 @@ public final class CohereNanoRuntime: @unchecked Sendable {
         }
     }
 
-    private func transcribeChunk(_ samples: ArraySlice<Float>, languageTokenID: Int32) throws -> String {
+    private func transcribeChunk(
+        _ samples: ArraySlice<Float>,
+        languageTokenID: Int32,
+        transcriptMode: CohereNanoTranscriptMode
+    ) throws -> String {
         // Release all encoder input/output buffers before allocating decoder KV caches (~10 MB peak RAM saved).
         guard let encoded = try encodeChunk(samples) else { return "" }
         let ckArr = encoded.ckArr
@@ -318,7 +402,12 @@ public final class CohereNanoRuntime: @unchecked Sendable {
             }
         }
 
-        let prompt = Self.promptPrefix + [languageTokenID]
+        let prompt = Self.promptTokens(
+            languageTokenID: languageTokenID,
+            transcriptMode: transcriptMode,
+            verbatimTokenID: verbatimTokenID,
+            cleanTokenID: cleanTokenID
+        )
         var initialNextToken: Int?
         for (step, tokenID) in prompt.enumerated() {
             let isLastPrompt = (step == prompt.count - 1)

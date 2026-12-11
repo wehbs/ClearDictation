@@ -817,4 +817,151 @@ struct DictationPipelineTests {
         let legacyDecoded = try JSONDecoder().decode(DictationConfig.self, from: legacyJSON)
         #expect(legacyDecoded.snippets.isEmpty)
     }
+
+    @Test("CohereNanoTranscriptMode selects clean mode when no AI cleanup will run and verbatim when cleanup runs")
+    func cohereNanoTranscriptModeSelectionAndPromptTokens() throws {
+        var pccNoFallback = DictationConfig.default
+        pccNoFallback.provider = .applePrivateCloud
+        pccNoFallback.fallbackToAppleOnDeviceCleanup = false
+
+        var pccWithFallback = pccNoFallback
+        pccWithFallback.fallbackToAppleOnDeviceCleanup = true
+
+        var onDeviceConfig = DictationConfig.default
+        onDeviceConfig.provider = .appleIntelligence
+
+        // Private Cloud available & online -> verbatim so LLM cleanup sees full context.
+        #expect(
+            CohereNanoTranscriptMode.recommended(
+                for: pccNoFallback,
+                isDefinitelyOffline: false,
+                privateCloudAvailability: .available(approachingLimit: false),
+                onDeviceAvailability: .available
+            ) == .verbatim
+        )
+
+        // Private Cloud offline without on-device fallback -> clean mode strips fillers natively.
+        #expect(
+            CohereNanoTranscriptMode.recommended(
+                for: pccNoFallback,
+                isDefinitelyOffline: true,
+                privateCloudAvailability: .available(approachingLimit: false),
+                onDeviceAvailability: .available
+            ) == .clean
+        )
+
+        // Private Cloud offline WITH on-device fallback enabled & available -> verbatim for on-device LLM.
+        #expect(
+            CohereNanoTranscriptMode.recommended(
+                for: pccWithFallback,
+                isDefinitelyOffline: true,
+                privateCloudAvailability: .available(approachingLimit: false),
+                onDeviceAvailability: .available
+            ) == .verbatim
+        )
+
+        // Private Cloud offline with on-device fallback enabled, but device ineligible -> clean.
+        #expect(
+            CohereNanoTranscriptMode.recommended(
+                for: pccWithFallback,
+                isDefinitelyOffline: true,
+                privateCloudAvailability: .deviceNotEligible,
+                onDeviceAvailability: .deviceNotEligible
+            ) == .clean
+        )
+
+        // Non-Apple-Intelligence device or exhausted PCC quota without fallback -> clean.
+        #expect(
+            CohereNanoTranscriptMode.recommended(
+                for: pccNoFallback,
+                isDefinitelyOffline: false,
+                privateCloudAvailability: .deviceNotEligible,
+                onDeviceAvailability: .deviceNotEligible
+            ) == .clean
+        )
+        #expect(
+            CohereNanoTranscriptMode.recommended(
+                for: pccNoFallback,
+                isDefinitelyOffline: false,
+                privateCloudAvailability: .quotaLimitReached(resetDate: nil),
+                onDeviceAvailability: .available
+            ) == .clean
+        )
+        // Exhausted PCC quota WITH on-device fallback enabled & available -> verbatim.
+        #expect(
+            CohereNanoTranscriptMode.recommended(
+                for: pccWithFallback,
+                isDefinitelyOffline: false,
+                privateCloudAvailability: .quotaLimitReached(resetDate: nil),
+                onDeviceAvailability: .available
+            ) == .verbatim
+        )
+
+        // Private Cloud systemNotReady with Apple Intelligence explicitly off -> clean;
+        // transient cold-wake systemNotReady when on-device AI is available -> verbatim.
+        #expect(
+            CohereNanoTranscriptMode.recommended(
+                for: pccNoFallback,
+                isDefinitelyOffline: false,
+                privateCloudAvailability: .systemNotReady,
+                onDeviceAvailability: .appleIntelligenceNotEnabled
+            ) == .clean
+        )
+        #expect(
+            CohereNanoTranscriptMode.recommended(
+                for: pccNoFallback,
+                isDefinitelyOffline: false,
+                privateCloudAvailability: .systemNotReady,
+                onDeviceAvailability: .available
+            ) == .verbatim
+        )
+
+        // Apple On-Device provider: verbatim when available, clean when unavailable.
+        #expect(
+            CohereNanoTranscriptMode.recommended(
+                for: onDeviceConfig,
+                isDefinitelyOffline: true,
+                privateCloudAvailability: .deviceNotEligible,
+                onDeviceAvailability: .available
+            ) == .verbatim
+        )
+        #expect(
+            CohereNanoTranscriptMode.recommended(
+                for: onDeviceConfig,
+                isDefinitelyOffline: false,
+                privateCloudAvailability: .available(approachingLimit: false),
+                onDeviceAvailability: .appleIntelligenceNotEnabled
+            ) == .clean
+        )
+
+        // Prompt token sequence swaps only the transcript_mode slot (221 <-> 222).
+        #expect(
+            CohereNanoRuntime.promptTokens(languageTokenID: 62, transcriptMode: .verbatim)
+                == [13764, 7, 4, 5, 221, 62]
+        )
+        #expect(
+            CohereNanoRuntime.promptTokens(languageTokenID: 169, transcriptMode: .clean)
+                == [13764, 7, 4, 5, 222, 169]
+        )
+
+        // CohereNanoTokenizer extracts special control token IDs cleanly from tokenizer.json.
+        let tokURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("cohere-tok-\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: tokURL) }
+        let tokJSON = """
+        {
+          "model": { "vocab": { "▁hello": 100 } },
+          "added_tokens": [
+            { "id": 221, "content": "<|verbatim|>", "special": true },
+            { "id": 222, "content": "<|clean|>", "special": true }
+          ]
+        }
+        """
+        try Data(tokJSON.utf8).write(to: tokURL)
+        let tokenizer = try CohereNanoTokenizer(contentsOf: tokURL, expectedVocabSize: 256)
+        #expect(tokenizer.specialTokenID(for: "<|verbatim|>") == 221)
+        #expect(tokenizer.specialTokenID(for: "<|clean|>") == 222)
+        #expect(tokenizer.specialTokenID(for: "<|missing|>") == nil)
+        #expect(tokenizer.decode([222, 100, 221]) == "hello")
+    }
 }
