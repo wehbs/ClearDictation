@@ -181,6 +181,12 @@ struct DictationSettingsPage: View {
                 }
                 .padding(16)
             }
+
+            if !viewModel.isAppleCleanupSupported {
+                PlainSectionFooter(
+                    text: "Style presets and custom instructions apply when AI cleanup is available on an Apple Intelligence–compatible device."
+                )
+            }
         }
         .onAppear {
             viewModel.refreshLiveState()
@@ -480,7 +486,7 @@ struct CleanupSettingsPage: View {
                                         .layoutPriority(1)
                                         .foregroundStyle(AppTheme.textBase)
 
-                                    if provider == .applePrivateCloud {
+                                    if provider == .applePrivateCloud && !status.isUnsupportedHardware {
                                         Text("Recommended")
                                             .font(.caption2.weight(.medium))
                                             .foregroundStyle(AppTheme.textMuted)
@@ -496,12 +502,12 @@ struct CleanupSettingsPage: View {
 
                                 HStack(spacing: 6) {
                                     PlainStatusDot(
-                                        color: status.isAvailable ? AppTheme.success : AppTheme.warning,
+                                        color: status.dotColor,
                                         size: 6
                                     )
                                     Text(status.label)
                                         .font(.caption)
-                                        .foregroundStyle(status.isAvailable ? AppTheme.textFaint : AppTheme.warning)
+                                        .foregroundStyle(status.textColor)
                                 }
                                 .padding(.top, 2)
                             }
@@ -527,7 +533,11 @@ struct CleanupSettingsPage: View {
                 PlainSectionFooter(text: warningFooter)
             }
 
-            if viewModel.config.provider == .applePrivateCloud {
+            if viewModel.config.provider == .applePrivateCloud
+                && viewModel.isAppleCleanupSupported
+                && viewModel.appleAvailability != .deviceNotEligible
+                && viewModel.appleAvailability != .unsupportedPlatform
+            {
                 PlainSectionHeader(title: "Offline Fallback")
 
                 PlainCard {
@@ -562,12 +572,40 @@ struct CleanupSettingsPage: View {
         }
     }
 
-    private func statusInfo(for provider: CleanupProvider) -> (isAvailable: Bool, label: String) {
+    private struct ProviderStatusDisplay {
+        let isAvailable: Bool
+        let isUnsupportedHardware: Bool
+        let label: String
+
+        var dotColor: Color {
+            if isAvailable { return AppTheme.success }
+            return isUnsupportedHardware ? AppTheme.textFaint : AppTheme.warning
+        }
+
+        var textColor: Color {
+            if isAvailable || isUnsupportedHardware { return AppTheme.textFaint }
+            return AppTheme.warning
+        }
+    }
+
+    private func statusInfo(for provider: CleanupProvider) -> ProviderStatusDisplay {
         switch provider {
         case .applePrivateCloud:
-            (viewModel.pccAvailability.isAvailable, viewModel.pccAvailability.shortStatus)
+            let unsupported = viewModel.pccAvailability == .deviceNotEligible
+                || viewModel.pccAvailability == .requiresIOS27
+            return ProviderStatusDisplay(
+                isAvailable: viewModel.pccAvailability.isAvailable,
+                isUnsupportedHardware: unsupported,
+                label: viewModel.pccAvailability.shortStatus
+            )
         case .appleIntelligence:
-            (viewModel.appleAvailability.isAvailable, viewModel.appleAvailability.shortStatus)
+            let unsupported = viewModel.appleAvailability == .deviceNotEligible
+                || viewModel.appleAvailability == .unsupportedPlatform
+            return ProviderStatusDisplay(
+                isAvailable: viewModel.appleAvailability.isAvailable,
+                isUnsupportedHardware: unsupported,
+                label: viewModel.appleAvailability.shortStatus
+            )
         }
     }
 

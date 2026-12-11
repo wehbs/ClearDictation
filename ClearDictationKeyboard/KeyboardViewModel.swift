@@ -47,14 +47,11 @@ final class KeyboardViewModel {
 
     enum SetupIssue: Equatable {
         case fullAccessRequired
-        case cleanupUnavailable(detail: String)
 
         var badgeText: String {
             switch self {
             case .fullAccessRequired:
                 return "Allow Full Access"
-            case .cleanupUnavailable(let detail):
-                return detail
             }
         }
 
@@ -62,8 +59,6 @@ final class KeyboardViewModel {
             switch self {
             case .fullAccessRequired:
                 return "Settings → Clear Dictation → Keyboards → Allow Full Access"
-            case .cleanupUnavailable(let detail):
-                return "\(detail) — check Cleanup settings in Clear Dictation."
             }
         }
 
@@ -71,8 +66,6 @@ final class KeyboardViewModel {
             switch self {
             case .fullAccessRequired:
                 URL(string: "cleardictation://setup")
-            case .cleanupUnavailable:
-                URL(string: "cleardictation://cleanup")
             }
         }
     }
@@ -84,7 +77,6 @@ final class KeyboardViewModel {
     private(set) var state: DictationState = .idle
     private(set) var config: DictationConfig
     private(set) var hasFullAccess: Bool = false
-    private(set) var appleCleanupUnavailableReason: String?
     private(set) var heldDictation: HeldDictation?
     private(set) var needsInputModeSwitchKey: Bool = true
     private(set) var isLandscape: Bool = false
@@ -98,18 +90,26 @@ final class KeyboardViewModel {
     }
 
     var setupIssue: SetupIssue? {
-        if !hasFullAccess {
-            return .fullAccessRequired
-        }
-        if let reason = appleCleanupUnavailableReason {
-            return .cleanupUnavailable(detail: reason)
-        }
-        return nil
+        hasFullAccess ? nil : .fullAccessRequired
     }
 
-    private static func modelLabel(for config: DictationConfig, usedOfflineFallback: Bool = false, cleanupMs: Int = 0) -> String {
-        if usedOfflineFallback {
-            return cleanupMs > 0 ? "Apple On-Device (Fallback)" : "Raw (On-Device)"
+    private static func usedOnDeviceFallback(
+        for config: DictationConfig,
+        result: DictationResult
+    ) -> Bool {
+        guard result.usedOfflineFallback,
+              config.provider == .applePrivateCloud,
+              config.fallbackToAppleOnDeviceCleanup else {
+            return false
+        }
+        return result.cleanupMs > 0 || result.cleanedText != result.rawTranscript
+    }
+
+    private static func modelLabel(for config: DictationConfig, result: DictationResult) -> String {
+        if result.usedOfflineFallback {
+            return usedOnDeviceFallback(for: config, result: result)
+                ? "Apple On-Device (Fallback)"
+                : "Raw (On-Device)"
         }
         switch config.provider {
         case .applePrivateCloud:
@@ -491,25 +491,6 @@ final class KeyboardViewModel {
         let latestConfig = settingsStore.loadConfig()
         if config != latestConfig {
             config = latestConfig
-        }
-        var appleUnavailable: String? = nil
-        switch latestConfig.provider {
-        case .applePrivateCloud:
-            let status = ApplePrivateCloudCleaner.availability()
-            // Only block on permanent eligibility/OS issues; offline or quota falls back cleanly.
-            if case .deviceNotEligible = status {
-                appleUnavailable = status.shortStatus
-            } else if case .requiresIOS27 = status {
-                appleUnavailable = status.shortStatus
-            }
-        case .appleIntelligence:
-            let status = AppleOnDeviceCleaner.availability()
-            if !status.isAvailable {
-                appleUnavailable = status.shortStatus
-            }
-        }
-        if appleCleanupUnavailableReason != appleUnavailable {
-            appleCleanupUnavailableReason = appleUnavailable
         }
         let latestHeld = settingsStore.loadHeldDictation()
         if heldDictation != latestHeld {
@@ -1121,11 +1102,9 @@ final class KeyboardViewModel {
                     self.triggerNotification(.success)
                     let status: InsertionStatus
                     if result.usedOfflineFallback {
-                        if result.cleanupMs == 0 || result.cleanedText == result.rawTranscript {
-                            status = .rawFallback
-                        } else {
-                            status = .onDeviceFallback
-                        }
+                        status = Self.usedOnDeviceFallback(for: activeConfig, result: result)
+                            ? .onDeviceFallback
+                            : .rawFallback
                     } else {
                         status = .cleaned
                     }
@@ -1149,11 +1128,7 @@ final class KeyboardViewModel {
                         cleanedText: cleaned,
                         transcriptionEngine: result.transcriptionEngine,
                         provider: activeConfig.provider,
-                        model: Self.modelLabel(
-                            for: activeConfig,
-                            usedOfflineFallback: result.usedOfflineFallback,
-                            cleanupMs: result.cleanupMs
-                        ),
+                        model: Self.modelLabel(for: activeConfig, result: result),
                         transcriptionMs: result.transcriptionMs,
                         cleanupMs: result.cleanupMs,
                         cachedInputTokens: result.cachedInputTokens

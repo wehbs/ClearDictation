@@ -23,7 +23,7 @@ public enum ApplePrivateCloudAvailability: Equatable, Sendable {
         case .quotaLimitReached:
             "Daily limit reached"
         case .deviceNotEligible:
-            "Device not eligible"
+            "Not supported on this device"
         case .systemNotReady:
             "Private Cloud not ready"
         case .requiresIOS27:
@@ -53,11 +53,11 @@ public enum ApplePrivateCloudAvailability: Equatable, Sendable {
             }
             return "Daily Private Cloud limit reached. Dictations will \(fallbackToOnDevice ? "fall back to Apple On-Device" : "insert your raw local transcript") until your quota resets."
         case .deviceNotEligible:
-            return "This iPhone does not support Apple Private Cloud Compute."
+            return "AI cleanup requires an Apple Intelligence–compatible device (iPhone 15 Pro or newer). Clear Dictation still works on this device using raw on-device transcription."
         case .systemNotReady:
-            return "Apple Intelligence / Private Cloud Compute isn't ready yet. Check iOS Settings → Apple Intelligence & Siri and your internet connection."
+            return "Apple Intelligence / Private Cloud Compute isn't ready yet. Check iOS Settings → Apple Intelligence & Siri and your internet connection. Until then, Clear Dictation \(fallbackLabel)."
         case .requiresIOS27:
-            return "Apple Private Cloud Compute requires iOS 27 or later."
+            return "Apple Private Cloud Compute requires iOS 27 or later. Clear Dictation still works using raw on-device transcription."
         }
     }
 }
