@@ -8,6 +8,7 @@ import UIKit
 enum AppRoute: Hashable {
     case settings
     case dictionary
+    case snippets
     case history
     case historyDetail(UUID)
     case scratchpad
@@ -17,7 +18,6 @@ enum AppRoute: Hashable {
 enum DictionarySelection: Hashable {
     case general
     case custom(UUID)
-    case snippets
 }
 
 @MainActor
@@ -197,8 +197,6 @@ final class AppViewModel {
             map = config.vocabulary
         case .custom(let id):
             map = customDictionary(for: id)?.entries ?? [:]
-        case .snippets:
-            return []
         }
         return map
             .map { (term: $0.key, rule: $0.value) }
@@ -319,6 +317,10 @@ final class AppViewModel {
             queuedRootSheet = nil
             activeRootSheet = nil
             navigationPath = [.dictionary]
+        case "snippets", "snippet":
+            queuedRootSheet = nil
+            activeRootSheet = nil
+            navigationPath = [.snippets]
         case "history", "privacy":
             queuedRootSheet = nil
             activeRootSheet = nil
@@ -447,8 +449,6 @@ final class AppViewModel {
                 from: &config.customDictionaries[index].entries
             )
             config.customDictionaries[index].entries[cleanedTerm] = cleanedRule
-        case .snippets:
-            return
         }
 
         saveConfig()
@@ -463,8 +463,6 @@ final class AppViewModel {
         case .custom(let id):
             guard let index = config.customDictionaries.firstIndex(where: { $0.id == id }) else { return }
             removedRule = config.customDictionaries[index].entries.removeValue(forKey: term)
-        case .snippets:
-            return
         }
         guard let removedRule else { return }
         saveConfig()
@@ -492,8 +490,6 @@ final class AppViewModel {
             guard let idx = config.customDictionaries.firstIndex(where: { $0.id == id }) else { return }
             destinationIndex = idx
             destinationName = config.customDictionaries[idx].name
-        case .snippets:
-            return
         }
 
         switch source {
@@ -502,8 +498,6 @@ final class AppViewModel {
         case .custom(let id):
             guard let sourceIdx = config.customDictionaries.firstIndex(where: { $0.id == id }) else { return }
             config.customDictionaries[sourceIdx].entries.removeValue(forKey: term)
-        case .snippets:
-            return
         }
 
         let normalizedTerm = normalizedLookupKey(term)
@@ -535,8 +529,6 @@ final class AppViewModel {
             config.customDictionaries[index].entries = [:]
             saveConfig()
             showToast("Cleared \(name) terms")
-        case .snippets:
-            clearSnippets()
         }
     }
 
@@ -637,10 +629,12 @@ final class AppViewModel {
         case .custom(let id):
             guard let custom = customDictionary(for: id), !custom.entries.isEmpty else { return nil }
             return ClearDictTemplate.fromCustomDictionary(custom)
-        case .snippets:
-            guard !config.snippets.isEmpty else { return nil }
-            return ClearDictTemplate.snippetsPack(snippets: config.snippets)
         }
+    }
+
+    func makeSnippetsTemplate() -> ClearDictTemplate? {
+        guard !config.snippets.isEmpty else { return nil }
+        return ClearDictTemplate.snippetsPack(snippets: config.snippets)
     }
 
     func importTemplate(fromFileURL url: URL, cleanInboxCopy: Bool = false) {
@@ -719,9 +713,6 @@ final class AppViewModel {
             )
             destinationName = config.customDictionaries[index].name
             selectedDictionarySelection = .custom(id)
-
-        case .snippets:
-            return ClearDictTemplate.MergeSummary(addedCount: 0, updatedCount: 0, unchangedCount: 0)
         }
 
         if navigationPath.last != .dictionary {
@@ -746,9 +737,8 @@ final class AppViewModel {
             into: config.snippets,
             overwriteExisting: overwriteExisting
         )
-        selectedDictionarySelection = .snippets
-        if navigationPath.last != .dictionary {
-            navigationPath = [.dictionary]
+        if navigationPath.last != .snippets {
+            navigationPath = [.snippets]
         }
         saveConfig()
         triggerLightHaptic()

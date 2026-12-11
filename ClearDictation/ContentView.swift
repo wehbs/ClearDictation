@@ -13,6 +13,8 @@ struct ContentView: View {
                         SettingsPage(viewModel: viewModel)
                     case .dictionary:
                         DictionaryView(viewModel: viewModel)
+                    case .snippets:
+                        SnippetsView(viewModel: viewModel)
                     case .history:
                         HistoryPage(viewModel: viewModel)
                     case .historyDetail(let id):

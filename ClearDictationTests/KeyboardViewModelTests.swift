@@ -1183,7 +1183,7 @@ struct AppViewModelCompatibilityTests {
 
         // Empty selections produce nil export templates.
         #expect(vm.makeTemplate(for: .general) == nil)
-        #expect(vm.makeTemplate(for: .snippets) == nil)
+        #expect(vm.makeSnippetsTemplate() == nil)
 
         // Populate a custom dictionary & export to a temporary .cleardict file.
         let custom = vm.createCustomDictionary(name: "Legal", linkedStyles: [.work, .polishedEmail])
@@ -1225,15 +1225,20 @@ struct AppViewModelCompatibilityTests {
         #expect(vm.config.vocabulary["voir dire"] == "Keep my note")
         #expect(vm.config.vocabulary["Amicus Curiae"] == "Friend of the court brief")
 
-        // Snippets pack export & merge.
+        // Snippets pack export & merge navigates directly to Snippets.
         let snippetsPack = ClearDictTemplate.snippetsPack(
             name: "Team Snippets",
             snippets: [DictationSnippet(trigger: "office address", expansion: "123 Main St, Suite 400")]
         )
         let snippetSummary = vm.mergeSnippets(from: snippetsPack, overwriteExisting: false)
         #expect(snippetSummary.addedCount == 1)
-        #expect(vm.selectedDictionarySelection == .snippets)
-        #expect(vm.makeTemplate(for: .snippets)?.snippets.count == 1)
+        #expect(vm.navigationPath == [.snippets])
+        #expect(vm.makeSnippetsTemplate()?.snippets.count == 1)
+
+        // Deep link cleardictation://snippets navigates directly to Snippets.
+        vm.navigationPath = []
+        vm.handleDeepLink(try #require(URL(string: "cleardictation://snippets")))
+        #expect(vm.navigationPath == [.snippets])
     }
 
     @Test("AppViewModel preserves user files in non-app Inbox folders, merges keyboard style/language safely, deduplicates edits, and queues root sheets")

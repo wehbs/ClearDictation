@@ -28,8 +28,6 @@ struct DictionaryView: View {
     private enum ActiveSheet: Identifiable {
         case addWord
         case editWord(DictionaryEntryItem)
-        case addSnippet
-        case editSnippet(DictationSnippet)
         case createDictionary
         case editDictionary(CustomDictionary)
 
@@ -37,8 +35,6 @@ struct DictionaryView: View {
             switch self {
             case .addWord: "addWord"
             case .editWord(let item): "editWord-\(item.id)"
-            case .addSnippet: "addSnippet"
-            case .editSnippet(let snippet): "editSnippet-\(snippet.id.uuidString)"
             case .createDictionary: "createDictionary"
             case .editDictionary(let dict): "editDictionary-\(dict.id.uuidString)"
             }
@@ -46,7 +42,7 @@ struct DictionaryView: View {
 
         var supportsMediumDetent: Bool {
             switch self {
-            case .addWord, .editWord, .addSnippet, .editSnippet:
+            case .addWord, .editWord:
                 true
             case .createDictionary, .editDictionary:
                 false
@@ -67,10 +63,6 @@ struct DictionaryView: View {
         nonmutating set { viewModel.selectedDictionarySelection = newValue }
     }
 
-    private var isSnippetsSelected: Bool {
-        effectiveSelection == .snippets
-    }
-
     private var selectedCustomDictionary: CustomDictionary? {
         guard case .custom(let id) = selection else { return nil }
         return viewModel.customDictionary(for: id)
@@ -84,18 +76,7 @@ struct DictionaryView: View {
     }
 
     private var activeDictionaryName: String {
-        if isSnippetsSelected { return "Snippets" }
-        return selectedCustomDictionary?.name ?? "General"
-    }
-
-    private var filteredSnippets: [DictationSnippet] {
-        let all = viewModel.sortedSnippets
-        let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !query.isEmpty else { return all }
-        return all.filter {
-            $0.trigger.localizedCaseInsensitiveContains(query)
-                || $0.expansion.localizedCaseInsensitiveContains(query)
-        }
+        selectedCustomDictionary?.name ?? "General"
     }
 
     private var allEntriesInSelection: [DictionaryEntryItem] {
@@ -173,11 +154,7 @@ struct DictionaryView: View {
                 .listRowBackground(AppTheme.bgBase)
             }
 
-            if isSnippetsSelected {
-                snippetsListSections
-            } else {
-                vocabularyListSections
-            }
+            vocabularyListSections
         }
         .listStyle(.insetGrouped)
         .scrollContentBackground(.hidden)
@@ -187,22 +164,15 @@ struct DictionaryView: View {
         .navigationBarTitleDisplayMode(.inline)
         .searchable(
             text: $searchText,
-            prompt: isSnippetsSelected ? "Search snippets" : "Search \(activeDictionaryName) terms"
+            prompt: "Search \(activeDictionaryName) terms"
         )
         .toolbar {
             ToolbarItemGroup(placement: .topBarTrailing) {
                 // Primary Add action placed first so it sits at the top of iPhone Duo's vertical rail.
                 Button {
-                    if isSnippetsSelected {
-                        activeSheet = .addSnippet
-                    } else {
-                        activeSheet = .addWord
-                    }
+                    activeSheet = .addWord
                 } label: {
-                    Label(
-                        isSnippetsSelected ? "Add Snippet" : "Add Term",
-                        systemImage: "plus"
-                    )
+                    Label("Add Term", systemImage: "plus")
                 }
 
                 // Distinct Share & Import icon (reserving bare ellipsis for system overflow on iPhone Duo).
@@ -212,7 +182,7 @@ struct DictionaryView: View {
                             item: ShareableClearDictTemplate(template: exportTemplate),
                             preview: SharePreview(
                                 exportTemplate.suggestedFileName,
-                                image: Image(systemName: exportTemplate.kind == .snippets ? "bolt.horizontal" : "text.book.closed")
+                                image: Image(systemName: "text.book.closed")
                             )
                         ) {
                             Label("Share \(activeDictionaryName)…", systemImage: "square.and.arrow.up")
@@ -262,30 +232,6 @@ struct DictionaryView: View {
         .sheet(item: $activeSheet) { sheet in
             Group {
                 switch sheet {
-                case .addSnippet:
-                    SnippetEditorSheet(
-                        title: "Add Voice Snippet",
-                        initialTrigger: "",
-                        initialExpansion: "",
-                        onSave: { trigger, expansion in
-                            viewModel.upsertSnippet(id: nil, trigger: trigger, expansion: expansion)
-                        },
-                        onDelete: nil
-                    )
-
-                case .editSnippet(let snippet):
-                    SnippetEditorSheet(
-                        title: "Edit Voice Snippet",
-                        initialTrigger: snippet.trigger,
-                        initialExpansion: snippet.expansion,
-                        onSave: { trigger, expansion in
-                            viewModel.upsertSnippet(id: snippet.id, trigger: trigger, expansion: expansion)
-                        },
-                        onDelete: {
-                            viewModel.deleteSnippet(id: snippet.id)
-                        }
-                    )
-
                 case .addWord:
                     DictionaryEditorSheet(
                         title: "Add to \(activeDictionaryName)",
@@ -356,10 +302,10 @@ struct DictionaryView: View {
             .presentationDragIndicator(sheet.supportsMediumDetent ? .visible : .automatic)
         }
         .alert(
-            isSnippetsSelected ? "Clear All Voice Snippets?" : "Clear \(activeDictionaryName) Terms?",
+            "Clear \(activeDictionaryName) Terms?",
             isPresented: $showClearConfirmation
         ) {
-            Button(isSnippetsSelected ? "Clear Snippets" : "Clear Terms", role: .destructive) {
+            Button("Clear Terms", role: .destructive) {
                 viewModel.clearVocabulary(in: effectiveSelection)
             }
             Button("Cancel", role: .cancel) {}
@@ -462,94 +408,6 @@ struct DictionaryView: View {
     }
 
     @ViewBuilder
-    private var snippetsListSections: some View {
-        let allSnippets = viewModel.sortedSnippets
-        let snippets = filteredSnippets
-
-        Section {
-            if snippets.isEmpty {
-                emptyStateRow(
-                    title: allSnippets.isEmpty ? "No Voice Snippets Yet" : "No Matching Snippets",
-                    subtitle: allSnippets.isEmpty
-                        ? "Expand spoken shortcuts like \"my email\" or \"my calendar link\" into exact text during cleanup."
-                        : "Try a different search term or add a new voice snippet.",
-                    primaryTitle: "Add Snippet",
-                    showActions: allSnippets.isEmpty
-                ) {
-                    activeSheet = .addSnippet
-                }
-            } else {
-                ForEach(snippets) { snippet in
-                    Button {
-                        activeSheet = .editSnippet(snippet)
-                    } label: {
-                        HStack(spacing: 12) {
-                            VStack(alignment: .leading, spacing: 3) {
-                                Text(snippet.trigger)
-                                    .font(.body.weight(.medium))
-                                    .foregroundStyle(AppTheme.textBase)
-                                Text(snippet.expansion)
-                                    .font(.footnote)
-                                    .foregroundStyle(AppTheme.textMuted)
-                                    .lineLimit(dynamicTypeSize.isAccessibilitySize ? 4 : 2)
-                                    .multilineTextAlignment(.leading)
-                            }
-                            Spacer(minLength: 8)
-                            Image(systemName: "chevron.right")
-                                .font(.footnote.weight(.semibold))
-                                .foregroundStyle(AppTheme.textFaint)
-                                .accessibilityHidden(true)
-                        }
-                        .padding(.vertical, 4)
-                        .contentShape(Rectangle())
-                    }
-                    .buttonStyle(PlainRowButtonStyle())
-                    .swipeActions(edge: .trailing, allowsFullSwipe: true) {
-                        Button(role: .destructive) {
-                            viewModel.deleteSnippet(id: snippet.id)
-                        } label: {
-                            Label("Delete", systemImage: "trash")
-                        }
-                    }
-                    .contextMenu {
-                        Button(role: .destructive) {
-                            viewModel.deleteSnippet(id: snippet.id)
-                        } label: {
-                            Label("Delete", systemImage: "trash")
-                        }
-                    }
-                }
-            }
-        } footer: {
-            if viewModel.config.provider == .off {
-                Text("Voice snippets expand automatically when AI cleanup is enabled in Settings.")
-                    .font(.footnote)
-                    .foregroundStyle(AppTheme.textFaint)
-            } else if !viewModel.isAppleCleanupSupported {
-                Text("Voice snippets expand automatically when AI cleanup is available on an Apple Intelligence–compatible iPhone.")
-                    .font(.footnote)
-                    .foregroundStyle(AppTheme.textFaint)
-            }
-        }
-        .listRowBackground(AppTheme.bgBase)
-        .listRowSeparatorTint(AppTheme.borderWeak)
-
-        if !allSnippets.isEmpty {
-            Section {
-                Button(role: .destructive) {
-                    showClearConfirmation = true
-                } label: {
-                    Text("Clear Snippets")
-                        .font(.subheadline.weight(.medium))
-                        .foregroundStyle(AppTheme.danger)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                }
-            }
-            .listRowBackground(AppTheme.bgBase)
-        }
-    }
-
-    @ViewBuilder
     private func emptyStateRow(
         title: String,
         subtitle: String,
@@ -570,28 +428,40 @@ struct DictionaryView: View {
             if showActions {
                 let actions = Group {
                     Button(action: onPrimaryAction) {
-                        Label(primaryTitle, systemImage: "plus")
-                            .font(.footnote.weight(.semibold))
-                            .foregroundStyle(AppTheme.textContrast)
-                            .padding(.horizontal, 14)
-                            .padding(.vertical, 8)
-                            .background(AppTheme.bgContrast, in: Capsule())
-                            .frame(minHeight: 44)
-                            .contentShape(Rectangle())
+                        HStack(spacing: 6) {
+                            Image(systemName: "plus")
+                                .accessibilityHidden(true)
+                            Text(primaryTitle)
+                        }
+                        .font(.footnote.weight(.semibold))
+                        .lineLimit(1)
+                        .fixedSize()
+                        .foregroundStyle(AppTheme.textContrast)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 8)
+                        .background(AppTheme.bgContrast, in: Capsule())
+                        .frame(minHeight: 44)
+                        .contentShape(Rectangle())
                     }
                     .buttonStyle(PlainActionButtonStyle())
 
                     Button {
                         isImportingTemplate = true
                     } label: {
-                        Label("Import Template", systemImage: "square.and.arrow.down")
-                            .font(.footnote.weight(.medium))
-                            .foregroundStyle(AppTheme.textBase)
-                            .padding(.horizontal, 14)
-                            .padding(.vertical, 8)
-                            .background(AppTheme.layer02, in: Capsule())
-                            .frame(minHeight: 44)
-                            .contentShape(Rectangle())
+                        HStack(spacing: 6) {
+                            Image(systemName: "square.and.arrow.down")
+                                .accessibilityHidden(true)
+                            Text("Import Template")
+                        }
+                        .font(.footnote.weight(.medium))
+                        .lineLimit(1)
+                        .fixedSize()
+                        .foregroundStyle(AppTheme.textBase)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 8)
+                        .background(AppTheme.layer02, in: Capsule())
+                        .frame(minHeight: 44)
+                        .contentShape(Rectangle())
                     }
                     .buttonStyle(PlainActionButtonStyle())
                 }
@@ -599,7 +469,10 @@ struct DictionaryView: View {
                 if dynamicTypeSize.isAccessibilitySize {
                     VStack(alignment: .leading, spacing: 8) { actions }
                 } else {
-                    HStack(spacing: 10) { actions }
+                    ViewThatFits(in: .horizontal) {
+                        HStack(spacing: 10) { actions }
+                        VStack(alignment: .leading, spacing: 8) { actions }
+                    }
                 }
             }
         }
@@ -628,14 +501,6 @@ struct DictionaryView: View {
                     ) {
                         selection = .custom(dictionary.id)
                     }
-                }
-
-                dictionaryPill(
-                    title: "Snippets",
-                    count: viewModel.config.snippets.count,
-                    isSelected: isSnippetsSelected
-                ) {
-                    selection = .snippets
                 }
 
                 Button {
@@ -944,109 +809,6 @@ private struct CustomDictionaryConfigSheet: View {
     }
 }
 
-private struct SnippetEditorSheet: View {
-    private enum Field {
-        case trigger, expansion
-    }
-
-    let title: String
-    let onSave: (String, String) -> Void
-    let onDelete: (() -> Void)?
-
-    @Environment(\.dismiss) private var dismiss
-    @FocusState private var focusedField: Field?
-    @State private var trigger: String
-    @State private var expansion: String
-
-    init(
-        title: String,
-        initialTrigger: String,
-        initialExpansion: String,
-        onSave: @escaping (String, String) -> Void,
-        onDelete: (() -> Void)?
-    ) {
-        self.title = title
-        self.onSave = onSave
-        self.onDelete = onDelete
-        _trigger = State(initialValue: initialTrigger)
-        _expansion = State(initialValue: initialExpansion)
-    }
-
-    private var canSave: Bool {
-        !trigger.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            && !expansion.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-    }
-
-    var body: some View {
-        NavigationStack {
-            PlainPageScaffold(title: title) {
-                PlainSectionHeader(title: "Spoken Trigger")
-                PlainCard {
-                    TextField(
-                        "",
-                        text: $trigger,
-                        prompt: Text("e.g. my email, my calendar link").foregroundStyle(AppTheme.textFaint)
-                    )
-                    .font(.body)
-                    .foregroundStyle(AppTheme.textBase)
-                    .submitLabel(.next)
-                    .focused($focusedField, equals: .trigger)
-                    .onSubmit { focusedField = .expansion }
-                    .padding(16)
-                    .accessibilityLabel("Spoken trigger")
-                }
-
-                PlainSectionHeader(title: "Exact Replacement")
-                PlainCard {
-                    TextField(
-                        "",
-                        text: $expansion,
-                        prompt: Text("e.g. name@domain.com or https://cal.com/you").foregroundStyle(AppTheme.textFaint),
-                        axis: .vertical
-                    )
-                    .font(.subheadline)
-                    .foregroundStyle(AppTheme.textBase)
-                    .autocorrectionDisabled()
-                    .textInputAutocapitalization(.never)
-                    .lineLimit(2...6)
-                    .focused($focusedField, equals: .expansion)
-                    .padding(16)
-                    .accessibilityLabel("Exact replacement")
-                }
-
-                if let onDelete {
-                    Button(role: .destructive) {
-                        onDelete()
-                        dismiss()
-                    } label: {
-                        Text("Delete Snippet")
-                            .font(.subheadline.weight(.medium))
-                            .foregroundStyle(AppTheme.danger)
-                            .padding(.vertical, 12)
-                            .frame(maxWidth: .infinity, minHeight: 46)
-                            .background(AppTheme.dangerSurface, in: RoundedRectangle(cornerRadius: AppTheme.controlRadius, style: .continuous))
-                    }
-                    .buttonStyle(PlainActionButtonStyle())
-                    .padding(.top, 8)
-                }
-            }
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("Cancel") { dismiss() }
-                }
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("Save") {
-                        onSave(trigger, expansion)
-                        dismiss()
-                    }
-                    .fontWeight(.semibold)
-                    .disabled(!canSave)
-                }
-            }
-        }
-    }
-}
-
 // MARK: - Template Import Preview Sheet
 
 struct TemplateImportSheet: View {
@@ -1093,8 +855,6 @@ struct TemplateImportSheet: View {
             return viewModel.config.vocabulary
         case .custom(let id):
             return viewModel.customDictionary(for: id)?.entries ?? [:]
-        case .snippets:
-            return [:]
         }
     }
 

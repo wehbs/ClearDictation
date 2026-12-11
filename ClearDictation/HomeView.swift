@@ -48,6 +48,16 @@ struct HomeView: View {
 
                     PlainDivider(leading: 52)
 
+                    NavigationLink(value: AppRoute.snippets) {
+                        PlainLinkRow(
+                            title: "Snippets",
+                            icon: "bolt.horizontal"
+                        )
+                    }
+                    .buttonStyle(PlainRowButtonStyle())
+
+                    PlainDivider(leading: 52)
+
                     NavigationLink(value: AppRoute.history) {
                         PlainLinkRow(
                             title: "History",
