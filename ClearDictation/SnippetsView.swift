@@ -146,7 +146,7 @@ struct SnippetsView: View {
                             item: ShareableClearDictTemplate(template: exportTemplate),
                             preview: SharePreview(
                                 exportTemplate.suggestedFileName,
-                                image: Image(systemName: "bolt.horizontal")
+                                image: Image(systemName: "text.quote")
                             )
                         ) {
                             Label("Share Snippets…", systemImage: "square.and.arrow.up")
@@ -238,59 +238,73 @@ struct SnippetsView: View {
             }
 
             if showActions {
-                let actions = Group {
-                    Button {
-                        activeSheet = .addSnippet
-                    } label: {
-                        HStack(spacing: 6) {
-                            Image(systemName: "plus")
-                                .accessibilityHidden(true)
-                            Text("Add Snippet")
-                        }
-                        .font(.footnote.weight(.semibold))
-                        .lineLimit(1)
-                        .fixedSize()
-                        .foregroundStyle(AppTheme.textContrast)
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 8)
-                        .background(AppTheme.bgContrast, in: Capsule())
-                        .frame(minHeight: 44)
-                        .contentShape(Rectangle())
-                    }
-                    .buttonStyle(PlainActionButtonStyle())
-
-                    Button {
-                        isImportingTemplate = true
-                    } label: {
-                        HStack(spacing: 6) {
-                            Image(systemName: "square.and.arrow.down")
-                                .accessibilityHidden(true)
-                            Text("Import Template")
-                        }
-                        .font(.footnote.weight(.medium))
-                        .lineLimit(1)
-                        .fixedSize()
-                        .foregroundStyle(AppTheme.textBase)
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 8)
-                        .background(AppTheme.layer02, in: Capsule())
-                        .frame(minHeight: 44)
-                        .contentShape(Rectangle())
-                    }
-                    .buttonStyle(PlainActionButtonStyle())
-                }
-
                 if dynamicTypeSize.isAccessibilitySize {
-                    VStack(alignment: .leading, spacing: 8) { actions }
+                    VStack(alignment: .leading, spacing: 8) {
+                        emptyStateActionButtons(singleLine: false)
+                    }
                 } else {
                     ViewThatFits(in: .horizontal) {
-                        HStack(spacing: 10) { actions }
-                        VStack(alignment: .leading, spacing: 8) { actions }
+                        HStack(spacing: 10) {
+                            emptyStateActionButtons(singleLine: true)
+                        }
+                        VStack(alignment: .leading, spacing: 8) {
+                            emptyStateActionButtons(singleLine: false)
+                        }
                     }
                 }
             }
         }
         .padding(.vertical, 6)
+    }
+
+    @ViewBuilder
+    private func emptyStateActionButtons(singleLine: Bool) -> some View {
+        let shape = RoundedRectangle(
+            cornerRadius: singleLine ? 999 : 16,
+            style: .continuous
+        )
+
+        Button {
+            activeSheet = .addSnippet
+        } label: {
+            HStack(spacing: 6) {
+                Image(systemName: "plus")
+                    .accessibilityHidden(true)
+                Text("Add Snippet")
+                    .multilineTextAlignment(.leading)
+            }
+            .font(.footnote.weight(.semibold))
+            .lineLimit(singleLine ? 1 : nil)
+            .fixedSize(horizontal: singleLine, vertical: true)
+            .foregroundStyle(AppTheme.textContrast)
+            .padding(.horizontal, 14)
+            .padding(.vertical, 10)
+            .frame(maxWidth: singleLine ? nil : .infinity, minHeight: 44, alignment: singleLine ? .center : .leading)
+            .background(AppTheme.bgContrast, in: shape)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(PlainActionButtonStyle())
+
+        Button {
+            isImportingTemplate = true
+        } label: {
+            HStack(spacing: 6) {
+                Image(systemName: "square.and.arrow.down")
+                    .accessibilityHidden(true)
+                Text("Import Template")
+                    .multilineTextAlignment(.leading)
+            }
+            .font(.footnote.weight(.medium))
+            .lineLimit(singleLine ? 1 : nil)
+            .fixedSize(horizontal: singleLine, vertical: true)
+            .foregroundStyle(AppTheme.textBase)
+            .padding(.horizontal, 14)
+            .padding(.vertical, 10)
+            .frame(maxWidth: singleLine ? nil : .infinity, minHeight: 44, alignment: singleLine ? .center : .leading)
+            .background(AppTheme.layer02, in: shape)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(PlainActionButtonStyle())
     }
 }
 
@@ -300,6 +314,8 @@ private struct SnippetEditorSheet: View {
     }
 
     let title: String
+    let initialTrigger: String
+    let initialExpansion: String
     let onSave: (String, String) -> Void
     let onDelete: (() -> Void)?
 
@@ -307,6 +323,7 @@ private struct SnippetEditorSheet: View {
     @FocusState private var focusedField: Field?
     @State private var trigger: String
     @State private var expansion: String
+    @State private var showDiscardConfirmation = false
 
     init(
         title: String,
@@ -316,6 +333,8 @@ private struct SnippetEditorSheet: View {
         onDelete: (() -> Void)?
     ) {
         self.title = title
+        self.initialTrigger = initialTrigger
+        self.initialExpansion = initialExpansion
         self.onSave = onSave
         self.onDelete = onDelete
         _trigger = State(initialValue: initialTrigger)
@@ -325,6 +344,10 @@ private struct SnippetEditorSheet: View {
     private var canSave: Bool {
         !trigger.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             && !expansion.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    private var hasUnsavedChanges: Bool {
+        trigger != initialTrigger || expansion != initialExpansion
     }
 
     var body: some View {
@@ -382,7 +405,13 @@ private struct SnippetEditorSheet: View {
             }
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("Cancel") { dismiss() }
+                    Button("Cancel") {
+                        if hasUnsavedChanges {
+                            showDiscardConfirmation = true
+                        } else {
+                            dismiss()
+                        }
+                    }
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Save") {
@@ -392,6 +421,17 @@ private struct SnippetEditorSheet: View {
                     .fontWeight(.semibold)
                     .disabled(!canSave)
                 }
+            }
+            .interactiveDismissDisabled(hasUnsavedChanges)
+            .confirmationDialog(
+                "Discard unsaved changes?",
+                isPresented: $showDiscardConfirmation,
+                titleVisibility: .visible
+            ) {
+                Button("Discard Changes", role: .destructive) {
+                    dismiss()
+                }
+                Button("Keep Editing", role: .cancel) {}
             }
         }
     }

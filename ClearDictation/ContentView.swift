@@ -3,6 +3,7 @@ import SwiftUI
 struct ContentView: View {
     @Bindable var viewModel: AppViewModel
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.undoManager) private var undoManager
 
     var body: some View {
         NavigationStack(path: $viewModel.navigationPath) {
@@ -71,5 +72,11 @@ struct ContentView: View {
             reduceMotion ? .easeInOut(duration: 0.16) : AppMotion.settle,
             value: viewModel.toastMessage
         )
+        .onAppear {
+            viewModel.undoManager = undoManager
+        }
+        .onChange(of: undoManager) { _, newValue in
+            viewModel.undoManager = newValue
+        }
     }
 }

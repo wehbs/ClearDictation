@@ -8,17 +8,27 @@ struct DictationKeyboardView: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.colorSchemeContrast) private var colorSchemeContrast
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
     @State private var showStyleTray = false
     @GestureState private var isPressingDictate = false
 
-    private static let topBarHeight: CGFloat = 40
+    private static let standardTopBarHeight: CGFloat = 40
+    private static let accessibilityTopBarHeight: CGFloat = 56
     private static let wellHeight: CGFloat = 44
     private static let controlHeight: CGFloat = 34
     private static let dictateHeight: CGFloat = 36
     private static let wellInset: CGFloat = 5
     private static let cancelWidth: CGFloat = 34
     private static let doneWidth: CGFloat = 66
+
+    private var isAccessibilityText: Bool {
+        dynamicTypeSize.isAccessibilitySize
+    }
+
+    private var topBarHeight: CGFloat {
+        isAccessibilityText ? Self.accessibilityTopBarHeight : Self.standardTopBarHeight
+    }
 
     private var resolvedIsDark: Bool {
         switch viewModel.keyboardAppearance {
@@ -72,7 +82,7 @@ struct DictationKeyboardView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(Color.clear)
         .environment(\.colorScheme, resolvedIsDark ? .dark : .light)
-        .dynamicTypeSize(.small ... .xLarge)
+        .dynamicTypeSize(.small ... (isAccessibilityText ? .accessibility1 : .xxLarge))
         .onChange(of: viewModel.state) { _, newState in
             if showStyleTray && (newState.isActiveCapture || newState.isProcessing || isErrorState(newState)) {
                 showStyleTray = false
@@ -102,28 +112,30 @@ struct DictationKeyboardView: View {
                     .transition(.opacity)
             }
         }
-        .frame(height: Self.topBarHeight)
+        .frame(height: topBarHeight)
         .animation(reduceMotion ? .easeInOut(duration: 0.16) : .spring(duration: 0.24, bounce: 0), value: trayVisible)
     }
 
     private func defaultTopBar(palette p: KeyboardChromePalette, horizontalInset: CGFloat) -> some View {
         HStack(spacing: 4) {
-            Button {
-                if viewModel.setupIssue != nil {
-                    viewModel.openCompanionSettings()
-                } else if !isStageActive {
-                    viewModel.toggleHandsFreeLock()
+            if !isErrorState(viewModel.state) {
+                Button {
+                    if viewModel.setupIssue != nil {
+                        viewModel.openCompanionSettings()
+                    } else if !isStageActive {
+                        viewModel.toggleHandsFreeLock()
+                    }
+                } label: {
+                    Image(systemName: "waveform")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(p.textBase)
+                        .frame(width: 34, height: topBarHeight, alignment: .leading)
+                        .contentShape(Rectangle())
                 }
-            } label: {
-                Image(systemName: "waveform")
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(p.textBase)
-                    .frame(width: 34, height: Self.topBarHeight, alignment: .leading)
-                    .contentShape(Rectangle())
+                .buttonStyle(KeyboardPillButtonStyle())
+                .disabled(isStageActive && viewModel.setupIssue == nil)
+                .accessibilityLabel(viewModel.setupIssue != nil ? "Set up Clear Dictation" : "Dictate")
             }
-            .buttonStyle(KeyboardPillButtonStyle())
-            .disabled(isStageActive && viewModel.setupIssue == nil)
-            .accessibilityLabel(viewModel.setupIssue != nil ? "Set up Clear Dictation" : "Dictate")
 
             leadingStatus(palette: p)
 
@@ -133,7 +145,7 @@ struct DictationKeyboardView: View {
                 .layoutPriority(1)
         }
         .padding(.horizontal, horizontalInset)
-        .frame(height: Self.topBarHeight)
+        .frame(height: topBarHeight)
     }
 
     @ViewBuilder
@@ -154,7 +166,7 @@ struct DictationKeyboardView: View {
                             .foregroundStyle(p.textBase)
                             .lineLimit(1)
                     }
-                    .frame(minHeight: Self.topBarHeight)
+                    .frame(minHeight: topBarHeight)
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(KeyboardPillButtonStyle())
@@ -220,14 +232,17 @@ struct DictationKeyboardView: View {
                 .font(.footnote.weight(.medium))
                 .foregroundStyle(p.danger)
                 .lineLimit(2)
-                .minimumScaleFactor(0.82)
+                .minimumScaleFactor(isAccessibilityText ? 0.92 : 0.9)
                 .truncationMode(.tail)
+                .fixedSize(horizontal: false, vertical: true)
         }
     }
 
     @ViewBuilder
     private func trailingActions(palette p: KeyboardChromePalette) -> some View {
         let canAdjustStyleOrLanguage = !isStageActive && viewModel.setupIssue == nil
+        let compactStyleControl = isAccessibilityText
+            && (viewModel.heldDictation != nil || viewModel.canUndoLastDictation || isStageActive)
         if case .error = viewModel.state {
             HStack(spacing: 4) {
                 if viewModel.canRetryLastCapture {
@@ -240,9 +255,9 @@ struct DictationKeyboardView: View {
                             .fixedSize()
                             .foregroundStyle(p.textBase)
                             .padding(.horizontal, 11)
-                            .frame(height: 28)
+                            .frame(height: isAccessibilityText ? 34 : 28)
                             .background(p.chipActiveFill, in: Capsule())
-                            .frame(minHeight: Self.topBarHeight)
+                            .frame(minHeight: topBarHeight)
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(KeyboardPillButtonStyle())
@@ -254,9 +269,9 @@ struct DictationKeyboardView: View {
                     Image(systemName: "xmark")
                         .font(.caption2.weight(.semibold))
                         .foregroundStyle(p.textMuted)
-                        .frame(width: 28, height: 28)
+                        .frame(width: isAccessibilityText ? 34 : 28, height: isAccessibilityText ? 34 : 28)
                         .background(p.chipIdleFill, in: Circle())
-                        .frame(width: 36, height: Self.topBarHeight)
+                        .frame(width: isAccessibilityText ? 44 : 36, height: topBarHeight)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(KeyboardPillButtonStyle())
@@ -275,9 +290,9 @@ struct DictationKeyboardView: View {
                                 .fixedSize()
                                 .foregroundStyle(p.textBase)
                                 .padding(.horizontal, 11)
-                                .frame(height: 28)
+                                .frame(height: isAccessibilityText ? 34 : 28)
                                 .background(p.chipActiveFill, in: Capsule())
-                                .frame(minHeight: Self.topBarHeight)
+                                .frame(minHeight: topBarHeight)
                                 .contentShape(Rectangle())
                         }
                         .buttonStyle(KeyboardPillButtonStyle())
@@ -288,9 +303,9 @@ struct DictationKeyboardView: View {
                             Image(systemName: "xmark")
                                 .font(.caption2.weight(.semibold))
                                 .foregroundStyle(p.textMuted)
-                                .frame(width: 26, height: 26)
+                                .frame(width: isAccessibilityText ? 32 : 26, height: isAccessibilityText ? 32 : 26)
                                 .background(p.chipIdleFill, in: Circle())
-                                .frame(width: 34, height: Self.topBarHeight)
+                                .frame(width: isAccessibilityText ? 40 : 34, height: topBarHeight)
                                 .contentShape(Rectangle())
                         }
                         .buttonStyle(KeyboardPillButtonStyle())
@@ -306,9 +321,9 @@ struct DictationKeyboardView: View {
                             .fixedSize()
                             .foregroundStyle(p.textMuted)
                             .padding(.horizontal, 10)
-                            .frame(height: 28)
+                            .frame(height: isAccessibilityText ? 34 : 28)
                             .background(p.chipIdleFill, in: Capsule())
-                            .frame(minHeight: Self.topBarHeight)
+                            .frame(minHeight: topBarHeight)
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(KeyboardPillButtonStyle())
@@ -318,6 +333,22 @@ struct DictationKeyboardView: View {
                     languageSegmentedSwitch(palette: p, closesStyleTray: false)
                         .disabled(!canAdjustStyleOrLanguage)
                         .opacity(canAdjustStyleOrLanguage ? 1 : 0.45)
+                } else if compactStyleControl {
+                    Button {
+                        showStyleTray = true
+                    } label: {
+                        Image(systemName: "slider.horizontal.3")
+                            .font(.footnote.weight(.semibold))
+                            .foregroundStyle(p.textMuted)
+                            .frame(width: 34, height: 34)
+                            .background(p.chipIdleFill, in: Circle())
+                            .frame(width: 44, height: topBarHeight)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(KeyboardPillButtonStyle())
+                    .disabled(!canAdjustStyleOrLanguage)
+                    .opacity(canAdjustStyleOrLanguage ? 1 : 0.45)
+                    .accessibilityLabel("Style: \(viewModel.config.style.displayName), Language: \(viewModel.activeLanguage.displayName)")
                 } else {
                     Button {
                         showStyleTray = true
@@ -336,7 +367,7 @@ struct DictationKeyboardView: View {
                             Text(viewModel.config.style.displayName)
                                 .font(.footnote.weight(.medium))
                                 .lineLimit(1)
-                                .fixedSize(horizontal: true, vertical: false)
+                                .fixedSize(horizontal: !isAccessibilityText, vertical: false)
                             Image(systemName: "chevron.down")
                                 .font(.caption2.weight(.semibold))
                                 .foregroundStyle(p.textMuted)
@@ -344,7 +375,7 @@ struct DictationKeyboardView: View {
                         }
                         .foregroundStyle(p.textMuted)
                         .padding(.horizontal, 8)
-                        .frame(minHeight: Self.topBarHeight)
+                        .frame(minHeight: topBarHeight)
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(KeyboardPillButtonStyle())
@@ -374,7 +405,7 @@ struct DictationKeyboardView: View {
                         .foregroundStyle(active ? p.textBase : p.textMuted)
                         .frame(width: 32, height: 24)
                         .background(active ? p.chipActiveFill : Color.clear, in: Capsule())
-                        .frame(minWidth: 34, minHeight: Self.topBarHeight)
+                        .frame(minWidth: 34, minHeight: topBarHeight)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(KeyboardPillButtonStyle())
@@ -413,9 +444,9 @@ struct DictationKeyboardView: View {
                                 .font(.footnote.weight(.medium))
                                 .foregroundStyle(active ? p.textBase : p.textMuted)
                                 .padding(.horizontal, 11)
-                                .frame(height: 28)
+                                .frame(height: isAccessibilityText ? 34 : 28)
                                 .background(active ? p.chipActiveFill : p.chipIdleFill, in: Capsule())
-                                .frame(minHeight: Self.topBarHeight)
+                                .frame(minHeight: topBarHeight)
                                 .contentShape(Rectangle())
                         }
                         .buttonStyle(KeyboardPillButtonStyle())
@@ -433,16 +464,16 @@ struct DictationKeyboardView: View {
                 Image(systemName: "xmark")
                     .font(.caption2.weight(.semibold))
                     .foregroundStyle(p.textMuted)
-                    .frame(width: 28, height: 28)
+                    .frame(width: isAccessibilityText ? 34 : 28, height: isAccessibilityText ? 34 : 28)
                     .background(p.chipIdleFill, in: Circle())
-                    .frame(width: 36, height: Self.topBarHeight)
+                    .frame(width: isAccessibilityText ? 44 : 36, height: topBarHeight)
                     .contentShape(Rectangle())
             }
             .buttonStyle(KeyboardPillButtonStyle())
             .padding(.trailing, max(0, horizontalInset - 4))
             .accessibilityLabel("Close styles and language")
         }
-        .frame(height: Self.topBarHeight)
+        .frame(height: topBarHeight)
     }
 
     // MARK: - Primary 44 pt Recessed Stage Well

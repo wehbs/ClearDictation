@@ -51,7 +51,7 @@ struct HomeView: View {
                     NavigationLink(value: AppRoute.snippets) {
                         PlainLinkRow(
                             title: "Snippets",
-                            icon: "bolt.horizontal"
+                            icon: "text.quote"
                         )
                     }
                     .buttonStyle(PlainRowButtonStyle())
@@ -189,6 +189,10 @@ struct HomeView: View {
                         .accessibilityHint("Tap here and switch to Clear Dictation to test")
                     }
                     .frame(maxWidth: .infinity, alignment: .topLeading)
+                    .contentShape(Rectangle())
+                    .onTapGesture {
+                        isQuickFieldFocused = true
+                    }
 
                     NavigationLink(value: AppRoute.scratchpad) {
                         Image(systemName: "arrow.up.left.and.arrow.down.right")
@@ -391,7 +395,7 @@ struct HomeView: View {
             return (AppTheme.warning, "Check Cleanup")
         }
         if needsCohereDownload {
-            return (nil, "Model Available")
+            return (nil, "Download Model")
         }
         return nil
     }

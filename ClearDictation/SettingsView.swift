@@ -1217,9 +1217,15 @@ private struct HistoryQuickAddDictionarySheet: View {
     @State private var destination: DictionarySelection = .general
     @State private var term = ""
     @State private var rule = ""
+    @State private var showDiscardConfirmation = false
 
     private var canSave: Bool {
         !term.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    private var hasUnsavedChanges: Bool {
+        !term.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            || !rule.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
     var body: some View {
@@ -1291,7 +1297,13 @@ private struct HistoryQuickAddDictionarySheet: View {
             }
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("Cancel") { dismiss() }
+                    Button("Cancel") {
+                        if hasUnsavedChanges {
+                            showDiscardConfirmation = true
+                        } else {
+                            dismiss()
+                        }
+                    }
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Save") {
@@ -1301,6 +1313,17 @@ private struct HistoryQuickAddDictionarySheet: View {
                     .fontWeight(.semibold)
                     .disabled(!canSave)
                 }
+            }
+            .interactiveDismissDisabled(hasUnsavedChanges)
+            .confirmationDialog(
+                "Discard unsaved changes?",
+                isPresented: $showDiscardConfirmation,
+                titleVisibility: .visible
+            ) {
+                Button("Discard Changes", role: .destructive) {
+                    dismiss()
+                }
+                Button("Keep Editing", role: .cancel) {}
             }
         }
     }

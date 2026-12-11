@@ -360,6 +360,8 @@ final class KeyboardViewModel {
     @ObservationIgnored private var cohereLiveWarmupTask: Task<Void, Never>?
     @ObservationIgnored private var pipelineTask: Task<Void, Never>?
     @ObservationIgnored private var statusResetTask: Task<Void, Never>?
+    @ObservationIgnored private var retryableAudioExpiryTask: Task<Void, Never>?
+    @ObservationIgnored private let retryableAudioTTL: Duration
 
     @ObservationIgnored private var impactGenerators: [UIImpactFeedbackGenerator.FeedbackStyle: UIImpactFeedbackGenerator] = [:]
     @ObservationIgnored private lazy var notificationGenerator = UINotificationFeedbackGenerator()
@@ -380,12 +382,14 @@ final class KeyboardViewModel {
         privateCloudCacheClearer: @escaping @Sendable () -> Void = {
             ApplePrivateCloudCleaner.clearPrewarmedSession()
         },
-        autoStartDelay: Duration = .zero
+        autoStartDelay: Duration = .zero,
+        retryableAudioTTL: Duration = .seconds(30)
     ) {
         self.settingsStore = settingsStore
         self.pipeline = pipeline
         self.webCapture = webCapture
         self.localTranscriber = localTranscriber
+        self.retryableAudioTTL = retryableAudioTTL
         if let localTranscriberWithEngine {
             self.localTranscriberWithEngine = localTranscriberWithEngine
             self.usesDefaultLocalSTTRunner = false
@@ -589,6 +593,16 @@ final class KeyboardViewModel {
         } else if let streamSession = activeStreamingSession, streamSession.hasInserted {
             _ = streamSession.rollbackOnDisappear(on: proxyProvider?())
             hasStreamedPartialText = false
+        }
+        // Delete any failed retryable WAV as soon as the user leaves this keyboard session so
+        // temporary audio is never retained across apps or retried into a different field.
+        if !state.isActiveCapture && !state.isProcessing {
+            clearRetryableAudio()
+            if case .error = state {
+                statusResetTask?.cancel()
+                statusResetTask = nil
+                state = .idle
+            }
         }
     }
 
@@ -831,6 +845,8 @@ final class KeyboardViewModel {
 
         statusResetTask?.cancel()
         statusResetTask = nil
+        retryableAudioExpiryTask?.cancel()
+        retryableAudioExpiryTask = nil
         sessionID &+= 1
         let currentSession = sessionID
         state = .transcribing
@@ -1387,9 +1403,12 @@ final class KeyboardViewModel {
                 }
                 self.pipelineTask = nil
                 self.triggerNotification(.error)
-                // Keep retryableWavURL on network/API errors so user can tap Retry without re-speaking.
+                // Keep retryableWavURL briefly on network/API errors so user can tap Retry without
+                // re-speaking, while expiring the temporary WAV independently of error readability.
                 let isRetryable = Self.isRetryableError(error)
-                if !isRetryable {
+                if isRetryable {
+                    self.scheduleRetryableAudioExpiry(for: currentSession)
+                } else {
                     self.clearRetryableAudio()
                 }
                 self.showTransientError(
@@ -1400,7 +1419,20 @@ final class KeyboardViewModel {
         }
     }
 
+    private func scheduleRetryableAudioExpiry(for expectedSession: UInt64) {
+        retryableAudioExpiryTask?.cancel()
+        let ttl = retryableAudioTTL
+        retryableAudioExpiryTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: ttl)
+            guard let self, !Task.isCancelled else { return }
+            guard self.sessionID == expectedSession, !self.state.isProcessing else { return }
+            self.clearRetryableAudio()
+        }
+    }
+
     private func clearRetryableAudio() {
+        retryableAudioExpiryTask?.cancel()
+        retryableAudioExpiryTask = nil
         if let url = retryableWavURL {
             try? FileManager.default.removeItem(at: url)
             retryableWavURL = nil

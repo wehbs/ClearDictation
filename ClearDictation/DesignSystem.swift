@@ -115,8 +115,8 @@ enum AppTheme {
         dark: ClearDictationPalette.success
     ))
 
-    static let cardRadius: CGFloat = 18
-    static let controlRadius: CGFloat = 12
+    static let cardRadius: CGFloat = 24
+    static let controlRadius: CGFloat = 14
     static let pageMargin: CGFloat = 16
     static let maxColumnWidth: CGFloat = 500
 }
@@ -172,8 +172,8 @@ struct PlainStatusDot: View {
     }
 }
 
-/// Adaptive rounded card (`bgBase`, 18 pt continuous corners) with a crisp hairline stroke
-/// that strengthens automatically when Increase Contrast is enabled.
+/// Adaptive rounded card (`bgBase`, 24 pt continuous corners matching iOS 27 grouped lists)
+/// with a crisp hairline stroke that strengthens automatically when Increase Contrast is enabled.
 struct PlainCard<Content: View>: View {
     @Environment(\.displayScale) private var displayScale
     @Environment(\.colorSchemeContrast) private var colorSchemeContrast
@@ -297,7 +297,8 @@ struct PlainLinkRow: View {
         .padding(.vertical, 10)
         .frame(minHeight: minHeight)
         .contentShape(Rectangle())
-        .accessibilityElement(children: .combine)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(title)
         .accessibilityValue(statusText ?? "")
     }
 
@@ -371,33 +372,53 @@ struct PlainToastBanner: View {
     var onAction: (() -> Void)? = nil
 
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
     var body: some View {
-        HStack(spacing: 10) {
+        let messageContent = HStack(alignment: dynamicTypeSize.isAccessibilitySize ? .top : .center, spacing: 10) {
             PlainStatusDot(color: isError ? AppTheme.danger : AppTheme.success, size: 7)
+                .padding(.top, dynamicTypeSize.isAccessibilitySize ? 8 : 0)
             Text(message)
                 .font(.subheadline.weight(.medium))
                 .foregroundStyle(AppTheme.textBase)
-                .lineLimit(2)
+                .lineLimit(dynamicTypeSize.isAccessibilitySize ? 4 : 2)
                 .multilineTextAlignment(.leading)
+                .fixedSize(horizontal: false, vertical: true)
+        }
 
+        let actionButton = Group {
             if let actionTitle, let onAction {
                 Button(action: onAction) {
                     Text(actionTitle)
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(AppTheme.textContrast)
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 6)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 8)
                         .background(AppTheme.bgContrast, in: Capsule())
-                        .frame(minHeight: 36)
+                        .frame(minHeight: dynamicTypeSize.isAccessibilitySize ? 44 : 36)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(PlainActionButtonStyle())
             }
         }
+
+        Group {
+            if dynamicTypeSize.isAccessibilitySize && actionTitle != nil {
+                VStack(alignment: .leading, spacing: 10) {
+                    messageContent
+                    actionButton
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+            } else {
+                HStack(spacing: 10) {
+                    messageContent
+                    actionButton
+                }
+            }
+        }
         .padding(.leading, 14)
-        .padding(.trailing, actionTitle != nil ? 8 : 14)
-        .padding(.vertical, actionTitle != nil ? 6 : 10)
+        .padding(.trailing, actionTitle != nil && !dynamicTypeSize.isAccessibilitySize ? 8 : 14)
+        .padding(.vertical, actionTitle != nil && !dynamicTypeSize.isAccessibilitySize ? 6 : 10)
         .background(
             AppTheme.layer02,
             in: RoundedRectangle(cornerRadius: 22, style: .continuous)

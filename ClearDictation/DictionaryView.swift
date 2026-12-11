@@ -426,57 +426,87 @@ struct DictionaryView: View {
             }
 
             if showActions {
-                let actions = Group {
-                    Button(action: onPrimaryAction) {
-                        HStack(spacing: 6) {
-                            Image(systemName: "plus")
-                                .accessibilityHidden(true)
-                            Text(primaryTitle)
-                        }
-                        .font(.footnote.weight(.semibold))
-                        .lineLimit(1)
-                        .fixedSize()
-                        .foregroundStyle(AppTheme.textContrast)
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 8)
-                        .background(AppTheme.bgContrast, in: Capsule())
-                        .frame(minHeight: 44)
-                        .contentShape(Rectangle())
-                    }
-                    .buttonStyle(PlainActionButtonStyle())
-
-                    Button {
-                        isImportingTemplate = true
-                    } label: {
-                        HStack(spacing: 6) {
-                            Image(systemName: "square.and.arrow.down")
-                                .accessibilityHidden(true)
-                            Text("Import Template")
-                        }
-                        .font(.footnote.weight(.medium))
-                        .lineLimit(1)
-                        .fixedSize()
-                        .foregroundStyle(AppTheme.textBase)
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 8)
-                        .background(AppTheme.layer02, in: Capsule())
-                        .frame(minHeight: 44)
-                        .contentShape(Rectangle())
-                    }
-                    .buttonStyle(PlainActionButtonStyle())
-                }
-
                 if dynamicTypeSize.isAccessibilitySize {
-                    VStack(alignment: .leading, spacing: 8) { actions }
+                    VStack(alignment: .leading, spacing: 8) {
+                        emptyStateActionButtons(
+                            primaryTitle: primaryTitle,
+                            singleLine: false,
+                            onPrimaryAction: onPrimaryAction
+                        )
+                    }
                 } else {
                     ViewThatFits(in: .horizontal) {
-                        HStack(spacing: 10) { actions }
-                        VStack(alignment: .leading, spacing: 8) { actions }
+                        HStack(spacing: 10) {
+                            emptyStateActionButtons(
+                                primaryTitle: primaryTitle,
+                                singleLine: true,
+                                onPrimaryAction: onPrimaryAction
+                            )
+                        }
+                        VStack(alignment: .leading, spacing: 8) {
+                            emptyStateActionButtons(
+                                primaryTitle: primaryTitle,
+                                singleLine: false,
+                                onPrimaryAction: onPrimaryAction
+                            )
+                        }
                     }
                 }
             }
         }
         .padding(.vertical, 6)
+    }
+
+    @ViewBuilder
+    private func emptyStateActionButtons(
+        primaryTitle: String,
+        singleLine: Bool,
+        onPrimaryAction: @escaping () -> Void
+    ) -> some View {
+        let shape = RoundedRectangle(
+            cornerRadius: singleLine ? 999 : 16,
+            style: .continuous
+        )
+
+        Button(action: onPrimaryAction) {
+            HStack(spacing: 6) {
+                Image(systemName: "plus")
+                    .accessibilityHidden(true)
+                Text(primaryTitle)
+                    .multilineTextAlignment(.leading)
+            }
+            .font(.footnote.weight(.semibold))
+            .lineLimit(singleLine ? 1 : nil)
+            .fixedSize(horizontal: singleLine, vertical: true)
+            .foregroundStyle(AppTheme.textContrast)
+            .padding(.horizontal, 14)
+            .padding(.vertical, 10)
+            .frame(maxWidth: singleLine ? nil : .infinity, minHeight: 44, alignment: singleLine ? .center : .leading)
+            .background(AppTheme.bgContrast, in: shape)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(PlainActionButtonStyle())
+
+        Button {
+            isImportingTemplate = true
+        } label: {
+            HStack(spacing: 6) {
+                Image(systemName: "square.and.arrow.down")
+                    .accessibilityHidden(true)
+                Text("Import Template")
+                    .multilineTextAlignment(.leading)
+            }
+            .font(.footnote.weight(.medium))
+            .lineLimit(singleLine ? 1 : nil)
+            .fixedSize(horizontal: singleLine, vertical: true)
+            .foregroundStyle(AppTheme.textBase)
+            .padding(.horizontal, 14)
+            .padding(.vertical, 10)
+            .frame(maxWidth: singleLine ? nil : .infinity, minHeight: 44, alignment: singleLine ? .center : .leading)
+            .background(AppTheme.layer02, in: shape)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(PlainActionButtonStyle())
     }
 
     // MARK: - Dictionary Selector Pills
@@ -583,6 +613,8 @@ private struct DictionaryEditorSheet: View {
 
     let title: String
     let termPlaceholder: String
+    let initialTerm: String
+    let initialRule: String
     let onSave: (String, String) -> Void
     let onDelete: (() -> Void)?
 
@@ -590,6 +622,7 @@ private struct DictionaryEditorSheet: View {
     @FocusState private var focusedField: Field?
     @State private var term: String
     @State private var rule: String
+    @State private var showDiscardConfirmation = false
 
     init(
         title: String,
@@ -601,6 +634,8 @@ private struct DictionaryEditorSheet: View {
     ) {
         self.title = title
         self.termPlaceholder = termPlaceholder
+        self.initialTerm = initialTerm
+        self.initialRule = initialRule
         self.onSave = onSave
         self.onDelete = onDelete
         _term = State(initialValue: initialTerm)
@@ -609,6 +644,10 @@ private struct DictionaryEditorSheet: View {
 
     private var canSave: Bool {
         !term.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    private var hasUnsavedChanges: Bool {
+        term != initialTerm || rule != initialRule
     }
 
     var body: some View {
@@ -665,7 +704,13 @@ private struct DictionaryEditorSheet: View {
             }
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("Cancel") { dismiss() }
+                    Button("Cancel") {
+                        if hasUnsavedChanges {
+                            showDiscardConfirmation = true
+                        } else {
+                            dismiss()
+                        }
+                    }
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Save") {
@@ -676,12 +721,25 @@ private struct DictionaryEditorSheet: View {
                     .disabled(!canSave)
                 }
             }
+            .interactiveDismissDisabled(hasUnsavedChanges)
+            .confirmationDialog(
+                "Discard unsaved changes?",
+                isPresented: $showDiscardConfirmation,
+                titleVisibility: .visible
+            ) {
+                Button("Discard Changes", role: .destructive) {
+                    dismiss()
+                }
+                Button("Keep Editing", role: .cancel) {}
+            }
         }
     }
 }
 
 private struct CustomDictionaryConfigSheet: View {
     let title: String
+    let initialName: String
+    let initialStylesSet: Set<DictationStyle>
     let onSave: (String, [DictationStyle]) -> Void
     let onDelete: (() -> Void)?
 
@@ -689,6 +747,7 @@ private struct CustomDictionaryConfigSheet: View {
     @State private var name: String
     @State private var selectedStyles: Set<DictationStyle>
     @State private var showDeleteConfirmation = false
+    @State private var showDiscardConfirmation = false
 
     init(
         title: String,
@@ -698,6 +757,8 @@ private struct CustomDictionaryConfigSheet: View {
         onDelete: (() -> Void)?
     ) {
         self.title = title
+        self.initialName = initialName
+        self.initialStylesSet = Set(initialLinkedStyles)
         self.onSave = onSave
         self.onDelete = onDelete
         _name = State(initialValue: initialName)
@@ -706,6 +767,10 @@ private struct CustomDictionaryConfigSheet: View {
 
     private var canSave: Bool {
         !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    private var hasUnsavedChanges: Bool {
+        name != initialName || selectedStyles != initialStylesSet
     }
 
     var body: some View {
@@ -780,7 +845,13 @@ private struct CustomDictionaryConfigSheet: View {
             }
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("Cancel") { dismiss() }
+                    Button("Cancel") {
+                        if hasUnsavedChanges {
+                            showDiscardConfirmation = true
+                        } else {
+                            dismiss()
+                        }
+                    }
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Save") {
@@ -791,6 +862,17 @@ private struct CustomDictionaryConfigSheet: View {
                     .fontWeight(.semibold)
                     .disabled(!canSave)
                 }
+            }
+            .interactiveDismissDisabled(hasUnsavedChanges)
+            .confirmationDialog(
+                "Discard unsaved changes?",
+                isPresented: $showDiscardConfirmation,
+                titleVisibility: .visible
+            ) {
+                Button("Discard Changes", role: .destructive) {
+                    dismiss()
+                }
+                Button("Keep Editing", role: .cancel) {}
             }
             .alert(
                 "Delete Dictionary?",
@@ -928,7 +1010,7 @@ struct TemplateImportSheet: View {
     private var headerSummaryCard: some View {
         PlainCard {
             HStack(spacing: 12) {
-                Image(systemName: template.kind == .snippets ? "bolt.horizontal" : "text.book.closed")
+                Image(systemName: template.kind == .snippets ? "text.quote" : "text.book.closed")
                     .font(.body.weight(.semibold))
                     .foregroundStyle(AppTheme.textBase)
                     .frame(width: iconTileSize, height: iconTileSize)

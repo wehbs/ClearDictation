@@ -38,6 +38,7 @@ final class AppViewModel {
     }
 
     private let settingsStore: DictationSettingsStore
+    @ObservationIgnored weak var undoManager: UndoManager?
     @ObservationIgnored private var configSaveTask: Task<Void, Never>?
     @ObservationIgnored private var toastTask: Task<Void, Never>?
     @ObservationIgnored private var lastPersistedConfig: DictationConfig
@@ -213,7 +214,28 @@ final class AppViewModel {
         config.customDictionaries.first { $0.id == id }
     }
 
-    // MARK: - Toast Feedback
+    // MARK: - Toast Feedback & Durable Undo
+
+    private final class UndoToken {
+        var consumed = false
+    }
+
+    private func registerDestructiveUndo(
+        actionName: String,
+        restore: @escaping @MainActor () -> Void
+    ) -> () -> Void {
+        let token = UndoToken()
+        let performOnce: @MainActor () -> Void = {
+            guard !token.consumed else { return }
+            token.consumed = true
+            restore()
+        }
+        undoManager?.registerUndo(withTarget: self) { _ in
+            performOnce()
+        }
+        undoManager?.setActionName(actionName)
+        return performOnce
+    }
 
     func showToast(
         _ message: String,
@@ -226,9 +248,14 @@ final class AppViewModel {
         toastActionTitle = actionTitle
         toastActionHandler = action
         toastMessage = message
-        AccessibilityNotification.Announcement(message).post()
+        let announcement = if let actionTitle {
+            "\(message). \(actionTitle) available."
+        } else {
+            message
+        }
+        AccessibilityNotification.Announcement(announcement).post()
         let durationSeconds: Double = if action != nil {
-            4.5
+            7.5
         } else if isError {
             3.0
         } else {
@@ -466,9 +493,10 @@ final class AppViewModel {
         }
         guard let removedRule else { return }
         saveConfig()
-        showToast("Deleted \"\(term)\"", actionTitle: "Undo") { [weak self] in
+        let undoAction = registerDestructiveUndo(actionName: "Delete Term") { [weak self] in
             self?.upsertVocabularyTerm(in: selection, originalTerm: nil, term: term, rule: removedRule)
         }
+        showToast("Deleted \"\(term)\"", actionTitle: "Undo", action: undoAction)
     }
 
     func moveVocabularyTerm(
@@ -571,7 +599,7 @@ final class AppViewModel {
         guard let removed = config.snippets.first(where: { $0.id == id }) else { return }
         config.snippets.removeAll { $0.id == id }
         saveConfig()
-        showToast("Deleted snippet", actionTitle: "Undo") { [weak self] in
+        let undoAction = registerDestructiveUndo(actionName: "Delete Snippet") { [weak self] in
             guard let self else { return }
             if !self.config.snippets.contains(where: { $0.id == removed.id }) {
                 self.config.snippets.append(removed)
@@ -579,6 +607,7 @@ final class AppViewModel {
                 self.showToast("Restored snippet")
             }
         }
+        showToast("Deleted snippet", actionTitle: "Undo", action: undoAction)
     }
 
     func clearSnippets() {
@@ -777,12 +806,13 @@ final class AppViewModel {
     func deleteHistoryItem(_ item: DictationHistoryItem) {
         settingsStore.deleteHistoryItem(id: item.id)
         history.removeAll { $0.id == item.id }
-        showToast("Deleted recording", actionTitle: "Undo") { [weak self] in
+        let undoAction = registerDestructiveUndo(actionName: "Delete Recording") { [weak self] in
             guard let self else { return }
             self.settingsStore.restoreHistoryItem(item)
             self.refreshHistory()
             self.showToast("Restored recording")
         }
+        showToast("Deleted recording", actionTitle: "Undo", action: undoAction)
     }
 
     func historyItem(for id: UUID) -> DictationHistoryItem? {
