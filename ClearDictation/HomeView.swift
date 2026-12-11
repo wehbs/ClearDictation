@@ -3,6 +3,7 @@ import SwiftUI
 
 struct HomeView: View {
     @Bindable var viewModel: AppViewModel
+    let pages: Namespace.ID
     @State private var localModels = CohereNanoDownloadManager.shared
 
     var body: some View {
@@ -12,7 +13,7 @@ struct HomeView: View {
             } else {
                 GeometryReader { bounds in
                     ScrollView {
-                        VStack(spacing: 16) {
+                        VStack(spacing: 12) {
                             if let held = viewModel.heldDictation {
                                 HeldTextView(viewModel: viewModel, held: held)
                                     .padding(.horizontal, AppTheme.pageMargin)
@@ -24,8 +25,15 @@ struct HomeView: View {
                             }
 
                             Spacer(minLength: 0)
-                            VStack(spacing: 12) {
-                                ScratchpadStart(viewModel: viewModel)
+                            VStack(spacing: 8) {
+                                Text("Clear \(Text("Dictation").italic().foregroundStyle(AppTheme.accent))")
+                                    .font(.system(.largeTitle, design: .serif, weight: .semibold))
+                                    .tracking(-1.2)
+                                    .multilineTextAlignment(.center)
+                                    .accessibilityAddTraits(.isHeader)
+                                    .padding(.horizontal, AppTheme.pageMargin)
+                                    .padding(.bottom, 10)
+                                ScratchpadStart(viewModel: viewModel, compact: bounds.size.height < 700)
                                 WritingOptions(viewModel: viewModel)
                             }
                             Spacer(minLength: 0)
@@ -41,17 +49,7 @@ struct HomeView: View {
             }
         }
         .background(AppTheme.bgDeep.ignoresSafeArea())
-        .navigationTitle(viewModel.isEditingScratchpad ? "Scratchpad" : "Clear Dictation")
-        .navigationBarTitleDisplayMode(viewModel.isEditingScratchpad ? .inline : .large)
-        .toolbar {
-            if !viewModel.isEditingScratchpad {
-                ToolbarItem(placement: .topBarTrailing) {
-                    NavigationLink(value: AppRoute.settings) {
-                        Label("Settings", systemImage: "gearshape")
-                    }
-                }
-            }
-        }
+        .toolbar(.hidden, for: .navigationBar)
         .onAppear {
             viewModel.refreshLiveState()
             localModels.refreshStatus()
@@ -63,14 +61,22 @@ struct HomeView: View {
             NavigationLink(value: AppRoute.dictionary) {
                 PlainLinkRow(title: "Dictionary", icon: "text.book.closed")
             }
+            .matchedTransitionSource(id: AppRoute.dictionary, in: pages)
             PlainDivider(leading: 52)
             NavigationLink(value: AppRoute.snippets) {
                 PlainLinkRow(title: "Snippets", icon: "text.quote")
             }
+            .matchedTransitionSource(id: AppRoute.snippets, in: pages)
             PlainDivider(leading: 52)
             NavigationLink(value: AppRoute.history) {
                 PlainLinkRow(title: "History", icon: "clock")
             }
+            .matchedTransitionSource(id: AppRoute.history, in: pages)
+            PlainDivider(leading: 52)
+            NavigationLink(value: AppRoute.settings) {
+                PlainLinkRow(title: "Settings", icon: "gearshape")
+            }
+            .matchedTransitionSource(id: AppRoute.settings, in: pages)
         }
         .buttonStyle(PlainRowButtonStyle())
         .frame(maxWidth: AppTheme.maxColumnWidth)
@@ -80,6 +86,7 @@ struct HomeView: View {
 
 private struct ScratchpadStart: View {
     let viewModel: AppViewModel
+    let compact: Bool
     @Environment(\.dynamicTypeSize) private var typeSize
 
     private var actionTitle: LocalizedStringKey {
@@ -94,9 +101,9 @@ private struct ScratchpadStart: View {
                 if needsSetup { viewModel.isOnboardingPresented = true }
                 else { viewModel.showScratchpad() }
             } label: {
-                VStack(spacing: 36) {
+                VStack(spacing: compact ? 20 : 30) {
                     VoiceTrace()
-                        .frame(height: typeSize.isAccessibilitySize ? 78 : 144)
+                        .frame(height: typeSize.isAccessibilitySize ? 78 : (compact ? 110 : 144))
 
                     HStack {
                         if !typeSize.isAccessibilitySize {

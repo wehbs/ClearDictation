@@ -5,6 +5,7 @@ import SwiftUI
 
 struct SettingsPage: View {
     @Bindable var viewModel: AppViewModel
+    let pages: Namespace.ID
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @State private var localModels = CohereNanoDownloadManager.shared
     @Environment(\.openURL) private var openURL
@@ -209,6 +210,7 @@ struct SettingsPage: View {
                         icon: "doc.text"
                     )
                 }
+                .matchedTransitionSource(id: AppRoute.licenses, in: pages)
                 .buttonStyle(PlainRowButtonStyle())
             }
         }
@@ -608,6 +610,7 @@ struct SettingsPage: View {
 
 struct HistoryPage: View {
     @Bindable var viewModel: AppViewModel
+    let pages: Namespace.ID
     @State private var searchText = ""
     @State private var showClearConfirmation = false
 
@@ -625,13 +628,27 @@ struct HistoryPage: View {
     var body: some View {
         let recordings = filteredHistory
 
-        List {
+        LibraryPage(title: "History") {
             Section {
                 Toggle("Save on This iPhone", isOn: $viewModel.config.saveHistory)
                     .foregroundStyle(AppTheme.textBase)
                     .tint(AppTheme.success)
             }
             .listRowBackground(AppTheme.bgBase)
+
+            if !viewModel.history.isEmpty || !searchText.isEmpty {
+                LibrarySearch(text: $searchText, prompt: "Search dictations") {
+                    if !viewModel.history.isEmpty {
+                        Button(role: .destructive) {
+                            showClearConfirmation = true
+                        } label: {
+                            Image(systemName: "trash").frame(width: 44, height: 44)
+                        }
+                        .accessibilityLabel("Clear All")
+                        .tint(AppTheme.danger)
+                    }
+                }
+            }
 
             Section {
                 if recordings.isEmpty {
@@ -652,6 +669,7 @@ struct HistoryPage: View {
                             }
                             .padding(.vertical, 4)
                         }
+                        .matchedTransitionSource(id: AppRoute.historyDetail(item.id), in: pages)
                         .swipeActions(edge: .trailing, allowsFullSwipe: true) {
                             Button(role: .destructive) {
                                 viewModel.deleteHistoryItem(item)
@@ -682,25 +700,6 @@ struct HistoryPage: View {
             }
             .listRowBackground(AppTheme.bgBase)
             .listRowSeparatorTint(AppTheme.borderWeak)
-        }
-        .listStyle(.insetGrouped)
-        .scrollContentBackground(.hidden)
-        .scrollDismissesKeyboard(.interactively)
-        .background(AppTheme.bgDeep.ignoresSafeArea())
-        .navigationTitle("History")
-        .navigationBarTitleDisplayMode(.large)
-        .searchable(text: $searchText, prompt: "Search dictations")
-        .toolbar {
-            if !viewModel.history.isEmpty {
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button(role: .destructive) {
-                        showClearConfirmation = true
-                    } label: {
-                        Label("Clear All", systemImage: "trash")
-                    }
-                    .tint(AppTheme.danger)
-                }
-            }
         }
         .onAppear {
             viewModel.refreshLiveState()
@@ -926,7 +925,7 @@ private struct HistoryDetailView: View {
                 }
             )
             .tint(AppTheme.accent)
-            .presentationDetents([.medium, .large])
+            .presentationDetents(AppTheme.editorDetents)
             .presentationDragIndicator(.visible)
         }
         .onDisappear {
@@ -986,12 +985,10 @@ private struct HistoryQuickAddDictionarySheet: View {
     let customDictionaries: [CustomDictionary]
     let onSave: (DictionarySelection, String, String) -> Void
 
-    @Environment(\.dismiss) private var dismiss
     @FocusState private var focusedField: Field?
     @State private var destination: DictionarySelection = .general
     @State private var term = ""
     @State private var rule = ""
-    @State private var showDiscardConfirmation = false
 
     private var canSave: Bool {
         !term.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -1003,101 +1000,74 @@ private struct HistoryQuickAddDictionarySheet: View {
     }
 
     var body: some View {
-        NavigationStack {
-            PlainPageScaffold(title: "Add to Dictionary") {
-                if !rawTranscript.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    PlainSectionHeader(title: "From Raw Transcript")
-                    PlainCard {
-                        Text(rawTranscript)
-                            .font(.footnote)
-                            .foregroundStyle(AppTheme.textMuted)
-                            .textSelection(.enabled)
-                            .lineLimit(4)
-                            .padding(14)
-                    }
-                }
-
-                PlainSectionHeader(title: "Spelling")
+        EditorPage(
+            title: "Add to Dictionary",
+            canSave: canSave,
+            hasUnsavedChanges: hasUnsavedChanges,
+            onSave: { onSave(destination, term, rule) }
+        ) {
+            if !rawTranscript.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                PlainSectionHeader(title: "From Raw Transcript")
                 PlainCard {
-                    TextField(
-                        "",
-                        text: $term,
-                        prompt: Text("Kirsten").foregroundStyle(AppTheme.textFaint)
-                    )
-                    .font(.body)
-                    .foregroundStyle(AppTheme.textBase)
-                    .autocorrectionDisabled()
-                    .submitLabel(.next)
-                    .focused($focusedField, equals: .term)
-                    .onSubmit { focusedField = .rule }
-                    .padding(16)
-                    .accessibilityLabel("Target spelling")
-                }
-
-                PlainSectionHeader(title: "Context")
-                PlainCard {
-                    TextField(
-                        "",
-                        text: $rule,
-                        prompt: Text("Optional pronunciation or rule").foregroundStyle(AppTheme.textFaint),
-                        axis: .vertical
-                    )
-                    .font(.subheadline)
-                    .foregroundStyle(AppTheme.textBase)
-                    .lineLimit(2...4)
-                    .focused($focusedField, equals: .rule)
-                    .padding(16)
-                    .accessibilityLabel("Context or rule")
-                }
-
-                if !customDictionaries.isEmpty {
-                    PlainSectionHeader(title: "Save To")
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 8) {
-                            destinationPill(title: "General", isSelected: destination == .general) {
-                                destination = .general
-                            }
-                            ForEach(customDictionaries) { dictionary in
-                                let target = DictionarySelection.custom(dictionary.id)
-                                destinationPill(title: dictionary.name, isSelected: destination == target) {
-                                    destination = target
-                                }
-                            }
-                        }
-                        .padding(.vertical, 2)
-                    }
-                    .scrollEdgeEffectHidden(true, for: .all)
+                    Text(rawTranscript)
+                        .font(.footnote)
+                        .foregroundStyle(AppTheme.textMuted)
+                        .textSelection(.enabled)
+                        .lineLimit(4)
+                        .padding(14)
                 }
             }
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("Cancel") {
-                        if hasUnsavedChanges {
-                            showDiscardConfirmation = true
-                        } else {
-                            dismiss()
+
+            PlainSectionHeader(title: "Spelling")
+            PlainCard {
+                TextField(
+                    "",
+                    text: $term,
+                    prompt: Text("Kirsten").foregroundStyle(AppTheme.textFaint)
+                )
+                .font(.body)
+                .foregroundStyle(AppTheme.textBase)
+                .autocorrectionDisabled()
+                .submitLabel(.next)
+                .focused($focusedField, equals: .term)
+                .onSubmit { focusedField = .rule }
+                .padding(16)
+                .accessibilityLabel("Target spelling")
+            }
+
+            PlainSectionHeader(title: "Context")
+            PlainCard {
+                TextField(
+                    "",
+                    text: $rule,
+                    prompt: Text("Optional pronunciation or rule").foregroundStyle(AppTheme.textFaint),
+                    axis: .vertical
+                )
+                .font(.subheadline)
+                .foregroundStyle(AppTheme.textBase)
+                .lineLimit(2...4)
+                .focused($focusedField, equals: .rule)
+                .padding(16)
+                .accessibilityLabel("Context or rule")
+            }
+
+            if !customDictionaries.isEmpty {
+                PlainSectionHeader(title: "Save To")
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        destinationPill(title: "General", isSelected: destination == .general) {
+                            destination = .general
+                        }
+                        ForEach(customDictionaries) { dictionary in
+                            let target = DictionarySelection.custom(dictionary.id)
+                            destinationPill(title: dictionary.name, isSelected: destination == target) {
+                                destination = target
+                            }
                         }
                     }
+                    .padding(.vertical, 2)
                 }
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("Save") {
-                        onSave(destination, term, rule)
-                        dismiss()
-                    }
-                    .fontWeight(.semibold)
-                    .disabled(!canSave)
-                }
-            }
-            .interactiveDismissDisabled(hasUnsavedChanges)
-            .confirmationDialog(
-                "Discard unsaved changes?",
-                isPresented: $showDiscardConfirmation,
-                titleVisibility: .visible
-            ) {
-                Button("Discard Changes", role: .destructive) {
-                    dismiss()
-                }
-                Button("Keep Editing", role: .cancel) {}
+                .scrollEdgeEffectHidden(true, for: .all)
             }
         }
     }

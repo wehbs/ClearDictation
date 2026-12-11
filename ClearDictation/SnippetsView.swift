@@ -33,15 +33,61 @@ struct SnippetsView: View {
         }
     }
 
+    private var actions: some View {
+        Menu {
+            if let exportTemplate = viewModel.makeSnippetsTemplate() {
+                ShareLink(
+                    item: ShareableClearDictTemplate(template: exportTemplate),
+                    preview: SharePreview(
+                        exportTemplate.suggestedFileName,
+                        image: Image(systemName: "text.quote")
+                    )
+                ) {
+                    Label("Share Snippets…", systemImage: "square.and.arrow.up")
+                }
+            }
+
+            Button {
+                isImportingTemplate = true
+            } label: {
+                Label("Import Template…", systemImage: "square.and.arrow.down")
+            }
+            if !viewModel.config.snippets.isEmpty {
+                Divider()
+                Button("Clear Snippets", systemImage: "trash", role: .destructive) {
+                    showClearConfirmation = true
+                }
+            }
+        } label: {
+            Image(systemName: "ellipsis").frame(width: 44, height: 44)
+        }
+        .accessibilityLabel("Snippet Actions")
+    }
+
     var body: some View {
         let allSnippets = viewModel.sortedSnippets
         let snippets = filteredSnippets
 
-        List {
+        LibraryPage(title: "Snippets") {
+            if !allSnippets.isEmpty || !searchText.isEmpty {
+                LibrarySearch(text: $searchText, prompt: "Search snippets") {
+                    Button {
+                        activeSheet = .addSnippet
+                    } label: {
+                        Image(systemName: "plus").frame(width: 44, height: 44)
+                    }
+                    .accessibilityLabel("Add Snippet")
+                    actions
+                }
+            }
             Section {
                 if snippets.isEmpty {
                     if allSnippets.isEmpty {
-                        LibraryStart(title: "Turn a phrase into longer text", action: "Add Snippet") {
+                        LibraryStart(
+                            title: "Turn a phrase into longer text",
+                            action: "Add Snippet",
+                            onImport: { isImportingTemplate = true }
+                        ) {
                             activeSheet = .addSnippet
                         }
                     } else {
@@ -109,47 +155,6 @@ struct SnippetsView: View {
             .listRowBackground(snippets.isEmpty ? Color.clear : AppTheme.bgBase)
             .listRowSeparatorTint(AppTheme.borderWeak)
         }
-        .listStyle(.insetGrouped)
-        .scrollContentBackground(.hidden)
-        .scrollDismissesKeyboard(.interactively)
-        .background(AppTheme.bgDeep.ignoresSafeArea())
-        .navigationTitle("Snippets")
-        .navigationBarTitleDisplayMode(.large)
-        .searchable(text: $searchText, prompt: "Search snippets")
-        .toolbar {
-            ToolbarItemGroup(placement: .topBarTrailing) {
-                if !allSnippets.isEmpty {
-                    Button("Add Snippet", systemImage: "plus") { activeSheet = .addSnippet }
-                }
-                Menu {
-                    if let exportTemplate = viewModel.makeSnippetsTemplate() {
-                        ShareLink(
-                            item: ShareableClearDictTemplate(template: exportTemplate),
-                            preview: SharePreview(
-                                exportTemplate.suggestedFileName,
-                                image: Image(systemName: "text.quote")
-                            )
-                        ) {
-                            Label("Share Snippets…", systemImage: "square.and.arrow.up")
-                        }
-                    }
-
-                    Button {
-                        isImportingTemplate = true
-                    } label: {
-                        Label("Import Template…", systemImage: "square.and.arrow.down")
-                    }
-                    if !allSnippets.isEmpty {
-                        Divider()
-                        Button("Clear Snippets", systemImage: "trash", role: .destructive) {
-                            showClearConfirmation = true
-                        }
-                    }
-                } label: {
-                    Label("Snippet Actions", systemImage: "ellipsis")
-                }
-            }
-        }
         .onAppear {
             viewModel.refreshLiveState()
         }
@@ -197,7 +202,7 @@ struct SnippetsView: View {
                 }
             }
             .tint(AppTheme.accent)
-            .presentationDetents([.medium, .large])
+            .presentationDetents(AppTheme.editorDetents)
             .presentationDragIndicator(.visible)
         }
         .alert("Clear All Snippets?", isPresented: $showClearConfirmation) {
@@ -224,7 +229,6 @@ private struct SnippetEditorSheet: View {
     @FocusState private var focusedField: Field?
     @State private var trigger: String
     @State private var expansion: String
-    @State private var showDiscardConfirmation = false
 
     init(
         title: String,
@@ -252,87 +256,60 @@ private struct SnippetEditorSheet: View {
     }
 
     var body: some View {
-        NavigationStack {
-            PlainPageScaffold(title: title) {
-                PlainSectionHeader(title: "Say")
-                PlainCard {
-                    TextField(
-                        "",
-                        text: $trigger,
-                        prompt: Text("My email").foregroundStyle(AppTheme.textFaint)
-                    )
-                    .font(.body)
-                    .foregroundStyle(AppTheme.textBase)
-                    .submitLabel(.next)
-                    .focused($focusedField, equals: .trigger)
-                    .onSubmit { focusedField = .expansion }
-                    .padding(16)
-                    .accessibilityLabel("Spoken trigger")
-                }
-
-                PlainSectionHeader(title: "Insert")
-                PlainCard {
-                    TextField(
-                        "",
-                        text: $expansion,
-                        prompt: Text("me@example.com").foregroundStyle(AppTheme.textFaint),
-                        axis: .vertical
-                    )
-                    .font(.subheadline)
-                    .foregroundStyle(AppTheme.textBase)
-                    .autocorrectionDisabled()
-                    .textInputAutocapitalization(.never)
-                    .lineLimit(2...6)
-                    .focused($focusedField, equals: .expansion)
-                    .padding(16)
-                    .accessibilityLabel("Exact replacement")
-                }
-
-                if let onDelete {
-                    Button(role: .destructive) {
-                        onDelete()
-                        dismiss()
-                    } label: {
-                        Text("Delete Snippet")
-                            .font(.subheadline.weight(.medium))
-                            .foregroundStyle(AppTheme.danger)
-                            .padding(.vertical, 12)
-                            .frame(maxWidth: .infinity, minHeight: 46)
-                            .background(AppTheme.dangerSurface, in: RoundedRectangle(cornerRadius: AppTheme.controlRadius, style: .continuous))
-                    }
-                    .buttonStyle(PlainActionButtonStyle())
-                    .padding(.top, 8)
-                }
+        EditorPage(
+            title: title,
+            canSave: canSave,
+            hasUnsavedChanges: hasUnsavedChanges,
+            onSave: { onSave(trigger, expansion) }
+        ) {
+            PlainSectionHeader(title: "Say")
+            PlainCard {
+                TextField(
+                    "",
+                    text: $trigger,
+                    prompt: Text("My email").foregroundStyle(AppTheme.textFaint)
+                )
+                .font(.body)
+                .foregroundStyle(AppTheme.textBase)
+                .submitLabel(.next)
+                .focused($focusedField, equals: .trigger)
+                .onSubmit { focusedField = .expansion }
+                .padding(16)
+                .accessibilityLabel("Spoken trigger")
             }
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("Cancel") {
-                        if hasUnsavedChanges {
-                            showDiscardConfirmation = true
-                        } else {
-                            dismiss()
-                        }
-                    }
-                }
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("Save") {
-                        onSave(trigger, expansion)
-                        dismiss()
-                    }
-                    .fontWeight(.semibold)
-                    .disabled(!canSave)
-                }
+
+            PlainSectionHeader(title: "Insert")
+            PlainCard {
+                TextField(
+                    "",
+                    text: $expansion,
+                    prompt: Text("me@example.com").foregroundStyle(AppTheme.textFaint),
+                    axis: .vertical
+                )
+                .font(.subheadline)
+                .foregroundStyle(AppTheme.textBase)
+                .autocorrectionDisabled()
+                .textInputAutocapitalization(.never)
+                .lineLimit(2...6)
+                .focused($focusedField, equals: .expansion)
+                .padding(16)
+                .accessibilityLabel("Exact replacement")
             }
-            .interactiveDismissDisabled(hasUnsavedChanges)
-            .confirmationDialog(
-                "Discard unsaved changes?",
-                isPresented: $showDiscardConfirmation,
-                titleVisibility: .visible
-            ) {
-                Button("Discard Changes", role: .destructive) {
+
+            if let onDelete {
+                Button(role: .destructive) {
+                    onDelete()
                     dismiss()
+                } label: {
+                    Text("Delete Snippet")
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(AppTheme.danger)
+                        .padding(.vertical, 12)
+                        .frame(maxWidth: .infinity, minHeight: 46)
+                        .background(AppTheme.dangerSurface, in: RoundedRectangle(cornerRadius: AppTheme.controlRadius, style: .continuous))
                 }
-                Button("Keep Editing", role: .cancel) {}
+                .buttonStyle(PlainActionButtonStyle())
+                .padding(.top, 8)
             }
         }
     }

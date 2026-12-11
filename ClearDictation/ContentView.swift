@@ -2,27 +2,31 @@ import SwiftUI
 
 struct ContentView: View {
     @Bindable var viewModel: AppViewModel
+    @Namespace private var pages
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.undoManager) private var undoManager
 
     var body: some View {
         NavigationStack(path: $viewModel.navigationPath) {
-            HomeView(viewModel: viewModel)
+            HomeView(viewModel: viewModel, pages: pages)
                 .navigationDestination(for: AppRoute.self) { route in
-                    switch route {
-                    case .settings:
-                        SettingsPage(viewModel: viewModel)
-                    case .licenses:
-                        ThirdPartyLicensesPage()
-                    case .dictionary:
-                        DictionaryView(viewModel: viewModel)
-                    case .snippets:
-                        SnippetsView(viewModel: viewModel)
-                    case .history:
-                        HistoryPage(viewModel: viewModel)
-                    case .historyDetail(let id):
-                        HistoryDetailDestination(viewModel: viewModel, itemID: id)
+                    Group {
+                        switch route {
+                        case .settings:
+                            SettingsPage(viewModel: viewModel, pages: pages)
+                        case .licenses:
+                            ThirdPartyLicensesPage()
+                        case .dictionary:
+                            DictionaryView(viewModel: viewModel)
+                        case .snippets:
+                            SnippetsView(viewModel: viewModel)
+                        case .history:
+                            HistoryPage(viewModel: viewModel, pages: pages)
+                        case .historyDetail(let id):
+                            HistoryDetailDestination(viewModel: viewModel, itemID: id)
+                        }
                     }
+                    .navigationTransition(.zoom(sourceID: route, in: pages))
                 }
         }
         .preferredColorScheme(.dark)

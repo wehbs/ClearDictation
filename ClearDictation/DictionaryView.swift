@@ -40,7 +40,7 @@ struct DictionaryView: View {
             }
         }
 
-        var supportsMediumDetent: Bool {
+        var isTermEditor: Bool {
             switch self {
             case .addWord, .editWord:
                 true
@@ -107,27 +107,72 @@ struct DictionaryView: View {
         return destinations
     }
 
-    var body: some View {
-        List {
-            Section {
-                Menu {
-                    Picker("Dictionary", selection: $viewModel.selectedDictionarySelection) {
-                        Text("General").tag(DictionarySelection.general)
-                        ForEach(viewModel.config.customDictionaries) { dictionary in
-                            Text(dictionary.name).tag(DictionarySelection.custom(dictionary.id))
-                        }
-                    }
-                    Divider()
-                    Button("New Dictionary", systemImage: "plus") { activeSheet = .createDictionary }
-                } label: {
-                    HStack {
-                        Text(activeDictionaryName)
-                            .font(.title3.weight(.semibold))
-                        Image(systemName: "chevron.up.chevron.down")
-                            .font(.footnote.weight(.semibold))
-                    }
-                    .frame(minHeight: 44)
+    private var actions: some View {
+        Menu {
+            if let exportTemplate = viewModel.makeTemplate(for: effectiveSelection) {
+                ShareLink(
+                    item: ShareableClearDictTemplate(template: exportTemplate),
+                    preview: SharePreview(
+                        exportTemplate.suggestedFileName,
+                        image: Image(systemName: "text.book.closed")
+                    )
+                ) {
+                    Label("Share \(activeDictionaryName)…", systemImage: "square.and.arrow.up")
                 }
+            }
+
+            Button {
+                isImportingTemplate = true
+            } label: {
+                Label("Import Template…", systemImage: "square.and.arrow.down")
+            }
+
+            if let custom = selectedCustomDictionary {
+                Divider()
+                Button {
+                    activeSheet = .editDictionary(custom)
+                } label: {
+                    Label("Edit \(custom.name)…", systemImage: "slider.horizontal.3")
+                }
+            }
+            if !allEntriesInSelection.isEmpty {
+                Divider()
+                Button("Clear Terms", systemImage: "trash", role: .destructive) {
+                    showClearConfirmation = true
+                }
+            }
+        } label: {
+            Image(systemName: "ellipsis").frame(width: 44, height: 44)
+        }
+        .accessibilityLabel("Dictionary Actions")
+    }
+
+    var body: some View {
+        LibraryPage(title: "Dictionary") {
+            Section {
+                HStack {
+                    Menu {
+                        Picker("Dictionary", selection: $viewModel.selectedDictionarySelection) {
+                            Text("General").tag(DictionarySelection.general)
+                            ForEach(viewModel.config.customDictionaries) { dictionary in
+                                Text(dictionary.name).tag(DictionarySelection.custom(dictionary.id))
+                            }
+                        }
+                        Divider()
+                        Button("New Dictionary", systemImage: "plus") { activeSheet = .createDictionary }
+                    } label: {
+                        HStack {
+                            Text(activeDictionaryName)
+                                .font(.title3.weight(.semibold))
+                            Image(systemName: "chevron.up.chevron.down")
+                                .font(.footnote.weight(.semibold))
+                        }
+                        .frame(minHeight: 44)
+                    }
+                    Spacer()
+                    actions
+                }
+                .buttonStyle(.borderless)
                 .listRowBackground(Color.clear)
                 .listRowInsets(EdgeInsets())
                 .listRowSeparator(.hidden)
@@ -153,60 +198,17 @@ struct DictionaryView: View {
                 }
             }
 
-            vocabularyListSections
-        }
-        .listStyle(.insetGrouped)
-        .scrollContentBackground(.hidden)
-        .scrollDismissesKeyboard(.interactively)
-        .background(AppTheme.bgDeep.ignoresSafeArea())
-        .navigationTitle("Dictionary")
-        .navigationBarTitleDisplayMode(.large)
-        .searchable(
-            text: $searchText,
-            prompt: "Search \(activeDictionaryName) terms"
-        )
-        .toolbar {
-            ToolbarItemGroup(placement: .topBarTrailing) {
-                if !allEntriesInSelection.isEmpty {
-                    Button("Add Term", systemImage: "plus") { activeSheet = .addWord }
-                }
-                Menu {
-                    if let exportTemplate = viewModel.makeTemplate(for: effectiveSelection) {
-                        ShareLink(
-                            item: ShareableClearDictTemplate(template: exportTemplate),
-                            preview: SharePreview(
-                                exportTemplate.suggestedFileName,
-                                image: Image(systemName: "text.book.closed")
-                            )
-                        ) {
-                            Label("Share \(activeDictionaryName)…", systemImage: "square.and.arrow.up")
-                        }
-                    }
-
+            if !allEntriesInSelection.isEmpty || !searchText.isEmpty {
+                LibrarySearch(text: $searchText, prompt: "Search \(activeDictionaryName) terms") {
                     Button {
-                        isImportingTemplate = true
+                        activeSheet = .addWord
                     } label: {
-                        Label("Import Template…", systemImage: "square.and.arrow.down")
+                        Image(systemName: "plus").frame(width: 44, height: 44)
                     }
-
-                    if let custom = selectedCustomDictionary {
-                        Divider()
-                        Button {
-                            activeSheet = .editDictionary(custom)
-                        } label: {
-                            Label("Edit \(custom.name)…", systemImage: "slider.horizontal.3")
-                        }
-                    }
-                    if !allEntriesInSelection.isEmpty {
-                        Divider()
-                        Button("Clear Terms", systemImage: "trash", role: .destructive) {
-                            showClearConfirmation = true
-                        }
-                    }
-                } label: {
-                    Label("Dictionary Actions", systemImage: "ellipsis")
+                    .accessibilityLabel("Add Term")
                 }
             }
+            vocabularyListSections
         }
         .onAppear {
             viewModel.refreshLiveState()
@@ -296,8 +298,8 @@ struct DictionaryView: View {
                 }
             }
             .tint(AppTheme.accent)
-            .presentationDetents(sheet.supportsMediumDetent ? [.medium, .large] : [.large])
-            .presentationDragIndicator(sheet.supportsMediumDetent ? .visible : .automatic)
+            .presentationDetents(sheet.isTermEditor ? AppTheme.editorDetents : [.large])
+            .presentationDragIndicator(sheet.isTermEditor ? .visible : .automatic)
         }
         .alert(
             "Clear \(activeDictionaryName) Terms?",
@@ -413,7 +415,6 @@ private struct DictionaryEditorSheet: View {
     @FocusState private var focusedField: Field?
     @State private var term: String
     @State private var rule: String
-    @State private var showDiscardConfirmation = false
 
     init(
         title: String,
@@ -442,86 +443,59 @@ private struct DictionaryEditorSheet: View {
     }
 
     var body: some View {
-        NavigationStack {
-            PlainPageScaffold(title: title) {
-                PlainSectionHeader(title: "Spelling")
-                PlainCard {
-                    TextField(
-                        "",
-                        text: $term,
-                        prompt: Text(termPlaceholder).foregroundStyle(AppTheme.textFaint)
-                    )
-                    .font(.body)
-                    .foregroundStyle(AppTheme.textBase)
-                    .autocorrectionDisabled()
-                    .submitLabel(.next)
-                    .focused($focusedField, equals: .term)
-                    .onSubmit { focusedField = .rule }
-                    .padding(16)
-                    .accessibilityLabel("Target spelling")
-                }
-
-                PlainSectionHeader(title: "Context")
-                PlainCard {
-                    TextField(
-                        "",
-                        text: $rule,
-                        prompt: Text("Optional pronunciation or rule").foregroundStyle(AppTheme.textFaint),
-                        axis: .vertical
-                    )
-                    .font(.subheadline)
-                    .foregroundStyle(AppTheme.textBase)
-                    .lineLimit(3...6)
-                    .focused($focusedField, equals: .rule)
-                    .padding(16)
-                    .accessibilityLabel("Context or rule")
-                }
-
-                if let onDelete {
-                    Button(role: .destructive) {
-                        onDelete()
-                        dismiss()
-                    } label: {
-                        Text("Delete Word")
-                            .font(.subheadline.weight(.medium))
-                            .foregroundStyle(AppTheme.danger)
-                            .padding(.vertical, 12)
-                            .frame(maxWidth: .infinity, minHeight: 46)
-                            .background(AppTheme.dangerSurface, in: RoundedRectangle(cornerRadius: AppTheme.controlRadius, style: .continuous))
-                    }
-                    .buttonStyle(PlainActionButtonStyle())
-                    .padding(.top, 8)
-                }
+        EditorPage(
+            title: title,
+            canSave: canSave,
+            hasUnsavedChanges: hasUnsavedChanges,
+            onSave: { onSave(term, rule) }
+        ) {
+            PlainSectionHeader(title: "Spelling")
+            PlainCard {
+                TextField(
+                    "",
+                    text: $term,
+                    prompt: Text(termPlaceholder).foregroundStyle(AppTheme.textFaint)
+                )
+                .font(.body)
+                .foregroundStyle(AppTheme.textBase)
+                .autocorrectionDisabled()
+                .submitLabel(.next)
+                .focused($focusedField, equals: .term)
+                .onSubmit { focusedField = .rule }
+                .padding(16)
+                .accessibilityLabel("Target spelling")
             }
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("Cancel") {
-                        if hasUnsavedChanges {
-                            showDiscardConfirmation = true
-                        } else {
-                            dismiss()
-                        }
-                    }
-                }
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("Save") {
-                        onSave(term, rule)
-                        dismiss()
-                    }
-                    .fontWeight(.semibold)
-                    .disabled(!canSave)
-                }
+
+            PlainSectionHeader(title: "Context")
+            PlainCard {
+                TextField(
+                    "",
+                    text: $rule,
+                    prompt: Text("Optional pronunciation or rule").foregroundStyle(AppTheme.textFaint),
+                    axis: .vertical
+                )
+                .font(.subheadline)
+                .foregroundStyle(AppTheme.textBase)
+                .lineLimit(3...6)
+                .focused($focusedField, equals: .rule)
+                .padding(16)
+                .accessibilityLabel("Context or rule")
             }
-            .interactiveDismissDisabled(hasUnsavedChanges)
-            .confirmationDialog(
-                "Discard unsaved changes?",
-                isPresented: $showDiscardConfirmation,
-                titleVisibility: .visible
-            ) {
-                Button("Discard Changes", role: .destructive) {
+
+            if let onDelete {
+                Button(role: .destructive) {
+                    onDelete()
                     dismiss()
+                } label: {
+                    Text("Delete Word")
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(AppTheme.danger)
+                        .padding(.vertical, 12)
+                        .frame(maxWidth: .infinity, minHeight: 46)
+                        .background(AppTheme.dangerSurface, in: RoundedRectangle(cornerRadius: AppTheme.controlRadius, style: .continuous))
                 }
-                Button("Keep Editing", role: .cancel) {}
+                .buttonStyle(PlainActionButtonStyle())
+                .padding(.top, 8)
             }
         }
     }
@@ -538,7 +512,6 @@ private struct CustomDictionaryConfigSheet: View {
     @State private var name: String
     @State private var selectedStyles: Set<DictationStyle>
     @State private var showDeleteConfirmation = false
-    @State private var showDiscardConfirmation = false
 
     init(
         title: String,
@@ -565,113 +538,85 @@ private struct CustomDictionaryConfigSheet: View {
     }
 
     var body: some View {
-        NavigationStack {
-            PlainPageScaffold(title: title) {
-                PlainSectionHeader(title: "Dictionary Name")
-                PlainCard {
-                    TextField(
-                        "",
-                        text: $name,
-                        prompt: Text("Clients").foregroundStyle(AppTheme.textFaint)
-                    )
-                    .font(.body)
-                    .foregroundStyle(AppTheme.textBase)
-                    .submitLabel(.done)
-                    .padding(16)
-                    .accessibilityLabel("Dictionary name")
-                }
-
-                PlainSectionHeader(title: "Linked Writing Styles")
-                PlainCard {
-                    ForEach(DictationStyle.allCases) { style in
-                        if style != DictationStyle.allCases.first {
-                            PlainDivider()
-                        }
-                        let isLinked = selectedStyles.contains(style)
-                        Button {
-                            if isLinked {
-                                selectedStyles.remove(style)
-                            } else {
-                                selectedStyles.insert(style)
-                            }
-                        } label: {
-                            HStack(spacing: 12) {
-                                Text(style.displayName)
-                                    .foregroundStyle(AppTheme.textBase)
-                                Spacer(minLength: 8)
-                                Image(systemName: isLinked ? "checkmark.circle.fill" : "circle")
-                                    .font(.title3.weight(.medium))
-                                    .foregroundStyle(isLinked ? AppTheme.textBase : AppTheme.textFaint)
-                                    .accessibilityHidden(true)
-                            }
-                            .padding(.horizontal, 16)
-                            .padding(.vertical, 12)
-                            .contentShape(Rectangle())
-                        }
-                        .buttonStyle(PlainRowButtonStyle())
-                        .accessibilityAddTraits(isLinked ? .isSelected : [])
-                    }
-                }
-
-                if onDelete != nil {
-                    Button(role: .destructive) {
-                        showDeleteConfirmation = true
-                    } label: {
-                        Text("Delete Dictionary")
-                            .font(.subheadline.weight(.medium))
-                            .foregroundStyle(AppTheme.danger)
-                            .padding(.vertical, 12)
-                            .frame(maxWidth: .infinity, minHeight: 46)
-                            .background(AppTheme.dangerSurface, in: RoundedRectangle(cornerRadius: AppTheme.controlRadius, style: .continuous))
-                    }
-                    .buttonStyle(PlainActionButtonStyle())
-                    .padding(.top, 8)
-                }
+        EditorPage(
+            title: title,
+            canSave: canSave,
+            hasUnsavedChanges: hasUnsavedChanges,
+            onSave: { onSave(name, CustomDictionary.normalizedStyles(Array(selectedStyles))) }
+        ) {
+            PlainSectionHeader(title: "Dictionary Name")
+            PlainCard {
+                TextField(
+                    "",
+                    text: $name,
+                    prompt: Text("Clients").foregroundStyle(AppTheme.textFaint)
+                )
+                .font(.body)
+                .foregroundStyle(AppTheme.textBase)
+                .submitLabel(.done)
+                .padding(16)
+                .accessibilityLabel("Dictionary name")
             }
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("Cancel") {
-                        if hasUnsavedChanges {
-                            showDiscardConfirmation = true
+
+            PlainSectionHeader(title: "Linked Writing Styles")
+            PlainCard {
+                ForEach(DictationStyle.allCases) { style in
+                    if style != DictationStyle.allCases.first {
+                        PlainDivider()
+                    }
+                    let isLinked = selectedStyles.contains(style)
+                    Button {
+                        if isLinked {
+                            selectedStyles.remove(style)
                         } else {
-                            dismiss()
+                            selectedStyles.insert(style)
                         }
+                    } label: {
+                        HStack(spacing: 12) {
+                            Text(style.displayName)
+                                .foregroundStyle(AppTheme.textBase)
+                            Spacer(minLength: 8)
+                            Image(systemName: isLinked ? "checkmark.circle.fill" : "circle")
+                                .font(.title3.weight(.medium))
+                                .foregroundStyle(isLinked ? AppTheme.textBase : AppTheme.textFaint)
+                                .accessibilityHidden(true)
+                        }
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 12)
+                        .contentShape(Rectangle())
                     }
-                }
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("Save") {
-                        let ordered = CustomDictionary.normalizedStyles(Array(selectedStyles))
-                        onSave(name, ordered)
-                        dismiss()
-                    }
-                    .fontWeight(.semibold)
-                    .disabled(!canSave)
+                    .buttonStyle(PlainRowButtonStyle())
+                    .accessibilityAddTraits(isLinked ? .isSelected : [])
                 }
             }
-            .interactiveDismissDisabled(hasUnsavedChanges)
-            .confirmationDialog(
-                "Discard unsaved changes?",
-                isPresented: $showDiscardConfirmation,
-                titleVisibility: .visible
-            ) {
-                Button("Discard Changes", role: .destructive) {
-                    dismiss()
+
+            if onDelete != nil {
+                Button(role: .destructive) {
+                    showDeleteConfirmation = true
+                } label: {
+                    Text("Delete Dictionary")
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(AppTheme.danger)
+                        .padding(.vertical, 12)
+                        .frame(maxWidth: .infinity, minHeight: 46)
+                        .background(AppTheme.dangerSurface, in: RoundedRectangle(cornerRadius: AppTheme.controlRadius, style: .continuous))
                 }
-                Button("Keep Editing", role: .cancel) {}
+                .buttonStyle(PlainActionButtonStyle())
+                .padding(.top, 8)
             }
-            .alert(
-                "Delete Dictionary?",
-                isPresented: $showDeleteConfirmation
-            ) {
-                Button("Delete Dictionary", role: .destructive) {
-                    onDelete?()
-                    dismiss()
-                }
-                Button("Cancel", role: .cancel) {}
-            } message: {
-                let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
-                Text("This permanently deletes all terms inside \(trimmedName.isEmpty ? "this dictionary" : trimmedName).")
+        }
+        .alert(
+            "Delete Dictionary?",
+            isPresented: $showDeleteConfirmation
+        ) {
+            Button("Delete Dictionary", role: .destructive) {
+                onDelete?()
+                dismiss()
             }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+            Text("This permanently deletes all terms inside \(trimmedName.isEmpty ? "this dictionary" : trimmedName).")
         }
     }
 }
@@ -689,7 +634,6 @@ struct TemplateImportSheet: View {
     @Bindable var viewModel: AppViewModel
     let template: ClearDictTemplate
 
-    @Environment(\.dismiss) private var dismiss
     @ScaledMetric(relativeTo: .body) private var iconTileSize: CGFloat = 36
     @State private var importMode: DictionaryImportMode = .addAsNew
     @State private var newDictionaryName: String
@@ -762,33 +706,21 @@ struct TemplateImportSheet: View {
     }
 
     var body: some View {
-        NavigationStack {
-            PlainPageScaffold(
-                title: template.kind == .snippets ? "Import Snippets" : "Import Dictionary"
-            ) {
-                headerSummaryCard
+        EditorPage(
+            title: template.kind == .snippets ? "Import Snippets" : "Import Dictionary",
+            actionTitle: "Import",
+            canSave: canImport,
+            onSave: performImport
+        ) {
+            headerSummaryCard
 
-                if template.kind == .dictionary {
-                    dictionaryImportOptions
-                } else {
-                    snippetsImportOptions
-                }
+            if template.kind == .dictionary {
+                dictionaryImportOptions
+            } else {
+                snippetsImportOptions
+            }
 
-                previewSection
-            }
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("Cancel") { dismiss() }
-                }
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("Import") {
-                        performImport()
-                        dismiss()
-                    }
-                    .fontWeight(.semibold)
-                    .disabled(!canImport)
-                }
-            }
+            previewSection
         }
     }
 

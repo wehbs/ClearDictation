@@ -123,6 +123,7 @@ enum AppTheme {
     static let controlRadius: CGFloat = 14
     static let pageMargin: CGFloat = 20
     static let maxColumnWidth: CGFloat = 500
+    static let editorDetents: Set<PresentationDetent> = [.height(440), .large]
 }
 
 enum AppMotion {
@@ -249,28 +250,72 @@ struct PlainLinkRow: View {
     }
 }
 
-/// Standard single-column settings/subpage scaffold.
-/// Leaves navigation bar background unmanaged so iOS 27 Liquid Glass and scroll edge effects apply natively.
 struct PlainPageScaffold<Content: View>: View {
     let title: String
+    var navigation: PageHeading.Navigation = .back
     @ViewBuilder var content: Content
 
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 12) {
-                content
+        VStack(spacing: 0) {
+            PageHeading(title: title, navigation: navigation)
+            ScrollView {
+                VStack(alignment: .leading, spacing: 12) {
+                    content
+                }
+                .frame(maxWidth: AppTheme.maxColumnWidth, alignment: .leading)
+                .padding(.horizontal, AppTheme.pageMargin)
+                .padding(.top, 8)
+                .padding(.bottom, 24)
+                .frame(maxWidth: .infinity)
             }
-            .frame(maxWidth: AppTheme.maxColumnWidth, alignment: .leading)
-            .padding(.horizontal, AppTheme.pageMargin)
-            .padding(.top, 8)
-            .padding(.bottom, 32)
-            .frame(maxWidth: .infinity)
+            .scrollBounceBehavior(.basedOnSize)
+            .scrollDismissesKeyboard(.interactively)
         }
-        .scrollBounceBehavior(.basedOnSize)
-        .scrollDismissesKeyboard(.interactively)
         .background(AppTheme.bgDeep.ignoresSafeArea())
-        .navigationTitle(title)
-        .navigationBarTitleDisplayMode(.inline)
+        .toolbar(.hidden, for: .navigationBar)
+    }
+}
+
+struct EditorPage<Content: View>: View {
+    let title: String
+    var actionTitle = "Save"
+    let canSave: Bool
+    var hasUnsavedChanges = false
+    let onSave: () -> Void
+    @ViewBuilder var content: Content
+    @Environment(\.dismiss) private var dismiss
+    @State private var confirmDiscard = false
+
+    var body: some View {
+        PlainPageScaffold(title: title, navigation: .close(close)) {
+            content
+        }
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+            Button {
+                onSave()
+                dismiss()
+            } label: {
+                PlainPrimaryButtonLabel(title: actionTitle)
+            }
+            .buttonStyle(PlainActionButtonStyle())
+            .disabled(!canSave)
+            .opacity(canSave ? 1 : 0.45)
+            .frame(maxWidth: AppTheme.maxColumnWidth)
+            .padding(.horizontal, AppTheme.pageMargin)
+            .padding(.vertical, 8)
+            .frame(maxWidth: .infinity)
+            .background(AppTheme.bgDeep)
+        }
+        .interactiveDismissDisabled(hasUnsavedChanges)
+        .confirmationDialog("Discard unsaved changes?", isPresented: $confirmDiscard, titleVisibility: .visible) {
+            Button("Discard Changes", role: .destructive) { dismiss() }
+            Button("Keep Editing", role: .cancel) {}
+        }
+    }
+
+    private func close() {
+        if hasUnsavedChanges { confirmDiscard = true }
+        else { dismiss() }
     }
 }
 
@@ -372,6 +417,7 @@ struct PlainToastBanner: View {
 struct LibraryStart: View {
     let title: LocalizedStringKey
     let action: LocalizedStringKey
+    var onImport: (() -> Void)?
     let onAdd: () -> Void
 
     var body: some View {
@@ -388,8 +434,79 @@ struct LibraryStart: View {
                     .background(AppTheme.accent, in: Capsule())
             }
             .buttonStyle(PlainActionButtonStyle())
+            if let onImport {
+                Button("Import Template…", action: onImport)
+                    .buttonStyle(.borderless)
+                    .frame(minHeight: 44)
+            }
         }
         .frame(maxWidth: .infinity)
         .padding(.vertical, 60)
+    }
+}
+
+struct LibraryPage<Rows: View>: View {
+    let title: String
+    @ViewBuilder var rows: Rows
+    // Leave a small outer margin so the Duo's side rail doesn't absorb the list's trailing inset.
+    private let listInset: CGFloat = 16
+
+    var body: some View {
+        VStack(spacing: 0) {
+            PageHeading(title: title)
+            List { rows }
+                .listStyle(.insetGrouped)
+                .listSectionSpacing(16)
+                .scrollContentBackground(.hidden)
+                .scrollDismissesKeyboard(.interactively)
+                .contentMargins(.top, 12, for: .scrollContent)
+                .contentMargins(.horizontal, listInset, for: .scrollContent)
+                .frame(maxWidth: AppTheme.maxColumnWidth + 2 * listInset)
+                .padding(.horizontal, AppTheme.pageMargin - listInset)
+        }
+        .background(AppTheme.bgDeep.ignoresSafeArea())
+        .toolbar(.hidden, for: .navigationBar)
+    }
+}
+
+struct LibrarySearch<Actions: View>: View {
+    @Binding var text: String
+    let prompt: String
+    @ViewBuilder var actions: Actions
+    @FocusState private var focused: Bool
+
+    var body: some View {
+        HStack(spacing: 4) {
+            HStack(spacing: 8) {
+                Image(systemName: "magnifyingglass")
+                    .foregroundStyle(AppTheme.textMuted)
+                    .accessibilityHidden(true)
+                TextField("", text: $text, prompt: Text(prompt).foregroundStyle(AppTheme.textFaint))
+                    .focused($focused)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .submitLabel(.search)
+                    .onSubmit { focused = false }
+                    .accessibilityLabel(prompt)
+                if !text.isEmpty {
+                    Button {
+                        text = ""
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .foregroundStyle(AppTheme.textMuted)
+                            .frame(width: 44, height: 44)
+                    }
+                    .accessibilityLabel("Clear search")
+                }
+            }
+            .padding(.leading, 14)
+            .frame(minHeight: 44)
+            .background(AppTheme.bgBase, in: RoundedRectangle(cornerRadius: AppTheme.controlRadius))
+            actions
+        }
+        .buttonStyle(.borderless)
+        .listRowInsets(EdgeInsets())
+        .listRowBackground(Color.clear)
+        .listRowSeparator(.hidden)
     }
 }

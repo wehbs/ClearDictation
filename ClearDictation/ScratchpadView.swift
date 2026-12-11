@@ -25,15 +25,15 @@ struct ScratchpadView: View {
                     }
                 }
 
-            if !viewModel.playgroundText.isEmpty {
-                HStack(spacing: 20) {
-                    if !typeSize.isAccessibilitySize {
-                        let count = viewModel.playgroundText.split(whereSeparator: \.isWhitespace).count
-                        Text(count == 1 ? "1 word" : "\(count) words")
-                            .font(.footnote)
-                            .foregroundStyle(AppTheme.textMuted)
-                    }
-                    Spacer()
+            HStack(spacing: 16) {
+                if !typeSize.isAccessibilitySize && !viewModel.playgroundText.isEmpty {
+                    let count = viewModel.playgroundText.split(whereSeparator: \.isWhitespace).count
+                    Text(count == 1 ? "1 word" : "\(count) words")
+                        .font(.footnote)
+                        .foregroundStyle(AppTheme.textMuted)
+                }
+                Spacer()
+                if !viewModel.playgroundText.isEmpty {
                     Button("Clear") {
                         let previous = viewModel.playgroundText
                         viewModel.playgroundText = ""
@@ -50,19 +50,18 @@ struct ScratchpadView: View {
                             .frame(minWidth: 44, minHeight: 44)
                     }
                 }
-                .buttonStyle(.borderless)
-                .font(.subheadline.weight(.semibold))
-                .frame(minHeight: 44)
+                Button("Done") { viewModel.isEditingScratchpad = false }
+                    .frame(minWidth: 44, minHeight: 44)
             }
+            .buttonStyle(.borderless)
+            .font(.subheadline.weight(.semibold))
         }
         .padding(.horizontal, AppTheme.pageMargin)
         .padding(.bottom, 8)
         .frame(maxWidth: 620)
         .frame(maxWidth: .infinity)
-        .toolbar {
-            ToolbarItem(placement: .confirmationAction) {
-                Button("Done") { viewModel.isEditingScratchpad = false }
-            }
+        .safeAreaInset(edge: .top, spacing: 0) {
+            PageHeading(title: "Scratchpad", navigation: .none)
         }
         .onAppear { isFocused = true }
     }
