@@ -731,7 +731,7 @@ final class KeyboardViewModel {
                 return
             }
         }
-        guard let url = URL(string: "cleardictation://cleanup") else { return }
+        guard let url = URL(string: "cleardictation://settings") else { return }
         openURLHandler?(url)
     }
 

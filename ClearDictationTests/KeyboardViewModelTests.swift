@@ -963,4 +963,37 @@ struct AppViewModelCompatibilityTests {
         #expect(!vm.needsCleanupAttention)
         #expect(vm.isSetupComplete)
     }
+
+    @Test("AppViewModel routes settings, cleanup, dictation, and legacy deep links to unified destinations")
+    func deepLinksRouteToConsolidatedPages() {
+        let suite = "test.cleardictation.deeplinks.\(UUID().uuidString)"
+        let store = DictationSettingsStore(suiteName: suite)
+        defer { UserDefaults.standard.removePersistentDomain(forName: suite) }
+
+        let vm = AppViewModel(
+            settingsStore: store,
+            micPermission: .granted,
+            isKeyboardEnabled: true,
+            appleAvailability: .available,
+            pccAvailability: .available(approachingLimit: false)
+        )
+
+        for target in ["settings", "cleanup", "dictation", "style", "prompt", "keys"] {
+            vm.handleDeepLink(URL(string: "cleardictation://\(target)")!)
+            #expect(vm.navigationPath == [.settings])
+            #expect(!vm.isOnboardingPresented)
+        }
+
+        vm.handleDeepLink(URL(string: "cleardictation://dictionary")!)
+        #expect(vm.navigationPath == [.dictionary])
+
+        vm.handleDeepLink(URL(string: "cleardictation://history")!)
+        #expect(vm.navigationPath == [.history])
+
+        vm.handleDeepLink(URL(string: "cleardictation://privacy")!)
+        #expect(vm.navigationPath == [.history])
+
+        vm.handleDeepLink(URL(string: "cleardictation://setup")!)
+        #expect(vm.isOnboardingPresented)
+    }
 }
