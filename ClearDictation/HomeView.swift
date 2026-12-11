@@ -334,6 +334,7 @@ struct HomeView: View {
 
     private var needsCohereDownload: Bool {
         viewModel.config.transcriptionEngine == .cohereNano
+            && localModels.isKeyboardHardwareEligible
             && !localModels.isInstalled
             && !localModels.isBusy
     }

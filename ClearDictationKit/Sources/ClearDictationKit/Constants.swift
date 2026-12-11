@@ -72,25 +72,43 @@ Output ONLY the final cleaned transcript text — no drafts, no narration, no su
 
     public static let defaultVocabulary: [String: String] = [:]
 
-    /// Neutralizes literal XML delimiter tags inside untrusted user transcripts or custom instructions
-    /// so spoken/typed text cannot break out of `<transcript>` or `<style_instructions>` wrappers.
+    /// Unified set of XML delimiter tags protected against breakout inside untrusted transcripts,
+    /// cursor context, custom instructions, dictionaries, and voice snippets.
+    static let protectedDelimiterTags: [String] = [
+        "transcript",
+        "surrounding_text",
+        "style_instructions",
+        "vocabulary",
+        "snippets",
+        "output",
+    ]
+
+    /// Neutralizes literal XML delimiter tags inside untrusted user transcripts, dictionaries, or
+    /// custom instructions using a single non-mutating scan (safe on bridged UTF-16 `NSString`s).
     static func escapeDelimiterTags(_ text: String, tags: [String]) -> String {
-        var result = text
+        guard text.contains("<"), !tags.isEmpty else { return text }
+        var current = text
         for tag in tags {
             for pattern in ["<\(tag)>", "</\(tag)>"] {
-                var searchStart = result.startIndex
-                while let range = result.range(
+                guard current.range(of: pattern, options: [.caseInsensitive]) != nil else { continue }
+                var rebuilt = ""
+                rebuilt.reserveCapacity(current.utf8.count + 16)
+                var cursor = current.startIndex
+                while let range = current.range(
                     of: pattern,
                     options: [.caseInsensitive],
-                    range: searchStart..<result.endIndex
+                    range: cursor..<current.endIndex
                 ) {
-                    let replacement = "&lt;" + result[range].dropFirst()
-                    result.replaceSubrange(range, with: replacement)
-                    searchStart = result.index(range.lowerBound, offsetBy: replacement.count)
+                    rebuilt.append(contentsOf: current[cursor..<range.lowerBound])
+                    rebuilt.append("&lt;")
+                    rebuilt.append(contentsOf: current[range].dropFirst())
+                    cursor = range.upperBound
                 }
+                rebuilt.append(contentsOf: current[cursor..<current.endIndex])
+                current = rebuilt
             }
         }
-        return result
+        return current
     }
 
     /// Formats the user prompt with `<transcript>` first (preserving the `<transcript>\n` KV-cache
@@ -101,7 +119,7 @@ Output ONLY the final cleaned transcript text — no drafts, no narration, no su
     ) -> String {
         let escapedTranscript = escapeDelimiterTags(
             transcript,
-            tags: ["transcript", "surrounding_text", "snippets"]
+            tags: protectedDelimiterTags
         )
         var prompt = "<transcript>\n\(escapedTranscript)\n</transcript>"
         guard let cursorContext else {
@@ -111,14 +129,14 @@ Output ONLY the final cleaned transcript text — no drafts, no narration, no su
         if !cursorContext.beforeCursor.isEmpty {
             let escapedBefore = escapeDelimiterTags(
                 cursorContext.beforeCursor,
-                tags: ["transcript", "surrounding_text", "style_instructions", "vocabulary"]
+                tags: protectedDelimiterTags
             )
             lines.append("before_cursor: \(escapedBefore)")
         }
         if !cursorContext.afterCursor.isEmpty {
             let escapedAfter = escapeDelimiterTags(
                 cursorContext.afterCursor,
-                tags: ["transcript", "surrounding_text", "style_instructions", "vocabulary"]
+                tags: protectedDelimiterTags
             )
             lines.append("after_cursor: \(escapedAfter)")
         }
@@ -132,22 +150,22 @@ Output ONLY the final cleaned transcript text — no drafts, no narration, no su
     /// Encodes voice snippets as deterministic sorted JSON with delimiter tags escaped.
     static func encodeSnippetsJSON(_ snippets: [String: String]) -> String {
         guard !snippets.isEmpty else { return "" }
-        let protectedTags = ["snippets", "transcript", "surrounding_text", "style_instructions", "vocabulary"]
-        var sanitized: [String: String] = [:]
-        for (trigger, expansion) in snippets {
-            let safeTrigger = escapeDelimiterTags(trigger, tags: protectedTags)
-            let safeExpansion = escapeDelimiterTags(expansion, tags: protectedTags)
-            sanitized[safeTrigger] = safeExpansion
-        }
-        return encodeVocabularyJSON(sanitized)
+        return encodeVocabularyJSON(snippets)
     }
 
-    /// Encodes a dictionary as deterministic sorted JSON for prompt injection.
+    /// Encodes a dictionary as deterministic sorted JSON for prompt injection, escaping protected XML delimiter tags.
     static func encodeVocabularyJSON(_ vocabulary: [String: String]) -> String {
         guard !vocabulary.isEmpty else { return "{}" }
+        var sanitized: [String: String] = [:]
+        sanitized.reserveCapacity(vocabulary.count)
+        for (key, value) in vocabulary {
+            let safeKey = escapeDelimiterTags(key, tags: protectedDelimiterTags)
+            let safeValue = escapeDelimiterTags(value, tags: protectedDelimiterTags)
+            sanitized[safeKey] = safeValue
+        }
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
-        guard let data = try? encoder.encode(vocabulary),
+        guard let data = try? encoder.encode(sanitized),
               let string = String(data: data, encoding: .utf8)
         else {
             return "{}"
@@ -160,7 +178,10 @@ Output ONLY the final cleaned transcript text — no drafts, no narration, no su
     /// and strips a single outer pair of quotation marks when the raw transcript wasn't quoted and no interior quotes exist.
     static func normalizeAppleCleanupOutput(_ candidate: String, rawTranscript: String) -> String {
         var cleaned = candidate.trimmingCharacters(in: .whitespacesAndNewlines)
-        if cleaned.range(of: "<output>", options: [.caseInsensitive, .anchored]) != nil
+        let rawMentionsOutputTag = rawTranscript.localizedCaseInsensitiveContains("<output>")
+            || rawTranscript.localizedCaseInsensitiveContains("</output>")
+        if !rawMentionsOutputTag,
+           cleaned.range(of: "<output>", options: [.caseInsensitive, .anchored]) != nil
             || cleaned.range(of: "</output>", options: [.caseInsensitive, .anchored, .backwards]) != nil
         {
             cleaned = OutputExtractor.extract(from: cleaned)

@@ -38,7 +38,7 @@ public enum AppleOnDeviceAvailability: Equatable, Sendable {
         case .available:
             "Uses Apple's on-device model with your Dictionary, Style, and Custom Instructions. Works 100% offline."
         case .deviceNotEligible:
-            "AI cleanup requires an Apple Intelligence–compatible device (iPhone 15 Pro or newer). Clear Dictation still works on this device using raw on-device transcription."
+            "AI cleanup requires an Apple Intelligence–compatible iPhone (iPhone 15 Pro or newer). Clear Dictation still works on this iPhone using raw on-device transcription."
         case .appleIntelligenceNotEnabled:
             "Turn on Apple Intelligence in iOS Settings → Apple Intelligence & Siri for AI cleanup. Until then, Clear Dictation inserts your raw on-device transcript."
         case .modelNotReady:
@@ -81,6 +81,7 @@ public enum AppleOnDeviceCleaner {
     /// + response stay comfortably inside Apple's 4,096-token context window.
     public static let maxDictionaryCharacters = 3_200
     public static let maxSnippetsCharacters = 1_200
+    public static let maxCustomInstructionsCharacters = 800
 
     public static func availability() -> AppleOnDeviceAvailability {
         #if canImport(FoundationModels)
@@ -125,10 +126,13 @@ public enum AppleOnDeviceCleaner {
         if let styleInstruction = config.style.instruction {
             styleLines.append(styleInstruction)
         }
-        let custom = ClearDictationConstants.escapeDelimiterTags(
+        let escapedCustom = ClearDictationConstants.escapeDelimiterTags(
             config.customInstructions.trimmingCharacters(in: .whitespacesAndNewlines),
-            tags: ["transcript", "style_instructions", "vocabulary", "snippets", "surrounding_text"]
+            tags: ClearDictationConstants.protectedDelimiterTags
         )
+        let custom = escapedCustom.count > maxCustomInstructionsCharacters
+            ? String(escapedCustom.prefix(maxCustomInstructionsCharacters))
+            : escapedCustom
         if !custom.isEmpty {
             styleLines.append(custom)
         }
@@ -139,7 +143,8 @@ public enum AppleOnDeviceCleaner {
         let dictionaryBlock = formatBudgetedDictionary(
             config.effectiveVocabulary,
             transcript: rawTranscript,
-            maxCharacters: maxDictionaryCharacters
+            maxCharacters: maxDictionaryCharacters,
+            allowTruncateFirstLine: true
         )
         if !dictionaryBlock.isEmpty {
             sections.append("DICTIONARY (Target Spelling -> Context/Rule):\n" + dictionaryBlock)
@@ -148,7 +153,8 @@ public enum AppleOnDeviceCleaner {
         let snippetsBlock = formatBudgetedDictionary(
             config.effectiveSnippets,
             transcript: rawTranscript,
-            maxCharacters: maxSnippetsCharacters
+            maxCharacters: maxSnippetsCharacters,
+            allowTruncateFirstLine: false
         )
         if !snippetsBlock.isEmpty {
             sections.append("SNIPPETS (Spoken Trigger -> Exact Replacement):\n" + snippetsBlock)
@@ -231,10 +237,15 @@ public enum AppleOnDeviceCleaner {
                 if isAssetsUnavailable(error) {
                     throw AppleOnDeviceCleanupError.unavailable(.modelNotReady)
                 }
-                if isContextWindowExceeded(error), !config.effectiveVocabulary.isEmpty {
+                let hasRemovableContext = !config.effectiveVocabulary.isEmpty
+                    || !config.effectiveSnippets.isEmpty
+                    || !config.customInstructions.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                if isContextWindowExceeded(error), hasRemovableContext {
                     var trimmedConfig = config
                     trimmedConfig.vocabulary = [:]
                     trimmedConfig.customDictionaries = []
+                    trimmedConfig.snippets = []
+                    trimmedConfig.customInstructions = ""
                     do {
                         return try await execute(instructions: buildInstructions(config: trimmedConfig, for: trimmed))
                     } catch is CancellationError {
@@ -300,13 +311,14 @@ public enum AppleOnDeviceCleaner {
     static func formatBudgetedDictionary(
         _ vocabulary: [String: String],
         transcript: String,
-        maxCharacters: Int
+        maxCharacters: Int,
+        allowTruncateFirstLine: Bool = true
     ) -> String {
         guard !vocabulary.isEmpty, maxCharacters > 0 else { return "" }
 
-        let loweredTranscript = transcript.lowercased()
+        let foldedTranscript = foldForMatching(transcript)
         let transcriptWords = Set(
-            loweredTranscript
+            foldedTranscript
                 .split { !$0.isLetter && !$0.isNumber }
                 .map(String.init)
                 .filter { $0.count >= 2 }
@@ -322,7 +334,7 @@ public enum AppleOnDeviceCleaner {
                 score: relevanceScore(
                     term: term,
                     rule: rule,
-                    loweredTranscript: loweredTranscript,
+                    foldedTranscript: foldedTranscript,
                     words: transcriptWords,
                     prefixes3: transcriptPrefixes3
                 )
@@ -339,15 +351,47 @@ public enum AppleOnDeviceCleaner {
         var usedChars = 0
 
         for entry in prioritized {
-            let trimmedTerm = entry.term.trimmingCharacters(in: .whitespacesAndNewlines)
+            let trimmedTerm = ClearDictationConstants.escapeDelimiterTags(
+                entry.term.trimmingCharacters(in: .whitespacesAndNewlines),
+                tags: ClearDictationConstants.protectedDelimiterTags
+            )
+            .replacingOccurrences(of: "\r\n", with: " ")
+            .replacingOccurrences(of: "\n", with: " ")
+            .replacingOccurrences(of: "\r", with: " ")
             guard !trimmedTerm.isEmpty else { continue }
-            let trimmedRule = entry.rule.trimmingCharacters(in: .whitespacesAndNewlines)
-            var line = trimmedRule.isEmpty ? "- \(trimmedTerm)" : "- \(trimmedTerm): \(trimmedRule)"
+
+            let rawRule = ClearDictationConstants.escapeDelimiterTags(
+                entry.rule.trimmingCharacters(in: .whitespacesAndNewlines),
+                tags: ClearDictationConstants.protectedDelimiterTags
+            )
+            let safeRule: String
+            if rawRule.contains("\n") || rawRule.contains("\r") {
+                let encoder = JSONEncoder()
+                encoder.outputFormatting = [.withoutEscapingSlashes]
+                if !allowTruncateFirstLine,
+                   let data = try? encoder.encode(rawRule),
+                   let encoded = String(data: data, encoding: .utf8) {
+                    safeRule = encoded
+                } else {
+                    safeRule = rawRule
+                        .replacingOccurrences(of: "\r\n", with: " ")
+                        .replacingOccurrences(of: "\n", with: " ")
+                        .replacingOccurrences(of: "\r", with: " ")
+                }
+            } else {
+                safeRule = rawRule
+            }
+
+            var line = safeRule.isEmpty ? "- \(trimmedTerm)" : "- \(trimmedTerm): \(safeRule)"
             if lines.isEmpty && line.count > maxCharacters {
+                guard allowTruncateFirstLine else { continue }
                 line = String(line.prefix(maxCharacters))
             }
             let added = line.count + (lines.isEmpty ? 0 : 1)
             if usedChars + added > maxCharacters {
+                if !allowTruncateFirstLine && line.count > maxCharacters {
+                    continue
+                }
                 break
             }
             lines.append(line)
@@ -357,27 +401,31 @@ public enum AppleOnDeviceCleaner {
         return lines.joined(separator: "\n")
     }
 
+    private static func foldForMatching(_ text: String) -> String {
+        text.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: nil)
+    }
+
     private static func relevanceScore(
         term: String,
         rule: String,
-        loweredTranscript: String,
+        foldedTranscript: String,
         words: Set<String>,
         prefixes3: Set<String>
     ) -> Int {
-        guard !loweredTranscript.isEmpty else { return 0 }
+        guard !foldedTranscript.isEmpty else { return 0 }
         var score = 0
-        let loweredTerm = term.lowercased()
-        if loweredTranscript.contains(loweredTerm) {
+        let foldedTerm = foldForMatching(term)
+        if foldedTranscript.contains(foldedTerm) {
             score += 4
         }
-        let termParts = loweredTerm.split { !$0.isLetter && !$0.isNumber }
+        let termParts = foldedTerm.split { !$0.isLetter && !$0.isNumber }
         for part in termParts where part.count >= 3 {
             let prefix = String(part.prefix(3))
             if prefixes3.contains(prefix) {
                 score += 2
             }
         }
-        let ruleWords = rule.lowercased()
+        let ruleWords = foldForMatching(rule)
             .split { !$0.isLetter && !$0.isNumber }
             .map(String.init)
             .filter { $0.count >= 4 }

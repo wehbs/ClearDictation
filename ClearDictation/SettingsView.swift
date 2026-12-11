@@ -330,10 +330,9 @@ struct SettingsPage: View {
         .onDisappear {
             viewModel.flushPendingConfigSave()
         }
-        .confirmationDialog(
+        .alert(
             "Remove Cohere Transcribe 2.0 Nano?",
-            isPresented: $showRemoveModelConfirmation,
-            titleVisibility: .visible
+            isPresented: $showRemoveModelConfirmation
         ) {
             Button("Remove Model", role: .destructive) {
                 localModels.removeModel()
@@ -360,17 +359,34 @@ struct SettingsPage: View {
 
                 switch localModels.state {
                 case .notInstalled, .failed:
-                    Button {
-                        localModels.startDownload()
-                    } label: {
-                        Text("Download")
-                            .font(.footnote.weight(.semibold))
-                            .foregroundStyle(AppTheme.textContrast)
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 6)
-                            .background(AppTheme.bgContrast, in: Capsule())
+                    if localModels.isKeyboardHardwareEligible {
+                        HStack(spacing: 6) {
+                            if case .failed = localModels.state, localModels.hasPartialDownload {
+                                Button {
+                                    localModels.discardPartialDownload()
+                                } label: {
+                                    Text("Discard")
+                                        .font(.footnote.weight(.medium))
+                                        .foregroundStyle(AppTheme.danger)
+                                        .padding(.horizontal, 10)
+                                        .padding(.vertical, 6)
+                                        .background(AppTheme.dangerSurface, in: Capsule())
+                                }
+                                .buttonStyle(.plain)
+                            }
+                            Button {
+                                localModels.startDownload()
+                            } label: {
+                                Text("Download")
+                                    .font(.footnote.weight(.semibold))
+                                    .foregroundStyle(AppTheme.textContrast)
+                                    .padding(.horizontal, 12)
+                                    .padding(.vertical, 6)
+                                    .background(AppTheme.bgContrast, in: Capsule())
+                            }
+                            .buttonStyle(.plain)
+                        }
                     }
-                    .buttonStyle(.plain)
 
                 case .downloading:
                     Button {
@@ -443,7 +459,7 @@ struct SettingsPage: View {
             }
 
             if !localModels.isKeyboardHardwareEligible {
-                Text("Keyboard Neural Engine runtime requires an 8 GB+ iPhone. This device automatically falls back to Apple Speech in the keyboard.")
+                Text("Keyboard Neural Engine runtime requires an 8 GB+ device. This device automatically uses Apple Speech in the keyboard.")
                     .font(.footnote)
                     .foregroundStyle(AppTheme.warning)
             }
@@ -479,34 +495,35 @@ struct SettingsPage: View {
     private var appleSpeechRow: some View {
         let selectedLanguage = DictationLanguage.resolved(from: viewModel.config.language)
         let activeLanguageCode = selectedLanguage.rawValue
+        let speechStatus = localModels.appleSpeechStatus(for: activeLanguageCode)
 
         return HStack(spacing: 10) {
             VStack(alignment: .leading, spacing: 2) {
                 Text("Apple Speech")
                     .font(.subheadline.weight(.medium))
                     .foregroundStyle(AppTheme.textBase)
-                switch localModels.appleSpeechStatus {
-                case .checking(let code) where code == activeLanguageCode:
+                switch speechStatus {
+                case .checking:
                     Text("Checking on-device asset…")
                         .font(.footnote)
                         .foregroundStyle(AppTheme.textMuted)
-                case .ready(let code) where code == activeLanguageCode:
+                case .ready:
                     Text("On-device asset ready (\(selectedLanguage.displayName))")
                         .font(.footnote)
                         .foregroundStyle(AppTheme.textMuted)
-                case .downloading(let code) where code == activeLanguageCode:
+                case .downloading:
                     Text("Downloading \(selectedLanguage.displayName) asset…")
                         .font(.footnote)
                         .foregroundStyle(AppTheme.textMuted)
-                case .unsupported(let code) where code == activeLanguageCode:
+                case .unsupported:
                     Text("\(selectedLanguage.displayName) isn't supported on this device")
                         .font(.footnote)
                         .foregroundStyle(AppTheme.warning)
-                case .failed(let code, let message) where code == activeLanguageCode:
+                case .failed(_, let message):
                     Text(message)
                         .font(.footnote)
                         .foregroundStyle(AppTheme.danger)
-                default:
+                case .needsDownload:
                     Text("Download \(selectedLanguage.displayName) voice asset")
                         .font(.footnote)
                         .foregroundStyle(AppTheme.textMuted)
@@ -515,13 +532,12 @@ struct SettingsPage: View {
 
             Spacer(minLength: 8)
 
-            switch localModels.appleSpeechStatus {
-            case .checking(let code) where code == activeLanguageCode,
-                 .downloading(let code) where code == activeLanguageCode:
+            switch speechStatus {
+            case .checking, .downloading:
                 ProgressView()
                     .controlSize(.small)
 
-            case .ready(let code) where code == activeLanguageCode:
+            case .ready:
                 HStack(spacing: 5) {
                     PlainStatusDot(color: AppTheme.success, size: 6)
                     Text("Ready")
@@ -532,10 +548,10 @@ struct SettingsPage: View {
                 .padding(.vertical, 5)
                 .background(AppTheme.layer02, in: Capsule())
 
-            case .unsupported(let code) where code == activeLanguageCode:
+            case .unsupported:
                 EmptyView()
 
-            case .failed(let code, _) where code == activeLanguageCode:
+            case .failed:
                 Button {
                     Task {
                         if await localModels.prepareAppleSpeech(languageCode: activeLanguageCode) {
@@ -552,7 +568,7 @@ struct SettingsPage: View {
                 }
                 .buttonStyle(.plain)
 
-            default:
+            case .needsDownload:
                 Button {
                     Task {
                         if await localModels.prepareAppleSpeech(languageCode: activeLanguageCode) {
@@ -772,7 +788,7 @@ struct HistoryPage: View {
             }
         }
         .onAppear {
-            viewModel.refreshHistory()
+            viewModel.refreshLiveState()
         }
         .onChange(of: viewModel.config) { _, _ in
             viewModel.saveConfig()
@@ -799,11 +815,13 @@ struct HistoryPage: View {
             .preferredColorScheme(.dark)
             .tint(AppTheme.textBase)
         }
-        .confirmationDialog("Clear Recording History?", isPresented: $showClearConfirmation, titleVisibility: .visible) {
+        .alert("Clear Recording History?", isPresented: $showClearConfirmation) {
             Button("Clear All", role: .destructive) {
                 viewModel.clearHistory()
             }
             Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("This permanently deletes all saved dictation recordings on this device.")
         }
     }
 
@@ -892,11 +910,13 @@ private struct HistoryDetailSheet: View {
                         Image(systemName: copiedKind == .addedToDictionary ? "checkmark" : "text.book.closed")
                             .font(.system(size: 13, weight: .semibold))
                         Text(copiedKind == .addedToDictionary ? "Added to Dictionary" : "Add Term to Dictionary")
+                            .multilineTextAlignment(.center)
                     }
                     .font(.subheadline.weight(.medium))
                     .foregroundStyle(AppTheme.textBase)
-                    .frame(maxWidth: .infinity)
-                    .frame(height: 40)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 10)
+                    .frame(maxWidth: .infinity, minHeight: 42)
                     .background(AppTheme.layer01, in: RoundedRectangle(cornerRadius: AppTheme.controlRadius, style: .continuous))
                 }
                 .buttonStyle(.plain)
@@ -912,11 +932,13 @@ private struct HistoryDetailSheet: View {
                                     .font(.system(size: 12, weight: .semibold))
                             }
                             Text(copiedKind == .raw ? "Copied raw" : "Copy raw")
+                                .multilineTextAlignment(.center)
                         }
                         .font(.subheadline.weight(.medium))
                         .foregroundStyle(AppTheme.textBase)
-                        .frame(maxWidth: .infinity)
-                        .frame(height: 40)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 10)
+                        .frame(maxWidth: .infinity, minHeight: 42)
                         .background(AppTheme.layer01, in: RoundedRectangle(cornerRadius: AppTheme.controlRadius, style: .continuous))
                     }
                     .buttonStyle(.plain)
@@ -927,8 +949,9 @@ private struct HistoryDetailSheet: View {
                         Text("Delete")
                             .font(.subheadline.weight(.medium))
                             .foregroundStyle(AppTheme.danger)
-                            .frame(maxWidth: .infinity)
-                            .frame(height: 40)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 10)
+                            .frame(maxWidth: .infinity, minHeight: 42)
                             .background(AppTheme.dangerSurface, in: RoundedRectangle(cornerRadius: AppTheme.controlRadius, style: .continuous))
                     }
                     .buttonStyle(.plain)

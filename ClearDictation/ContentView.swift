@@ -23,25 +23,34 @@ struct ContentView: View {
         }
         .preferredColorScheme(.dark)
         .tint(AppTheme.textBase)
-        .sheet(isPresented: $viewModel.isOnboardingPresented) {
-            OnboardingSheetView(
-                viewModel: viewModel,
-                onOpenSettings: {
-                    viewModel.isOnboardingPresented = false
-                    viewModel.navigationPath = [.settings]
-                }
-            )
-            .preferredColorScheme(.dark)
-            .tint(AppTheme.textBase)
-        }
-        .sheet(item: $viewModel.pendingImportTemplate) { template in
-            TemplateImportSheet(viewModel: viewModel, template: template)
+        .sheet(
+            item: $viewModel.activeRootSheet,
+            onDismiss: {
+                viewModel.presentQueuedRootSheetIfNeeded()
+            }
+        ) { sheet in
+            switch sheet {
+            case .onboarding:
+                OnboardingSheetView(
+                    viewModel: viewModel,
+                    onOpenSettings: {
+                        viewModel.isOnboardingPresented = false
+                        viewModel.navigationPath = [.settings]
+                    }
+                )
                 .preferredColorScheme(.dark)
                 .tint(AppTheme.textBase)
+
+            case .importTemplate(let template):
+                TemplateImportSheet(viewModel: viewModel, template: template)
+                    .preferredColorScheme(.dark)
+                    .tint(AppTheme.textBase)
+            }
         }
         .overlay(alignment: .bottom) {
             if let toast = viewModel.toastMessage {
-                PlainToastBanner(message: toast)
+                PlainToastBanner(message: toast, isError: viewModel.toastIsError)
+                    .padding(.horizontal, 16)
                     .padding(.bottom, 20)
                     .allowsHitTesting(false)
                     .transition(.move(edge: .bottom).combined(with: .opacity))

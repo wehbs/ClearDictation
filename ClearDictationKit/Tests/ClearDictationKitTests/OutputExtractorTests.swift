@@ -104,6 +104,12 @@ struct OutputExtractorTests {
         )
         #expect(
             ClearDictationConstants.normalizeAppleCleanupOutput(
+                "Close the tag with </output>",
+                rawTranscript: "close the tag with </output>"
+            ) == "Close the tag with </output>"
+        )
+        #expect(
+            ClearDictationConstants.normalizeAppleCleanupOutput(
                 "<transcript>\nClean plain text.\n</transcript>",
                 rawTranscript: "clean plain text"
             ) == "Clean plain text."
@@ -155,5 +161,20 @@ struct OutputExtractorTests {
         cache.store(session: "session-4", instructions: "inst-A", at: t0)
         cache.clear()
         #expect(cache.take(matching: "inst-A", now: t0.advanced(by: .seconds(1)), maxAge: .seconds(90)) == nil)
+    }
+
+    @Test("AppleOnDeviceCleaner preserves multiline URL snippets without escaping forward slashes")
+    func onDeviceMultilineSnippetPreservesUnescapedSlashes() {
+        var config = DictationConfig.default
+        config.provider = .appleIntelligence
+        config.snippets = [
+            DictationSnippet(trigger: "calendar link", expansion: "Book here:\nhttps://cal.com/shamir/30min")
+        ]
+        let instructions = AppleOnDeviceCleaner.buildInstructions(
+            config: config,
+            for: "send my calendar link please"
+        )
+        #expect(instructions.contains("https://cal.com/shamir/30min"))
+        #expect(!instructions.contains("https:\\/\\/cal.com"))
     }
 }

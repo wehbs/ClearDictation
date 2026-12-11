@@ -2,6 +2,7 @@ import ClearDictationKit
 import CoreML
 import Foundation
 import Observation
+import os
 import UIKit
 
 @MainActor
@@ -31,14 +32,27 @@ final class CohereNanoDownloadManager {
     private(set) var state: State = .notInstalled
     private(set) var wasKeyboardLoadInterrupted = false
     private(set) var keyboardLoadDiagnostic: String?
-    private(set) var appleSpeechStatus: AppleSpeechStatus = .checking(languageCode: "en")
+    private(set) var hasPartialDownload = false
+    private(set) var appleSpeechStatuses: [String: AppleSpeechStatus] = [:]
 
+    var appleSpeechStatus: AppleSpeechStatus {
+        appleSpeechStatuses[lastActiveAppleSpeechLanguage]
+            ?? .checking(languageCode: lastActiveAppleSpeechLanguage)
+    }
+
+    func appleSpeechStatus(for languageCode: String) -> AppleSpeechStatus {
+        appleSpeechStatuses[languageCode] ?? .needsDownload(languageCode: languageCode)
+    }
+
+    @ObservationIgnored private var lastActiveAppleSpeechLanguage: String = "en"
     @ObservationIgnored private var downloadTask: Task<Void, Never>?
+    @ObservationIgnored private var pendingCleanupTask: Task<Void, Never>?
     @ObservationIgnored private var statusCheckTask: Task<Void, Never>?
-    @ObservationIgnored private var appleSpeechTask: Task<Void, Never>?
+    @ObservationIgnored private var appleSpeechCheckTasks: [String: Task<Void, Never>] = [:]
+    @ObservationIgnored private var appleSpeechPrepareTasks: [String: Task<Bool, Never>] = [:]
     @ObservationIgnored private var generation: UInt64 = 0
-    @ObservationIgnored private var aneWarmupFailedSHA: String?
-    @ObservationIgnored private var backgroundTaskID: UIBackgroundTaskIdentifier = .invalid
+    @ObservationIgnored private var aneWarmupFailedToken: String?
+    @ObservationIgnored private let backgroundTaskLock = OSAllocatedUnfairLock<UIBackgroundTaskIdentifier>(initialState: .invalid)
     @ObservationIgnored private let sharedDefaults: UserDefaults =
         UserDefaults(suiteName: ClearDictationConstants.appGroupID) ?? .standard
 
@@ -79,8 +93,8 @@ final class CohereNanoDownloadManager {
         keyboardLoadDiagnostic = guardStore.lastDiagnostic
         guard downloadTask == nil else { return }
         let activeGen = generation
-        let warmedSHA = sharedDefaults.string(forKey: Self.aneWarmedSHAKey)
-        let failedSHA = aneWarmupFailedSHA
+        let warmedToken = sharedDefaults.string(forKey: Self.aneWarmedSHAKey)
+        let failedToken = aneWarmupFailedToken
 
         statusCheckTask?.cancel()
         statusCheckTask = Task.detached(priority: .utility) { [weak self] in
@@ -90,14 +104,16 @@ final class CohereNanoDownloadManager {
                 ? CohereNanoModelStore.bytesOnDisk(at: CohereNanoModelStore.directory)
                 : 0
             let anePlanVerified = CohereNanoModelStore.isANEPlanVerified()
+            let partialSize = CohereNanoModelStore.fileSize(of: CohereNanoInstaller.partialURL()) ?? 0
             await MainActor.run { [weak self] in
                 guard let self, self.generation == activeGen, self.downloadTask == nil else { return }
                 self.statusCheckTask = nil
+                self.hasPartialDownload = (installed == nil) && partialSize > 0
                 if let installed {
-                    let releaseSHA = CohereNanoModelStore.release.sha256
-                    if warmedSHA == releaseSHA && anePlanVerified {
+                    let expectedToken = CohereNanoModelStore.aneVerificationToken()
+                    if warmedToken == expectedToken && anePlanVerified {
                         self.state = .ready(bytesOnDisk: bytes, aneWarmed: true)
-                    } else if failedSHA == releaseSHA {
+                    } else if failedToken == expectedToken {
                         // Already attempted ANE warm-up this session; avoid infinite retry loop.
                         self.state = .ready(bytesOnDisk: bytes, aneWarmed: false)
                     } else {
@@ -116,24 +132,35 @@ final class CohereNanoDownloadManager {
         CohereNanoLoadGuard().reset()
         wasKeyboardLoadInterrupted = false
         keyboardLoadDiagnostic = nil
-        aneWarmupFailedSHA = nil
+        aneWarmupFailedToken = nil
         refreshStatus()
     }
 
     private func beginBackgroundWork(name: String) {
         endBackgroundWork()
-        backgroundTaskID = UIApplication.shared.beginBackgroundTask(withName: name) { [weak self] in
-            Task { @MainActor [weak self] in
-                self?.endBackgroundWork()
+        let lock = backgroundTaskLock
+        let newID = UIApplication.shared.beginBackgroundTask(withName: name) {
+            // End the background assertion synchronously inside the expiration handler before returning.
+            let expiredID = lock.withLock { current -> UIBackgroundTaskIdentifier in
+                let id = current
+                current = .invalid
+                return id
+            }
+            if expiredID != .invalid {
+                UIApplication.shared.endBackgroundTask(expiredID)
             }
         }
+        lock.withLock { $0 = newID }
     }
 
     private func endBackgroundWork() {
-        guard backgroundTaskID != .invalid else { return }
-        let id = backgroundTaskID
-        backgroundTaskID = .invalid
-        UIApplication.shared.endBackgroundTask(id)
+        let activeID = backgroundTaskLock.withLock { current -> UIBackgroundTaskIdentifier in
+            let id = current
+            current = .invalid
+            return id
+        }
+        guard activeID != .invalid else { return }
+        UIApplication.shared.endBackgroundTask(activeID)
     }
 
     private func warmNeuralEngineInApp(installed: CohereNanoModelStore.Installed) {
@@ -143,9 +170,9 @@ final class CohereNanoDownloadManager {
         state = .warmingNeuralEngine
         beginBackgroundWork(name: "ClearDictation.CohereNanoWarmup")
 
-        downloadTask = Task.detached(priority: .utility) { [weak self] in
-            // Load once in the full companion app to populate Apple's `aned` plan cache and verify
-            // Neural Engine execution so the keyboard extension never has to double-load.
+        downloadTask = Task.detached(priority: .userInitiated) { [weak self] in
+            // Load once in the full companion app at user-initiated QoS so foreground ANE plan
+            // compilation finishes promptly and the keyboard extension never has to double-load.
             let warmed: Bool = autoreleasepool {
                 do {
                     _ = try CohereNanoRuntime(installed: installed)
@@ -154,29 +181,38 @@ final class CohereNanoDownloadManager {
                     return false
                 }
             }
-            if warmed, !Task.isCancelled, await Self.plansNeuralEngine(installed.encoder) {
+            let aneVerified: Bool
+            if warmed, !Task.isCancelled {
+                aneVerified = await Self.plansNeuralEngine(installed.encoder)
+            } else {
+                aneVerified = false
+            }
+            if aneVerified {
                 CohereNanoModelStore.markANEPlanVerified()
             }
             guard !Task.isCancelled else {
-                await MainActor.run { [weak self] in self?.endBackgroundWork() }
+                await MainActor.run { [weak self] in
+                    guard let self, self.generation == activeGen else { return }
+                    self.endBackgroundWork()
+                }
                 return
             }
             let bytes = CohereNanoModelStore.bytesOnDisk(at: CohereNanoModelStore.directory)
             await MainActor.run { [weak self] in
                 guard let self, self.generation == activeGen else { return }
-                let releaseSHA = CohereNanoModelStore.release.sha256
-                if warmed {
-                    self.sharedDefaults.set(releaseSHA, forKey: Self.aneWarmedSHAKey)
-                    self.aneWarmupFailedSHA = nil
+                let expectedToken = CohereNanoModelStore.aneVerificationToken()
+                if aneVerified {
+                    self.sharedDefaults.set(expectedToken, forKey: Self.aneWarmedSHAKey)
+                    self.aneWarmupFailedToken = nil
+                    CohereNanoLoadGuard().reset()
+                    self.wasKeyboardLoadInterrupted = false
+                    self.keyboardLoadDiagnostic = nil
                 } else {
-                    self.aneWarmupFailedSHA = releaseSHA
+                    self.aneWarmupFailedToken = expectedToken
                 }
-                CohereNanoLoadGuard().reset()
-                self.wasKeyboardLoadInterrupted = false
-                self.keyboardLoadDiagnostic = nil
                 self.downloadTask = nil
                 self.endBackgroundWork()
-                self.state = .ready(bytesOnDisk: bytes, aneWarmed: warmed)
+                self.state = .ready(bytesOnDisk: bytes, aneWarmed: aneVerified)
             }
         }
     }
@@ -190,6 +226,7 @@ final class CohereNanoDownloadManager {
 
         statusCheckTask?.cancel()
         statusCheckTask = nil
+        let priorCleanup = pendingCleanupTask
         generation &+= 1
         let activeGen = generation
         let totalExpected = CohereNanoModelStore.release.bytes
@@ -214,8 +251,11 @@ final class CohereNanoDownloadManager {
             }
         }
 
-        downloadTask = Task.detached(priority: .utility) { [weak self] in
+        downloadTask = Task.detached(priority: .userInitiated) { [weak self] in
+            // Wait for any in-flight cancel/remove file cleanup before starting a fresh install.
+            await priorCleanup?.value
             do {
+                try Task.checkCancellation()
                 try await CohereNanoInstaller.install(
                     fetch: { partialURL in
                         try await CohereNanoInstaller.fetchArchive(
@@ -226,7 +266,10 @@ final class CohereNanoDownloadManager {
                     preparing: onPreparing
                 )
                 guard !Task.isCancelled else {
-                    await MainActor.run { [weak self] in self?.endBackgroundWork() }
+                    await MainActor.run { [weak self] in
+                        guard let self, self.generation == activeGen else { return }
+                        self.endBackgroundWork()
+                    }
                     return
                 }
                 guard let installed = CohereNanoModelStore.installed() else {
@@ -245,38 +288,53 @@ final class CohereNanoDownloadManager {
                         return false
                     }
                 }
-                if warmed, !Task.isCancelled, await Self.plansNeuralEngine(installed.encoder) {
+                let aneVerified: Bool
+                if warmed, !Task.isCancelled {
+                    aneVerified = await Self.plansNeuralEngine(installed.encoder)
+                } else {
+                    aneVerified = false
+                }
+                if aneVerified {
                     CohereNanoModelStore.markANEPlanVerified()
                 }
                 guard !Task.isCancelled else {
-                    await MainActor.run { [weak self] in self?.endBackgroundWork() }
+                    await MainActor.run { [weak self] in
+                        guard let self, self.generation == activeGen else { return }
+                        self.endBackgroundWork()
+                    }
                     return
                 }
                 let bytes = CohereNanoModelStore.bytesOnDisk(at: CohereNanoModelStore.directory)
                 await MainActor.run { [weak self] in
                     guard let self, self.generation == activeGen else { return }
-                    let releaseSHA = CohereNanoModelStore.release.sha256
-                    if warmed {
-                        self.sharedDefaults.set(releaseSHA, forKey: Self.aneWarmedSHAKey)
-                        self.aneWarmupFailedSHA = nil
+                    let expectedToken = CohereNanoModelStore.aneVerificationToken()
+                    if aneVerified {
+                        self.sharedDefaults.set(expectedToken, forKey: Self.aneWarmedSHAKey)
+                        self.aneWarmupFailedToken = nil
+                        CohereNanoLoadGuard().reset()
+                        self.wasKeyboardLoadInterrupted = false
+                        self.keyboardLoadDiagnostic = nil
                     } else {
-                        self.aneWarmupFailedSHA = releaseSHA
+                        self.aneWarmupFailedToken = expectedToken
                     }
-                    CohereNanoLoadGuard().reset()
-                    self.wasKeyboardLoadInterrupted = false
-                    self.keyboardLoadDiagnostic = nil
+                    self.hasPartialDownload = false
                     self.downloadTask = nil
                     self.endBackgroundWork()
-                    self.state = .ready(bytesOnDisk: bytes, aneWarmed: warmed)
+                    self.state = .ready(bytesOnDisk: bytes, aneWarmed: aneVerified)
                 }
             } catch {
                 guard !Task.isCancelled, !(error is CancellationError) else {
-                    await MainActor.run { [weak self] in self?.endBackgroundWork() }
+                    await MainActor.run { [weak self] in
+                        guard let self, self.generation == activeGen else { return }
+                        self.endBackgroundWork()
+                    }
                     return
                 }
                 let message = error.localizedDescription
+                let partialExists = (CohereNanoModelStore.fileSize(of: CohereNanoInstaller.partialURL()) ?? 0) > 0
                 await MainActor.run { [weak self] in
                     guard let self, self.generation == activeGen else { return }
+                    self.hasPartialDownload = partialExists
                     self.downloadTask = nil
                     self.endBackgroundWork()
                     self.state = .failed(message)
@@ -289,21 +347,44 @@ final class CohereNanoDownloadManager {
         generation &+= 1
         let activeGen = generation
         let previousTask = downloadTask
+        let previousCleanup = pendingCleanupTask
         downloadTask = nil
         statusCheckTask?.cancel()
         statusCheckTask = nil
         previousTask?.cancel()
         endBackgroundWork()
+        hasPartialDownload = false
         state = .notInstalled
 
-        downloadTask = Task.detached(priority: .utility) { [weak self] in
-            // Wait for any in-flight installer/unpack task to exit before touching partial/staging files.
+        pendingCleanupTask = Task.detached(priority: .utility) { [weak self] in
+            await previousCleanup?.value
             _ = await previousTask?.value
             CohereNanoInstaller.removePartial()
             await MainActor.run { [weak self] in
                 guard let self, self.generation == activeGen else { return }
-                self.downloadTask = nil
+                self.pendingCleanupTask = nil
                 self.refreshStatus()
+            }
+        }
+    }
+
+    func discardPartialDownload() {
+        guard downloadTask == nil else { return }
+        generation &+= 1
+        let activeGen = generation
+        statusCheckTask?.cancel()
+        statusCheckTask = nil
+        hasPartialDownload = false
+        if case .failed = state {
+            state = .notInstalled
+        }
+        let previousCleanup = pendingCleanupTask
+        pendingCleanupTask = Task.detached(priority: .utility) { [weak self] in
+            await previousCleanup?.value
+            CohereNanoInstaller.removePartial()
+            await MainActor.run { [weak self] in
+                guard let self, self.generation == activeGen else { return }
+                self.pendingCleanupTask = nil
             }
         }
     }
@@ -312,6 +393,7 @@ final class CohereNanoDownloadManager {
         generation &+= 1
         let activeGen = generation
         let previousTask = downloadTask
+        let previousCleanup = pendingCleanupTask
         downloadTask = nil
         statusCheckTask?.cancel()
         statusCheckTask = nil
@@ -319,63 +401,81 @@ final class CohereNanoDownloadManager {
         endBackgroundWork()
         sharedDefaults.removeObject(forKey: Self.aneWarmedSHAKey)
         CohereNanoModelStore.clearANEPlanVerification()
-        aneWarmupFailedSHA = nil
+        aneWarmupFailedToken = nil
         CohereNanoLoadGuard().reset()
         wasKeyboardLoadInterrupted = false
         keyboardLoadDiagnostic = nil
+        hasPartialDownload = false
         state = .notInstalled
 
-        downloadTask = Task.detached(priority: .utility) { [weak self] in
+        pendingCleanupTask = Task.detached(priority: .utility) { [weak self] in
+            await previousCleanup?.value
             _ = await previousTask?.value
             _ = CohereNanoInstaller.remove()
             await MainActor.run { [weak self] in
                 guard let self, self.generation == activeGen else { return }
-                self.downloadTask = nil
+                self.pendingCleanupTask = nil
             }
         }
     }
 
     func refreshAppleSpeechStatus(languageCode: String) {
-        if case .downloading(let active) = appleSpeechStatus, active == languageCode {
+        lastActiveAppleSpeechLanguage = languageCode
+        if appleSpeechPrepareTasks[languageCode] != nil {
+            appleSpeechStatuses[languageCode] = .downloading(languageCode: languageCode)
             return
         }
-        appleSpeechTask?.cancel()
-        appleSpeechStatus = .checking(languageCode: languageCode)
-        appleSpeechTask = Task { [weak self] in
+        appleSpeechCheckTasks[languageCode]?.cancel()
+        appleSpeechStatuses[languageCode] = .checking(languageCode: languageCode)
+        appleSpeechCheckTasks[languageCode] = Task { [weak self] in
             let asset = await AppleOnDeviceTranscriber.assetStatus(languageCode: languageCode)
             guard let self, !Task.isCancelled else { return }
+            self.appleSpeechCheckTasks[languageCode] = nil
+            // Do not overwrite an in-flight download that started while checking.
+            guard self.appleSpeechPrepareTasks[languageCode] == nil else { return }
             switch asset {
             case .installed:
-                self.appleSpeechStatus = .ready(languageCode: languageCode)
+                self.appleSpeechStatuses[languageCode] = .ready(languageCode: languageCode)
             case .downloading:
-                self.appleSpeechStatus = .downloading(languageCode: languageCode)
+                self.appleSpeechStatuses[languageCode] = .downloading(languageCode: languageCode)
             case .notInstalled:
-                self.appleSpeechStatus = .needsDownload(languageCode: languageCode)
+                self.appleSpeechStatuses[languageCode] = .needsDownload(languageCode: languageCode)
             case .unsupported:
-                self.appleSpeechStatus = .unsupported(languageCode: languageCode)
+                self.appleSpeechStatuses[languageCode] = .unsupported(languageCode: languageCode)
             }
         }
     }
 
     @discardableResult
     func prepareAppleSpeech(languageCode: String) async -> Bool {
-        if case .downloading(let active) = appleSpeechStatus, active == languageCode {
-            return false
+        lastActiveAppleSpeechLanguage = languageCode
+        if let existingTask = appleSpeechPrepareTasks[languageCode] {
+            return await existingTask.value
         }
-        appleSpeechTask?.cancel()
-        appleSpeechTask = nil
-        appleSpeechStatus = .downloading(languageCode: languageCode)
-        do {
-            try await AppleOnDeviceTranscriber.prepareAssets(languageCode: languageCode)
-            appleSpeechStatus = .ready(languageCode: languageCode)
-            return true
-        } catch is CancellationError {
-            refreshAppleSpeechStatus(languageCode: languageCode)
-            return false
-        } catch {
-            appleSpeechStatus = .failed(languageCode: languageCode, message: error.localizedDescription)
-            return false
+        appleSpeechCheckTasks[languageCode]?.cancel()
+        appleSpeechCheckTasks[languageCode] = nil
+        appleSpeechStatuses[languageCode] = .downloading(languageCode: languageCode)
+        let task = Task { [weak self] () -> Bool in
+            do {
+                try await AppleOnDeviceTranscriber.prepareAssets(languageCode: languageCode)
+                self?.appleSpeechStatuses[languageCode] = .ready(languageCode: languageCode)
+                self?.appleSpeechPrepareTasks[languageCode] = nil
+                return true
+            } catch is CancellationError {
+                self?.appleSpeechPrepareTasks[languageCode] = nil
+                self?.refreshAppleSpeechStatus(languageCode: languageCode)
+                return false
+            } catch {
+                self?.appleSpeechPrepareTasks[languageCode] = nil
+                self?.appleSpeechStatuses[languageCode] = .failed(
+                    languageCode: languageCode,
+                    message: error.localizedDescription
+                )
+                return false
+            }
         }
+        appleSpeechPrepareTasks[languageCode] = task
+        return await task.value
     }
 
     nonisolated private static func plansNeuralEngine(_ encoderURL: URL) async -> Bool {

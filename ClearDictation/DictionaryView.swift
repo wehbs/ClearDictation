@@ -12,8 +12,11 @@ struct ShareableClearDictTemplate: Transferable {
     static var transferRepresentation: some TransferRepresentation {
         FileRepresentation(exportedContentType: .clearDictTemplate) { item in
             let data = try item.template.encodeJSON()
-            let url = FileManager.default.temporaryDirectory
-                .appendingPathComponent(item.template.suggestedFileName)
+            let dir = FileManager.default.temporaryDirectory
+                .appendingPathComponent("ClearDictationShare", isDirectory: true)
+                .appendingPathComponent(UUID().uuidString, isDirectory: true)
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            let url = dir.appendingPathComponent(item.template.suggestedFileName)
             try data.write(to: url, options: .atomic)
             return SentTransferredFile(url)
         }
@@ -22,15 +25,30 @@ struct ShareableClearDictTemplate: Transferable {
 }
 
 struct DictionaryView: View {
+    private enum ActiveSheet: Identifiable {
+        case addWord
+        case editWord(DictionaryEntryItem)
+        case addSnippet
+        case editSnippet(DictationSnippet)
+        case createDictionary
+        case editDictionary(CustomDictionary)
+
+        var id: String {
+            switch self {
+            case .addWord: "addWord"
+            case .editWord(let item): "editWord-\(item.id)"
+            case .addSnippet: "addSnippet"
+            case .editSnippet(let snippet): "editSnippet-\(snippet.id.uuidString)"
+            case .createDictionary: "createDictionary"
+            case .editDictionary(let dict): "editDictionary-\(dict.id.uuidString)"
+            }
+        }
+    }
+
     @Bindable var viewModel: AppViewModel
 
     @State private var searchText = ""
-    @State private var isAddingWord = false
-    @State private var editingEntry: DictionaryEntryItem?
-    @State private var isAddingSnippet = false
-    @State private var editingSnippet: DictationSnippet?
-    @State private var isCreatingDictionary = false
-    @State private var editingDictionary: CustomDictionary?
+    @State private var activeSheet: ActiveSheet?
     @State private var isImportingTemplate = false
     @State private var showClearConfirmation = false
 
@@ -105,7 +123,7 @@ struct DictionaryView: View {
             if let custom = selectedCustomDictionary {
                 PlainCard {
                     Button {
-                        editingDictionary = custom
+                        activeSheet = .editDictionary(custom)
                     } label: {
                         HStack(spacing: 12) {
                             VStack(alignment: .leading, spacing: 2) {
@@ -204,7 +222,7 @@ struct DictionaryView: View {
                     if let custom = selectedCustomDictionary {
                         Divider()
                         Button {
-                            editingDictionary = custom
+                            activeSheet = .editDictionary(custom)
                         } label: {
                             Label("Edit \(custom.name)…", systemImage: "slider.horizontal.3")
                         }
@@ -217,9 +235,9 @@ struct DictionaryView: View {
 
                 Button {
                     if isSnippetsSelected {
-                        isAddingSnippet = true
+                        activeSheet = .addSnippet
                     } else {
-                        isAddingWord = true
+                        activeSheet = .addWord
                     }
                 } label: {
                     Image(systemName: "plus")
@@ -228,121 +246,125 @@ struct DictionaryView: View {
                 .accessibilityLabel(isSnippetsSelected ? "Add voice snippet" : "Add word to \(activeDictionaryName)")
             }
         }
+        .onAppear {
+            viewModel.refreshLiveState()
+        }
+        .onChange(of: viewModel.selectedDictionarySelection) { _, _ in
+            searchText = ""
+        }
         .fileImporter(
             isPresented: $isImportingTemplate,
             allowedContentTypes: [.clearDictTemplate, .json]
         ) { result in
             switch result {
             case .success(let url):
-                viewModel.importTemplate(fromFileURL: url)
+                // Yield briefly so UIDocumentPickerViewController finishes dismissing before presenting TemplateImportSheet.
+                Task { @MainActor in
+                    try? await Task.sleep(for: .milliseconds(150))
+                    viewModel.importTemplate(fromFileURL: url, cleanInboxCopy: false)
+                }
             case .failure(let error):
-                viewModel.showToast(error.localizedDescription)
+                viewModel.showToast(error.localizedDescription, isError: true)
             }
         }
-        .sheet(isPresented: $isAddingSnippet) {
-            SnippetEditorSheet(
-                title: "Add Voice Snippet",
-                initialTrigger: "",
-                initialExpansion: "",
-                onSave: { trigger, expansion in
-                    viewModel.upsertSnippet(id: nil, trigger: trigger, expansion: expansion)
-                },
-                onDelete: nil
-            )
-            .preferredColorScheme(.dark)
-            .tint(AppTheme.textBase)
-        }
-        .sheet(item: $editingSnippet) { snippet in
-            SnippetEditorSheet(
-                title: "Edit Voice Snippet",
-                initialTrigger: snippet.trigger,
-                initialExpansion: snippet.expansion,
-                onSave: { trigger, expansion in
-                    viewModel.upsertSnippet(id: snippet.id, trigger: trigger, expansion: expansion)
-                },
-                onDelete: {
-                    viewModel.deleteSnippet(id: snippet.id)
-                }
-            )
-            .preferredColorScheme(.dark)
-            .tint(AppTheme.textBase)
-        }
-        .sheet(isPresented: $isAddingWord) {
-            DictionaryEditorSheet(
-                title: "Add to \(activeDictionaryName)",
-                termPlaceholder: selectedCustomDictionary == nil
-                    ? "e.g. Oso, Katerina, OpenClaw"
-                    : "e.g. ARR, QBR, OKR, Asana",
-                initialTerm: "",
-                initialRule: "",
-                onSave: { term, rule in
-                    viewModel.upsertVocabularyTerm(
-                        in: effectiveSelection,
-                        originalTerm: nil,
-                        term: term,
-                        rule: rule
+        .sheet(item: $activeSheet) { sheet in
+            Group {
+                switch sheet {
+                case .addSnippet:
+                    SnippetEditorSheet(
+                        title: "Add Voice Snippet",
+                        initialTrigger: "",
+                        initialExpansion: "",
+                        onSave: { trigger, expansion in
+                            viewModel.upsertSnippet(id: nil, trigger: trigger, expansion: expansion)
+                        },
+                        onDelete: nil
                     )
-                },
-                onDelete: nil
-            )
-            .preferredColorScheme(.dark)
-            .tint(AppTheme.textBase)
-        }
-        .sheet(item: $editingEntry) { item in
-            DictionaryEditorSheet(
-                title: "Edit Word",
-                termPlaceholder: "Target spelling",
-                initialTerm: item.term,
-                initialRule: item.rule,
-                onSave: { term, rule in
-                    viewModel.upsertVocabularyTerm(
-                        in: effectiveSelection,
-                        originalTerm: item.term,
-                        term: term,
-                        rule: rule
+
+                case .editSnippet(let snippet):
+                    SnippetEditorSheet(
+                        title: "Edit Voice Snippet",
+                        initialTrigger: snippet.trigger,
+                        initialExpansion: snippet.expansion,
+                        onSave: { trigger, expansion in
+                            viewModel.upsertSnippet(id: snippet.id, trigger: trigger, expansion: expansion)
+                        },
+                        onDelete: {
+                            viewModel.deleteSnippet(id: snippet.id)
+                        }
                     )
-                },
-                onDelete: {
-                    viewModel.deleteVocabularyTerm(item.term, in: effectiveSelection)
+
+                case .addWord:
+                    DictionaryEditorSheet(
+                        title: "Add to \(activeDictionaryName)",
+                        termPlaceholder: selectedCustomDictionary == nil
+                            ? "e.g. Oso, Katerina, OpenClaw"
+                            : "e.g. ARR, QBR, OKR, Asana",
+                        initialTerm: "",
+                        initialRule: "",
+                        onSave: { term, rule in
+                            viewModel.upsertVocabularyTerm(
+                                in: effectiveSelection,
+                                originalTerm: nil,
+                                term: term,
+                                rule: rule
+                            )
+                        },
+                        onDelete: nil
+                    )
+
+                case .editWord(let item):
+                    DictionaryEditorSheet(
+                        title: "Edit Word",
+                        termPlaceholder: "Target spelling",
+                        initialTerm: item.term,
+                        initialRule: item.rule,
+                        onSave: { term, rule in
+                            viewModel.upsertVocabularyTerm(
+                                in: effectiveSelection,
+                                originalTerm: item.term,
+                                term: term,
+                                rule: rule
+                            )
+                        },
+                        onDelete: {
+                            viewModel.deleteVocabularyTerm(item.term, in: effectiveSelection)
+                        }
+                    )
+
+                case .createDictionary:
+                    CustomDictionaryConfigSheet(
+                        title: "New Dictionary",
+                        initialName: "",
+                        initialLinkedStyles: [],
+                        onSave: { name, styles in
+                            let created = viewModel.createCustomDictionary(name: name, linkedStyles: styles)
+                            selection = .custom(created.id)
+                        },
+                        onDelete: nil
+                    )
+
+                case .editDictionary(let dictionary):
+                    CustomDictionaryConfigSheet(
+                        title: "Dictionary Settings",
+                        initialName: dictionary.name,
+                        initialLinkedStyles: dictionary.linkedStyles,
+                        onSave: { name, styles in
+                            viewModel.updateCustomDictionary(id: dictionary.id, name: name, linkedStyles: styles)
+                        },
+                        onDelete: {
+                            viewModel.deleteCustomDictionary(id: dictionary.id)
+                            selection = .general
+                        }
+                    )
                 }
-            )
+            }
             .preferredColorScheme(.dark)
             .tint(AppTheme.textBase)
         }
-        .sheet(isPresented: $isCreatingDictionary) {
-            CustomDictionaryConfigSheet(
-                title: "New Dictionary",
-                initialName: "",
-                initialLinkedStyles: [],
-                onSave: { name, styles in
-                    let created = viewModel.createCustomDictionary(name: name, linkedStyles: styles)
-                    selection = .custom(created.id)
-                },
-                onDelete: nil
-            )
-            .preferredColorScheme(.dark)
-            .tint(AppTheme.textBase)
-        }
-        .sheet(item: $editingDictionary) { dictionary in
-            CustomDictionaryConfigSheet(
-                title: "Dictionary Settings",
-                initialName: dictionary.name,
-                initialLinkedStyles: dictionary.linkedStyles,
-                onSave: { name, styles in
-                    viewModel.updateCustomDictionary(id: dictionary.id, name: name, linkedStyles: styles)
-                },
-                onDelete: {
-                    viewModel.deleteCustomDictionary(id: dictionary.id)
-                    selection = .general
-                }
-            )
-            .preferredColorScheme(.dark)
-            .tint(AppTheme.textBase)
-        }
-        .confirmationDialog(
+        .alert(
             isSnippetsSelected ? "Clear All Voice Snippets?" : "Clear \(activeDictionaryName) Terms?",
-            isPresented: $showClearConfirmation,
-            titleVisibility: .visible
+            isPresented: $showClearConfirmation
         ) {
             Button(isSnippetsSelected ? "Clear Snippets" : "Clear Terms", role: .destructive) {
                 viewModel.clearVocabulary(in: effectiveSelection)
@@ -394,7 +416,7 @@ struct DictionaryView: View {
                         PlainDivider()
                     }
                     Button {
-                        editingEntry = DictionaryEntryItem(term: entry.term, rule: entry.rule)
+                        activeSheet = .editWord(DictionaryEntryItem(term: entry.term, rule: entry.rule))
                     } label: {
                         HStack(spacing: 12) {
                             VStack(alignment: .leading, spacing: 3) {
@@ -500,7 +522,7 @@ struct DictionaryView: View {
                         PlainDivider()
                     }
                     Button {
-                        editingSnippet = snippet
+                        activeSheet = .editSnippet(snippet)
                     } label: {
                         HStack(spacing: 12) {
                             VStack(alignment: .leading, spacing: 3) {
@@ -591,7 +613,7 @@ struct DictionaryView: View {
                 }
 
                 Button {
-                    isCreatingDictionary = true
+                    activeSheet = .createDictionary
                 } label: {
                     HStack(spacing: 5) {
                         Image(systemName: "plus")
@@ -729,8 +751,8 @@ private struct DictionaryEditorSheet: View {
                         Text("Delete Word")
                             .font(.subheadline.weight(.medium))
                             .foregroundStyle(AppTheme.danger)
-                            .frame(maxWidth: .infinity)
-                            .frame(height: 44)
+                            .padding(.vertical, 12)
+                            .frame(maxWidth: .infinity, minHeight: 44)
                             .background(AppTheme.dangerSurface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                     }
                     .buttonStyle(.plain)
@@ -842,8 +864,8 @@ private struct CustomDictionaryConfigSheet: View {
                         Text("Delete Dictionary")
                             .font(.subheadline.weight(.medium))
                             .foregroundStyle(AppTheme.danger)
-                            .frame(maxWidth: .infinity)
-                            .frame(height: 44)
+                            .padding(.vertical, 12)
+                            .frame(maxWidth: .infinity, minHeight: 44)
                             .background(AppTheme.dangerSurface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                     }
                     .buttonStyle(.plain)
@@ -864,10 +886,9 @@ private struct CustomDictionaryConfigSheet: View {
                     .disabled(!canSave)
                 }
             }
-            .confirmationDialog(
+            .alert(
                 "Delete Dictionary?",
-                isPresented: $showDeleteConfirmation,
-                titleVisibility: .visible
+                isPresented: $showDeleteConfirmation
             ) {
                 Button("Delete Dictionary", role: .destructive) {
                     onDelete?()
@@ -951,8 +972,8 @@ private struct SnippetEditorSheet: View {
                         Text("Delete Snippet")
                             .font(.subheadline.weight(.medium))
                             .foregroundStyle(AppTheme.danger)
-                            .frame(maxWidth: .infinity)
-                            .frame(height: 44)
+                            .padding(.vertical, 12)
+                            .frame(maxWidth: .infinity, minHeight: 44)
                             .background(AppTheme.dangerSurface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                     }
                     .buttonStyle(.plain)
@@ -999,9 +1020,14 @@ struct TemplateImportSheet: View {
     init(viewModel: AppViewModel, template: ClearDictTemplate) {
         self.viewModel = viewModel
         self.template = template
+        let isGeneralExport = template.name.caseInsensitiveCompare("General") == .orderedSame
+            && template.linkedStyles.isEmpty
+        _importMode = State(initialValue: isGeneralExport ? .merge : .addAsNew)
         _newDictionaryName = State(initialValue: template.name)
         _selectedStyles = State(initialValue: Set(template.linkedStyles))
-        if let matching = viewModel.config.customDictionaries.first(where: {
+        if isGeneralExport {
+            _mergeDestination = State(initialValue: .general)
+        } else if let matching = viewModel.config.customDictionaries.first(where: {
             $0.name.localizedCaseInsensitiveCompare(template.name) == .orderedSame
         }) {
             _mergeDestination = State(initialValue: .custom(matching.id))
@@ -1188,13 +1214,14 @@ struct TemplateImportSheet: View {
                             Spacer(minLength: 8)
                             Image(systemName: isLinked ? "checkmark.circle.fill" : "circle")
                                 .font(.system(size: 18, weight: .medium))
-                                .foregroundStyle(isLinked ? AppTheme.textBase : AppTheme.textFaint)
+                                .foregroundStyle(isLinked ? AppTheme.success : AppTheme.textFaint)
                         }
                         .padding(.horizontal, 16)
                         .padding(.vertical, 11)
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
+                    .accessibilityAddTraits(isLinked ? .isSelected : [])
                 }
             }
         } else {

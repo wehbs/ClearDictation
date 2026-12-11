@@ -62,6 +62,7 @@ public enum CohereNanoInstaller {
         try CohereNanoModelStore.prepareRoot(root)
         let target = root.appendingPathComponent(CohereNanoModelStore.folderName, isDirectory: true)
         if CohereNanoModelStore.installed(in: target, release: release, requiresMarker: true) != nil {
+            removePartial(release: release, root: root)
             return target
         }
 
@@ -109,7 +110,7 @@ public enum CohereNanoInstaller {
             let decPkg = staging.appendingPathComponent(CohereNanoModelStore.decoderPackageName, isDirectory: true)
             guard isDirectory(encPkg, fm), isDirectory(decPkg, fm),
                   CohereNanoModelStore.requiredFiles.allSatisfy({
-                      fm.fileExists(atPath: staging.appendingPathComponent($0).path)
+                      isRegularFile(staging.appendingPathComponent($0), fm)
                   }) else {
                 throw InstallError.invalidBundle
             }
@@ -254,6 +255,11 @@ public enum CohereNanoInstaller {
         var isDir: ObjCBool = false
         return fm.fileExists(atPath: url.path, isDirectory: &isDir) && isDir.boolValue
     }
+
+    private static func isRegularFile(_ url: URL, _ fm: FileManager) -> Bool {
+        var isDir: ObjCBool = false
+        return fm.fileExists(atPath: url.path, isDirectory: &isDir) && !isDir.boolValue
+    }
 }
 
 private final class CohereNanoArchiveWriter: NSObject, URLSessionDataDelegate, @unchecked Sendable {
@@ -348,16 +354,20 @@ private final class CohereNanoArchiveWriter: NSObject, URLSessionDataDelegate, @
 
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
         let (report, shouldCancel): (Int64?, Bool) = lock.withLock {
-            guard let handle else { return (nil, false) }
+            guard failure == nil, let handle else { return (nil, false) }
             let next = written + Int64(data.count)
             guard next <= expected else {
                 failure = CohereNanoInstaller.InstallError.sizeMismatch(got: next, expected: expected)
+                try? handle.close()
+                self.handle = nil
                 return (nil, true)
             }
             do {
                 try handle.write(contentsOf: data)
             } catch {
                 failure = error
+                try? handle.close()
+                self.handle = nil
                 return (nil, true)
             }
             written = next

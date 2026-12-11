@@ -25,7 +25,7 @@ public struct CohereNanoLiveChunker: Sendable {
     public let blockSamples: Int
 
     private var pendingPCM16: [Int16] = []
-    private var quietBlockRun: Int = 0
+    private var quietSampleRun: Int = 0
     private var quietRunStartSample: Int = 0
     private var totalEmittedChunks: Int = 0
 
@@ -37,13 +37,14 @@ public struct CohereNanoLiveChunker: Sendable {
         pauseConsecutiveBlocks: Int = defaultPauseConsecutiveBlocks,
         blockSamples: Int = defaultBlockSamples
     ) {
-        self.minChunkSamples = max(blockSamples, minChunkSamples)
+        let safeBlock = max(1, blockSamples)
+        self.blockSamples = safeBlock
+        self.minChunkSamples = max(safeBlock, minChunkSamples)
         self.forceSplitSamples = max(self.minChunkSamples, forceSplitSamples)
         self.forceSearchStart = min(self.forceSplitSamples, max(0, forceSearchStart))
         self.pauseRMSThreshold = pauseRMSThreshold
         self.pauseConsecutiveBlocks = max(1, pauseConsecutiveBlocks)
-        self.blockSamples = max(1, blockSamples)
-        self.pendingPCM16.reserveCapacity(self.forceSplitSamples + blockSamples * 2)
+        self.pendingPCM16.reserveCapacity(self.forceSplitSamples + safeBlock * 2)
     }
 
     public var pendingSampleCount: Int { pendingPCM16.count }
@@ -73,31 +74,34 @@ public struct CohereNanoLiveChunker: Sendable {
             }
         }
 
-        // Update natural-pause tracker using the newly appended audio's RMS.
+        // Update natural-pause tracker using exact quiet samples so small sub-block chunks
+        // (e.g. 20 ms buffers) never over-count as full 100 ms silence blocks.
         let newSliceRMS = Self.computeRMS(pendingPCM16[prevCount..<pendingPCM16.count])
-        let blocksAdded = max(1, (sampleCount + blockSamples / 2) / blockSamples)
+        let requiredQuietSamples = pauseConsecutiveBlocks * blockSamples
         if newSliceRMS < pauseRMSThreshold {
-            if quietBlockRun == 0 {
+            if quietSampleRun == 0 {
                 quietRunStartSample = prevCount
             }
-            quietBlockRun += blocksAdded
+            quietSampleRun += sampleCount
         } else {
-            quietBlockRun = 0
+            quietSampleRun = 0
             quietRunStartSample = pendingPCM16.count
         }
 
         var emitted: [[Float]] = []
 
-        // 1. Natural speech pause after minimum duration: split cleanly in the middle of the silence.
-        if pendingPCM16.count >= minChunkSamples, quietBlockRun >= pauseConsecutiveBlocks {
+        // 1. Natural speech pause after minimum duration: split cleanly in the middle of the silence,
+        //    clamped below `forceSplitSamples` so oversized single appends never exceed the 35 s window.
+        if pendingPCM16.count >= minChunkSamples, quietSampleRun >= requiredQuietSamples {
+            let maxSplit = min(pendingPCM16.count, forceSplitSamples)
             let splitPoint = min(
-                pendingPCM16.count,
+                maxSplit,
                 max(minChunkSamples, (quietRunStartSample + pendingPCM16.count) / 2)
             )
             if let chunk = popChunk(upTo: splitPoint) {
                 emitted.append(chunk)
             }
-            quietBlockRun = 0
+            quietSampleRun = 0
             quietRunStartSample = 0
         }
 
@@ -109,7 +113,7 @@ public struct CohereNanoLiveChunker: Sendable {
             } else {
                 break
             }
-            quietBlockRun = 0
+            quietSampleRun = 0
             quietRunStartSample = 0
         }
 
@@ -121,14 +125,14 @@ public struct CohereNanoLiveChunker: Sendable {
         guard !pendingPCM16.isEmpty else { return [] }
         let floats = Self.convertToFloat32(pendingPCM16[...])
         pendingPCM16.removeAll(keepingCapacity: false)
-        quietBlockRun = 0
+        quietSampleRun = 0
         quietRunStartSample = 0
         return floats
     }
 
     public mutating func reset() {
         pendingPCM16.removeAll(keepingCapacity: false)
-        quietBlockRun = 0
+        quietSampleRun = 0
         quietRunStartSample = 0
         totalEmittedChunks = 0
     }

@@ -157,7 +157,8 @@ public enum CohereNanoArchive {
         guard count <= limits.entries else {
             throw ArchiveError.invalid("the archive holds \(count) entries, more than \(limits.entries)")
         }
-        let maxDirectoryLength = UInt64(min(8 << 20, max(1, limits.entries) * 4096))
+        let clampedEntries = min(max(1, limits.entries), 2048)
+        let maxDirectoryLength = UInt64(min(8 << 20, clampedEntries * 4096))
         guard UInt64(directoryLength) <= maxDirectoryLength,
               UInt64(directoryStart) + UInt64(directoryLength) <= eocdFileOffset else {
             throw ArchiveError.invalid("the archive's directory is cut short")

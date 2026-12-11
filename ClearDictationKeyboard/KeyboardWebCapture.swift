@@ -142,7 +142,9 @@ final class KeyboardWebCapture: NSObject, KeyboardAudioCapturing {
             onReady?()
             return
         }
-        onPrewarmReady = onReady
+        if let onReady {
+            onPrewarmReady = onReady
+        }
         ensureWebViewLoaded()
     }
 
@@ -397,6 +399,12 @@ final class KeyboardWebCapture: NSObject, KeyboardAudioCapturing {
         let timeoutTask = Task { @MainActor [weak self] in
             try? await Task.sleep(for: .seconds(7))
             guard let self, !Task.isCancelled else { return }
+            if !self.isPageLoaded {
+                // Reset stalled page load state so the next startCapture() can reload cleanly
+                // instead of being wedged with `isLoadingPage == true` forever.
+                self.webView?.stopLoading()
+                self.isLoadingPage = false
+            }
             self.failPageReadyWaiter(id: waiterID, with: CaptureError.startTimedOut)
         }
         defer { timeoutTask.cancel() }
@@ -488,6 +496,12 @@ final class KeyboardWebCapture: NSObject, KeyboardAudioCapturing {
         onPCMChunkCallback = nil
     }
 
+    private func stopJSFireAndForget() {
+        if let webView, isPageLoaded {
+            webView.evaluateJavaScript("void window.clearDictationStop(true); true;", completionHandler: nil)
+        }
+    }
+
     private func notifyLiveIfNeeded() {
         guard isCapturing, !didNotifyLive else { return }
         didNotifyLive = true
@@ -543,13 +557,13 @@ extension KeyboardWebCapture: WKScriptMessageHandler {
                           self.isCapturing,
                           !self.didNotifyLive else { return }
                     Self.logger.error("liveWatchdog fired gen=\(generation, privacy: .public): 0 audio frames after 3s")
+                    self.captureGeneration &+= 1
                     self.isCapturing = false
                     let errorCallback = self.onErrorCallback
                     let writer = self.wavWriter
                     self.clearSessionReferences()
-                    if let webView = self.webView, self.isPageLoaded {
-                        _ = try? await webView.evaluateJavaScript("void window.clearDictationStop(true); true;")
-                    }
+                    // Never `await` evaluateJavaScript on a potentially wedged WebContent process.
+                    self.stopJSFireAndForget()
                     if let writer {
                         Task.detached(priority: .utility) { writer.discard() }
                     }
@@ -645,11 +659,13 @@ extension KeyboardWebCapture: WKNavigationDelegate {
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
         isPageLoaded = false
         isLoadingPage = false
+        onPrewarmReady = nil
         failPageReadyWaiters(with: CaptureError.webContentTerminated)
 
         if startContinuation != nil {
             abortStart(with: CaptureError.webContentTerminated, stopJS: false)
         } else if isCapturing {
+            captureGeneration &+= 1
             isCapturing = false
             let callback = onErrorCallback
             let writer = wavWriter
@@ -996,12 +1012,31 @@ private extension KeyboardWebCapture {
         return p;
       }
 
-      async function teardownSessionAudio() {
+      async function teardownSessionAudio(expectedSessionId) {
+        if (expectedSessionId !== undefined && expectedSessionId !== activeSessionId) {
+          return;
+        }
         disconnectAndStopTracks();
         if (pendingSuspendPromise) {
           try { await pendingSuspendPromise; } catch (_) {}
         }
-        await suspendAudioContextAsync();
+        if (expectedSessionId !== undefined && expectedSessionId !== activeSessionId) {
+          return;
+        }
+        await suspendAudioContextAsync(expectedSessionId);
+      }
+
+      function cleanupStaleStream(stream) {
+        if (!stream) return;
+        if (mediaStream === stream) {
+          mediaStream = null;
+        }
+        try {
+          stream.getTracks().forEach((t) => {
+            t.onended = null;
+            t.stop();
+          });
+        } catch (_) {}
       }
 
       async function startCaptureAsync(options) {
@@ -1035,7 +1070,7 @@ private extension KeyboardWebCapture {
           acquiredStream = stream;
 
           if (sessionId !== activeSessionId) {
-            stream.getTracks().forEach((t) => t.stop());
+            cleanupStaleStream(acquiredStream);
             return;
           }
 
@@ -1043,10 +1078,13 @@ private extension KeyboardWebCapture {
 
           const audioTrack = stream.getAudioTracks()[0];
           if (audioTrack) {
+            if (audioTrack.readyState === 'ended') {
+              throw new Error('Microphone was interrupted.');
+            }
             audioTrack.onended = () => {
-              if (isRecording && sessionId === activeSessionId) {
+              if (sessionId === activeSessionId) {
                 isRecording = false;
-                teardownSessionAudio().then(() => {
+                teardownSessionAudio(sessionId).then(() => {
                   if (sessionId === activeSessionId) {
                     post({ type: 'error', message: 'Microphone was interrupted.' }, generation);
                   }
@@ -1059,13 +1097,13 @@ private extension KeyboardWebCapture {
             try { await pendingSuspendPromise; } catch (_) {}
           }
           if (sessionId !== activeSessionId) {
-            await teardownSessionAudio();
+            cleanupStaleStream(acquiredStream);
             return;
           }
 
           let ctx = await ensureAudioContext();
           if (sessionId !== activeSessionId) {
-            await teardownSessionAudio();
+            cleanupStaleStream(acquiredStream);
             return;
           }
 
@@ -1073,22 +1111,29 @@ private extension KeyboardWebCapture {
           // silently while leaving a pre-existing context wedged in 'suspended'/'interrupted').
           let isRunning = await resumeWithTimeout(ctx, 350);
           if (sessionId !== activeSessionId) {
-            await teardownSessionAudio();
+            cleanupStaleStream(acquiredStream);
             return;
           }
           if (!isRunning) {
-            try { await ctx.close(); } catch (_) {}
-            audioCtx = null;
-            sinkNode = null;
-            workletModuleLoaded = false;
+            const closingCtx = ctx;
+            if (audioCtx === closingCtx) {
+              audioCtx = null;
+              sinkNode = null;
+              workletModuleLoaded = false;
+            }
+            try { await closingCtx.close(); } catch (_) {}
+            if (sessionId !== activeSessionId) {
+              cleanupStaleStream(acquiredStream);
+              return;
+            }
             ctx = await ensureAudioContext();
             if (sessionId !== activeSessionId) {
-              await teardownSessionAudio();
+              cleanupStaleStream(acquiredStream);
               return;
             }
             await resumeWithTimeout(ctx, 350);
             if (sessionId !== activeSessionId) {
-              await teardownSessionAudio();
+              cleanupStaleStream(acquiredStream);
               return;
             }
           }
@@ -1101,16 +1146,23 @@ private extension KeyboardWebCapture {
               const url = ensureWorkletBlobURL();
               if (url) {
                 await activeCtx.audioWorklet.addModule(url);
-                workletModuleLoaded = true;
+                if (audioCtx === activeCtx) {
+                  workletModuleLoaded = true;
+                }
               }
             } catch (_) {
-              workletModuleLoaded = false;
+              if (audioCtx === activeCtx) {
+                workletModuleLoaded = false;
+              }
             }
           }
 
           if (sessionId !== activeSessionId) {
-            await teardownSessionAudio();
+            cleanupStaleStream(acquiredStream);
             return;
+          }
+          if (audioTrack && audioTrack.readyState === 'ended') {
+            throw new Error('Microphone was interrupted.');
           }
 
           let receivedFirstAudio = false;
@@ -1294,16 +1346,22 @@ private extension KeyboardWebCapture {
             const stalledWorklet = Boolean(workletNode);
             disconnectAudioNodes();
             if (audioCtx) {
-              try { await audioCtx.close(); } catch (_) {}
+              const closingCtx = audioCtx;
               audioCtx = null;
               sinkNode = null;
               workletModuleLoaded = false;
+              try { await closingCtx.close(); } catch (_) {}
             }
             if (!isRecording || sessionId !== activeSessionId || !mediaStream) return;
             try {
               const recoveredCtx = await ensureAudioContext();
               await resumeWithTimeout(recoveredCtx, 350);
-              if (!isRecording || sessionId !== activeSessionId || !mediaStream) return;
+              if (!isRecording || sessionId !== activeSessionId || !mediaStream) {
+                if (audioCtx === recoveredCtx && !isRecording) {
+                  suspendAudioContextAsync();
+                }
+                return;
+              }
               const recoveredRate = recoveredCtx.sampleRate > TARGET_RATE ? TARGET_RATE : recoveredCtx.sampleRate;
               // Preserve the WAV writer's negotiated output rate by keeping TARGET_RATE when possible.
               attachProcessor(recoveredCtx, outputRate <= recoveredCtx.sampleRate ? outputRate : recoveredRate, stalledWorklet);
@@ -1317,15 +1375,13 @@ private extension KeyboardWebCapture {
           post({ type: 'started', rate: outputRate }, generation);
         } catch (err) {
           if (sessionId !== activeSessionId) {
-            if (acquiredStream && acquiredStream !== mediaStream) {
-              try { acquiredStream.getTracks().forEach((t) => t.stop()); } catch (_) {}
-            }
+            cleanupStaleStream(acquiredStream);
             return;
           }
           isRecording = false;
-          await teardownSessionAudio();
+          await teardownSessionAudio(sessionId);
           const msg = (err && err.name === 'NotAllowedError')
-            ? 'Microphone permission denied. Allow mic access for Clear Dictation.'
+            ? 'Microphone denied — allow mic in Settings → Clear Dictation.'
             : ((err && err.message) ? err.message : 'Could not start microphone.');
           post({ type: 'error', message: msg }, generation);
         }
@@ -1342,12 +1398,12 @@ private extension KeyboardWebCapture {
 
       async function stopCaptureAsync(immediate, generation) {
         const effectiveGen = generation !== undefined ? generation : activeGeneration;
-        if (immediate) {
+        const wasRecording = isRecording;
+        if (immediate || !wasRecording) {
           // Invalidate any in-flight startCaptureAsync immediately so getUserMedia/resume aborts cleanly.
           activeSessionId += 1;
         }
         const sessionId = activeSessionId;
-        const wasRecording = isRecording;
         isRecording = false;
         clearInterruptionTimer();
 

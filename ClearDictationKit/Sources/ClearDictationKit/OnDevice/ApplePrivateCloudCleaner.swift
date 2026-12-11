@@ -53,7 +53,7 @@ public enum ApplePrivateCloudAvailability: Equatable, Sendable {
             }
             return "Daily Private Cloud limit reached. Dictations will \(fallbackToOnDevice ? "fall back to Apple On-Device" : "insert your raw local transcript") until your quota resets."
         case .deviceNotEligible:
-            return "AI cleanup requires an Apple Intelligence–compatible device (iPhone 15 Pro or newer). Clear Dictation still works on this device using raw on-device transcription."
+            return "AI cleanup requires an Apple Intelligence–compatible iPhone (iPhone 15 Pro or newer). Clear Dictation still works on this iPhone using raw on-device transcription."
         case .systemNotReady:
             return "Apple Intelligence / Private Cloud Compute isn't ready yet. Check iOS Settings → Apple Intelligence & Siri and your internet connection. Until then, Clear Dictation \(fallbackLabel)."
         case .requiresIOS27:
@@ -216,7 +216,11 @@ public enum ApplePrivateCloudCleaner {
             switch availability(for: store.model) {
             case .deviceNotEligible, .requiresIOS27, .quotaLimitReached:
                 return
-            case .available, .systemNotReady:
+            case .systemNotReady:
+                if AppleOnDeviceCleaner.availability() == .appleIntelligenceNotEnabled {
+                    return
+                }
+            case .available:
                 break
             }
             let instructions = buildInstructions(config: config)
@@ -269,7 +273,7 @@ public enum ApplePrivateCloudCleaner {
         }
         let custom = ClearDictationConstants.escapeDelimiterTags(
             config.customInstructions.trimmingCharacters(in: .whitespacesAndNewlines),
-            tags: ["style_instructions", "transcript", "vocabulary", "snippets", "surrounding_text"]
+            tags: ClearDictationConstants.protectedDelimiterTags
         )
         if !custom.isEmpty {
             styleLines.append(custom)
@@ -315,6 +319,7 @@ public enum ApplePrivateCloudCleaner {
         if potentialWrapperChars.contains(firstChar) && rawFirst != firstChar {
             return nil
         }
+
         // Hold back trailing whitespace/newlines until the next chunk confirms they are interior.
         var end = leadingTrimmed.endIndex
         while end > leadingTrimmed.startIndex {
@@ -326,7 +331,32 @@ public enum ApplePrivateCloudCleaner {
             }
         }
         guard end > leadingTrimmed.startIndex else { return nil }
-        return String(leadingTrimmed[..<end])
+
+        // Hold back a trailing closing wrapper tag (or incomplete prefix like `</out`) so `</output>`
+        // or `</transcript>` never streams verbatim into the host field before final normalization.
+        var candidate = leadingTrimmed[..<end]
+        if let lastOpen = candidate.lastIndex(of: "<") {
+            let tail = candidate[lastOpen...].lowercased()
+            let watchedTags = ["</output>", "<output>", "</transcript>", "<transcript>"]
+            let matchesWatchedTail = watchedTags.contains { tag in
+                tag.hasPrefix(tail) || tail.hasPrefix(tag)
+            }
+            if matchesWatchedTail && !rawTranscript.contains("<") {
+                var trimmedEnd = lastOpen
+                while trimmedEnd > candidate.startIndex {
+                    let prev = candidate.index(before: trimmedEnd)
+                    if candidate[prev].isWhitespace || candidate[prev].isNewline {
+                        trimmedEnd = prev
+                    } else {
+                        break
+                    }
+                }
+                guard trimmedEnd > candidate.startIndex else { return nil }
+                candidate = candidate[..<trimmedEnd]
+            }
+        }
+
+        return String(candidate)
     }
 
     public static func cleanWithUsage(
@@ -398,7 +428,7 @@ public enum ApplePrivateCloudCleaner {
                         var sawFirstNonEmpty = false
                         var lastEmitted = ""
                         var latestRaw = ""
-                        var lastRawLength = 0
+                        var lastRawUTF8Length = 0
                         var latestUsage: LanguageModelSession.Usage?
 
                         // Always stream so both live keyboard insertion and batch callers get tight
@@ -415,9 +445,10 @@ public enum ApplePrivateCloudCleaner {
                             latestRaw = content
                             latestUsage = snapshot.usage
 
-                            // Only reset the stall timer once real characters arrive (ignore empty header snapshots).
-                            if content.count > lastRawLength {
-                                lastRawLength = content.count
+                            // Only reset the stall timer once real bytes arrive (O(1) and catches NFD combining scalars).
+                            let utf8Length = content.utf8.count
+                            if utf8Length > lastRawUTF8Length {
+                                lastRawUTF8Length = utf8Length
                                 progress.noteProgress()
                             }
 
@@ -428,7 +459,7 @@ public enum ApplePrivateCloudCleaner {
 
                             if let stable = streamingStablePrefix(from: content, rawTranscript: trimmed) {
                                 sawFirstNonEmpty = true
-                                if stable.count > lastEmitted.count && stable.hasPrefix(lastEmitted) {
+                                if stable.utf8.count > lastEmitted.utf8.count && stable.hasPrefix(lastEmitted) {
                                     lastEmitted = stable
                                     if !progress.isFinished {
                                         onPartialText(stable)

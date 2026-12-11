@@ -113,4 +113,29 @@ struct KeyboardLocalSTTRunnerTests {
         CohereNanoModelStore.clearANEPlanVerification(defaults: defaults)
         #expect(CohereNanoModelStore.isANEPlanVerified(for: "sha-v1", defaults: defaults) == false)
     }
+
+    @Test("WAV duration estimator reads actual header byte rate for both 16 kHz and 8 kHz Bluetooth HFP files")
+    @MainActor
+    func wavDurationEstimatorReadsHeaderByteRate() throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("cleardictation-wav-dur-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let wav16k = dir.appendingPathComponent("16k.wav")
+        let writer16 = try AudioWAVWriter(url: wav16k, sampleRate: 16_000)
+        writer16.append(pcm16Data: Data(repeating: 0, count: 16_000 * 2 * 4)) // 4.0 s
+        _ = writer16.finish()
+        let dur16 = KeyboardLocalSTTRunner.estimatedPCM16DurationSeconds(at: wav16k)
+        #expect(abs(dur16 - 4.0) < 0.01)
+
+        let wav8k = dir.appendingPathComponent("8k.wav")
+        let writer8 = try AudioWAVWriter(url: wav8k, sampleRate: 8_000)
+        writer8.append(pcm16Data: Data(repeating: 0, count: 8_000 * 2 * 40)) // 40.0 s at 8 kHz (640 KB)
+        _ = writer8.finish()
+        let dur8 = KeyboardLocalSTTRunner.estimatedPCM16DurationSeconds(at: wav8k)
+        #expect(abs(dur8 - 40.0) < 0.05)
+        // Ensures 40 s Bluetooth HFP clip is NOT underestimated as 20 s and properly fails the 35 s gate.
+        #expect(CohereNanoModelStore.allowsKeyboardTranscription(audioSeconds: dur8) == false)
+    }
 }
