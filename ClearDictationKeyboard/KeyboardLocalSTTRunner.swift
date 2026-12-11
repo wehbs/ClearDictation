@@ -21,6 +21,7 @@ final class KeyboardLocalSTTRunner {
 
     private struct LiveChunkSession {
         let generation: UInt64
+        let config: DictationConfig
         let languageTokenID: Int32
         var chunker = CohereNanoLiveChunker()
         var inFlightTask: Task<[String], Error>?
@@ -222,6 +223,7 @@ final class KeyboardLocalSTTRunner {
             liveSessionGeneration &+= 1
             liveSession = LiveChunkSession(
                 generation: liveSessionGeneration,
+                config: config,
                 languageTokenID: tokenID
             )
             return
@@ -261,6 +263,7 @@ final class KeyboardLocalSTTRunner {
         }
 
         let tokenID = session.languageTokenID
+        let transcriptMode = CohereNanoTranscriptMode.recommended(for: session.config)
         for chunk in readyChunks {
             guard !CohereNanoFrontend.isSilent(chunk[...]) else { continue }
             guard CohereNanoModelStore.allowsKeyboardTranscription(
@@ -279,7 +282,11 @@ final class KeyboardLocalSTTRunner {
                 await priorRuntimeWork?.value
                 var accumulated = try await (previousTask?.value ?? [])
                 try Task.checkCancellation()
-                let text = try runtime.transcribe(samples: chunk, languageTokenID: tokenID)
+                let text = try runtime.transcribe(
+                    samples: chunk,
+                    languageTokenID: tokenID,
+                    transcriptMode: transcriptMode
+                )
                 let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
                 if !trimmed.isEmpty {
                     accumulated.append(trimmed)
@@ -337,6 +344,7 @@ final class KeyboardLocalSTTRunner {
                         }
                     }
                     let tokenID = session.languageTokenID
+                    let transcriptMode = CohereNanoTranscriptMode.recommended(for: config)
                     let priorTask = session.inFlightTask
                     let priorRuntimeWork = lastRuntimeWorkTask
                     let work = Task.detached(priority: .userInitiated) { () async throws -> String in
@@ -345,7 +353,11 @@ final class KeyboardLocalSTTRunner {
                         try Task.checkCancellation()
                         if !tailSamples.isEmpty,
                            !CohereNanoFrontend.isSilent(tailSamples[...]) {
-                            let tailText = try runtime.transcribe(samples: tailSamples, languageTokenID: tokenID)
+                            let tailText = try runtime.transcribe(
+                                samples: tailSamples,
+                                languageTokenID: tokenID,
+                                transcriptMode: transcriptMode
+                            )
                             let trimmedTail = tailText.trimmingCharacters(in: .whitespacesAndNewlines)
                             if !trimmedTail.isEmpty {
                                 parts.append(trimmedTail)
@@ -396,11 +408,16 @@ final class KeyboardLocalSTTRunner {
                     }
                 }
                 let tokenID = CohereNanoModelStore.tokenID(for: languageCode)
+                let transcriptMode = CohereNanoTranscriptMode.recommended(for: config)
                 let priorRuntimeWork = lastRuntimeWorkTask
                 let work = Task.detached(priority: .userInitiated) {
                     await priorRuntimeWork?.value
                     try Task.checkCancellation()
-                    return try runtime.transcribe(audioURL: wavURL, languageTokenID: tokenID)
+                    return try runtime.transcribe(
+                        audioURL: wavURL,
+                        languageTokenID: tokenID,
+                        transcriptMode: transcriptMode
+                    )
                 }
                 lastRuntimeWorkTask = Task { _ = try? await work.value }
                 do {

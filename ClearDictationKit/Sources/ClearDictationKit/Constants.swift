@@ -65,6 +65,8 @@ Output ONLY the final cleaned transcript text — no drafts, no narration, no su
             return appleOnDeviceSystemPrompt
         case .applePrivateCloud:
             return applePrivateCloudSystemPrompt
+        case .off:
+            return ""
         }
     }
 

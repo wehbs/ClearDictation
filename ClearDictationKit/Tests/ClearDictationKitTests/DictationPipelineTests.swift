@@ -817,4 +817,221 @@ struct DictationPipelineTests {
         let legacyDecoded = try JSONDecoder().decode(DictationConfig.self, from: legacyJSON)
         #expect(legacyDecoded.snippets.isEmpty)
     }
+
+    @Test("CohereNanoTranscriptMode selects clean mode when no AI cleanup will run and verbatim when cleanup runs")
+    func cohereNanoTranscriptModeSelectionAndPromptTokens() throws {
+        var pccNoFallback = DictationConfig.default
+        pccNoFallback.provider = .applePrivateCloud
+        pccNoFallback.fallbackToAppleOnDeviceCleanup = false
+
+        var pccWithFallback = pccNoFallback
+        pccWithFallback.fallbackToAppleOnDeviceCleanup = true
+
+        var onDeviceConfig = DictationConfig.default
+        onDeviceConfig.provider = .appleIntelligence
+
+        // Private Cloud available & online -> verbatim so LLM cleanup sees full context.
+        #expect(
+            CohereNanoTranscriptMode.recommended(
+                for: pccNoFallback,
+                isDefinitelyOffline: false,
+                privateCloudAvailability: .available(approachingLimit: false),
+                onDeviceAvailability: .available
+            ) == .verbatim
+        )
+
+        // Private Cloud offline without on-device fallback -> clean mode strips fillers natively.
+        #expect(
+            CohereNanoTranscriptMode.recommended(
+                for: pccNoFallback,
+                isDefinitelyOffline: true,
+                privateCloudAvailability: .available(approachingLimit: false),
+                onDeviceAvailability: .available
+            ) == .clean
+        )
+
+        // Private Cloud offline WITH on-device fallback enabled & available -> verbatim for on-device LLM.
+        #expect(
+            CohereNanoTranscriptMode.recommended(
+                for: pccWithFallback,
+                isDefinitelyOffline: true,
+                privateCloudAvailability: .available(approachingLimit: false),
+                onDeviceAvailability: .available
+            ) == .verbatim
+        )
+
+        // Private Cloud offline with on-device fallback enabled, but device ineligible -> clean.
+        #expect(
+            CohereNanoTranscriptMode.recommended(
+                for: pccWithFallback,
+                isDefinitelyOffline: true,
+                privateCloudAvailability: .deviceNotEligible,
+                onDeviceAvailability: .deviceNotEligible
+            ) == .clean
+        )
+
+        // Non-Apple-Intelligence device or exhausted PCC quota without fallback -> clean.
+        #expect(
+            CohereNanoTranscriptMode.recommended(
+                for: pccNoFallback,
+                isDefinitelyOffline: false,
+                privateCloudAvailability: .deviceNotEligible,
+                onDeviceAvailability: .deviceNotEligible
+            ) == .clean
+        )
+        #expect(
+            CohereNanoTranscriptMode.recommended(
+                for: pccNoFallback,
+                isDefinitelyOffline: false,
+                privateCloudAvailability: .quotaLimitReached(resetDate: nil),
+                onDeviceAvailability: .available
+            ) == .clean
+        )
+        // Exhausted PCC quota WITH on-device fallback enabled & available -> verbatim.
+        #expect(
+            CohereNanoTranscriptMode.recommended(
+                for: pccWithFallback,
+                isDefinitelyOffline: false,
+                privateCloudAvailability: .quotaLimitReached(resetDate: nil),
+                onDeviceAvailability: .available
+            ) == .verbatim
+        )
+
+        // Private Cloud systemNotReady with Apple Intelligence explicitly off -> clean;
+        // transient cold-wake systemNotReady when on-device AI is available -> verbatim.
+        #expect(
+            CohereNanoTranscriptMode.recommended(
+                for: pccNoFallback,
+                isDefinitelyOffline: false,
+                privateCloudAvailability: .systemNotReady,
+                onDeviceAvailability: .appleIntelligenceNotEnabled
+            ) == .clean
+        )
+        #expect(
+            CohereNanoTranscriptMode.recommended(
+                for: pccNoFallback,
+                isDefinitelyOffline: false,
+                privateCloudAvailability: .systemNotReady,
+                onDeviceAvailability: .available
+            ) == .verbatim
+        )
+
+        // Apple On-Device provider: verbatim when available, clean when unavailable.
+        #expect(
+            CohereNanoTranscriptMode.recommended(
+                for: onDeviceConfig,
+                isDefinitelyOffline: true,
+                privateCloudAvailability: .deviceNotEligible,
+                onDeviceAvailability: .available
+            ) == .verbatim
+        )
+        #expect(
+            CohereNanoTranscriptMode.recommended(
+                for: onDeviceConfig,
+                isDefinitelyOffline: false,
+                privateCloudAvailability: .available(approachingLimit: false),
+                onDeviceAvailability: .appleIntelligenceNotEnabled
+            ) == .clean
+        )
+
+        // Cleanup Off always selects Cohere Nano's native clean mode even when online and AI is ready.
+        var offConfig = DictationConfig.default
+        offConfig.provider = .off
+        #expect(
+            CohereNanoTranscriptMode.recommended(
+                for: offConfig,
+                isDefinitelyOffline: false,
+                privateCloudAvailability: .available(approachingLimit: false),
+                onDeviceAvailability: .available
+            ) == .clean
+        )
+
+        // Prompt token sequence swaps only the transcript_mode slot (221 <-> 222).
+        #expect(
+            CohereNanoRuntime.promptTokens(languageTokenID: 62, transcriptMode: .verbatim)
+                == [13764, 7, 4, 5, 221, 62]
+        )
+        #expect(
+            CohereNanoRuntime.promptTokens(languageTokenID: 169, transcriptMode: .clean)
+                == [13764, 7, 4, 5, 222, 169]
+        )
+
+        // CohereNanoTokenizer extracts special control token IDs cleanly from tokenizer.json.
+        let tokURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("cohere-tok-\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: tokURL) }
+        let tokJSON = """
+        {
+          "model": { "vocab": { "▁hello": 100 } },
+          "added_tokens": [
+            { "id": 221, "content": "<|verbatim|>", "special": true },
+            { "id": 222, "content": "<|clean|>", "special": true }
+          ]
+        }
+        """
+        try Data(tokJSON.utf8).write(to: tokURL)
+        let tokenizer = try CohereNanoTokenizer(contentsOf: tokURL, expectedVocabSize: 256)
+        #expect(tokenizer.specialTokenID(for: "<|verbatim|>") == 221)
+        #expect(tokenizer.specialTokenID(for: "<|clean|>") == 222)
+        #expect(tokenizer.specialTokenID(for: "<|missing|>") == nil)
+        #expect(tokenizer.decode([222, 100, 221]) == "hello")
+    }
+
+    @Test("CleanupProvider.off skips all LLM cleanup stages and returns local transcript cleanly")
+    func cleanupProviderOffBypassesCleanup() async throws {
+        let wavURL = try makeAudibleWAV(name: "cleanup-off")
+        defer { try? FileManager.default.removeItem(at: wavURL) }
+
+        var config = DictationConfig.default
+        config.provider = .off
+        config.transcriptionEngine = .cohereNano
+
+        actor Recorder {
+            var stages: [PipelineStage] = []
+            var calledCleaner = false
+            func appendStage(_ s: PipelineStage) { stages.append(s) }
+            func markCleanerCalled() { calledCleaner = true }
+        }
+        let recorder = Recorder()
+
+        let pipeline = DictationPipeline()
+        let result = try await pipeline.run(
+            wavURL: wavURL,
+            config: config,
+            onStage: { stage in
+                Task { await recorder.appendStage(stage) }
+            },
+            localTranscriberWithEngine: { _, _ in
+                LocalTranscriptionOutput(text: "  Direct speech text.  ", engine: .cohereNano)
+            },
+            localCleaner: { _, _ in
+                await recorder.markCleanerCalled()
+                return "SHOULD NOT RUN"
+            },
+            privateCloudCleaner: { _, _ in
+                await recorder.markCleanerCalled()
+                return "SHOULD NOT RUN"
+            }
+        )
+
+        // Give the stage Task a moment to flush before checking.
+        try await Task.sleep(for: .milliseconds(10))
+        #expect(result.rawTranscript == "Direct speech text.")
+        #expect(result.cleanedText == "Direct speech text.")
+        #expect(result.cleanupMs == 0)
+        #expect(result.cachedInputTokens == nil)
+        #expect(result.usedOfflineFallback == false)
+        #expect(result.transcriptionEngine == .cohereNano)
+        #expect(await recorder.calledCleaner == false)
+        #expect(await recorder.stages == [.transcribing])
+
+        let directCleanup = try await pipeline.cleanupTranscript("  Keep verbatim  ", config: config)
+        #expect(directCleanup.text == "Keep verbatim")
+        #expect(directCleanup.cachedTokens == nil)
+
+        // JSON round-trip preserves `.off` cleanly.
+        let encoded = try JSONEncoder().encode(config)
+        let decoded = try JSONDecoder().decode(DictationConfig.self, from: encoded)
+        #expect(decoded.provider == .off)
+    }
 }

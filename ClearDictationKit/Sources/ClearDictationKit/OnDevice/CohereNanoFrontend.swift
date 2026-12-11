@@ -521,9 +521,10 @@ public struct CohereNanoTokenizer: Sendable {
     private let pieces: [String]
     private let byteFallback: [UInt8?]
     private let specialIDs: Set<Int>
+    private let specialTokenIDsByName: [String: Int32]
 
     init(contentsOf url: URL, expectedVocabSize: Int = 16_384) throws {
-        let parsed: ([String], [UInt8?], Set<Int>) = try autoreleasepool {
+        let parsed: ([String], [UInt8?], Set<Int>, [String: Int32]) = try autoreleasepool {
             let data = try Data(contentsOf: url)
             guard let root = try JSONSerialization.jsonObject(with: data) as? [String: Any],
                   let model = root["model"] as? [String: Any],
@@ -542,6 +543,7 @@ public struct CohereNanoTokenizer: Sendable {
             var pieces = [String](repeating: "", count: size)
             var byteFallback = [UInt8?](repeating: nil, count: size)
             var specialIDs = Set<Int>()
+            var specialTokenIDsByName: [String: Int32] = [:]
 
             for (token, id) in vocab where id >= 0 && id < size {
                 if let byte = Self.parseByteToken(token) {
@@ -551,6 +553,7 @@ public struct CohereNanoTokenizer: Sendable {
                 }
                 if Self.isControlToken(token) {
                     specialIDs.insert(id)
+                    specialTokenIDsByName[token] = Int32(id)
                 }
             }
 
@@ -565,17 +568,23 @@ public struct CohereNanoTokenizer: Sendable {
                     }
                     if (entry["special"] as? Bool) == true || Self.isControlToken(content) {
                         specialIDs.insert(id)
+                        specialTokenIDsByName[content] = Int32(id)
                     }
                 } else if (entry["special"] as? Bool) == true {
                     specialIDs.insert(id)
                 }
             }
-            return (pieces, byteFallback, specialIDs)
+            return (pieces, byteFallback, specialIDs, specialTokenIDsByName)
         }
 
         self.pieces = parsed.0
         self.byteFallback = parsed.1
         self.specialIDs = parsed.2
+        self.specialTokenIDsByName = parsed.3
+    }
+
+    public func specialTokenID(for token: String) -> Int32? {
+        specialTokenIDsByName[token]
     }
 
     public func decode(_ tokenIDs: [Int]) -> String {

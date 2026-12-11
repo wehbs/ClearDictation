@@ -194,6 +194,8 @@ struct OnboardingSheetView: View {
             return viewModel.appleAvailability.isAvailable
                 ? "Apple On-Device is ready — runs 100% offline on your iPhone."
                 : viewModel.appleAvailability.detailMessage
+        case .off:
+            return "Cleanup is turned off — Clear Dictation inserts on-device speech directly."
         }
     }
 

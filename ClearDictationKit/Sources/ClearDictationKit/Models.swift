@@ -3,6 +3,7 @@ import Foundation
 public enum CleanupProvider: String, Codable, CaseIterable, Sendable, Identifiable {
     case applePrivateCloud
     case appleIntelligence
+    case off
 
     public var id: String { rawValue }
 
@@ -10,6 +11,7 @@ public enum CleanupProvider: String, Codable, CaseIterable, Sendable, Identifiab
         switch self {
         case .applePrivateCloud: "Apple Private Cloud"
         case .appleIntelligence: "Apple On-Device"
+        case .off: "Off"
         }
     }
 
@@ -19,6 +21,8 @@ public enum CleanupProvider: String, Codable, CaseIterable, Sendable, Identifiab
             "Best accuracy via Apple Private Cloud Compute · private, zero accounts"
         case .appleIntelligence:
             "Runs 100% offline on your iPhone using Apple Intelligence"
+        case .off:
+            "Instant speech-to-text with no AI rewrite · Cohere Nano strips fillers natively"
         }
     }
 

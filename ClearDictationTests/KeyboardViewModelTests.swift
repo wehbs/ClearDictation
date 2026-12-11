@@ -940,4 +940,27 @@ struct AppViewModelCompatibilityTests {
         #expect(vm.config.snippets.isEmpty)
         #expect(store.loadConfig().snippets.isEmpty)
     }
+
+    @Test("AppViewModel treats CleanupProvider.off as ready without blocking setup or needing attention")
+    func cleanupOffMarksSetupReady() {
+        let suite = "test.cleardictation.cleanupoff.\(UUID().uuidString)"
+        let store = DictationSettingsStore(suiteName: suite)
+        defer { UserDefaults.standard.removePersistentDomain(forName: suite) }
+
+        var cfg = DictationConfig.default
+        cfg.provider = .off
+        store.saveConfig(cfg)
+
+        let vm = AppViewModel(
+            settingsStore: store,
+            micPermission: .granted,
+            isKeyboardEnabled: true,
+            appleAvailability: .appleIntelligenceNotEnabled,
+            pccAvailability: .systemNotReady
+        )
+        #expect(vm.isAppleCleanupSupported)
+        #expect(vm.isCleanupReady)
+        #expect(!vm.needsCleanupAttention)
+        #expect(vm.isSetupComplete)
+    }
 }

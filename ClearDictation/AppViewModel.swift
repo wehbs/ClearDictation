@@ -69,13 +69,15 @@ final class AppViewModel {
         micPermission == .denied
     }
 
-    /// True when the active Apple cleanup mode is available on this device.
+    /// True when the active cleanup mode is ready to use on this device.
     var isCleanupReady: Bool {
         switch config.provider {
         case .applePrivateCloud:
             pccAvailability.isAvailable
         case .appleIntelligence:
             appleAvailability.isAvailable
+        case .off:
+            true
         }
     }
 
@@ -87,6 +89,9 @@ final class AppViewModel {
             pccAvailability != .deviceNotEligible && pccAvailability != .requiresIOS27
         case .appleIntelligence:
             appleAvailability != .deviceNotEligible && appleAvailability != .unsupportedPlatform
+        case .off:
+            (pccAvailability != .deviceNotEligible && pccAvailability != .requiresIOS27)
+                || (appleAvailability != .deviceNotEligible && appleAvailability != .unsupportedPlatform)
         }
     }
 

@@ -116,6 +116,8 @@ final class KeyboardViewModel {
             return "Apple Private Cloud"
         case .appleIntelligence:
             return "Apple On-Device"
+        case .off:
+            return "Off (Speech Only)"
         }
     }
 
@@ -1092,7 +1094,9 @@ final class KeyboardViewModel {
         let streamSession = StreamingInsertionSession()
         activeStreamingSession = streamSession
 
-        let cursorContext = Self.captureCursorContext(from: proxyProvider?())
+        let cursorContext = activeConfig.provider == .off
+            ? nil
+            : Self.captureCursorContext(from: proxyProvider?())
 
         pipelineTask = Task { @MainActor [weak self] in
             guard let self else { return }

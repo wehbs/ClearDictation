@@ -46,6 +46,8 @@ public struct DictationPipeline: Sendable {
                 cursorContext: cursorContext
             )
             return (text: cleaned, cachedTokens: nil)
+        case .off:
+            return (text: trimmedTranscript, cachedTokens: nil)
         }
     }
 
@@ -236,6 +238,17 @@ public struct DictationPipeline: Sendable {
                     )
                 }
             }
+
+        case .off:
+            return DictationResult(
+                rawTranscript: trimmedRaw,
+                cleanedText: trimmedRaw,
+                transcriptionEngine: actualEngine,
+                transcriptionMs: transcriptionMs,
+                cleanupMs: 0,
+                cachedInputTokens: nil,
+                usedOfflineFallback: false
+            )
         }
     }
 
@@ -304,9 +317,14 @@ public struct DictationPipeline: Sendable {
         if config.transcriptionEngine == .cohereNano,
            let installed = CohereNanoModelStore.installed() {
             let tokenID = CohereNanoModelStore.tokenID(for: languageCode)
+            let transcriptMode = CohereNanoTranscriptMode.recommended(for: config)
             let work = Task.detached(priority: .userInitiated) {
                 let runtime = try CohereNanoRuntime(installed: installed)
-                return try runtime.transcribe(audioURL: wavURL, languageTokenID: tokenID)
+                return try runtime.transcribe(
+                    audioURL: wavURL,
+                    languageTokenID: tokenID,
+                    transcriptMode: transcriptMode
+                )
             }
             do {
                 let text = try await withTaskCancellationHandler {
