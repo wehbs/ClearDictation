@@ -12,7 +12,7 @@ The clip shows the SwiftUI keyboard running in the simulator with synthetic audi
 
 | Priority | Surface | What got in the way | Proposed change |
 | --- | --- | --- | --- |
-| High | Keyboard | A separate waveform button and a recessed dotted strip both started dictation. The animation kept moving through quiet speech. | One 44-point key accepts a tap or hold. Speech opens loops at the center. Pauses flatten the line. A smaller traveling pulse marks processing. |
+| High | Keyboard | A separate waveform button and a recessed dotted strip both started dictation. The animation kept moving through quiet speech. | One 44-point key accepts a tap or hold. Speech fans the strands apart and sends peaks out from the center. The strands converge during pauses. A smaller traveling pulse marks processing. |
 | High | Home | A test box, an expand icon and a second scratchpad repeated the same job. | Use one editor. Done keeps the draft in memory. Continue Writing returns to it. Held text and download failures still surface on home. |
 | High | Navigation | Switching between saved words, snippets and history required returning home. | Give each a native tab. Use the gear for Settings and keep iOS Settings beside keyboard setup. |
 | Medium | Setup | Completed steps kept showing instructions, status labels and actions. | Collapse completed steps to checkmarks. Keep the microphone explanation, Full Access instructions and a way to try the keyboard. |
@@ -23,7 +23,7 @@ The clip shows the SwiftUI keyboard running in the simulator with synthetic audi
 
 ## Visual checks
 
-The companion uses black, graphite surfaces and a pale aqua action color. The keyboard follows its host. The calculated contrast of black on the primary action is 15.4 to 1. Secondary text at 60% white over the graphite surface is approximately 7.1 to 1.
+Violet and coral strands cross a bright central line on a near-black indigo background. The keyboard follows its host and uses deeper colors on light backgrounds. The calculated contrast of the label on the lavender primary action is 14.6 to 1. Secondary text at 60% white over the base surface is approximately 7.0 to 1.
 
 The globe measured 60 × 60 pixels on both keyboards at 3× in closed portrait and open landscape on the Duo simulator. Layout tests cover the centers in all four Duo poses. The other two poses still need a visual comparison. Check live microphone response on hardware and the full Dynamic Type range after choosing the design.
 
