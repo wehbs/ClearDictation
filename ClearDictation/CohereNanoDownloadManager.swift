@@ -170,9 +170,9 @@ final class CohereNanoDownloadManager {
         state = .warmingNeuralEngine
         beginBackgroundWork(name: "ClearDictation.CohereNanoWarmup")
 
-        downloadTask = Task.detached(priority: .utility) { [weak self] in
-            // Load once in the full companion app to populate Apple's `aned` plan cache and verify
-            // Neural Engine execution so the keyboard extension never has to double-load.
+        downloadTask = Task.detached(priority: .userInitiated) { [weak self] in
+            // Load once in the full companion app at user-initiated QoS so foreground ANE plan
+            // compilation finishes promptly and the keyboard extension never has to double-load.
             let warmed: Bool = autoreleasepool {
                 do {
                     _ = try CohereNanoRuntime(installed: installed)
@@ -251,7 +251,7 @@ final class CohereNanoDownloadManager {
             }
         }
 
-        downloadTask = Task.detached(priority: .utility) { [weak self] in
+        downloadTask = Task.detached(priority: .userInitiated) { [weak self] in
             // Wait for any in-flight cancel/remove file cleanup before starting a fresh install.
             await priorCleanup?.value
             do {

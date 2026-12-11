@@ -38,7 +38,7 @@ public enum AppleOnDeviceAvailability: Equatable, Sendable {
         case .available:
             "Uses Apple's on-device model with your Dictionary, Style, and Custom Instructions. Works 100% offline."
         case .deviceNotEligible:
-            "AI cleanup requires an Apple Intelligence–compatible device (iPhone 15 Pro or newer, or an Apple Silicon iPad). Clear Dictation still works on this device using raw on-device transcription."
+            "AI cleanup requires an Apple Intelligence–compatible iPhone (iPhone 15 Pro or newer). Clear Dictation still works on this iPhone using raw on-device transcription."
         case .appleIntelligenceNotEnabled:
             "Turn on Apple Intelligence in iOS Settings → Apple Intelligence & Siri for AI cleanup. Until then, Clear Dictation inserts your raw on-device transcript."
         case .modelNotReady:

@@ -127,7 +127,7 @@ struct OnboardingSheetView: View {
                                     .font(.subheadline.weight(.semibold))
                                     .foregroundStyle(AppTheme.textBase)
                             }
-                            Text("AI cleanup requires an Apple Intelligence–compatible device (iPhone 15 Pro or newer, or an Apple Silicon iPad). Clear Dictation still transcribes locally on this device.")
+                            Text("AI cleanup requires an Apple Intelligence–compatible iPhone (iPhone 15 Pro or newer). Clear Dictation still transcribes locally on this iPhone.")
                                 .font(.footnote)
                                 .foregroundStyle(AppTheme.textMuted)
                         }
