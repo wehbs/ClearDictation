@@ -638,7 +638,7 @@ struct HistoryPage: View {
                     emptyStateRow
                 } else {
                     ForEach(recordings) { item in
-                        NavigationLink(value: item.id) {
+                        NavigationLink(value: AppRoute.historyDetail(item.id)) {
                             VStack(alignment: .leading, spacing: 6) {
                                 Text(item.cleanedText)
                                     .font(.body)

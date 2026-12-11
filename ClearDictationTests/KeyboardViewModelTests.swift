@@ -1244,26 +1244,29 @@ struct AppViewModelCompatibilityTests {
 
         for target in ["settings", "cleanup", "dictation", "style", "prompt", "keys"] {
             vm.handleDeepLink(URL(string: "cleardictation://\(target)")!)
-            #expect(vm.selectedTab == .scratchpad)
             #expect(vm.navigationPath == [.settings])
             #expect(!vm.isOnboardingPresented)
         }
 
         vm.handleDeepLink(URL(string: "cleardictation://dictionary")!)
-        #expect(vm.selectedTab == .dictionary)
+        #expect(vm.navigationPath == [.dictionary])
 
         vm.handleDeepLink(URL(string: "cleardictation://history")!)
-        #expect(vm.selectedTab == .history)
+        #expect(vm.navigationPath == [.history])
 
-        vm.historyPath = [UUID()]
+        vm.navigationPath.append(.historyDetail(UUID()))
         vm.handleDeepLink(URL(string: "cleardictation://privacy")!)
-        #expect(vm.historyPath.isEmpty)
-        #expect(vm.selectedTab == .history)
+        #expect(vm.navigationPath == [.history])
 
         vm.handleDeepLink(URL(string: "cleardictation://playground")!)
-        #expect(vm.selectedTab == .scratchpad)
         #expect(vm.isEditingScratchpad)
         #expect(vm.navigationPath.isEmpty)
+
+        vm.playgroundText = "Keep this draft"
+        vm.handleDeepLink(URL(string: "cleardictation://snippets")!)
+        #expect(vm.navigationPath == [.snippets])
+        #expect(!vm.isEditingScratchpad)
+        #expect(vm.playgroundText == "Keep this draft")
 
         vm.handleDeepLink(URL(string: "cleardictation://setup")!)
         #expect(vm.isOnboardingPresented)
@@ -1309,6 +1312,7 @@ struct AppViewModelCompatibilityTests {
         #expect(staged.entries.count == 2)
 
         // Import as new dictionary navigates to Dictionary and selects it.
+        vm.showScratchpad()
         let importedDict = vm.importDictionaryAsNew(
             from: staged,
             name: "Litigation Team",
@@ -1316,7 +1320,8 @@ struct AppViewModelCompatibilityTests {
         )
         #expect(importedDict.name == "Litigation Team")
         #expect(importedDict.entries.count == 2)
-        #expect(vm.selectedTab == .dictionary)
+        #expect(vm.navigationPath == [.dictionary])
+        #expect(!vm.isEditingScratchpad)
         #expect(vm.selectedDictionarySelection == .custom(importedDict.id))
 
         // Merge into General preserves existing custom rule when overwriteExisting is false.
@@ -1334,13 +1339,8 @@ struct AppViewModelCompatibilityTests {
         )
         let snippetSummary = vm.mergeSnippets(from: snippetsPack, overwriteExisting: false)
         #expect(snippetSummary.addedCount == 1)
-        #expect(vm.selectedTab == .snippets)
+        #expect(vm.navigationPath == [.snippets])
         #expect(vm.makeSnippetsTemplate()?.snippets.count == 1)
-
-        // Deep link cleardictation://snippets navigates directly to Snippets.
-        vm.selectedTab = .scratchpad
-        vm.handleDeepLink(try #require(URL(string: "cleardictation://snippets")))
-        #expect(vm.selectedTab == .snippets)
     }
 
     @Test("AppViewModel preserves user files in non-app Inbox folders, merges keyboard style/language safely, deduplicates edits, and queues root sheets")

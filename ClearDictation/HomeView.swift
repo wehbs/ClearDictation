@@ -23,10 +23,13 @@ struct HomeView: View {
                                     .padding(.horizontal, AppTheme.pageMargin)
                             }
 
-                            Spacer(minLength: 12)
-                            ScratchpadStart(viewModel: viewModel)
-                            Spacer(minLength: 24)
-                            WritingOptions(viewModel: viewModel)
+                            Spacer(minLength: 0)
+                            VStack(spacing: 12) {
+                                ScratchpadStart(viewModel: viewModel)
+                                WritingOptions(viewModel: viewModel)
+                            }
+                            Spacer(minLength: 0)
+                            libraryLinks
                         }
                         .frame(maxWidth: 620)
                         .frame(maxWidth: .infinity)
@@ -53,6 +56,25 @@ struct HomeView: View {
             viewModel.refreshLiveState()
             localModels.refreshStatus()
         }
+    }
+
+    private var libraryLinks: some View {
+        PlainCard {
+            NavigationLink(value: AppRoute.dictionary) {
+                PlainLinkRow(title: "Dictionary", icon: "text.book.closed")
+            }
+            PlainDivider(leading: 52)
+            NavigationLink(value: AppRoute.snippets) {
+                PlainLinkRow(title: "Snippets", icon: "text.quote")
+            }
+            PlainDivider(leading: 52)
+            NavigationLink(value: AppRoute.history) {
+                PlainLinkRow(title: "History", icon: "clock")
+            }
+        }
+        .buttonStyle(PlainRowButtonStyle())
+        .frame(maxWidth: AppTheme.maxColumnWidth)
+        .padding(.horizontal, AppTheme.pageMargin)
     }
 }
 

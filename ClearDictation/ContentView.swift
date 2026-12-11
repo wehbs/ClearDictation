@@ -6,34 +6,24 @@ struct ContentView: View {
     @Environment(\.undoManager) private var undoManager
 
     var body: some View {
-        TabView(selection: $viewModel.selectedTab) {
-            Tab("Scratchpad", systemImage: "square.and.pencil", value: AppTab.scratchpad) {
-                NavigationStack(path: $viewModel.navigationPath) {
-                    HomeView(viewModel: viewModel)
-                        .navigationDestination(for: AppRoute.self) { route in
-                            switch route {
-                            case .settings:
-                                SettingsPage(viewModel: viewModel)
-                            case .licenses:
-                                ThirdPartyLicensesPage()
-                            }
-                        }
+        NavigationStack(path: $viewModel.navigationPath) {
+            HomeView(viewModel: viewModel)
+                .navigationDestination(for: AppRoute.self) { route in
+                    switch route {
+                    case .settings:
+                        SettingsPage(viewModel: viewModel)
+                    case .licenses:
+                        ThirdPartyLicensesPage()
+                    case .dictionary:
+                        DictionaryView(viewModel: viewModel)
+                    case .snippets:
+                        SnippetsView(viewModel: viewModel)
+                    case .history:
+                        HistoryPage(viewModel: viewModel)
+                    case .historyDetail(let id):
+                        HistoryDetailDestination(viewModel: viewModel, itemID: id)
+                    }
                 }
-            }
-            Tab("Dictionary", systemImage: "text.book.closed", value: AppTab.dictionary) {
-                NavigationStack { DictionaryView(viewModel: viewModel) }
-            }
-            Tab("Snippets", systemImage: "text.quote", value: AppTab.snippets) {
-                NavigationStack { SnippetsView(viewModel: viewModel) }
-            }
-            Tab("History", systemImage: "clock", value: AppTab.history) {
-                NavigationStack(path: $viewModel.historyPath) {
-                    HistoryPage(viewModel: viewModel)
-                        .navigationDestination(for: UUID.self) { id in
-                            HistoryDetailDestination(viewModel: viewModel, itemID: id)
-                        }
-                }
-            }
         }
         .preferredColorScheme(.dark)
         .tint(AppTheme.accent)
@@ -49,7 +39,7 @@ struct ContentView: View {
                     viewModel: viewModel,
                     onOpenSettings: {
                         viewModel.isOnboardingPresented = false
-                        viewModel.showSettings()
+                        viewModel.show(.settings)
                     }
                 )
                 .tint(AppTheme.accent)
@@ -68,7 +58,7 @@ struct ContentView: View {
                     onAction: viewModel.toastActionTitle != nil ? { viewModel.performToastAction() } : nil
                 )
                 .padding(.horizontal, 16)
-                .padding(.bottom, 82)
+                .padding(.bottom, 20)
                 .allowsHitTesting(viewModel.toastActionTitle != nil)
                 .transition(
                     reduceMotion
