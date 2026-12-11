@@ -345,4 +345,53 @@ struct DictationSettingsStoreTests {
         #expect(store.loadConfig() == .default)
         #expect(UserDefaults(suiteName: suiteName)?.data(forKey: "clearDictation.config.v1.corruptBackup") == corruptConfig)
     }
+
+    @Test("Restoring a deleted history item preserves reverse-chronological order without duplicates")
+    func restoreHistoryItemOrdering() {
+        let (store, suiteName) = makeIsolatedStore()
+        defer { cleanupSuite(suiteName) }
+
+        let now = Date()
+        let oldest = DictationHistoryItem(
+            createdAt: now.addingTimeInterval(-120),
+            rawTranscript: "oldest",
+            cleanedText: "Oldest.",
+            provider: .applePrivateCloud,
+            model: "Apple Private Cloud",
+            transcriptionMs: 10,
+            cleanupMs: 20
+        )
+        let middle = DictationHistoryItem(
+            createdAt: now.addingTimeInterval(-60),
+            rawTranscript: "middle",
+            cleanedText: "Middle.",
+            provider: .applePrivateCloud,
+            model: "Apple Private Cloud",
+            transcriptionMs: 10,
+            cleanupMs: 20
+        )
+        let newest = DictationHistoryItem(
+            createdAt: now,
+            rawTranscript: "newest",
+            cleanedText: "Newest.",
+            provider: .applePrivateCloud,
+            model: "Apple Private Cloud",
+            transcriptionMs: 10,
+            cleanupMs: 20
+        )
+
+        store.appendHistory(oldest)
+        store.appendHistory(middle)
+        store.appendHistory(newest)
+
+        store.deleteHistoryItem(id: middle.id)
+        #expect(store.loadHistory().map(\.id) == [newest.id, oldest.id])
+
+        store.restoreHistoryItem(middle)
+        #expect(store.loadHistory().map(\.id) == [newest.id, middle.id, oldest.id])
+
+        // Re-restoring an already present item does not duplicate it.
+        store.restoreHistoryItem(middle)
+        #expect(store.loadHistory().map(\.id) == [newest.id, middle.id, oldest.id])
+    }
 }

@@ -1,13 +1,25 @@
 import SwiftUI
 import UIKit
 
+private final class AudioFeedbackInputView: UIInputView, UIInputViewAudioFeedback {
+    var enableInputClicksWhenVisible: Bool { true }
+}
+
 final class KeyboardViewController: UIInputViewController {
     private static let keyboardHeight: CGFloat = 154
+    private static let accessibilityKeyboardHeight: CGFloat = 176
 
     private let viewModel = KeyboardViewModel()
     private var hostLifecycleObservers: [NSObjectProtocol] = []
+    private var contentSizeTraitRegistration: (any UITraitChangeRegistration)?
     private var heightConstraint: NSLayoutConstraint?
     private weak var hostingController: UIHostingController<DictationKeyboardView>?
+
+    override func loadView() {
+        let feedbackInputView = AudioFeedbackInputView(frame: .zero, inputViewStyle: .keyboard)
+        feedbackInputView.allowsSelfSizing = true
+        self.inputView = feedbackInputView
+    }
 
     isolated deinit {
         for observer in hostLifecycleObservers {
@@ -37,6 +49,9 @@ final class KeyboardViewController: UIInputViewController {
         installHeightConstraint()
         installKeyboardView()
         installHostLifecycleObservers()
+        contentSizeTraitRegistration = registerForTraitChanges([UITraitPreferredContentSizeCategory.self]) { (self: KeyboardViewController, _) in
+            self.updateHeightForSafeAreaIfNeeded()
+        }
         syncKeyboardAppearance()
         viewModel.handleLoad(hostView: view, hasFullAccess: hasFullAccess)
     }
@@ -124,9 +139,15 @@ final class KeyboardViewController: UIInputViewController {
 
     // MARK: - Private Setup
 
+    private var baseKeyboardHeight: CGFloat {
+        traitCollection.preferredContentSizeCategory.isAccessibilityCategory
+            ? Self.accessibilityKeyboardHeight
+            : Self.keyboardHeight
+    }
+
     private func installHeightConstraint() {
         guard let targetView = inputView ?? view else { return }
-        let constraint = targetView.heightAnchor.constraint(equalToConstant: Self.keyboardHeight)
+        let constraint = targetView.heightAnchor.constraint(equalToConstant: baseKeyboardHeight)
         constraint.priority = UILayoutPriority(999)
         constraint.isActive = true
         heightConstraint = constraint
@@ -135,7 +156,7 @@ final class KeyboardViewController: UIInputViewController {
     private func updateHeightForSafeAreaIfNeeded() {
         guard let heightConstraint else { return }
         let extraBottom = UIDevice.current.userInterfaceIdiom == .pad ? view.safeAreaInsets.bottom : 0
-        let desired = Self.keyboardHeight + extraBottom
+        let desired = baseKeyboardHeight + extraBottom
         if abs(heightConstraint.constant - desired) > 0.5 {
             heightConstraint.constant = desired
         }

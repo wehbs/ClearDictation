@@ -2,6 +2,7 @@ import SwiftUI
 
 struct ScratchpadView: View {
     @Bindable var viewModel: AppViewModel
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @FocusState private var isFocused: Bool
 
     private var wordCount: Int {
@@ -32,32 +33,55 @@ struct ScratchpadView: View {
                 .padding(14)
             }
 
-            HStack {
+            if viewModel.playgroundText.isEmpty {
+                PlainSectionFooter(text: "Hold Dictate to speak, or tap once for hands-free recording.")
+            }
+
+            let metaAndActions = Group {
                 Text(wordCount == 1 ? "1 word" : "\(wordCount) words")
                     .font(.footnote)
                     .foregroundStyle(AppTheme.textFaint)
 
-                Spacer()
+                if !dynamicTypeSize.isAccessibilitySize {
+                    Spacer()
+                }
 
                 if !viewModel.playgroundText.isEmpty {
-                    Button("Clear") {
-                        viewModel.playgroundText = ""
-                    }
-                    .font(.footnote.weight(.medium))
-                    .foregroundStyle(AppTheme.textMuted)
-                    .buttonStyle(.plain)
+                    HStack(spacing: 12) {
+                        Button {
+                            viewModel.playgroundText = ""
+                        } label: {
+                            Text("Clear")
+                                .font(.subheadline.weight(.medium))
+                                .foregroundStyle(AppTheme.textMuted)
+                                .padding(.horizontal, 8)
+                                .frame(minWidth: 44, minHeight: 44)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(PlainActionButtonStyle())
 
-                    Button {
-                        viewModel.copyToClipboard(viewModel.playgroundText, toast: "Copied")
-                    } label: {
-                        Text("Copy")
-                            .font(.footnote.weight(.semibold))
-                            .foregroundStyle(AppTheme.textContrast)
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 6)
-                            .background(AppTheme.bgContrast, in: Capsule())
+                        Button {
+                            viewModel.copyToClipboard(viewModel.playgroundText, toast: "Copied")
+                        } label: {
+                            Text("Copy")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(AppTheme.textContrast)
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 8)
+                                .background(AppTheme.bgContrast, in: Capsule())
+                                .frame(minHeight: 44)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(PlainActionButtonStyle())
                     }
-                    .buttonStyle(.plain)
+                }
+            }
+
+            Group {
+                if dynamicTypeSize.isAccessibilitySize {
+                    VStack(alignment: .leading, spacing: 8) { metaAndActions }
+                } else {
+                    HStack { metaAndActions }
                 }
             }
             .padding(.horizontal, 4)

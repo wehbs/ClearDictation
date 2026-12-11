@@ -54,6 +54,7 @@ struct KeyboardViewModelTests {
         var autoFireLive = true
         var stopDurationSeconds: Double = 1.2
         var holdStartUntilResumed = false
+        var lastWavURL: URL?
 
         private var pendingStartResume: CheckedContinuation<Void, Error>?
         private var storedOnLive: (@MainActor () -> Void)?
@@ -126,6 +127,7 @@ struct KeyboardViewModelTests {
             }
             writer.append(pcm16Data: pcm)
             let stats = writer.finish()
+            lastWavURL = url
             return KeyboardWebCapture.CaptureResult(
                 wavURL: url,
                 frames: stats.frames,
@@ -1021,6 +1023,82 @@ struct KeyboardViewModelTests {
         #expect(final == "Fallback transcript.")
         #expect(proxy.documentContextBeforeInput == "Fallback transcript.")
     }
+
+    @Test("Retryable keyboard audio expires independently of persistent error message and clears immediately on disappear")
+    func retryableAudioExpiresAndClearsOnDisappear() async throws {
+        let (store, suite) = makeIsolatedStore()
+        defer { UserDefaults.standard.removePersistentDomain(forName: suite) }
+
+        var cfg = DictationConfig.default
+        cfg.provider = .off
+        cfg.transcriptionEngine = .appleSpeech
+        cfg.hapticsEnabled = false
+        cfg.saveHistory = false
+        cfg.autoStartOnOpen = false
+        store.saveConfig(cfg)
+
+        let capture = MockAudioCapture()
+        let proxy = MockTextProxy()
+        let vm = KeyboardViewModel(
+            settingsStore: store,
+            webCapture: capture,
+            localTranscriber: { _, _ in
+                throw AppleOnDeviceTranscriberError.timedOut
+            },
+            retryableAudioTTL: .milliseconds(80)
+        )
+        vm.bind(proxyProvider: { proxy }, advanceInputMode: {}, handleInputModeList: { _, _ in })
+        vm.handleAppear(hostView: UIView(), hasFullAccess: true, needsInputModeSwitchKey: false)
+
+        // 1. Trigger a retryable transcription error: audio stays briefly, then expires while error remains visible.
+        vm.beginHoldToTalk()
+        #expect(await waitUntil { vm.state.isActiveCapture && capture.startCalls == 1 })
+        vm.finishRecording()
+        #expect(await waitUntil {
+            if case .error = vm.state { return true }
+            return false
+        })
+
+        let firstWav = try #require(capture.lastWavURL)
+        #expect(vm.canRetryLastCapture == true)
+        #expect(FileManager.default.fileExists(atPath: firstWav.path) == true)
+
+        // After TTL elapses, WAV file is deleted and Retry button disappears, while error stays readable.
+        #expect(await waitUntil { vm.canRetryLastCapture == false })
+        #expect(FileManager.default.fileExists(atPath: firstWav.path) == false)
+        if case .error = vm.state {} else {
+            Issue.record("Expected error message to remain readable after audio expiry, got \(String(describing: vm.state))")
+        }
+
+        // 2. Trigger another retryable error with a long TTL and verify handleDisappear deletes WAV immediately.
+        let vm2 = KeyboardViewModel(
+            settingsStore: store,
+            webCapture: capture,
+            localTranscriber: { _, _ in
+                throw AppleOnDeviceTranscriberError.timedOut
+            },
+            retryableAudioTTL: .seconds(30)
+        )
+        vm2.bind(proxyProvider: { proxy }, advanceInputMode: {}, handleInputModeList: { _, _ in })
+        vm2.handleAppear(hostView: UIView(), hasFullAccess: true, needsInputModeSwitchKey: false)
+
+        vm2.beginHoldToTalk()
+        #expect(await waitUntil { vm2.state.isActiveCapture && capture.startCalls == 2 })
+        vm2.finishRecording()
+        #expect(await waitUntil {
+            if case .error = vm2.state { return true }
+            return false
+        })
+
+        let secondWav = try #require(capture.lastWavURL)
+        #expect(vm2.canRetryLastCapture == true)
+        #expect(FileManager.default.fileExists(atPath: secondWav.path) == true)
+
+        vm2.handleDisappear()
+        #expect(vm2.canRetryLastCapture == false)
+        #expect(FileManager.default.fileExists(atPath: secondWav.path) == false)
+        #expect(vm2.state == .idle)
+    }
 }
 
 @Suite("AppViewModel")
@@ -1183,7 +1261,7 @@ struct AppViewModelCompatibilityTests {
 
         // Empty selections produce nil export templates.
         #expect(vm.makeTemplate(for: .general) == nil)
-        #expect(vm.makeTemplate(for: .snippets) == nil)
+        #expect(vm.makeSnippetsTemplate() == nil)
 
         // Populate a custom dictionary & export to a temporary .cleardict file.
         let custom = vm.createCustomDictionary(name: "Legal", linkedStyles: [.work, .polishedEmail])
@@ -1225,15 +1303,20 @@ struct AppViewModelCompatibilityTests {
         #expect(vm.config.vocabulary["voir dire"] == "Keep my note")
         #expect(vm.config.vocabulary["Amicus Curiae"] == "Friend of the court brief")
 
-        // Snippets pack export & merge.
+        // Snippets pack export & merge navigates directly to Snippets.
         let snippetsPack = ClearDictTemplate.snippetsPack(
             name: "Team Snippets",
             snippets: [DictationSnippet(trigger: "office address", expansion: "123 Main St, Suite 400")]
         )
         let snippetSummary = vm.mergeSnippets(from: snippetsPack, overwriteExisting: false)
         #expect(snippetSummary.addedCount == 1)
-        #expect(vm.selectedDictionarySelection == .snippets)
-        #expect(vm.makeTemplate(for: .snippets)?.snippets.count == 1)
+        #expect(vm.navigationPath == [.snippets])
+        #expect(vm.makeSnippetsTemplate()?.snippets.count == 1)
+
+        // Deep link cleardictation://snippets navigates directly to Snippets.
+        vm.navigationPath = []
+        vm.handleDeepLink(try #require(URL(string: "cleardictation://snippets")))
+        #expect(vm.navigationPath == [.snippets])
     }
 
     @Test("AppViewModel preserves user files in non-app Inbox folders, merges keyboard style/language safely, deduplicates edits, and queues root sheets")
@@ -1301,5 +1384,60 @@ struct AppViewModelCompatibilityTests {
         }
         #expect(vm.config.snippets.count == 1)
         #expect(vm.config.snippets.first?.expansion == "merged@example.com")
+    }
+
+    @Test("AppViewModel registers durable UndoManager actions for deleted terms, snippets, and history items")
+    func durableUndoManagerRestoresDeletes() {
+        let suite = "test.cleardictation.undo.\(UUID().uuidString)"
+        let store = DictationSettingsStore(suiteName: suite)
+        defer { UserDefaults.standard.removePersistentDomain(forName: suite) }
+
+        let vm = AppViewModel(
+            settingsStore: store,
+            micPermission: .granted,
+            isKeyboardEnabled: true,
+            appleAvailability: .available,
+            pccAvailability: .available(approachingLimit: false)
+        )
+        let undoManager = UndoManager()
+        vm.undoManager = undoManager
+
+        // Delete & Undo dictionary term via UndoManager even after toast disappears.
+        vm.upsertVocabularyTerm(in: .general, term: "ClearDictation", rule: "App name")
+        vm.deleteVocabularyTerm("ClearDictation", in: .general)
+        #expect(vm.config.vocabulary["ClearDictation"] == nil)
+        #expect(undoManager.canUndo == true)
+        undoManager.undo()
+        #expect(vm.config.vocabulary["ClearDictation"] == "App name")
+
+        // Delete & Undo voice snippet via UndoManager.
+        vm.upsertSnippet(trigger: "my email", expansion: "shamir@example.com")
+        let snippetID = vm.config.snippets.first?.id
+        #expect(snippetID != nil)
+        if let snippetID {
+            vm.deleteSnippet(id: snippetID)
+            #expect(vm.config.snippets.isEmpty)
+            undoManager.undo()
+            #expect(vm.config.snippets.count == 1)
+            #expect(vm.config.snippets.first?.expansion == "shamir@example.com")
+        }
+
+        // Delete & Undo history item via UndoManager.
+        let item = DictationHistoryItem(
+            rawTranscript: "hello world",
+            cleanedText: "Hello world.",
+            provider: .applePrivateCloud,
+            model: "Apple Private Cloud",
+            transcriptionMs: 40,
+            cleanupMs: 60
+        )
+        store.appendHistory(item)
+        vm.refreshHistory()
+        #expect(vm.history.count == 1)
+        vm.deleteHistoryItem(item)
+        #expect(vm.history.isEmpty)
+        undoManager.undo()
+        #expect(vm.history.count == 1)
+        #expect(vm.history.first?.id == item.id)
     }
 }

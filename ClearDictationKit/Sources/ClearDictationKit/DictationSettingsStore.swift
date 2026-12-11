@@ -82,6 +82,21 @@ public final class DictationSettingsStore: @unchecked Sendable {
         }
     }
 
+    public func restoreHistoryItem(_ item: DictationHistoryItem) {
+        lock.withLock {
+            var items = loadHistoryUnlocked()
+            items.removeAll { $0.id == item.id }
+            items.append(item)
+            items.sort { $0.createdAt > $1.createdAt }
+            if items.count > Self.maxHistoryItems {
+                items = Array(items.prefix(Self.maxHistoryItems))
+            }
+            if let data = try? encoder.encode(items) {
+                defaults.set(data, forKey: StorageKey.history)
+            }
+        }
+    }
+
     public func clearHistory() {
         lock.withLock {
             defaults.removeObject(forKey: StorageKey.history)

@@ -5,10 +5,12 @@ import Observation
 import SwiftUI
 import UIKit
 
-enum AppRoute: String, Hashable {
+enum AppRoute: Hashable {
     case settings
     case dictionary
+    case snippets
     case history
+    case historyDetail(UUID)
     case scratchpad
     case licenses
 }
@@ -16,7 +18,6 @@ enum AppRoute: String, Hashable {
 enum DictionarySelection: Hashable {
     case general
     case custom(UUID)
-    case snippets
 }
 
 @MainActor
@@ -37,6 +38,7 @@ final class AppViewModel {
     }
 
     private let settingsStore: DictationSettingsStore
+    @ObservationIgnored weak var undoManager: UndoManager?
     @ObservationIgnored private var configSaveTask: Task<Void, Never>?
     @ObservationIgnored private var toastTask: Task<Void, Never>?
     @ObservationIgnored private var lastPersistedConfig: DictationConfig
@@ -54,6 +56,8 @@ final class AppViewModel {
     private(set) var pccAvailability: ApplePrivateCloudAvailability
     private(set) var toastMessage: String?
     private(set) var toastIsError: Bool = false
+    private(set) var toastActionTitle: String?
+    @ObservationIgnored private var toastActionHandler: (() -> Void)?
 
     var playgroundText: String = ""
 
@@ -194,8 +198,6 @@ final class AppViewModel {
             map = config.vocabulary
         case .custom(let id):
             map = customDictionary(for: id)?.entries ?? [:]
-        case .snippets:
-            return []
         }
         return map
             .map { (term: $0.key, rule: $0.value) }
@@ -212,18 +214,70 @@ final class AppViewModel {
         config.customDictionaries.first { $0.id == id }
     }
 
-    // MARK: - Toast Feedback
+    // MARK: - Toast Feedback & Durable Undo
 
-    func showToast(_ message: String, isError: Bool = false) {
+    private final class UndoToken {
+        var consumed = false
+    }
+
+    private func registerDestructiveUndo(
+        actionName: String,
+        restore: @escaping @MainActor () -> Void
+    ) -> () -> Void {
+        let token = UndoToken()
+        let performOnce: @MainActor () -> Void = {
+            guard !token.consumed else { return }
+            token.consumed = true
+            restore()
+        }
+        undoManager?.registerUndo(withTarget: self) { _ in
+            performOnce()
+        }
+        undoManager?.setActionName(actionName)
+        return performOnce
+    }
+
+    func showToast(
+        _ message: String,
+        isError: Bool = false,
+        actionTitle: String? = nil,
+        action: (() -> Void)? = nil
+    ) {
         toastTask?.cancel()
         toastIsError = isError
+        toastActionTitle = actionTitle
+        toastActionHandler = action
         toastMessage = message
-        AccessibilityNotification.Announcement(message).post()
+        let announcement = if let actionTitle {
+            "\(message). \(actionTitle) available."
+        } else {
+            message
+        }
+        AccessibilityNotification.Announcement(announcement).post()
+        let durationSeconds: Double = if action != nil {
+            7.5
+        } else if isError {
+            3.0
+        } else {
+            2.0
+        }
         toastTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(for: .seconds(isError ? 3.0 : 2.0))
+            try? await Task.sleep(for: .seconds(durationSeconds))
             guard let self, !Task.isCancelled else { return }
             self.toastMessage = nil
+            self.toastActionTitle = nil
+            self.toastActionHandler = nil
         }
+    }
+
+    func performToastAction() {
+        let handler = toastActionHandler
+        toastTask?.cancel()
+        toastTask = nil
+        toastMessage = nil
+        toastActionTitle = nil
+        toastActionHandler = nil
+        handler?()
     }
 
     // MARK: - Live Refresh & Deep Links
@@ -290,6 +344,10 @@ final class AppViewModel {
             queuedRootSheet = nil
             activeRootSheet = nil
             navigationPath = [.dictionary]
+        case "snippets", "snippet":
+            queuedRootSheet = nil
+            activeRootSheet = nil
+            navigationPath = [.snippets]
         case "history", "privacy":
             queuedRootSheet = nil
             activeRootSheet = nil
@@ -418,8 +476,6 @@ final class AppViewModel {
                 from: &config.customDictionaries[index].entries
             )
             config.customDictionaries[index].entries[cleanedTerm] = cleanedRule
-        case .snippets:
-            return
         }
 
         saveConfig()
@@ -427,16 +483,20 @@ final class AppViewModel {
     }
 
     func deleteVocabularyTerm(_ term: String, in selection: DictionarySelection = .general) {
+        let removedRule: String?
         switch selection {
         case .general:
-            config.vocabulary.removeValue(forKey: term)
+            removedRule = config.vocabulary.removeValue(forKey: term)
         case .custom(let id):
             guard let index = config.customDictionaries.firstIndex(where: { $0.id == id }) else { return }
-            config.customDictionaries[index].entries.removeValue(forKey: term)
-        case .snippets:
-            return
+            removedRule = config.customDictionaries[index].entries.removeValue(forKey: term)
         }
+        guard let removedRule else { return }
         saveConfig()
+        let undoAction = registerDestructiveUndo(actionName: "Delete Term") { [weak self] in
+            self?.upsertVocabularyTerm(in: selection, originalTerm: nil, term: term, rule: removedRule)
+        }
+        showToast("Deleted \"\(term)\"", actionTitle: "Undo", action: undoAction)
     }
 
     func moveVocabularyTerm(
@@ -458,8 +518,6 @@ final class AppViewModel {
             guard let idx = config.customDictionaries.firstIndex(where: { $0.id == id }) else { return }
             destinationIndex = idx
             destinationName = config.customDictionaries[idx].name
-        case .snippets:
-            return
         }
 
         switch source {
@@ -468,8 +526,6 @@ final class AppViewModel {
         case .custom(let id):
             guard let sourceIdx = config.customDictionaries.firstIndex(where: { $0.id == id }) else { return }
             config.customDictionaries[sourceIdx].entries.removeValue(forKey: term)
-        case .snippets:
-            return
         }
 
         let normalizedTerm = normalizedLookupKey(term)
@@ -501,8 +557,6 @@ final class AppViewModel {
             config.customDictionaries[index].entries = [:]
             saveConfig()
             showToast("Cleared \(name) terms")
-        case .snippets:
-            clearSnippets()
         }
     }
 
@@ -542,8 +596,18 @@ final class AppViewModel {
     }
 
     func deleteSnippet(id: UUID) {
+        guard let removed = config.snippets.first(where: { $0.id == id }) else { return }
         config.snippets.removeAll { $0.id == id }
         saveConfig()
+        let undoAction = registerDestructiveUndo(actionName: "Delete Snippet") { [weak self] in
+            guard let self else { return }
+            if !self.config.snippets.contains(where: { $0.id == removed.id }) {
+                self.config.snippets.append(removed)
+                self.saveConfig()
+                self.showToast("Restored snippet")
+            }
+        }
+        showToast("Deleted snippet", actionTitle: "Undo", action: undoAction)
     }
 
     func clearSnippets() {
@@ -594,10 +658,12 @@ final class AppViewModel {
         case .custom(let id):
             guard let custom = customDictionary(for: id), !custom.entries.isEmpty else { return nil }
             return ClearDictTemplate.fromCustomDictionary(custom)
-        case .snippets:
-            guard !config.snippets.isEmpty else { return nil }
-            return ClearDictTemplate.snippetsPack(snippets: config.snippets)
         }
+    }
+
+    func makeSnippetsTemplate() -> ClearDictTemplate? {
+        guard !config.snippets.isEmpty else { return nil }
+        return ClearDictTemplate.snippetsPack(snippets: config.snippets)
     }
 
     func importTemplate(fromFileURL url: URL, cleanInboxCopy: Bool = false) {
@@ -676,9 +742,6 @@ final class AppViewModel {
             )
             destinationName = config.customDictionaries[index].name
             selectedDictionarySelection = .custom(id)
-
-        case .snippets:
-            return ClearDictTemplate.MergeSummary(addedCount: 0, updatedCount: 0, unchangedCount: 0)
         }
 
         if navigationPath.last != .dictionary {
@@ -703,9 +766,8 @@ final class AppViewModel {
             into: config.snippets,
             overwriteExisting: overwriteExisting
         )
-        selectedDictionarySelection = .snippets
-        if navigationPath.last != .dictionary {
-            navigationPath = [.dictionary]
+        if navigationPath.last != .snippets {
+            navigationPath = [.snippets]
         }
         saveConfig()
         triggerLightHaptic()
@@ -744,6 +806,17 @@ final class AppViewModel {
     func deleteHistoryItem(_ item: DictationHistoryItem) {
         settingsStore.deleteHistoryItem(id: item.id)
         history.removeAll { $0.id == item.id }
+        let undoAction = registerDestructiveUndo(actionName: "Delete Recording") { [weak self] in
+            guard let self else { return }
+            self.settingsStore.restoreHistoryItem(item)
+            self.refreshHistory()
+            self.showToast("Restored recording")
+        }
+        showToast("Deleted recording", actionTitle: "Undo", action: undoAction)
+    }
+
+    func historyItem(for id: UUID) -> DictationHistoryItem? {
+        history.first { $0.id == id }
     }
 
     func clearHistory() {
