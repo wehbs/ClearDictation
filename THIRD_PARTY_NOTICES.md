@@ -4,9 +4,9 @@ ClearDictation incorporates adapted components and model assets from the followi
 
 ---
 
-## Hex (On-Device Core ML Runtime, Apple Speech Integration & Minimal Dark UI)
+## Hex (On-Device Core ML Runtime & Apple Speech Integration)
 
-Parts of `ClearDictationKit/Sources/ClearDictationKit/OnDevice/` (`CohereNanoArchive.swift`, `CohereNanoFrontend.swift`, `CohereNanoModelStore.swift`, `CohereNanoRuntime.swift`, `CohereNanoInstaller.swift`, and `AppleOnDeviceTranscriber.swift`), as well as the minimal dark palette/card primitives in `ClearDictation/DesignSystem.swift` and the compact dot-matrix keyboard chrome in `ClearDictationKeyboard/DictationKeyboardView.swift`, are adapted from **Hex** (<https://github.com/anomalyco/hex>).
+Parts of `ClearDictationKit/Sources/ClearDictationKit/OnDevice/` (`CohereNanoArchive.swift`, `CohereNanoFrontend.swift`, `CohereNanoModelStore.swift`, `CohereNanoRuntime.swift`, `CohereNanoInstaller.swift`, and `AppleOnDeviceTranscriber.swift`) are adapted from **Hex** (<https://github.com/anomalyco/hex>).
 
 ```text
 MIT License

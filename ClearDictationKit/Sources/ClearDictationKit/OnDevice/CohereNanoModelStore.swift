@@ -30,7 +30,7 @@ public enum CohereNanoModelStore {
         }
 
         public var downloadURL: URL {
-            URL(string: "https://github.com/anomalyco/hex/releases/download/\(tag)/\(asset)")!
+            URL(string: "https://github.com/wehbs/ClearDictation/releases/download/\(tag)/\(asset)")!
         }
 
         public var compiledEncoderName: String { "CohereNanoEncoder.\(sha256.prefix(16)).mlmodelc" }
@@ -38,7 +38,7 @@ public enum CohereNanoModelStore {
     }
 
     public static let release = Release(
-        tag: "ios-cohere-nano-v1",
+        tag: "cohere-nano-v1",
         asset: "CohereTranscribe2Nano-v1-int8.zip",
         bytes: 417_967_250,
         sha256: "4bfe3d3d008bb4637cd9124ebf4f4c1548b7bc7c7a83ed23cf5c557ac170ca76"
@@ -203,8 +203,8 @@ public enum CohereNanoModelStore {
     // MARK: - Hardware & Memory Gates
 
     /// Live process memory snapshot measured via `task_info(TASK_VM_INFO)` + `os_proc_available_memory()`.
-    /// Mirrors Hex's `KeyboardParakeet.memory()` so Neural Engine allocations (which live outside the
-    /// keyboard extension's Jetsam footprint ledger) can be distinguished from process RAM.
+    /// Separates Neural Engine allocations (which live outside the keyboard extension's Jetsam footprint ledger)
+    /// from process RAM.
     public struct KeyboardMemorySnapshot: Equatable, Sendable {
         public let footprint: UInt64
         public let available: UInt64
@@ -254,7 +254,7 @@ public enum CohereNanoModelStore {
     /// Minimum free memory inside the keyboard extension before pre-warming `WKWebView`.
     public static let minimumKeyboardAvailableMemory: UInt64 = 24 << 20
 
-    /// Keyboard process budget matching Hex's `KeyboardParakeetBudget`:
+    /// Keyboard process memory budget:
     /// - Recording footprint (~91 MB) + transcription spike (~16 MB) + margin (24 MB) = 131 MB limit.
     /// - Cold/warm model load spike (~42 MB) + margin (16 MB) = 58 MB available headroom.
     /// - Transcription spike (~16 MB) + margin (8 MB) + ~128 KB/s audio working headroom.
@@ -455,7 +455,7 @@ public enum CohereNanoModelStore {
     }
 }
 
-/// Crash/Jetsam guard stored in App Group UserDefaults (mirrors Hex's `ParakeetLoadGuard`).
+/// Crash/Jetsam guard stored in App Group UserDefaults.
 /// Requires two consecutive process-ending loads before setting Cohere Nano aside for 24 hours,
 /// and automatically resets when the user installs a new app build so a transient OS kill never
 /// permanently locks out the local model.

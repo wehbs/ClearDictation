@@ -56,13 +56,17 @@ struct DictationPipelineTests {
 
     @Test("CohereNanoModelStore language token mapping, memory budgets, and 2-strike per-build LoadGuard")
     func cohereNanoStoreAndLoadGuard() {
+        #expect(
+            CohereNanoModelStore.release.downloadURL.absoluteString
+                == "https://github.com/wehbs/ClearDictation/releases/download/cohere-nano-v1/CohereTranscribe2Nano-v1-int8.zip"
+        )
         #expect(CohereNanoModelStore.tokenID(for: "en") == 62)
         #expect(CohereNanoModelStore.tokenID(for: "en-US") == 62)
         #expect(CohereNanoModelStore.tokenID(for: "es-MX") == 169)
         #expect(CohereNanoModelStore.tokenID(for: "auto") == CohereNanoModelStore.autoLanguageTokenID)
         #expect(CohereNanoModelStore.tokenID(for: "sv") == CohereNanoModelStore.autoLanguageTokenID)
 
-        // Memory budget gates (mirrors Hex's 131 MB limit / 58 MB load / 24 MB + 128 KB/s transcribe).
+        // Memory budget gates (131 MB limit / 58 MB load / 24 MB + 128 KB/s transcribe).
         let mb: UInt64 = 1 << 20
         #expect(CohereNanoModelStore.allowsKeyboardModelLoad(
             snapshot: .init(footprint: 90 * mb, available: 60 * mb, neural: 0)

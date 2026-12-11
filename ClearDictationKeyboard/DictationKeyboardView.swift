@@ -1,6 +1,3 @@
-// Compact, plain Dictation Bar adapted from Hex's KeyboardSurface baseline
-// (https://github.com/anomalyco/hex — MIT License).
-
 import ClearDictationKit
 import SwiftUI
 import UIKit
@@ -72,7 +69,7 @@ struct DictationKeyboardView: View {
         return false
     }
 
-    // MARK: - Top Bar (40 pt, Hex-style status + inline Style chip tray)
+    // MARK: - Top Bar (40 pt status + inline Style chip tray)
 
     private func topBar(horizontalInset: CGFloat) -> some View {
         let p = palette
@@ -384,7 +381,7 @@ struct DictationKeyboardView: View {
         .frame(height: Self.topBarHeight)
     }
 
-    // MARK: - Primary 44 pt Recessed Stage Well (Hex Dictate Bar)
+    // MARK: - Primary 44 pt Recessed Stage Well
 
     private var primaryStage: some View {
         let p = palette
@@ -855,7 +852,7 @@ private struct WaveformStageView: View {
     let trailingInset: CGFloat
 
     var body: some View {
-        HexDotBarCanvas(
+        DotMatrixBarCanvas(
             levels: viewModel.recentAudioLevels,
             isDark: isDark,
             reduceMotion: reduceMotion,
@@ -867,9 +864,9 @@ private struct WaveformStageView: View {
     }
 }
 
-/// Subtle braided dot-matrix bar matching Hex's resting & reactive Dot Scope look
+/// Subtle braided dot-matrix bar for resting & reactive audio levels
 /// using pure SwiftUI Canvas (zero Metal / GPU overhead inside the keyboard extension).
-private struct HexDotBarCanvas: View {
+private struct DotMatrixBarCanvas: View {
     let levels: [Float]
     let isDark: Bool
     let reduceMotion: Bool

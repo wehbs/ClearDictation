@@ -5,7 +5,7 @@ import os
 
 /// Non-blocking on-device transcription coordinator inside `ClearDictationKeyboard`.
 ///
-/// Key invariants (mirroring Hex's `KeyboardCohereNano`):
+/// Key invariants:
 /// - Cold Core ML / Neural Engine loading NEVER blocks `transcribe(...)`.
 /// - Loading is gated to `limit >= 131 MB` and `available >= 58 MB` + Neural Engine verification
 ///   so Cohere Nano never triggers Jetsam OOM kills inside constrained host keyboards.

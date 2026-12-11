@@ -55,7 +55,7 @@ struct HomeView: View {
                     .buttonStyle(.plain)
                 }
 
-                // Utility rows matching Hex's secondary card.
+                // Secondary utility rows.
                 PlainCard {
                     NavigationLink(value: AppRoute.scratchpad) {
                         PlainLinkRow(
@@ -109,7 +109,7 @@ struct HomeView: View {
         }
     }
 
-    // MARK: - Header Row (Hex-style brand mark + right status pill)
+    // MARK: - Header Row
 
     private var headerRow: some View {
         HStack(alignment: .center, spacing: 9) {

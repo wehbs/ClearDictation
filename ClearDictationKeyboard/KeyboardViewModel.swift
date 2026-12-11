@@ -465,7 +465,7 @@ final class KeyboardViewModel {
         autoStartTask = nil
         cohereLiveWarmupTask?.cancel()
         cohereLiveWarmupTask = nil
-        // Do not cancel an in-flight Core ML warm-up on normal dismiss (matches Hex):
+        // Do not cancel an in-flight Core ML warm-up on normal dismiss:
         // MLModel loading is non-interruptible and letting it finish prevents redundant cold loads.
         // Mark the dismissal cleanly so routine OS background termination isn't miscounted as OOM.
         KeyboardLocalSTTRunner.shared.handleDisappear()
