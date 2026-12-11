@@ -7,6 +7,8 @@ struct OnboardingSheetView: View {
 
     @Environment(\.dismiss) private var dismiss
     @Environment(\.openURL) private var openURL
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @ScaledMetric(relativeTo: .subheadline) private var badgeSize: CGFloat = 26
 
     var body: some View {
         NavigationStack {
@@ -42,16 +44,11 @@ struct OnboardingSheetView: View {
                                     Task { await viewModel.requestMicrophonePermission() }
                                 }
                             } label: {
-                                Text(viewModel.isMicDenied ? "Open iOS Settings" : "Allow Microphone")
-                                    .font(.subheadline.weight(.semibold))
-                                    .multilineTextAlignment(.center)
-                                    .foregroundStyle(AppTheme.textContrast)
-                                    .padding(.horizontal, 14)
-                                    .padding(.vertical, 10)
-                                    .frame(maxWidth: .infinity, minHeight: 44)
-                                    .background(AppTheme.bgContrast, in: RoundedRectangle(cornerRadius: AppTheme.controlRadius, style: .continuous))
+                                PlainPrimaryButtonLabel(
+                                    title: viewModel.isMicDenied ? "Open iOS Settings" : "Allow Microphone"
+                                )
                             }
-                            .buttonStyle(.plain)
+                            .buttonStyle(PlainActionButtonStyle())
                         }
                     }
                     .padding(16)
@@ -72,16 +69,9 @@ struct OnboardingSheetView: View {
                                 Button {
                                     onOpenSettings()
                                 } label: {
-                                    Text("Check Settings")
-                                        .font(.subheadline.weight(.semibold))
-                                        .multilineTextAlignment(.center)
-                                        .foregroundStyle(AppTheme.textContrast)
-                                        .padding(.horizontal, 14)
-                                        .padding(.vertical, 10)
-                                        .frame(maxWidth: .infinity, minHeight: 44)
-                                        .background(AppTheme.bgContrast, in: RoundedRectangle(cornerRadius: AppTheme.controlRadius, style: .continuous))
+                                    PlainPrimaryButtonLabel(title: "Check Settings")
                                 }
-                                .buttonStyle(.plain)
+                                .buttonStyle(PlainActionButtonStyle())
                             }
                         }
                         .padding(16)
@@ -109,12 +99,35 @@ struct OnboardingSheetView: View {
                                 .multilineTextAlignment(.center)
                                 .foregroundStyle(AppTheme.textBase)
                                 .padding(.horizontal, 14)
-                                .padding(.vertical, 10)
-                                .frame(maxWidth: .infinity, minHeight: 44)
-                                .background(AppTheme.layer02, in: RoundedRectangle(cornerRadius: AppTheme.controlRadius, style: .continuous))
+                                .padding(.vertical, 12)
+                                .frame(maxWidth: .infinity, minHeight: 46)
+                                .background(
+                                    AppTheme.layer01,
+                                    in: RoundedRectangle(cornerRadius: AppTheme.controlRadius, style: .continuous)
+                                )
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(PlainActionButtonStyle())
                     }
+                    .padding(16)
+                }
+
+                // Quick keyboard usage tip (Hold-to-Talk vs. Tap for Hands-Free)
+                PlainCard {
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack(spacing: 8) {
+                            Image(systemName: "waveform")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(AppTheme.textMuted)
+                                .accessibilityHidden(true)
+                            Text("How to Dictate")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(AppTheme.textBase)
+                        }
+                        Text("Switch to Clear Dictation with the Globe key. Hold Dictate while speaking, or tap once for hands-free recording. Tap the style name in the top bar to switch styles or language.")
+                            .font(.footnote)
+                            .foregroundStyle(AppTheme.textMuted)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(16)
                 }
 
@@ -137,8 +150,10 @@ struct OnboardingSheetView: View {
                 }
             }
             .toolbar {
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("Done") { dismiss() }
+                ToolbarItem(placement: .cancellationAction) {
+                    Button(role: .close) {
+                        dismiss()
+                    }
                 }
             }
             .onAppear {
@@ -158,26 +173,38 @@ struct OnboardingSheetView: View {
             ZStack {
                 Circle()
                     .fill(done ? AppTheme.layer02 : AppTheme.layer01)
-                    .frame(width: 26, height: 26)
+                    .frame(width: badgeSize, height: badgeSize)
                 if done {
-                    PlainStatusDot(color: AppTheme.success, size: 8)
+                    Image(systemName: "checkmark")
+                        .font(.caption.weight(.bold))
+                        .foregroundStyle(AppTheme.success)
                 } else {
                     Text("\(number)")
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(AppTheme.textMuted)
                 }
             }
+            .accessibilityHidden(true)
 
-            VStack(alignment: .leading, spacing: 3) {
-                HStack {
+            VStack(alignment: .leading, spacing: 4) {
+                if dynamicTypeSize.isAccessibilitySize {
                     Text(title)
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(AppTheme.textBase)
-                    Spacer()
                     Text(done ? doneLabel : "Pending")
                         .font(.caption.weight(.medium))
                         .foregroundStyle(done ? AppTheme.success : AppTheme.warning)
-                        .lineLimit(1)
+                } else {
+                    HStack(alignment: .firstTextBaseline, spacing: 8) {
+                        Text(title)
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(AppTheme.textBase)
+                        Spacer()
+                        Text(done ? doneLabel : "Pending")
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(done ? AppTheme.success : AppTheme.warning)
+                            .lineLimit(1)
+                    }
                 }
 
                 Text(subtitle)
@@ -198,7 +225,7 @@ struct OnboardingSheetView: View {
                 )
         case .appleIntelligence:
             return viewModel.appleAvailability.isAvailable
-                ? "Apple On-Device is ready — runs 100% offline on your device."
+                ? "Apple On-Device is ready — runs 100% offline on your iPhone."
                 : viewModel.appleAvailability.detailMessage
         case .off:
             return "Cleanup is turned off — Clear Dictation inserts on-device speech directly."

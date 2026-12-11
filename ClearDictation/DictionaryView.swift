@@ -43,9 +43,19 @@ struct DictionaryView: View {
             case .editDictionary(let dict): "editDictionary-\(dict.id.uuidString)"
             }
         }
+
+        var supportsMediumDetent: Bool {
+            switch self {
+            case .addWord, .editWord, .addSnippet, .editSnippet:
+                true
+            case .createDictionary, .editDictionary:
+                false
+            }
+        }
     }
 
     @Bindable var viewModel: AppViewModel
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
     @State private var searchText = ""
     @State private var activeSheet: ActiveSheet?
@@ -117,11 +127,16 @@ struct DictionaryView: View {
     }
 
     var body: some View {
-        PlainPageScaffold(title: "Dictionary") {
-            dictionarySelectorBar
+        List {
+            Section {
+                dictionarySelectorBar
+                    .listRowBackground(Color.clear)
+                    .listRowInsets(EdgeInsets(top: 0, leading: 0, bottom: 0, trailing: 0))
+                    .listRowSeparator(.hidden)
+            }
 
             if let custom = selectedCustomDictionary {
-                PlainCard {
+                Section {
                     Button {
                         activeSheet = .editDictionary(custom)
                     } label: {
@@ -133,7 +148,7 @@ struct DictionaryView: View {
                                 Text(custom.linkedStylesSummary)
                                     .font(.footnote)
                                     .foregroundStyle(custom.linkedStyles.isEmpty ? AppTheme.warning : AppTheme.textMuted)
-                                    .lineLimit(2)
+                                    .lineLimit(dynamicTypeSize.isAccessibilitySize ? 4 : 2)
                                     .multilineTextAlignment(.leading)
                             }
                             Spacer(minLength: 8)
@@ -141,65 +156,56 @@ struct DictionaryView: View {
                                 .font(.footnote.weight(.medium))
                                 .foregroundStyle(AppTheme.textMuted)
                             Image(systemName: "chevron.right")
-                                .font(.system(size: 11, weight: .semibold))
+                                .font(.footnote.weight(.semibold))
                                 .foregroundStyle(AppTheme.textFaint)
+                                .accessibilityHidden(true)
                         }
-                        .padding(.horizontal, 16)
-                        .padding(.vertical, 12)
                         .contentShape(Rectangle())
                     }
-                    .buttonStyle(.plain)
-                }
-
-                if custom.linkedStyles.isEmpty {
-                    PlainSectionFooter(
-                        text: "Link at least one writing style so \(custom.name) terms activate automatically."
-                    )
-                }
-            }
-
-            PlainCard {
-                HStack(spacing: 8) {
-                    Image(systemName: "magnifyingglass")
-                        .font(.system(size: 14))
-                        .foregroundStyle(AppTheme.textFaint)
-
-                    TextField(
-                        "",
-                        text: $searchText,
-                        prompt: Text(isSnippetsSelected ? "Search snippets…" : "Search \(activeDictionaryName.lowercased()) terms…")
+                    .buttonStyle(PlainRowButtonStyle())
+                } footer: {
+                    if custom.linkedStyles.isEmpty {
+                        Text("Link at least one writing style so \(custom.name) terms activate automatically.")
+                            .font(.footnote)
                             .foregroundStyle(AppTheme.textFaint)
-                    )
-                    .font(.subheadline)
-                    .foregroundStyle(AppTheme.textBase)
-                    .accessibilityLabel(isSnippetsSelected ? "Search snippets" : "Search \(activeDictionaryName) terms")
-
-                    if !searchText.isEmpty {
-                        Button {
-                            searchText = ""
-                        } label: {
-                            Image(systemName: "xmark.circle.fill")
-                                .font(.system(size: 14))
-                                .foregroundStyle(AppTheme.textFaint)
-                                .frame(width: 32, height: 32)
-                                .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel("Clear search")
                     }
                 }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 11)
+                .listRowBackground(AppTheme.bgBase)
             }
 
             if isSnippetsSelected {
-                snippetsListContent
+                snippetsListSections
             } else {
-                vocabularyListContent
+                vocabularyListSections
             }
         }
+        .listStyle(.insetGrouped)
+        .scrollContentBackground(.hidden)
+        .scrollDismissesKeyboard(.interactively)
+        .background(AppTheme.bgDeep.ignoresSafeArea())
+        .navigationTitle("Dictionary")
+        .navigationBarTitleDisplayMode(.inline)
+        .searchable(
+            text: $searchText,
+            prompt: isSnippetsSelected ? "Search snippets" : "Search \(activeDictionaryName) terms"
+        )
         .toolbar {
             ToolbarItemGroup(placement: .topBarTrailing) {
+                // Primary Add action placed first so it sits at the top of iPhone Duo's vertical rail.
+                Button {
+                    if isSnippetsSelected {
+                        activeSheet = .addSnippet
+                    } else {
+                        activeSheet = .addWord
+                    }
+                } label: {
+                    Label(
+                        isSnippetsSelected ? "Add Snippet" : "Add Term",
+                        systemImage: "plus"
+                    )
+                }
+
+                // Distinct Share & Import icon (reserving bare ellipsis for system overflow on iPhone Duo).
                 Menu {
                     if let exportTemplate = viewModel.makeTemplate(for: effectiveSelection) {
                         ShareLink(
@@ -228,22 +234,8 @@ struct DictionaryView: View {
                         }
                     }
                 } label: {
-                    Image(systemName: "ellipsis")
-                        .font(.system(size: 16, weight: .semibold))
+                    Label("Share & Import", systemImage: "square.and.arrow.up")
                 }
-                .accessibilityLabel("Share or import templates")
-
-                Button {
-                    if isSnippetsSelected {
-                        activeSheet = .addSnippet
-                    } else {
-                        activeSheet = .addWord
-                    }
-                } label: {
-                    Image(systemName: "plus")
-                        .font(.system(size: 16, weight: .semibold))
-                }
-                .accessibilityLabel(isSnippetsSelected ? "Add voice snippet" : "Add word to \(activeDictionaryName)")
             }
         }
         .onAppear {
@@ -359,8 +351,9 @@ struct DictionaryView: View {
                     )
                 }
             }
-            .preferredColorScheme(.dark)
             .tint(AppTheme.textBase)
+            .presentationDetents(sheet.supportsMediumDetent ? [.medium, .large] : [.large])
+            .presentationDragIndicator(sheet.supportsMediumDetent ? .visible : .automatic)
         }
         .alert(
             isSnippetsSelected ? "Clear All Voice Snippets?" : "Clear \(activeDictionaryName) Terms?",
@@ -373,48 +366,26 @@ struct DictionaryView: View {
         }
     }
 
-    // MARK: - List Content Views
+    // MARK: - List Content Sections
 
     @ViewBuilder
-    private var vocabularyListContent: some View {
+    private var vocabularyListSections: some View {
         let allEntries = allEntriesInSelection
         let entries = filteredEntries(from: allEntries)
         let destinations = moveDestinations
 
-        if entries.isEmpty {
-            PlainCard {
-                VStack(alignment: .leading, spacing: 10) {
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text(allEntries.isEmpty ? "No terms in \(activeDictionaryName) yet" : "No matching terms")
-                            .font(.subheadline.weight(.medium))
-                            .foregroundStyle(AppTheme.textBase)
-                        Text(emptyStateSubtitle(hasAnyEntries: !allEntries.isEmpty))
-                            .font(.footnote)
-                            .foregroundStyle(AppTheme.textMuted)
-                    }
-
-                    if allEntries.isEmpty {
-                        Button {
-                            isImportingTemplate = true
-                        } label: {
-                            Label("Import Template", systemImage: "square.and.arrow.down")
-                                .font(.footnote.weight(.medium))
-                                .foregroundStyle(AppTheme.textBase)
-                                .padding(.horizontal, 12)
-                                .padding(.vertical, 7)
-                                .background(AppTheme.layer02, in: Capsule())
-                        }
-                        .buttonStyle(.plain)
-                    }
+        Section {
+            if entries.isEmpty {
+                emptyStateRow(
+                    title: allEntries.isEmpty ? "No Terms in \(activeDictionaryName) Yet" : "No Matching Terms",
+                    subtitle: emptyStateSubtitle(hasAnyEntries: !allEntries.isEmpty),
+                    primaryTitle: "Add Term",
+                    showActions: allEntries.isEmpty
+                ) {
+                    activeSheet = .addWord
                 }
-                .padding(16)
-            }
-        } else {
-            PlainCard {
+            } else {
                 ForEach(entries) { entry in
-                    if entry.id != entries.first?.id {
-                        PlainDivider()
-                    }
                     Button {
                         activeSheet = .editWord(DictionaryEntryItem(term: entry.term, rule: entry.rule))
                     } label: {
@@ -427,20 +398,27 @@ struct DictionaryView: View {
                                     Text(entry.rule)
                                         .font(.footnote)
                                         .foregroundStyle(AppTheme.textMuted)
-                                        .lineLimit(2)
+                                        .lineLimit(dynamicTypeSize.isAccessibilitySize ? 4 : 2)
                                         .multilineTextAlignment(.leading)
                                 }
                             }
                             Spacer(minLength: 8)
                             Image(systemName: "chevron.right")
-                                .font(.system(size: 11, weight: .semibold))
+                                .font(.footnote.weight(.semibold))
                                 .foregroundStyle(AppTheme.textFaint)
+                                .accessibilityHidden(true)
                         }
-                        .padding(.horizontal, 16)
-                        .padding(.vertical, 12)
+                        .padding(.vertical, 4)
                         .contentShape(Rectangle())
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(PlainRowButtonStyle())
+                    .swipeActions(edge: .trailing, allowsFullSwipe: true) {
+                        Button(role: .destructive) {
+                            viewModel.deleteVocabularyTerm(entry.term, in: effectiveSelection)
+                        } label: {
+                            Label("Delete", systemImage: "trash")
+                        }
+                    }
                     .contextMenu {
                         if !destinations.isEmpty {
                             ForEach(destinations, id: \.selection) { dest in
@@ -465,62 +443,43 @@ struct DictionaryView: View {
                 }
             }
         }
+        .listRowBackground(AppTheme.bgBase)
+        .listRowSeparatorTint(AppTheme.borderWeak)
 
         if !allEntries.isEmpty {
-            Button {
-                showClearConfirmation = true
-            } label: {
-                Text("Clear \(activeDictionaryName) terms")
-                    .font(.footnote.weight(.medium))
-                    .foregroundStyle(AppTheme.danger)
-                    .padding(.horizontal, 16)
-                    .padding(.top, 4)
+            Section {
+                Button(role: .destructive) {
+                    showClearConfirmation = true
+                } label: {
+                    Text("Clear \(activeDictionaryName) Terms")
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(AppTheme.danger)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
             }
-            .buttonStyle(.plain)
+            .listRowBackground(AppTheme.bgBase)
         }
     }
 
     @ViewBuilder
-    private var snippetsListContent: some View {
+    private var snippetsListSections: some View {
         let allSnippets = viewModel.sortedSnippets
         let snippets = filteredSnippets
 
-        if snippets.isEmpty {
-            PlainCard {
-                VStack(alignment: .leading, spacing: 10) {
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text(allSnippets.isEmpty ? "No voice snippets yet" : "No matching snippets")
-                            .font(.subheadline.weight(.medium))
-                            .foregroundStyle(AppTheme.textBase)
-                        Text(allSnippets.isEmpty
-                            ? "Tap + to expand spoken shortcuts like \"my email\" or \"my calendar link\" into exact text during cleanup."
-                            : "Try a different search term or tap + to add a new snippet.")
-                            .font(.footnote)
-                            .foregroundStyle(AppTheme.textMuted)
-                    }
-
-                    if allSnippets.isEmpty {
-                        Button {
-                            isImportingTemplate = true
-                        } label: {
-                            Label("Import Template", systemImage: "square.and.arrow.down")
-                                .font(.footnote.weight(.medium))
-                                .foregroundStyle(AppTheme.textBase)
-                                .padding(.horizontal, 12)
-                                .padding(.vertical, 7)
-                                .background(AppTheme.layer02, in: Capsule())
-                        }
-                        .buttonStyle(.plain)
-                    }
+        Section {
+            if snippets.isEmpty {
+                emptyStateRow(
+                    title: allSnippets.isEmpty ? "No Voice Snippets Yet" : "No Matching Snippets",
+                    subtitle: allSnippets.isEmpty
+                        ? "Expand spoken shortcuts like \"my email\" or \"my calendar link\" into exact text during cleanup."
+                        : "Try a different search term or add a new voice snippet.",
+                    primaryTitle: "Add Snippet",
+                    showActions: allSnippets.isEmpty
+                ) {
+                    activeSheet = .addSnippet
                 }
-                .padding(16)
-            }
-        } else {
-            PlainCard {
+            } else {
                 ForEach(snippets) { snippet in
-                    if snippet.id != snippets.first?.id {
-                        PlainDivider()
-                    }
                     Button {
                         activeSheet = .editSnippet(snippet)
                     } label: {
@@ -532,19 +491,26 @@ struct DictionaryView: View {
                                 Text(snippet.expansion)
                                     .font(.footnote)
                                     .foregroundStyle(AppTheme.textMuted)
-                                    .lineLimit(2)
+                                    .lineLimit(dynamicTypeSize.isAccessibilitySize ? 4 : 2)
                                     .multilineTextAlignment(.leading)
                             }
                             Spacer(minLength: 8)
                             Image(systemName: "chevron.right")
-                                .font(.system(size: 11, weight: .semibold))
+                                .font(.footnote.weight(.semibold))
                                 .foregroundStyle(AppTheme.textFaint)
+                                .accessibilityHidden(true)
                         }
-                        .padding(.horizontal, 16)
-                        .padding(.vertical, 12)
+                        .padding(.vertical, 4)
                         .contentShape(Rectangle())
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(PlainRowButtonStyle())
+                    .swipeActions(edge: .trailing, allowsFullSwipe: true) {
+                        Button(role: .destructive) {
+                            viewModel.deleteSnippet(id: snippet.id)
+                        } label: {
+                            Label("Delete", systemImage: "trash")
+                        }
+                    }
                     .contextMenu {
                         Button(role: .destructive) {
                             viewModel.deleteSnippet(id: snippet.id)
@@ -554,30 +520,90 @@ struct DictionaryView: View {
                     }
                 }
             }
+        } footer: {
+            if viewModel.config.provider == .off {
+                Text("Voice snippets expand automatically when AI cleanup is enabled in Settings.")
+                    .font(.footnote)
+                    .foregroundStyle(AppTheme.textFaint)
+            } else if !viewModel.isAppleCleanupSupported {
+                Text("Voice snippets expand automatically when AI cleanup is available on an Apple Intelligence–compatible iPhone.")
+                    .font(.footnote)
+                    .foregroundStyle(AppTheme.textFaint)
+            }
         }
-
-        if viewModel.config.provider == .off {
-            PlainSectionFooter(
-                text: "Voice snippets expand automatically when AI cleanup is enabled in Settings."
-            )
-        } else if !viewModel.isAppleCleanupSupported {
-            PlainSectionFooter(
-                text: "Voice snippets expand automatically when AI cleanup is available on an Apple Intelligence–compatible device."
-            )
-        }
+        .listRowBackground(AppTheme.bgBase)
+        .listRowSeparatorTint(AppTheme.borderWeak)
 
         if !allSnippets.isEmpty {
-            Button {
-                showClearConfirmation = true
-            } label: {
-                Text("Clear snippets")
-                    .font(.footnote.weight(.medium))
-                    .foregroundStyle(AppTheme.danger)
-                    .padding(.horizontal, 16)
-                    .padding(.top, 4)
+            Section {
+                Button(role: .destructive) {
+                    showClearConfirmation = true
+                } label: {
+                    Text("Clear Snippets")
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(AppTheme.danger)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
             }
-            .buttonStyle(.plain)
+            .listRowBackground(AppTheme.bgBase)
         }
+    }
+
+    @ViewBuilder
+    private func emptyStateRow(
+        title: String,
+        subtitle: String,
+        primaryTitle: String,
+        showActions: Bool,
+        onPrimaryAction: @escaping () -> Void
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 12) {
+            VStack(alignment: .leading, spacing: 5) {
+                Text(title)
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(AppTheme.textBase)
+                Text(subtitle)
+                    .font(.footnote)
+                    .foregroundStyle(AppTheme.textMuted)
+            }
+
+            if showActions {
+                let actions = Group {
+                    Button(action: onPrimaryAction) {
+                        Label(primaryTitle, systemImage: "plus")
+                            .font(.footnote.weight(.semibold))
+                            .foregroundStyle(AppTheme.textContrast)
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 8)
+                            .background(AppTheme.bgContrast, in: Capsule())
+                            .frame(minHeight: 44)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(PlainActionButtonStyle())
+
+                    Button {
+                        isImportingTemplate = true
+                    } label: {
+                        Label("Import Template", systemImage: "square.and.arrow.down")
+                            .font(.footnote.weight(.medium))
+                            .foregroundStyle(AppTheme.textBase)
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 8)
+                            .background(AppTheme.layer02, in: Capsule())
+                            .frame(minHeight: 44)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(PlainActionButtonStyle())
+                }
+
+                if dynamicTypeSize.isAccessibilitySize {
+                    VStack(alignment: .leading, spacing: 8) { actions }
+                } else {
+                    HStack(spacing: 10) { actions }
+                }
+            }
+        }
+        .padding(.vertical, 6)
     }
 
     // MARK: - Dictionary Selector Pills
@@ -617,7 +643,7 @@ struct DictionaryView: View {
                 } label: {
                     HStack(spacing: 5) {
                         Image(systemName: "plus")
-                            .font(.system(size: 12, weight: .semibold))
+                            .font(.footnote.weight(.semibold))
                         Text("New")
                             .font(.subheadline.weight(.medium))
                     }
@@ -629,8 +655,10 @@ struct DictionaryView: View {
                         Capsule()
                             .strokeBorder(AppTheme.borderStrong, lineWidth: 1)
                     )
+                    .frame(minHeight: 44)
+                    .contentShape(Rectangle())
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(PlainActionButtonStyle())
                 .accessibilityLabel("New dictionary")
             }
             .padding(.vertical, 2)
@@ -652,26 +680,28 @@ struct DictionaryView: View {
                 if count > 0 {
                     Text("\(count)")
                         .font(.caption.monospacedDigit().weight(.medium))
-                        .foregroundStyle(isSelected ? AppTheme.textContrast.opacity(0.75) : AppTheme.textMuted)
+                        .foregroundStyle(isSelected ? AppTheme.textContrast.opacity(0.78) : AppTheme.textMuted)
                 }
             }
             .foregroundStyle(isSelected ? AppTheme.textContrast : AppTheme.textBase)
             .padding(.horizontal, 14)
             .padding(.vertical, 8)
             .background(isSelected ? AppTheme.bgContrast : AppTheme.layer01, in: Capsule())
+            .frame(minHeight: 44)
+            .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(PlainActionButtonStyle())
         .accessibilityAddTraits(isSelected ? .isSelected : [])
     }
 
     private func emptyStateSubtitle(hasAnyEntries: Bool) -> String {
         if hasAnyEntries {
-            return "Try a different search term or tap + to add a new word."
+            return "Try a different search term or add a new word."
         }
         if let custom = selectedCustomDictionary {
-            return "Tap + to add acronyms, project names, or jargon specific to \(custom.name)."
+            return "Add acronyms, project names, or terms specific to \(custom.name)."
         }
-        return "Tap + to add names, abbreviations, or phonetic hints."
+        return "Add names, abbreviations, or phonetic hints to keep spellings consistent."
     }
 }
 
@@ -682,12 +712,17 @@ private struct DictionaryEntryItem: Identifiable {
 }
 
 private struct DictionaryEditorSheet: View {
+    private enum Field {
+        case term, rule
+    }
+
     let title: String
     let termPlaceholder: String
     let onSave: (String, String) -> Void
     let onDelete: (() -> Void)?
 
     @Environment(\.dismiss) private var dismiss
+    @FocusState private var focusedField: Field?
     @State private var term: String
     @State private var rule: String
 
@@ -724,6 +759,9 @@ private struct DictionaryEditorSheet: View {
                     .font(.body)
                     .foregroundStyle(AppTheme.textBase)
                     .autocorrectionDisabled()
+                    .submitLabel(.next)
+                    .focused($focusedField, equals: .term)
+                    .onSubmit { focusedField = .rule }
                     .padding(16)
                     .accessibilityLabel("Target spelling")
                 }
@@ -739,12 +777,13 @@ private struct DictionaryEditorSheet: View {
                     .font(.subheadline)
                     .foregroundStyle(AppTheme.textBase)
                     .lineLimit(3...6)
+                    .focused($focusedField, equals: .rule)
                     .padding(16)
                     .accessibilityLabel("Context or rule")
                 }
 
                 if let onDelete {
-                    Button {
+                    Button(role: .destructive) {
                         onDelete()
                         dismiss()
                     } label: {
@@ -752,10 +791,10 @@ private struct DictionaryEditorSheet: View {
                             .font(.subheadline.weight(.medium))
                             .foregroundStyle(AppTheme.danger)
                             .padding(.vertical, 12)
-                            .frame(maxWidth: .infinity, minHeight: 44)
-                            .background(AppTheme.dangerSurface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                            .frame(maxWidth: .infinity, minHeight: 46)
+                            .background(AppTheme.dangerSurface, in: RoundedRectangle(cornerRadius: AppTheme.controlRadius, style: .continuous))
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(PlainActionButtonStyle())
                     .padding(.top, 8)
                 }
             }
@@ -816,6 +855,7 @@ private struct CustomDictionaryConfigSheet: View {
                     )
                     .font(.body)
                     .foregroundStyle(AppTheme.textBase)
+                    .submitLabel(.done)
                     .padding(16)
                     .accessibilityLabel("Dictionary name")
                 }
@@ -845,30 +885,31 @@ private struct CustomDictionaryConfigSheet: View {
                                 }
                                 Spacer(minLength: 8)
                                 Image(systemName: isLinked ? "checkmark.circle.fill" : "circle")
-                                    .font(.system(size: 19, weight: .medium))
-                                    .foregroundStyle(isLinked ? AppTheme.success : AppTheme.textFaint)
+                                    .font(.title3.weight(.medium))
+                                    .foregroundStyle(isLinked ? AppTheme.textBase : AppTheme.textFaint)
+                                    .accessibilityHidden(true)
                             }
                             .padding(.horizontal, 16)
                             .padding(.vertical, 12)
                             .contentShape(Rectangle())
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(PlainRowButtonStyle())
                         .accessibilityAddTraits(isLinked ? .isSelected : [])
                     }
                 }
 
                 if onDelete != nil {
-                    Button {
+                    Button(role: .destructive) {
                         showDeleteConfirmation = true
                     } label: {
                         Text("Delete Dictionary")
                             .font(.subheadline.weight(.medium))
                             .foregroundStyle(AppTheme.danger)
                             .padding(.vertical, 12)
-                            .frame(maxWidth: .infinity, minHeight: 44)
-                            .background(AppTheme.dangerSurface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                            .frame(maxWidth: .infinity, minHeight: 46)
+                            .background(AppTheme.dangerSurface, in: RoundedRectangle(cornerRadius: AppTheme.controlRadius, style: .continuous))
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(PlainActionButtonStyle())
                     .padding(.top, 8)
                 }
             }
@@ -904,11 +945,16 @@ private struct CustomDictionaryConfigSheet: View {
 }
 
 private struct SnippetEditorSheet: View {
+    private enum Field {
+        case trigger, expansion
+    }
+
     let title: String
     let onSave: (String, String) -> Void
     let onDelete: (() -> Void)?
 
     @Environment(\.dismiss) private var dismiss
+    @FocusState private var focusedField: Field?
     @State private var trigger: String
     @State private var expansion: String
 
@@ -943,6 +989,9 @@ private struct SnippetEditorSheet: View {
                     )
                     .font(.body)
                     .foregroundStyle(AppTheme.textBase)
+                    .submitLabel(.next)
+                    .focused($focusedField, equals: .trigger)
+                    .onSubmit { focusedField = .expansion }
                     .padding(16)
                     .accessibilityLabel("Spoken trigger")
                 }
@@ -960,12 +1009,13 @@ private struct SnippetEditorSheet: View {
                     .autocorrectionDisabled()
                     .textInputAutocapitalization(.never)
                     .lineLimit(2...6)
+                    .focused($focusedField, equals: .expansion)
                     .padding(16)
                     .accessibilityLabel("Exact replacement")
                 }
 
                 if let onDelete {
-                    Button {
+                    Button(role: .destructive) {
                         onDelete()
                         dismiss()
                     } label: {
@@ -973,10 +1023,10 @@ private struct SnippetEditorSheet: View {
                             .font(.subheadline.weight(.medium))
                             .foregroundStyle(AppTheme.danger)
                             .padding(.vertical, 12)
-                            .frame(maxWidth: .infinity, minHeight: 44)
-                            .background(AppTheme.dangerSurface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                            .frame(maxWidth: .infinity, minHeight: 46)
+                            .background(AppTheme.dangerSurface, in: RoundedRectangle(cornerRadius: AppTheme.controlRadius, style: .continuous))
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(PlainActionButtonStyle())
                     .padding(.top, 8)
                 }
             }
@@ -1011,6 +1061,7 @@ struct TemplateImportSheet: View {
     let template: ClearDictTemplate
 
     @Environment(\.dismiss) private var dismiss
+    @ScaledMetric(relativeTo: .body) private var iconTileSize: CGFloat = 36
     @State private var importMode: DictionaryImportMode = .addAsNew
     @State private var newDictionaryName: String
     @State private var selectedStyles: Set<DictationStyle>
@@ -1118,10 +1169,11 @@ struct TemplateImportSheet: View {
         PlainCard {
             HStack(spacing: 12) {
                 Image(systemName: template.kind == .snippets ? "bolt.horizontal" : "text.book.closed")
-                    .font(.system(size: 16, weight: .semibold))
+                    .font(.body.weight(.semibold))
                     .foregroundStyle(AppTheme.textBase)
-                    .frame(width: 34, height: 34)
-                    .background(AppTheme.layer02, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                    .frame(width: iconTileSize, height: iconTileSize)
+                    .background(AppTheme.layer02, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    .accessibilityHidden(true)
 
                 VStack(alignment: .leading, spacing: 3) {
                     Text(template.name)
@@ -1156,28 +1208,12 @@ struct TemplateImportSheet: View {
 
     @ViewBuilder
     private var dictionaryImportOptions: some View {
-        PlainCard {
-            HStack(spacing: 6) {
-                ForEach(DictionaryImportMode.allCases) { mode in
-                    let active = importMode == mode
-                    Button {
-                        importMode = mode
-                    } label: {
-                        Text(mode.rawValue)
-                            .font(.subheadline.weight(.medium))
-                            .foregroundStyle(active ? AppTheme.textContrast : AppTheme.textMuted)
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 9)
-                            .background(
-                                active ? AppTheme.bgContrast : Color.clear,
-                                in: RoundedRectangle(cornerRadius: 9, style: .continuous)
-                            )
-                    }
-                    .buttonStyle(.plain)
-                }
+        Picker("Import Mode", selection: $importMode) {
+            ForEach(DictionaryImportMode.allCases) { mode in
+                Text(mode.rawValue).tag(mode)
             }
-            .padding(4)
         }
+        .pickerStyle(.segmented)
 
         if importMode == .addAsNew {
             PlainSectionHeader(title: "Dictionary Name")
@@ -1189,6 +1225,7 @@ struct TemplateImportSheet: View {
                 )
                 .font(.body)
                 .foregroundStyle(AppTheme.textBase)
+                .submitLabel(.done)
                 .padding(16)
                 .accessibilityLabel("Imported dictionary name")
             }
@@ -1213,14 +1250,15 @@ struct TemplateImportSheet: View {
                                 .foregroundStyle(AppTheme.textBase)
                             Spacer(minLength: 8)
                             Image(systemName: isLinked ? "checkmark.circle.fill" : "circle")
-                                .font(.system(size: 18, weight: .medium))
-                                .foregroundStyle(isLinked ? AppTheme.success : AppTheme.textFaint)
+                                .font(.title3.weight(.medium))
+                                .foregroundStyle(isLinked ? AppTheme.textBase : AppTheme.textFaint)
+                                .accessibilityHidden(true)
                         }
                         .padding(.horizontal, 16)
-                        .padding(.vertical, 11)
+                        .padding(.vertical, 12)
                         .contentShape(Rectangle())
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(PlainRowButtonStyle())
                     .accessibilityAddTraits(isLinked ? .isSelected : [])
                 }
             }
@@ -1260,14 +1298,17 @@ struct TemplateImportSheet: View {
             mergeDestination = target
         } label: {
             Text(title)
-                .font(.subheadline.weight(.medium))
+                .font(.subheadline.weight(active ? .semibold : .medium))
                 .lineLimit(1)
-                .foregroundStyle(active ? AppTheme.textContrast : AppTheme.textMuted)
+                .foregroundStyle(active ? AppTheme.textContrast : AppTheme.textBase)
                 .padding(.horizontal, 14)
                 .padding(.vertical, 8)
                 .background(active ? AppTheme.bgContrast : AppTheme.layer01, in: Capsule())
+                .frame(minHeight: 44)
+                .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(PlainActionButtonStyle())
+        .accessibilityAddTraits(active ? .isSelected : [])
     }
 
     private func mergeStatusCard(

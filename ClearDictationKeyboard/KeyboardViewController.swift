@@ -1,6 +1,10 @@
 import SwiftUI
 import UIKit
 
+private final class AudioFeedbackInputView: UIInputView, UIInputViewAudioFeedback {
+    var enableInputClicksWhenVisible: Bool { true }
+}
+
 final class KeyboardViewController: UIInputViewController {
     private static let keyboardHeight: CGFloat = 154
 
@@ -8,6 +12,12 @@ final class KeyboardViewController: UIInputViewController {
     private var hostLifecycleObservers: [NSObjectProtocol] = []
     private var heightConstraint: NSLayoutConstraint?
     private weak var hostingController: UIHostingController<DictationKeyboardView>?
+
+    override func loadView() {
+        let feedbackInputView = AudioFeedbackInputView(frame: .zero, inputViewStyle: .keyboard)
+        feedbackInputView.allowsSelfSizing = true
+        self.inputView = feedbackInputView
+    }
 
     isolated deinit {
         for observer in hostLifecycleObservers {

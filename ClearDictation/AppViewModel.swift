@@ -5,10 +5,11 @@ import Observation
 import SwiftUI
 import UIKit
 
-enum AppRoute: String, Hashable {
+enum AppRoute: Hashable {
     case settings
     case dictionary
     case history
+    case historyDetail(UUID)
     case scratchpad
     case licenses
 }
@@ -54,6 +55,8 @@ final class AppViewModel {
     private(set) var pccAvailability: ApplePrivateCloudAvailability
     private(set) var toastMessage: String?
     private(set) var toastIsError: Bool = false
+    private(set) var toastActionTitle: String?
+    @ObservationIgnored private var toastActionHandler: (() -> Void)?
 
     var playgroundText: String = ""
 
@@ -214,16 +217,42 @@ final class AppViewModel {
 
     // MARK: - Toast Feedback
 
-    func showToast(_ message: String, isError: Bool = false) {
+    func showToast(
+        _ message: String,
+        isError: Bool = false,
+        actionTitle: String? = nil,
+        action: (() -> Void)? = nil
+    ) {
         toastTask?.cancel()
         toastIsError = isError
+        toastActionTitle = actionTitle
+        toastActionHandler = action
         toastMessage = message
         AccessibilityNotification.Announcement(message).post()
+        let durationSeconds: Double = if action != nil {
+            4.5
+        } else if isError {
+            3.0
+        } else {
+            2.0
+        }
         toastTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(for: .seconds(isError ? 3.0 : 2.0))
+            try? await Task.sleep(for: .seconds(durationSeconds))
             guard let self, !Task.isCancelled else { return }
             self.toastMessage = nil
+            self.toastActionTitle = nil
+            self.toastActionHandler = nil
         }
+    }
+
+    func performToastAction() {
+        let handler = toastActionHandler
+        toastTask?.cancel()
+        toastTask = nil
+        toastMessage = nil
+        toastActionTitle = nil
+        toastActionHandler = nil
+        handler?()
     }
 
     // MARK: - Live Refresh & Deep Links
@@ -427,16 +456,21 @@ final class AppViewModel {
     }
 
     func deleteVocabularyTerm(_ term: String, in selection: DictionarySelection = .general) {
+        let removedRule: String?
         switch selection {
         case .general:
-            config.vocabulary.removeValue(forKey: term)
+            removedRule = config.vocabulary.removeValue(forKey: term)
         case .custom(let id):
             guard let index = config.customDictionaries.firstIndex(where: { $0.id == id }) else { return }
-            config.customDictionaries[index].entries.removeValue(forKey: term)
+            removedRule = config.customDictionaries[index].entries.removeValue(forKey: term)
         case .snippets:
             return
         }
+        guard let removedRule else { return }
         saveConfig()
+        showToast("Deleted \"\(term)\"", actionTitle: "Undo") { [weak self] in
+            self?.upsertVocabularyTerm(in: selection, originalTerm: nil, term: term, rule: removedRule)
+        }
     }
 
     func moveVocabularyTerm(
@@ -542,8 +576,17 @@ final class AppViewModel {
     }
 
     func deleteSnippet(id: UUID) {
+        guard let removed = config.snippets.first(where: { $0.id == id }) else { return }
         config.snippets.removeAll { $0.id == id }
         saveConfig()
+        showToast("Deleted snippet", actionTitle: "Undo") { [weak self] in
+            guard let self else { return }
+            if !self.config.snippets.contains(where: { $0.id == removed.id }) {
+                self.config.snippets.append(removed)
+                self.saveConfig()
+                self.showToast("Restored snippet")
+            }
+        }
     }
 
     func clearSnippets() {
@@ -744,6 +787,16 @@ final class AppViewModel {
     func deleteHistoryItem(_ item: DictationHistoryItem) {
         settingsStore.deleteHistoryItem(id: item.id)
         history.removeAll { $0.id == item.id }
+        showToast("Deleted recording", actionTitle: "Undo") { [weak self] in
+            guard let self else { return }
+            self.settingsStore.restoreHistoryItem(item)
+            self.refreshHistory()
+            self.showToast("Restored recording")
+        }
+    }
+
+    func historyItem(for id: UUID) -> DictationHistoryItem? {
+        history.first { $0.id == id }
     }
 
     func clearHistory() {

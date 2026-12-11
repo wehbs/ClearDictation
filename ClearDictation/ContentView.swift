@@ -2,6 +2,7 @@ import SwiftUI
 
 struct ContentView: View {
     @Bindable var viewModel: AppViewModel
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         NavigationStack(path: $viewModel.navigationPath) {
@@ -14,6 +15,8 @@ struct ContentView: View {
                         DictionaryView(viewModel: viewModel)
                     case .history:
                         HistoryPage(viewModel: viewModel)
+                    case .historyDetail(let id):
+                        HistoryDetailDestination(viewModel: viewModel, itemID: id)
                     case .scratchpad:
                         ScratchpadView(viewModel: viewModel)
                     case .licenses:
@@ -21,7 +24,6 @@ struct ContentView: View {
                     }
                 }
         }
-        .preferredColorScheme(.dark)
         .tint(AppTheme.textBase)
         .sheet(
             item: $viewModel.activeRootSheet,
@@ -38,24 +40,34 @@ struct ContentView: View {
                         viewModel.navigationPath = [.settings]
                     }
                 )
-                .preferredColorScheme(.dark)
                 .tint(AppTheme.textBase)
 
             case .importTemplate(let template):
                 TemplateImportSheet(viewModel: viewModel, template: template)
-                    .preferredColorScheme(.dark)
                     .tint(AppTheme.textBase)
             }
         }
         .overlay(alignment: .bottom) {
             if let toast = viewModel.toastMessage {
-                PlainToastBanner(message: toast, isError: viewModel.toastIsError)
-                    .padding(.horizontal, 16)
-                    .padding(.bottom, 20)
-                    .allowsHitTesting(false)
-                    .transition(.move(edge: .bottom).combined(with: .opacity))
+                PlainToastBanner(
+                    message: toast,
+                    isError: viewModel.toastIsError,
+                    actionTitle: viewModel.toastActionTitle,
+                    onAction: viewModel.toastActionTitle != nil ? { viewModel.performToastAction() } : nil
+                )
+                .padding(.horizontal, 16)
+                .padding(.bottom, 20)
+                .allowsHitTesting(viewModel.toastActionTitle != nil)
+                .transition(
+                    reduceMotion
+                        ? .opacity
+                        : .move(edge: .bottom).combined(with: .opacity)
+                )
             }
         }
-        .animation(AppMotion.settle, value: viewModel.toastMessage)
+        .animation(
+            reduceMotion ? .easeInOut(duration: 0.16) : AppMotion.settle,
+            value: viewModel.toastMessage
+        )
     }
 }

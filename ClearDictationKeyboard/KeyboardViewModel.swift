@@ -906,6 +906,7 @@ final class KeyboardViewModel {
         cancelAutoStart()
         lastInsertedText = nil
         proxyProvider?()?.insertText(" ")
+        UIDevice.current.playInputClick()
         triggerImpact(.light)
     }
 
@@ -914,6 +915,7 @@ final class KeyboardViewModel {
         cancelAutoStart()
         lastInsertedText = nil
         proxyProvider?()?.insertText("\n")
+        UIDevice.current.playInputClick()
         triggerImpact(.light)
     }
 
@@ -922,6 +924,7 @@ final class KeyboardViewModel {
         cancelAutoStart()
         lastInsertedText = nil
         proxyProvider?()?.deleteBackward()
+        UIDevice.current.playInputClick()
         if withHaptic {
             triggerImpact(.light)
         }
@@ -1079,6 +1082,7 @@ final class KeyboardViewModel {
                         self.state = .recording(startedAt: Date(), locked: currentLocked)
                         // Crisp tactile "Go!" cue the instant CoreAudio begins delivering real frames.
                         self.triggerImpact(.rigid)
+                        UIAccessibility.post(notification: .announcement, argument: "Recording")
                         // Once mic spin-up has completely settled, warm Cohere Nano in the background
                         // (if selected and not yet loaded) so even the very first Auto-Start clip can
                         // use Cohere Nano when it finishes loading before Done.
@@ -1390,7 +1394,7 @@ final class KeyboardViewModel {
                 }
                 self.showTransientError(
                     Self.userFriendlyError(error),
-                    duration: isRetryable ? 8.0 : 4.5
+                    duration: isRetryable ? nil : 4.5
                 )
             }
         }
@@ -1418,6 +1422,12 @@ final class KeyboardViewModel {
     private func showInsertedStatus(_ status: InsertionStatus) {
         statusResetTask?.cancel()
         state = .inserted(status)
+        let announcement: String = switch status {
+        case .cleaned: "Inserted"
+        case .onDeviceFallback: "Inserted using on-device cleanup"
+        case .rawFallback: "Inserted raw transcript"
+        }
+        UIAccessibility.post(notification: .announcement, argument: announcement)
         statusResetTask = Task { @MainActor [weak self] in
             try? await Task.sleep(for: .seconds(2.4))
             guard let self, !Task.isCancelled else { return }
@@ -1427,9 +1437,12 @@ final class KeyboardViewModel {
         }
     }
 
-    private func showTransientError(_ message: String, duration: TimeInterval = 3.2) {
+    private func showTransientError(_ message: String, duration: TimeInterval? = 3.2) {
         statusResetTask?.cancel()
+        statusResetTask = nil
         state = .error(message)
+        UIAccessibility.post(notification: .announcement, argument: message)
+        guard let duration else { return }
         statusResetTask = Task { @MainActor [weak self] in
             try? await Task.sleep(for: .seconds(duration))
             guard let self, !Task.isCancelled else { return }
