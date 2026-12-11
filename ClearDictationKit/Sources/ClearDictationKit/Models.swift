@@ -328,6 +328,62 @@ public struct LocalTranscriptionOutput: Sendable, Equatable {
     }
 }
 
+/// Bounded read-only slice of surrounding text around the host app's insertion cursor so cleanup
+/// handles mid-sentence capitalization, trailing punctuation, and name/term spelling consistency
+/// without sending large documents or invalidating KV-cached system prompts.
+public struct CursorContext: Equatable, Sendable {
+    public static let maxBeforeCharacters = 200
+    public static let maxAfterCharacters = 60
+
+    public let beforeCursor: String
+    public let afterCursor: String
+
+    public init?(beforeCursor: String?, afterCursor: String? = nil) {
+        let boundedBefore = Self.boundedSuffix(beforeCursor ?? "", maxCharacters: Self.maxBeforeCharacters)
+        let boundedAfter = Self.boundedPrefix(afterCursor ?? "", maxCharacters: Self.maxAfterCharacters)
+        guard !boundedBefore.isEmpty || !boundedAfter.isEmpty else {
+            return nil
+        }
+        self.beforeCursor = boundedBefore
+        self.afterCursor = boundedAfter
+    }
+
+    private static func boundedSuffix(_ text: String, maxCharacters: Int) -> String {
+        guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return "" }
+        let lines = text.split(separator: "\n", omittingEmptySubsequences: false)
+        let recentLines = lines.suffix(2).joined(separator: "\n")
+        guard recentLines.count > maxCharacters else {
+            return recentLines
+        }
+        let slice = String(recentLines.suffix(maxCharacters))
+        if let wsIndex = slice.firstIndex(where: { $0.isWhitespace || $0.isNewline }) {
+            let afterWS = slice[wsIndex...].drop(while: { $0.isWhitespace || $0.isNewline })
+            if !afterWS.isEmpty {
+                return String(afterWS)
+            }
+        }
+        return slice
+    }
+
+    private static func boundedPrefix(_ text: String, maxCharacters: Int) -> String {
+        guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return "" }
+        let firstLine = text.split(separator: "\n", maxSplits: 1, omittingEmptySubsequences: false)
+            .first
+            .map(String.init) ?? text
+        guard firstLine.count > maxCharacters else {
+            return firstLine
+        }
+        let slice = String(firstLine.prefix(maxCharacters))
+        if let wsIndex = slice.lastIndex(where: { $0.isWhitespace || $0.isNewline }) {
+            let beforeWS = String(slice[..<wsIndex])
+            if !beforeWS.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                return beforeWS
+            }
+        }
+        return slice
+    }
+}
+
 public struct HeldDictation: Codable, Equatable, Sendable {
     public let id: UUID
     public let text: String
