@@ -6,9 +6,8 @@ import SwiftUI
 import UIKit
 
 enum AppRoute: String, Hashable {
-    case dictation
+    case settings
     case dictionary
-    case cleanup
     case history
     case scratchpad
 }
@@ -202,17 +201,14 @@ final class AppViewModel {
         }
         let target = rawTarget.lowercased()
         switch target {
-        case "settings", "keys", "cleanup":
+        case "settings", "keys", "cleanup", "style", "prompt", "dictation":
             isOnboardingPresented = false
-            navigationPath = [.cleanup]
+            navigationPath = [.settings]
         case "setup", "onboarding":
             isOnboardingPresented = true
         case "dictionary", "vocab", "vocabulary":
             isOnboardingPresented = false
             navigationPath = [.dictionary]
-        case "style", "prompt", "dictation":
-            isOnboardingPresented = false
-            navigationPath = [.dictation]
         case "history", "privacy":
             isOnboardingPresented = false
             navigationPath = [.history]

@@ -8,14 +8,12 @@ struct ContentView: View {
             HomeView(viewModel: viewModel)
                 .navigationDestination(for: AppRoute.self) { route in
                     switch route {
-                    case .dictation:
-                        DictationSettingsPage(viewModel: viewModel)
+                    case .settings:
+                        SettingsPage(viewModel: viewModel)
                     case .dictionary:
                         DictionaryView(viewModel: viewModel)
-                    case .cleanup:
-                        CleanupSettingsPage(viewModel: viewModel)
                     case .history:
-                        HistoryAndPrivacyPage(viewModel: viewModel)
+                        HistoryPage(viewModel: viewModel)
                     case .scratchpad:
                         ScratchpadView(viewModel: viewModel)
                     }
@@ -26,9 +24,9 @@ struct ContentView: View {
         .sheet(isPresented: $viewModel.isOnboardingPresented) {
             OnboardingSheetView(
                 viewModel: viewModel,
-                onOpenCleanup: {
+                onOpenSettings: {
                     viewModel.isOnboardingPresented = false
-                    viewModel.navigationPath = [.cleanup]
+                    viewModel.navigationPath = [.settings]
                 }
             )
             .preferredColorScheme(.dark)

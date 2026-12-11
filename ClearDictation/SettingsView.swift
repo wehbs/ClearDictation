@@ -1,15 +1,15 @@
 import ClearDictationKit
 import SwiftUI
 
-// MARK: - Dictation Settings Page (Engine, Local Models, Language, Style)
+// MARK: - Unified Settings Page (Speech, Cleanup, Style, Keyboard)
 
-struct DictationSettingsPage: View {
+struct SettingsPage: View {
     @Bindable var viewModel: AppViewModel
     @State private var localModels = CohereNanoDownloadManager.shared
     @State private var showRemoveModelConfirmation = false
 
     var body: some View {
-        PlainPageScaffold(title: "Dictation") {
+        PlainPageScaffold(title: "Settings") {
             PlainSectionHeader(title: "On-Device Speech")
 
             PlainCard {
@@ -87,55 +87,55 @@ struct DictationSettingsPage: View {
                 }
             }
 
-            PlainSectionHeader(title: "Keyboard")
+            PlainSectionHeader(title: "Cleanup")
 
             PlainCard {
-                Toggle("Auto-Start on Keyboard Open", isOn: $viewModel.config.autoStartOnOpen)
-                    .foregroundStyle(AppTheme.textBase)
-                    .tint(AppTheme.success)
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 12)
-            }
-
-            PlainSectionHeader(title: "Style")
-
-            PlainCard {
-                ForEach(DictationStyle.allCases) { style in
-                    if style != DictationStyle.allCases.first {
+                ForEach(CleanupProvider.allCases) { provider in
+                    if provider != CleanupProvider.allCases.first {
                         PlainDivider()
                     }
-                    let isSelected = viewModel.config.style == style
-                    let linkedDictionaries = viewModel.config.linkedDictionaries(for: style)
+                    let isSelected = viewModel.config.provider == provider
+                    let status = statusInfo(for: provider)
                     Button {
-                        viewModel.selectStyle(style)
+                        viewModel.selectProvider(provider)
                     } label: {
                         HStack(spacing: 12) {
-                            VStack(alignment: .leading, spacing: 3) {
+                            VStack(alignment: .leading, spacing: 4) {
                                 HStack(spacing: 6) {
-                                    Text(style.displayName)
+                                    Text(provider.displayName)
                                         .font(.body)
                                         .lineLimit(1)
                                         .layoutPriority(1)
                                         .foregroundStyle(AppTheme.textBase)
-                                    if !linkedDictionaries.isEmpty {
-                                        HStack(spacing: 4) {
-                                            Image(systemName: "text.book.closed")
-                                                .font(.system(size: 10, weight: .medium))
-                                            Text(linkedDictionaries.map(\.name).joined(separator: ", "))
-                                                .font(.caption2.weight(.medium))
-                                                .lineLimit(1)
-                                        }
-                                        .foregroundStyle(AppTheme.textMuted)
-                                        .padding(.horizontal, 7)
-                                        .padding(.vertical, 2)
-                                        .background(AppTheme.layer02, in: Capsule())
+
+                                    if provider == .applePrivateCloud && !status.isUnsupportedHardware {
+                                        Text("Recommended")
+                                            .font(.caption2.weight(.medium))
+                                            .foregroundStyle(AppTheme.textMuted)
+                                            .padding(.horizontal, 7)
+                                            .padding(.vertical, 2)
+                                            .background(AppTheme.layer02, in: Capsule())
                                     }
                                 }
-                                Text(style.subtitle)
+
+                                Text(provider.subtitle)
                                     .font(.footnote)
                                     .foregroundStyle(AppTheme.textMuted)
+
+                                HStack(spacing: 6) {
+                                    PlainStatusDot(
+                                        color: status.dotColor,
+                                        size: 6
+                                    )
+                                    Text(status.label)
+                                        .font(.caption)
+                                        .foregroundStyle(status.textColor)
+                                }
+                                .padding(.top, 2)
                             }
+
                             Spacer(minLength: 8)
+
                             if isSelected {
                                 Image(systemName: "checkmark")
                                     .font(.system(size: 13, weight: .semibold))
@@ -149,47 +149,147 @@ struct DictationSettingsPage: View {
                     .buttonStyle(.plain)
                     .accessibilityAddTraits(isSelected ? .isSelected : [])
                 }
-            }
 
-            PlainSectionHeader(title: "Custom Instructions")
+                if viewModel.config.provider == .applePrivateCloud
+                    && viewModel.isAppleCleanupSupported
+                    && viewModel.appleAvailability != .deviceNotEligible
+                    && viewModel.appleAvailability != .unsupportedPlatform
+                {
+                    PlainDivider()
 
-            PlainCard {
-                VStack(alignment: .leading, spacing: 8) {
-                    TextField(
-                        "",
-                        text: $viewModel.config.customInstructions,
-                        prompt: Text("Optional extra cleanup rules (e.g. \"use bullet points for lists\")")
-                            .foregroundStyle(AppTheme.textFaint),
-                        axis: .vertical
-                    )
-                    .font(.subheadline)
-                    .foregroundStyle(AppTheme.textBase)
-                    .lineLimit(3...6)
-                    .accessibilityLabel("Custom instructions")
+                    Toggle("On-Device Offline Fallback", isOn: $viewModel.config.fallbackToAppleOnDeviceCleanup)
+                        .foregroundStyle(AppTheme.textBase)
+                        .tint(AppTheme.success)
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 12)
 
-                    if !viewModel.config.customInstructions.isEmpty {
-                        HStack {
-                            Spacer()
-                            Button("Clear") {
-                                viewModel.clearCustomInstructions()
-                            }
-                            .font(.footnote.weight(.medium))
-                            .foregroundStyle(AppTheme.textMuted)
-                            .buttonStyle(.plain)
+                    if viewModel.config.fallbackToAppleOnDeviceCleanup && !viewModel.appleAvailability.isAvailable {
+                        PlainDivider()
+                        HStack(spacing: 8) {
+                            PlainStatusDot(color: AppTheme.warning, size: 7)
+                            Text("Apple On-Device unavailable: \(viewModel.appleAvailability.shortStatus)")
+                                .font(.footnote)
+                                .foregroundStyle(AppTheme.warning)
                         }
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 10)
                     }
                 }
-                .padding(16)
             }
 
-            if viewModel.config.provider == .off {
-                PlainSectionFooter(
-                    text: "Style presets and custom instructions apply when AI cleanup is enabled in Cleanup settings."
-                )
-            } else if !viewModel.isAppleCleanupSupported {
-                PlainSectionFooter(
-                    text: "Style presets and custom instructions apply when AI cleanup is available on an Apple Intelligence–compatible device."
-                )
+            if let warningFooter = cleanupWarningFooter {
+                PlainSectionFooter(text: warningFooter)
+            }
+
+            if viewModel.config.provider != .off {
+                PlainSectionHeader(title: "Style")
+
+                PlainCard {
+                    ForEach(DictationStyle.allCases) { style in
+                        if style != DictationStyle.allCases.first {
+                            PlainDivider()
+                        }
+                        let isSelected = viewModel.config.style == style
+                        let linkedDictionaries = viewModel.config.linkedDictionaries(for: style)
+                        Button {
+                            viewModel.selectStyle(style)
+                        } label: {
+                            HStack(spacing: 12) {
+                                VStack(alignment: .leading, spacing: 3) {
+                                    HStack(spacing: 6) {
+                                        Text(style.displayName)
+                                            .font(.body)
+                                            .lineLimit(1)
+                                            .layoutPriority(1)
+                                            .foregroundStyle(AppTheme.textBase)
+                                        if !linkedDictionaries.isEmpty {
+                                            HStack(spacing: 4) {
+                                                Image(systemName: "text.book.closed")
+                                                    .font(.system(size: 10, weight: .medium))
+                                                Text(linkedDictionaries.map(\.name).joined(separator: ", "))
+                                                    .font(.caption2.weight(.medium))
+                                                    .lineLimit(1)
+                                            }
+                                            .foregroundStyle(AppTheme.textMuted)
+                                            .padding(.horizontal, 7)
+                                            .padding(.vertical, 2)
+                                            .background(AppTheme.layer02, in: Capsule())
+                                        }
+                                    }
+                                    Text(style.subtitle)
+                                        .font(.footnote)
+                                        .foregroundStyle(AppTheme.textMuted)
+                                }
+                                Spacer(minLength: 8)
+                                if isSelected {
+                                    Image(systemName: "checkmark")
+                                        .font(.system(size: 13, weight: .semibold))
+                                        .foregroundStyle(AppTheme.textBase)
+                                }
+                            }
+                            .padding(.horizontal, 16)
+                            .padding(.vertical, 12)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityAddTraits(isSelected ? .isSelected : [])
+                    }
+                }
+
+                PlainSectionHeader(title: "Custom Instructions")
+
+                PlainCard {
+                    VStack(alignment: .leading, spacing: 8) {
+                        TextField(
+                            "",
+                            text: $viewModel.config.customInstructions,
+                            prompt: Text("Optional extra cleanup rules (e.g. \"use bullet points for lists\")")
+                                .foregroundStyle(AppTheme.textFaint),
+                            axis: .vertical
+                        )
+                        .font(.subheadline)
+                        .foregroundStyle(AppTheme.textBase)
+                        .lineLimit(3...6)
+                        .accessibilityLabel("Custom instructions")
+
+                        if !viewModel.config.customInstructions.isEmpty {
+                            HStack {
+                                Spacer()
+                                Button("Clear") {
+                                    viewModel.clearCustomInstructions()
+                                }
+                                .font(.footnote.weight(.medium))
+                                .foregroundStyle(AppTheme.textMuted)
+                                .buttonStyle(.plain)
+                            }
+                        }
+                    }
+                    .padding(16)
+                }
+
+                if !viewModel.isAppleCleanupSupported {
+                    PlainSectionFooter(
+                        text: "Style presets and custom instructions apply when AI cleanup is available on an Apple Intelligence–compatible device."
+                    )
+                }
+            }
+
+            PlainSectionHeader(title: "Keyboard")
+
+            PlainCard {
+                Toggle("Auto-Start on Keyboard Open", isOn: $viewModel.config.autoStartOnOpen)
+                    .foregroundStyle(AppTheme.textBase)
+                    .tint(AppTheme.success)
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 12)
+
+                PlainDivider()
+
+                Toggle("Haptics", isOn: $viewModel.config.hapticsEnabled)
+                    .foregroundStyle(AppTheme.textBase)
+                    .tint(AppTheme.success)
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 12)
             }
         }
         .onAppear {
@@ -460,121 +560,6 @@ struct DictationSettingsPage: View {
         }
         .padding(16)
     }
-}
-
-// MARK: - Cleanup Page
-
-struct CleanupSettingsPage: View {
-    @Bindable var viewModel: AppViewModel
-
-    var body: some View {
-        PlainPageScaffold(title: "Cleanup") {
-            PlainSectionHeader(title: "Cleanup Mode")
-
-            PlainCard {
-                ForEach(CleanupProvider.allCases) { provider in
-                    if provider != CleanupProvider.allCases.first {
-                        PlainDivider()
-                    }
-                    let isSelected = viewModel.config.provider == provider
-                    let status = statusInfo(for: provider)
-                    Button {
-                        viewModel.selectProvider(provider)
-                    } label: {
-                        HStack(spacing: 12) {
-                            VStack(alignment: .leading, spacing: 4) {
-                                HStack(spacing: 6) {
-                                    Text(provider.displayName)
-                                        .font(.body)
-                                        .lineLimit(1)
-                                        .layoutPriority(1)
-                                        .foregroundStyle(AppTheme.textBase)
-
-                                    if provider == .applePrivateCloud && !status.isUnsupportedHardware {
-                                        Text("Recommended")
-                                            .font(.caption2.weight(.medium))
-                                            .foregroundStyle(AppTheme.textMuted)
-                                            .padding(.horizontal, 7)
-                                            .padding(.vertical, 2)
-                                            .background(AppTheme.layer02, in: Capsule())
-                                    }
-                                }
-
-                                Text(provider.subtitle)
-                                    .font(.footnote)
-                                    .foregroundStyle(AppTheme.textMuted)
-
-                                HStack(spacing: 6) {
-                                    PlainStatusDot(
-                                        color: status.dotColor,
-                                        size: 6
-                                    )
-                                    Text(status.label)
-                                        .font(.caption)
-                                        .foregroundStyle(status.textColor)
-                                }
-                                .padding(.top, 2)
-                            }
-
-                            Spacer(minLength: 8)
-
-                            if isSelected {
-                                Image(systemName: "checkmark")
-                                    .font(.system(size: 13, weight: .semibold))
-                                    .foregroundStyle(AppTheme.textBase)
-                            }
-                        }
-                        .padding(.horizontal, 16)
-                        .padding(.vertical, 12)
-                        .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityAddTraits(isSelected ? .isSelected : [])
-                }
-            }
-
-            if let warningFooter = cleanupWarningFooter {
-                PlainSectionFooter(text: warningFooter)
-            }
-
-            if viewModel.config.provider == .applePrivateCloud
-                && viewModel.isAppleCleanupSupported
-                && viewModel.appleAvailability != .deviceNotEligible
-                && viewModel.appleAvailability != .unsupportedPlatform
-            {
-                PlainSectionHeader(title: "Offline Fallback")
-
-                PlainCard {
-                    Toggle("Fallback to Apple On-Device", isOn: $viewModel.config.fallbackToAppleOnDeviceCleanup)
-                        .foregroundStyle(AppTheme.textBase)
-                        .tint(AppTheme.success)
-                        .padding(.horizontal, 16)
-                        .padding(.vertical, 12)
-
-                    if viewModel.config.fallbackToAppleOnDeviceCleanup && !viewModel.appleAvailability.isAvailable {
-                        PlainDivider()
-                        HStack(spacing: 8) {
-                            PlainStatusDot(color: AppTheme.warning, size: 7)
-                            Text("Apple On-Device unavailable: \(viewModel.appleAvailability.shortStatus)")
-                                .font(.footnote)
-                                .foregroundStyle(AppTheme.warning)
-                        }
-                        .padding(.horizontal, 16)
-                        .padding(.vertical, 10)
-                    }
-                }
-            }
-        }
-        .onAppear {
-            viewModel.refreshLiveState()
-        }
-        .onChange(of: viewModel.config) { _, _ in
-            viewModel.scheduleSaveConfig()
-        }
-        .onDisappear {
-            viewModel.flushPendingConfigSave()
-        }
-    }
 
     private struct ProviderStatusDisplay {
         let isAvailable: Bool
@@ -638,9 +623,9 @@ struct CleanupSettingsPage: View {
     }
 }
 
-// MARK: - History & Privacy Page
+// MARK: - History Page
 
-struct HistoryAndPrivacyPage: View {
+struct HistoryPage: View {
     @Bindable var viewModel: AppViewModel
     @State private var selectedItem: DictationHistoryItem?
     @State private var searchText = ""
@@ -658,18 +643,8 @@ struct HistoryAndPrivacyPage: View {
     }
 
     var body: some View {
-        PlainPageScaffold(title: "History & Privacy") {
-            PlainSectionHeader(title: "Preferences & Privacy")
-
+        PlainPageScaffold(title: "History") {
             PlainCard {
-                Toggle("Haptics", isOn: $viewModel.config.hapticsEnabled)
-                    .foregroundStyle(AppTheme.textBase)
-                    .tint(AppTheme.success)
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 12)
-
-                PlainDivider()
-
                 Toggle("Save Dictation History", isOn: $viewModel.config.saveHistory)
                     .foregroundStyle(AppTheme.textBase)
                     .tint(AppTheme.success)

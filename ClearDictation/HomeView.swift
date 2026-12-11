@@ -23,13 +23,13 @@ struct HomeView: View {
                     modelStatusCard
                 }
 
-                // Main 4 navigation pages (mirroring Hex's uniform 54 pt home rows).
+                // Main navigation pages (uniform 54 pt home rows).
                 PlainCard {
-                    NavigationLink(value: AppRoute.dictation) {
+                    NavigationLink(value: AppRoute.settings) {
                         PlainLinkRow(
-                            title: "Dictation",
-                            icon: "waveform",
-                            badgeColor: needsCohereDownload ? AppTheme.warning : nil
+                            title: "Settings",
+                            icon: "slider.horizontal.3",
+                            badgeColor: (needsCohereDownload || viewModel.needsCleanupAttention) ? AppTheme.warning : nil
                         )
                     }
                     .buttonStyle(.plain)
@@ -46,20 +46,9 @@ struct HomeView: View {
 
                     PlainDivider(leading: 52)
 
-                    NavigationLink(value: AppRoute.cleanup) {
-                        PlainLinkRow(
-                            title: "Cleanup",
-                            icon: "sparkles",
-                            badgeColor: viewModel.needsCleanupAttention ? AppTheme.warning : nil
-                        )
-                    }
-                    .buttonStyle(.plain)
-
-                    PlainDivider(leading: 52)
-
                     NavigationLink(value: AppRoute.history) {
                         PlainLinkRow(
-                            title: "History & Privacy",
+                            title: "History",
                             icon: "clock"
                         )
                     }
@@ -283,7 +272,7 @@ struct HomeView: View {
     // MARK: - On-Device Model Progress Banner
 
     private var modelStatusCard: some View {
-        NavigationLink(value: AppRoute.dictation) {
+        NavigationLink(value: AppRoute.settings) {
             PlainCard {
                 VStack(alignment: .leading, spacing: 8) {
                     HStack(spacing: 8) {
@@ -325,7 +314,7 @@ struct HomeView: View {
     private var modelCardSubtitle: String {
         switch localModels.state {
         case .notInstalled:
-            return "Download 418 MB in Dictation settings to run locally on Neural Engine."
+            return "Download 418 MB in Settings to run locally on Neural Engine."
         case .downloading(let received, let total):
             let got = ByteCountFormatter.string(fromByteCount: received, countStyle: .file)
             let exp = ByteCountFormatter.string(fromByteCount: total, countStyle: .file)

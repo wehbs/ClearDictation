@@ -3,7 +3,7 @@ import SwiftUI
 
 struct OnboardingSheetView: View {
     @Bindable var viewModel: AppViewModel
-    let onOpenCleanup: () -> Void
+    let onOpenSettings: () -> Void
 
     @Environment(\.dismiss) private var dismiss
     @Environment(\.openURL) private var openURL
@@ -68,9 +68,9 @@ struct OnboardingSheetView: View {
 
                             if !viewModel.isCleanupReady {
                                 Button {
-                                    onOpenCleanup()
+                                    onOpenSettings()
                                 } label: {
-                                    Text("Check Cleanup Settings")
+                                    Text("Check Settings")
                                         .font(.subheadline.weight(.semibold))
                                         .foregroundStyle(AppTheme.textContrast)
                                         .frame(maxWidth: .infinity)

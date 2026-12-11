@@ -435,7 +435,7 @@ struct DictionaryView: View {
 
         if viewModel.config.provider == .off {
             PlainSectionFooter(
-                text: "Voice snippets expand automatically when AI cleanup is enabled in Cleanup settings."
+                text: "Voice snippets expand automatically when AI cleanup is enabled in Settings."
             )
         } else if !viewModel.isAppleCleanupSupported {
             PlainSectionFooter(
