@@ -15,6 +15,7 @@
 		34306842B61ED33D1BA3AACE /* KeyboardViewModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = F83398C899F69E0166A396B5 /* KeyboardViewModel.swift */; };
 		4481A7293CB0F96918548F2A /* ClearDictationKit in Frameworks */ = {isa = PBXBuildFile; productRef = 4A483A5A15ADBB9FD3519CC7 /* ClearDictationKit */; };
 		48A2522815C1194FFAE48DF9 /* SettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2045EF7D9D5AA65FC18FF8C5 /* SettingsView.swift */; };
+		4A54C4922FAE6C0BE2B1FB76 /* PrivacyInfo.xcprivacy in Resources */ = {isa = PBXBuildFile; fileRef = 0F58ABAABBED0A0B87B8DC0A /* PrivacyInfo.xcprivacy */; };
 		55F273F217574D8A40B9718D /* CohereNanoDownloadManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = 90DB29B0FF52903E667E305D /* CohereNanoDownloadManager.swift */; };
 		633C8C636CE0242104A6DFB0 /* AppViewModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4FF2A961AB5EC266ED4BEDFF /* AppViewModel.swift */; };
 		69392A7F7D2018D131554A9A /* ContentView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6B95BD9A6D7FF744AB27751A /* ContentView.swift */; };
@@ -35,6 +36,7 @@
 		E3144F93799AB57E0B85B399 /* ClearDictationKeyboard.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = D598E7AA85B66B411133C81C /* ClearDictationKeyboard.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
 		EBABD89B98003E23F9ECCEB5 /* KeyboardViewModelTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 626DB0EB1769A3D546EB4873 /* KeyboardViewModelTests.swift */; };
 		F296A8336AF38CDE834805DA /* DesignSystem.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1A53D720B305B1D01B69E275 /* DesignSystem.swift */; };
+		F446FAD543E8E298B04631F8 /* PrivacyInfo.xcprivacy in Resources */ = {isa = PBXBuildFile; fileRef = 5C71475D965ABCC395A29E34 /* PrivacyInfo.xcprivacy */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -69,6 +71,7 @@
 /* End PBXCopyFilesBuildPhase section */
 
 /* Begin PBXFileReference section */
+		0F58ABAABBED0A0B87B8DC0A /* PrivacyInfo.xcprivacy */ = {isa = PBXFileReference; path = PrivacyInfo.xcprivacy; sourceTree = "<group>"; };
 		1A53D720B305B1D01B69E275 /* DesignSystem.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DesignSystem.swift; sourceTree = "<group>"; };
 		1E9978E716679662E442C8CE /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
 		2045EF7D9D5AA65FC18FF8C5 /* SettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SettingsView.swift; sourceTree = "<group>"; };
@@ -78,6 +81,7 @@
 		49C2D4FF34CF5632F983AF1B /* HomeView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HomeView.swift; sourceTree = "<group>"; };
 		4BDD13041B4F3D4F93FE8E5E /* ClearDictationKit */ = {isa = PBXFileReference; lastKnownFileType = folder; name = ClearDictationKit; path = ClearDictationKit; sourceTree = SOURCE_ROOT; };
 		4FF2A961AB5EC266ED4BEDFF /* AppViewModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppViewModel.swift; sourceTree = "<group>"; };
+		5C71475D965ABCC395A29E34 /* PrivacyInfo.xcprivacy */ = {isa = PBXFileReference; path = PrivacyInfo.xcprivacy; sourceTree = "<group>"; };
 		626DB0EB1769A3D546EB4873 /* KeyboardViewModelTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KeyboardViewModelTests.swift; sourceTree = "<group>"; };
 		6B95BD9A6D7FF744AB27751A /* ContentView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ContentView.swift; sourceTree = "<group>"; };
 		6C32CA55A2339963D520FDC0 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist; path = Info.plist; sourceTree = "<group>"; };
@@ -162,6 +166,7 @@
 				49C2D4FF34CF5632F983AF1B /* HomeView.swift */,
 				8A308B629D332C1E6BA7D79B /* Info.plist */,
 				BD1A398BB062A70D42D32894 /* OnboardingSheetView.swift */,
+				5C71475D965ABCC395A29E34 /* PrivacyInfo.xcprivacy */,
 				FAA9160597E860572230C438 /* ScratchpadView.swift */,
 				2045EF7D9D5AA65FC18FF8C5 /* SettingsView.swift */,
 			);
@@ -179,6 +184,7 @@
 				D19BBB3B9AB013E5160FE0BC /* KeyboardViewController.swift */,
 				F83398C899F69E0166A396B5 /* KeyboardViewModel.swift */,
 				424312026314D94C0B44C22B /* KeyboardWebCapture.swift */,
+				0F58ABAABBED0A0B87B8DC0A /* PrivacyInfo.xcprivacy */,
 			);
 			path = ClearDictationKeyboard;
 			sourceTree = "<group>";
@@ -231,6 +237,7 @@
 			buildConfigurationList = 899D9A73BF0C19E356DD310F /* Build configuration list for PBXNativeTarget "ClearDictationKeyboard" */;
 			buildPhases = (
 				0FC68C635934805C15AC9B52 /* Sources */,
+				27CDC5F3C84BD384A568EA42 /* Resources */,
 				08AA39F8998B9F950B66EADE /* Frameworks */,
 			);
 			buildRules = (
@@ -313,11 +320,20 @@
 /* End PBXProject section */
 
 /* Begin PBXResourcesBuildPhase section */
+		27CDC5F3C84BD384A568EA42 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				4A54C4922FAE6C0BE2B1FB76 /* PrivacyInfo.xcprivacy in Resources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 		F011950FDCD7472266609C06 /* Resources */ = {
 			isa = PBXResourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
 				DE1D5B8FF6D324F12E45683B /* Assets.xcassets in Resources */,
+				F446FAD543E8E298B04631F8 /* PrivacyInfo.xcprivacy in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
