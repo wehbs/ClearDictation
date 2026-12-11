@@ -631,7 +631,19 @@ struct CleanupSettingsPage: View {
 struct HistoryAndPrivacyPage: View {
     @Bindable var viewModel: AppViewModel
     @State private var selectedItem: DictationHistoryItem?
+    @State private var searchText = ""
     @State private var showClearConfirmation = false
+
+    private var filteredHistory: [DictationHistoryItem] {
+        let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !query.isEmpty else { return viewModel.history }
+        return viewModel.history.filter { item in
+            item.cleanedText.localizedCaseInsensitiveContains(query)
+                || item.rawTranscript.localizedCaseInsensitiveContains(query)
+                || item.model.localizedCaseInsensitiveContains(query)
+                || (item.transcriptionEngine?.shortName.localizedCaseInsensitiveContains(query) ?? false)
+        }
+    }
 
     var body: some View {
         PlainPageScaffold(title: "History & Privacy") {
@@ -668,17 +680,54 @@ struct HistoryAndPrivacyPage: View {
                 }
             }
 
-            if viewModel.history.isEmpty {
+            if !viewModel.history.isEmpty {
                 PlainCard {
-                    Text("No recordings yet.")
+                    HStack(spacing: 8) {
+                        Image(systemName: "magnifyingglass")
+                            .font(.system(size: 14))
+                            .foregroundStyle(AppTheme.textFaint)
+
+                        TextField(
+                            "",
+                            text: $searchText,
+                            prompt: Text("Search recordings…").foregroundStyle(AppTheme.textFaint)
+                        )
+                        .font(.subheadline)
+                        .foregroundStyle(AppTheme.textBase)
+                        .accessibilityLabel("Search recordings")
+
+                        if !searchText.isEmpty {
+                            Button {
+                                searchText = ""
+                            } label: {
+                                Image(systemName: "xmark.circle.fill")
+                                    .font(.system(size: 14))
+                                    .foregroundStyle(AppTheme.textFaint)
+                                    .frame(width: 32, height: 32)
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("Clear search")
+                        }
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 11)
+                }
+            }
+
+            let recordings = filteredHistory
+
+            if recordings.isEmpty {
+                PlainCard {
+                    Text(viewModel.history.isEmpty ? "No recordings yet." : "No matching recordings.")
                         .font(.subheadline)
                         .foregroundStyle(AppTheme.textMuted)
                         .padding(16)
                 }
             } else {
                 PlainCard {
-                    ForEach(viewModel.history) { item in
-                        if item.id != viewModel.history.first?.id {
+                    ForEach(recordings) { item in
+                        if item.id != recordings.first?.id {
                             PlainDivider()
                         }
                         Button {
@@ -732,8 +781,17 @@ struct HistoryAndPrivacyPage: View {
         .sheet(item: $selectedItem) { item in
             HistoryDetailSheet(
                 item: item,
+                customDictionaries: viewModel.config.customDictionaries,
                 onCopyCleaned: { UIPasteboard.general.string = item.cleanedText },
                 onCopyRaw: { UIPasteboard.general.string = item.rawTranscript },
+                onAddToDictionary: { destination, term, rule in
+                    viewModel.upsertVocabularyTerm(
+                        in: destination,
+                        originalTerm: nil,
+                        term: term,
+                        rule: rule
+                    )
+                },
                 onDelete: {
                     viewModel.deleteHistoryItem(item)
                     selectedItem = nil
@@ -764,15 +822,19 @@ private struct HistoryDetailSheet: View {
     private enum CopiedKind: Equatable {
         case cleaned
         case raw
+        case addedToDictionary
     }
 
     let item: DictationHistoryItem
+    let customDictionaries: [CustomDictionary]
     let onCopyCleaned: () -> Void
     let onCopyRaw: () -> Void
+    let onAddToDictionary: (DictionarySelection, String, String) -> Void
     let onDelete: () -> Void
 
     @Environment(\.dismiss) private var dismiss
     @State private var copiedKind: CopiedKind?
+    @State private var isAddingToDictionary = false
     @State private var resetTask: Task<Void, Never>?
 
     var body: some View {
@@ -824,6 +886,22 @@ private struct HistoryDetailSheet: View {
                 .buttonStyle(.plain)
                 .padding(.top, 4)
 
+                Button {
+                    isAddingToDictionary = true
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: copiedKind == .addedToDictionary ? "checkmark" : "text.book.closed")
+                            .font(.system(size: 13, weight: .semibold))
+                        Text(copiedKind == .addedToDictionary ? "Added to Dictionary" : "Add Term to Dictionary")
+                    }
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(AppTheme.textBase)
+                    .frame(maxWidth: .infinity)
+                    .frame(height: 40)
+                    .background(AppTheme.layer01, in: RoundedRectangle(cornerRadius: AppTheme.controlRadius, style: .continuous))
+                }
+                .buttonStyle(.plain)
+
                 HStack(spacing: 12) {
                     Button {
                         onCopyRaw()
@@ -862,6 +940,18 @@ private struct HistoryDetailSheet: View {
                     Button("Done") { dismiss() }
                 }
             }
+            .sheet(isPresented: $isAddingToDictionary) {
+                HistoryQuickAddDictionarySheet(
+                    rawTranscript: item.rawTranscript,
+                    customDictionaries: customDictionaries,
+                    onSave: { destination, term, rule in
+                        onAddToDictionary(destination, term, rule)
+                        flashCopied(.addedToDictionary)
+                    }
+                )
+                .preferredColorScheme(.dark)
+                .tint(AppTheme.textBase)
+            }
             .onDisappear {
                 resetTask?.cancel()
                 resetTask = nil
@@ -872,7 +962,12 @@ private struct HistoryDetailSheet: View {
     private func flashCopied(_ kind: CopiedKind) {
         resetTask?.cancel()
         copiedKind = kind
-        AccessibilityNotification.Announcement(kind == .cleaned ? "Copied cleaned text" : "Copied raw transcript").post()
+        let announcement: String = switch kind {
+        case .cleaned: "Copied cleaned text"
+        case .raw: "Copied raw transcript"
+        case .addedToDictionary: "Added term to dictionary"
+        }
+        AccessibilityNotification.Announcement(announcement).post()
         resetTask = Task { @MainActor in
             try? await Task.sleep(for: .seconds(1.5))
             guard !Task.isCancelled else { return }
@@ -890,5 +985,112 @@ private struct HistoryDetailSheet: View {
                 .font(.system(.subheadline, design: .monospaced))
                 .foregroundStyle(AppTheme.textBase)
         }
+    }
+}
+
+private struct HistoryQuickAddDictionarySheet: View {
+    let rawTranscript: String
+    let customDictionaries: [CustomDictionary]
+    let onSave: (DictionarySelection, String, String) -> Void
+
+    @Environment(\.dismiss) private var dismiss
+    @State private var destination: DictionarySelection = .general
+    @State private var term = ""
+    @State private var rule = ""
+
+    private var canSave: Bool {
+        !term.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    var body: some View {
+        NavigationStack {
+            PlainPageScaffold(title: "Add to Dictionary") {
+                if !rawTranscript.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    PlainSectionHeader(title: "From Raw Transcript")
+                    PlainCard {
+                        Text(rawTranscript)
+                            .font(.footnote)
+                            .foregroundStyle(AppTheme.textMuted)
+                            .textSelection(.enabled)
+                            .lineLimit(4)
+                            .padding(14)
+                    }
+                }
+
+                PlainSectionHeader(title: "Target Spelling")
+                PlainCard {
+                    TextField(
+                        "",
+                        text: $term,
+                        prompt: Text("e.g. Kirsten, Oso, PostgreSQL").foregroundStyle(AppTheme.textFaint)
+                    )
+                    .font(.body)
+                    .foregroundStyle(AppTheme.textBase)
+                    .autocorrectionDisabled()
+                    .padding(16)
+                    .accessibilityLabel("Target spelling")
+                }
+
+                PlainSectionHeader(title: "Context / Rule")
+                PlainCard {
+                    TextField(
+                        "",
+                        text: $rule,
+                        prompt: Text("e.g. Sounds like 'Kristen' — optional").foregroundStyle(AppTheme.textFaint),
+                        axis: .vertical
+                    )
+                    .font(.subheadline)
+                    .foregroundStyle(AppTheme.textBase)
+                    .lineLimit(2...4)
+                    .padding(16)
+                    .accessibilityLabel("Context or rule")
+                }
+
+                if !customDictionaries.isEmpty {
+                    PlainSectionHeader(title: "Save To")
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 8) {
+                            destinationPill(title: "General", isSelected: destination == .general) {
+                                destination = .general
+                            }
+                            ForEach(customDictionaries) { dictionary in
+                                let target = DictionarySelection.custom(dictionary.id)
+                                destinationPill(title: dictionary.name, isSelected: destination == target) {
+                                    destination = target
+                                }
+                            }
+                        }
+                        .padding(.vertical, 2)
+                    }
+                    .scrollEdgeEffectHidden(true, for: .all)
+                }
+            }
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Cancel") { dismiss() }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Save") {
+                        onSave(destination, term, rule)
+                        dismiss()
+                    }
+                    .fontWeight(.semibold)
+                    .disabled(!canSave)
+                }
+            }
+        }
+    }
+
+    private func destinationPill(title: String, isSelected: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(title)
+                .font(.subheadline.weight(isSelected ? .semibold : .medium))
+                .foregroundStyle(isSelected ? AppTheme.textContrast : AppTheme.textBase)
+                .padding(.horizontal, 14)
+                .padding(.vertical, 8)
+                .background(isSelected ? AppTheme.bgContrast : AppTheme.layer01, in: Capsule())
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(isSelected ? AccessibilityTraits.isSelected : [])
     }
 }

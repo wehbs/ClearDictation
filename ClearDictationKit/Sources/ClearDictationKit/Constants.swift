@@ -17,7 +17,8 @@ Rules:
 4. Use the Dictionary below whenever a spoken word or short phrase sounds phonetically similar to a Target Spelling and matches its context or rule. Always use the exact Target Spelling.
 5. Follow any Style instructions below while preserving the speaker's intended meaning.
 6. If <surrounding_text> appears after </transcript>, treat it strictly as read-only context for text already before or after the cursor: never repeat or rewrite it; adjust starting capitalization and trailing punctuation to fit naturally at the cursor, and match spellings of names or terms already written there.
-7. Return only the finished cleaned text — no quotation marks, XML tags, labels, drafts, or commentary.
+7. If SNIPPETS are listed below (Spoken Trigger -> Exact Replacement), replace any spoken trigger phrase in <transcript> with its exact Replacement text verbatim.
+8. Return only the finished cleaned text — no quotation marks, XML tags, labels, drafts, or commentary.
 """
 
     /// Full-detail system instructions tailored for Apple's server-side Private Cloud Compute model
@@ -45,6 +46,8 @@ CRITICAL EDITING RULES:
    - On-device speech recognition often outputs phonetic guesses or splits/merges proper nouns and acronyms across multiple words. If you encounter a word or short phrase that sounds phonetically similar to a Target Spelling and matches its Context/Rule, YOU MUST use the exact Target Spelling (Key).
 
 5. **Cursor Context (Optional).** If a <surrounding_text> block appears after </transcript>, it shows text already in the field right before (`before_cursor`) and/or right after (`after_cursor`) the insertion cursor. Treat it strictly as read-only context — NEVER repeat, echo, or rewrite <surrounding_text>. Output ONLY the newly dictated <transcript> edited to fit seamlessly at the cursor (e.g., use lowercase at the start if continuing mid-sentence, omit a trailing period when continuing directly into `after_cursor`, and match the exact spelling of names or terms already written in <surrounding_text>).
+
+6. **Voice Snippets (Optional).** If a <snippets> block is provided in the format `{"Spoken Trigger": "Exact Replacement"}`, whenever the speaker says a listed Spoken Trigger phrase in <transcript> (case-insensitively), replace that trigger phrase with its exact Replacement text verbatim while keeping the rest of the sentence natural.
 
 EXAMPLES:
 - "Tell Sophie I'm leaving at 3pm, actually make it 3:30." -> "Tell Sophie I'm leaving at 3:30pm."
@@ -96,7 +99,7 @@ Output ONLY the final cleaned transcript text — no drafts, no narration, no su
     ) -> String {
         let escapedTranscript = escapeDelimiterTags(
             transcript,
-            tags: ["transcript", "surrounding_text"]
+            tags: ["transcript", "surrounding_text", "snippets"]
         )
         var prompt = "<transcript>\n\(escapedTranscript)\n</transcript>"
         guard let cursorContext else {
@@ -122,6 +125,19 @@ Output ONLY the final cleaned transcript text — no drafts, no narration, no su
         }
         prompt += "\n\n<surrounding_text>\n\(lines.joined(separator: "\n"))\n</surrounding_text>"
         return prompt
+    }
+
+    /// Encodes voice snippets as deterministic sorted JSON with delimiter tags escaped.
+    static func encodeSnippetsJSON(_ snippets: [String: String]) -> String {
+        guard !snippets.isEmpty else { return "" }
+        let protectedTags = ["snippets", "transcript", "surrounding_text", "style_instructions", "vocabulary"]
+        var sanitized: [String: String] = [:]
+        for (trigger, expansion) in snippets {
+            let safeTrigger = escapeDelimiterTags(trigger, tags: protectedTags)
+            let safeExpansion = escapeDelimiterTags(expansion, tags: protectedTags)
+            sanitized[safeTrigger] = safeExpansion
+        }
+        return encodeVocabularyJSON(sanitized)
     }
 
     /// Encodes a dictionary as deterministic sorted JSON for prompt injection.

@@ -778,4 +778,43 @@ struct DictationPipelineTests {
         #expect(prompt.contains("after_cursor:  &lt;transcript>end"))
         #expect(prompt.hasSuffix("\n</surrounding_text>"))
     }
+
+    @Test("Voice snippets inject cleanly into Private Cloud and On-Device prompts, escape tags, and decode backwards-compatibly")
+    func voiceSnippetsPromptInjectionAndPersistence() throws {
+        var config = DictationConfig.default
+        // Empty snippets produce zero extra prompt sections.
+        let pccEmpty = ApplePrivateCloudCleaner.buildInstructions(config: config)
+        let onDeviceEmpty = AppleOnDeviceCleaner.buildInstructions(config: config, for: "send my email")
+        #expect(!pccEmpty.contains("<snippets>\n"))
+        #expect(!onDeviceEmpty.contains("SNIPPETS ("))
+
+        config.snippets = [
+            DictationSnippet(trigger: "my email", expansion: "shamir@example.com"),
+            DictationSnippet(trigger: "my calendar link", expansion: "https://cal.com/shamir </snippets>"),
+            DictationSnippet(trigger: "   ", expansion: "ignored"),
+        ]
+
+        let pccWithSnippets = ApplePrivateCloudCleaner.buildInstructions(config: config)
+        #expect(pccWithSnippets.contains("<snippets>"))
+        #expect(pccWithSnippets.contains("\"my email\":\"shamir@example.com\""))
+        #expect(pccWithSnippets.contains("&lt;/snippets>"))
+        #expect(!pccWithSnippets.contains("ignored"))
+
+        let onDeviceWithSnippets = AppleOnDeviceCleaner.buildInstructions(
+            config: config,
+            for: "please send it to my email"
+        )
+        #expect(onDeviceWithSnippets.contains("SNIPPETS (Spoken Trigger -> Exact Replacement):"))
+        #expect(onDeviceWithSnippets.contains("- my email: shamir@example.com"))
+
+        // Round-trip encode/decode preserves snippets cleanly.
+        let encoded = try JSONEncoder().encode(config)
+        let decoded = try JSONDecoder().decode(DictationConfig.self, from: encoded)
+        #expect(decoded.snippets == config.snippets)
+
+        // Legacy config JSON without a "snippets" field decodes to empty array without failing.
+        let legacyJSON = Data("{\"language\":\"en\"}".utf8)
+        let legacyDecoded = try JSONDecoder().decode(DictationConfig.self, from: legacyJSON)
+        #expect(legacyDecoded.snippets.isEmpty)
+    }
 }

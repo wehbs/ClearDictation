@@ -16,6 +16,7 @@ enum AppRoute: String, Hashable {
 enum DictionarySelection: Hashable {
     case general
     case custom(UUID)
+    case snippets
 }
 
 @MainActor
@@ -115,10 +116,18 @@ final class AppViewModel {
             map = config.vocabulary
         case .custom(let id):
             map = customDictionary(for: id)?.entries ?? [:]
+        case .snippets:
+            return []
         }
         return map
             .map { (term: $0.key, rule: $0.value) }
             .sorted { $0.term.localizedCaseInsensitiveCompare($1.term) == .orderedAscending }
+    }
+
+    var sortedSnippets: [DictationSnippet] {
+        config.snippets.sorted {
+            $0.trigger.localizedCaseInsensitiveCompare($1.trigger) == .orderedAscending
+        }
     }
 
     func customDictionary(for id: UUID) -> CustomDictionary? {
@@ -304,6 +313,8 @@ final class AppViewModel {
                 config.customDictionaries[index].entries.removeValue(forKey: originalTerm)
             }
             config.customDictionaries[index].entries[cleanedTerm] = cleanedRule
+        case .snippets:
+            return
         }
 
         saveConfig()
@@ -317,6 +328,8 @@ final class AppViewModel {
         case .custom(let id):
             guard let index = config.customDictionaries.firstIndex(where: { $0.id == id }) else { return }
             config.customDictionaries[index].entries.removeValue(forKey: term)
+        case .snippets:
+            return
         }
         saveConfig()
     }
@@ -340,6 +353,8 @@ final class AppViewModel {
             guard let idx = config.customDictionaries.firstIndex(where: { $0.id == id }) else { return }
             destinationIndex = idx
             destinationName = config.customDictionaries[idx].name
+        case .snippets:
+            return
         }
 
         switch source {
@@ -348,6 +363,8 @@ final class AppViewModel {
         case .custom(let id):
             guard let sourceIdx = config.customDictionaries.firstIndex(where: { $0.id == id }) else { return }
             config.customDictionaries[sourceIdx].entries.removeValue(forKey: term)
+        case .snippets:
+            return
         }
 
         if let destIdx = destinationIndex {
@@ -372,7 +389,46 @@ final class AppViewModel {
             config.customDictionaries[index].entries = [:]
             saveConfig()
             showToast("Cleared \(name) terms")
+        case .snippets:
+            clearSnippets()
         }
+    }
+
+    // MARK: - Voice Snippets
+
+    func upsertSnippet(id: UUID? = nil, trigger: String, expansion: String) {
+        let cleanedTrigger = trimmed(trigger)
+        let cleanedExpansion = trimmed(expansion)
+        guard !cleanedTrigger.isEmpty, !cleanedExpansion.isEmpty else { return }
+
+        if let id, let index = config.snippets.firstIndex(where: { $0.id == id }) {
+            config.snippets[index].trigger = cleanedTrigger
+            config.snippets[index].expansion = cleanedExpansion
+            saveConfig()
+            showToast("Updated snippet")
+        } else if let existingIndex = config.snippets.firstIndex(where: {
+            $0.trigger.localizedCaseInsensitiveCompare(cleanedTrigger) == .orderedSame
+        }) {
+            config.snippets[existingIndex].trigger = cleanedTrigger
+            config.snippets[existingIndex].expansion = cleanedExpansion
+            saveConfig()
+            showToast("Updated snippet")
+        } else {
+            config.snippets.append(DictationSnippet(trigger: cleanedTrigger, expansion: cleanedExpansion))
+            saveConfig()
+            showToast("Added snippet")
+        }
+    }
+
+    func deleteSnippet(id: UUID) {
+        config.snippets.removeAll { $0.id == id }
+        saveConfig()
+    }
+
+    func clearSnippets() {
+        config.snippets = []
+        saveConfig()
+        showToast("Snippets cleared")
     }
 
     @discardableResult

@@ -269,7 +269,7 @@ public enum ApplePrivateCloudCleaner {
         }
         let custom = ClearDictationConstants.escapeDelimiterTags(
             config.customInstructions.trimmingCharacters(in: .whitespacesAndNewlines),
-            tags: ["style_instructions", "transcript", "vocabulary"]
+            tags: ["style_instructions", "transcript", "vocabulary", "snippets", "surrounding_text"]
         )
         if !custom.isEmpty {
             styleLines.append(custom)
@@ -287,6 +287,11 @@ public enum ApplePrivateCloudCleaner {
 
         let vocabJSON = ClearDictationConstants.encodeVocabularyJSON(config.effectiveVocabulary)
         sections.append("<vocabulary>\n\(vocabJSON)\n</vocabulary>")
+
+        let snippetsJSON = ClearDictationConstants.encodeSnippetsJSON(config.effectiveSnippets)
+        if !snippetsJSON.isEmpty {
+            sections.append("<snippets>\n\(snippetsJSON)\n</snippets>")
+        }
 
         return sections.joined(separator: "\n\n")
     }
