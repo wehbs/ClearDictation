@@ -906,4 +906,38 @@ struct AppViewModelCompatibilityTests {
         #expect(eligibleReady.completedSetupSteps == 3)
         #expect(eligibleReady.isSetupComplete)
     }
+
+    @Test("AppViewModel creates, updates, deduplicates, deletes, and clears voice snippets")
+    func snippetsCRUDPersistsCleanly() {
+        let suite = "test.cleardictation.snippets.\(UUID().uuidString)"
+        let store = DictationSettingsStore(suiteName: suite)
+        defer { UserDefaults.standard.removePersistentDomain(forName: suite) }
+
+        let vm = AppViewModel(
+            settingsStore: store,
+            micPermission: .granted,
+            isKeyboardEnabled: true,
+            appleAvailability: .available,
+            pccAvailability: .available(approachingLimit: false)
+        )
+
+        vm.upsertSnippet(trigger: "my email", expansion: "shamir@example.com")
+        vm.upsertSnippet(trigger: "calendar link", expansion: "https://cal.com/shamir")
+        #expect(vm.sortedSnippets.map(\.trigger) == ["calendar link", "my email"])
+        #expect(store.loadConfig().snippets.count == 2)
+
+        // Case-insensitive duplicate trigger updates existing snippet instead of creating a duplicate.
+        vm.upsertSnippet(trigger: "MY EMAIL", expansion: "new@example.com")
+        #expect(vm.config.snippets.count == 2)
+        #expect(vm.config.effectiveSnippets["MY EMAIL"] == "new@example.com")
+
+        if let id = vm.sortedSnippets.first?.id {
+            vm.deleteSnippet(id: id)
+        }
+        #expect(vm.config.snippets.count == 1)
+
+        vm.clearSnippets()
+        #expect(vm.config.snippets.isEmpty)
+        #expect(store.loadConfig().snippets.isEmpty)
+    }
 }

@@ -8,9 +8,15 @@ struct DictionaryView: View {
     @State private var searchText = ""
     @State private var isAddingWord = false
     @State private var editingEntry: DictionaryEntryItem?
+    @State private var isAddingSnippet = false
+    @State private var editingSnippet: DictationSnippet?
     @State private var isCreatingDictionary = false
     @State private var editingDictionary: CustomDictionary?
     @State private var showClearConfirmation = false
+
+    private var isSnippetsSelected: Bool {
+        effectiveSelection == .snippets
+    }
 
     private var selectedCustomDictionary: CustomDictionary? {
         guard case .custom(let id) = selection else { return nil }
@@ -25,7 +31,18 @@ struct DictionaryView: View {
     }
 
     private var activeDictionaryName: String {
-        selectedCustomDictionary?.name ?? "General"
+        if isSnippetsSelected { return "Snippets" }
+        return selectedCustomDictionary?.name ?? "General"
+    }
+
+    private var filteredSnippets: [DictationSnippet] {
+        let all = viewModel.sortedSnippets
+        let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !query.isEmpty else { return all }
+        return all.filter {
+            $0.trigger.localizedCaseInsensitiveContains(query)
+                || $0.expansion.localizedCaseInsensitiveContains(query)
+        }
     }
 
     private var allEntriesInSelection: [DictionaryEntryItem] {
@@ -107,11 +124,12 @@ struct DictionaryView: View {
                     TextField(
                         "",
                         text: $searchText,
-                        prompt: Text("Search \(activeDictionaryName.lowercased()) terms…").foregroundStyle(AppTheme.textFaint)
+                        prompt: Text(isSnippetsSelected ? "Search snippets…" : "Search \(activeDictionaryName.lowercased()) terms…")
+                            .foregroundStyle(AppTheme.textFaint)
                     )
                     .font(.subheadline)
                     .foregroundStyle(AppTheme.textBase)
-                    .accessibilityLabel("Search \(activeDictionaryName) terms")
+                    .accessibilityLabel(isSnippetsSelected ? "Search snippets" : "Search \(activeDictionaryName) terms")
 
                     if !searchText.isEmpty {
                         Button {
@@ -131,102 +149,54 @@ struct DictionaryView: View {
                 .padding(.vertical, 11)
             }
 
-            let allEntries = allEntriesInSelection
-            let entries = filteredEntries(from: allEntries)
-            let destinations = moveDestinations
-
-            if entries.isEmpty {
-                PlainCard {
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text(allEntries.isEmpty ? "No terms in \(activeDictionaryName) yet" : "No matching terms")
-                            .font(.subheadline.weight(.medium))
-                            .foregroundStyle(AppTheme.textBase)
-                        Text(emptyStateSubtitle(hasAnyEntries: !allEntries.isEmpty))
-                            .font(.footnote)
-                            .foregroundStyle(AppTheme.textMuted)
-                    }
-                    .padding(16)
-                }
+            if isSnippetsSelected {
+                snippetsListContent
             } else {
-                PlainCard {
-                    ForEach(entries) { entry in
-                        if entry.id != entries.first?.id {
-                            PlainDivider()
-                        }
-                        Button {
-                            editingEntry = DictionaryEntryItem(term: entry.term, rule: entry.rule)
-                        } label: {
-                            HStack(spacing: 12) {
-                                VStack(alignment: .leading, spacing: 3) {
-                                    Text(entry.term)
-                                        .font(.body.weight(.medium))
-                                        .foregroundStyle(AppTheme.textBase)
-                                    if !entry.rule.isEmpty {
-                                        Text(entry.rule)
-                                            .font(.footnote)
-                                            .foregroundStyle(AppTheme.textMuted)
-                                            .lineLimit(2)
-                                            .multilineTextAlignment(.leading)
-                                    }
-                                }
-                                Spacer(minLength: 8)
-                                Image(systemName: "chevron.right")
-                                    .font(.system(size: 11, weight: .semibold))
-                                    .foregroundStyle(AppTheme.textFaint)
-                            }
-                            .padding(.horizontal, 16)
-                            .padding(.vertical, 12)
-                            .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                        .contextMenu {
-                            if !destinations.isEmpty {
-                                ForEach(destinations, id: \.selection) { dest in
-                                    Button {
-                                        viewModel.moveVocabularyTerm(
-                                            entry.term,
-                                            rule: entry.rule,
-                                            from: effectiveSelection,
-                                            to: dest.selection
-                                        )
-                                    } label: {
-                                        Label("Move to \(dest.name)", systemImage: "arrow.right.doc.on.clipboard")
-                                    }
-                                }
-                            }
-                            Button(role: .destructive) {
-                                viewModel.deleteVocabularyTerm(entry.term, in: effectiveSelection)
-                            } label: {
-                                Label("Delete", systemImage: "trash")
-                            }
-                        }
-                    }
-                }
-            }
-
-            if !allEntries.isEmpty {
-                Button {
-                    showClearConfirmation = true
-                } label: {
-                    Text("Clear \(activeDictionaryName) terms")
-                        .font(.footnote.weight(.medium))
-                        .foregroundStyle(AppTheme.danger)
-                        .padding(.horizontal, 16)
-                        .padding(.top, 4)
-                }
-                .buttonStyle(.plain)
+                vocabularyListContent
             }
         }
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
                 Button {
-                    isAddingWord = true
+                    if isSnippetsSelected {
+                        isAddingSnippet = true
+                    } else {
+                        isAddingWord = true
+                    }
                 } label: {
                     Image(systemName: "plus")
                         .font(.system(size: 16, weight: .semibold))
                 }
-                .accessibilityLabel("Add word to \(activeDictionaryName)")
+                .accessibilityLabel(isSnippetsSelected ? "Add voice snippet" : "Add word to \(activeDictionaryName)")
             }
+        }
+        .sheet(isPresented: $isAddingSnippet) {
+            SnippetEditorSheet(
+                title: "Add Voice Snippet",
+                initialTrigger: "",
+                initialExpansion: "",
+                onSave: { trigger, expansion in
+                    viewModel.upsertSnippet(id: nil, trigger: trigger, expansion: expansion)
+                },
+                onDelete: nil
+            )
+            .preferredColorScheme(.dark)
+            .tint(AppTheme.textBase)
+        }
+        .sheet(item: $editingSnippet) { snippet in
+            SnippetEditorSheet(
+                title: "Edit Voice Snippet",
+                initialTrigger: snippet.trigger,
+                initialExpansion: snippet.expansion,
+                onSave: { trigger, expansion in
+                    viewModel.upsertSnippet(id: snippet.id, trigger: trigger, expansion: expansion)
+                },
+                onDelete: {
+                    viewModel.deleteSnippet(id: snippet.id)
+                }
+            )
+            .preferredColorScheme(.dark)
+            .tint(AppTheme.textBase)
         }
         .sheet(isPresented: $isAddingWord) {
             DictionaryEditorSheet(
@@ -301,14 +271,185 @@ struct DictionaryView: View {
             .tint(AppTheme.textBase)
         }
         .confirmationDialog(
-            "Clear \(activeDictionaryName) Terms?",
+            isSnippetsSelected ? "Clear All Voice Snippets?" : "Clear \(activeDictionaryName) Terms?",
             isPresented: $showClearConfirmation,
             titleVisibility: .visible
         ) {
-            Button("Clear Terms", role: .destructive) {
+            Button(isSnippetsSelected ? "Clear Snippets" : "Clear Terms", role: .destructive) {
                 viewModel.clearVocabulary(in: effectiveSelection)
             }
             Button("Cancel", role: .cancel) {}
+        }
+    }
+
+    // MARK: - List Content Views
+
+    @ViewBuilder
+    private var vocabularyListContent: some View {
+        let allEntries = allEntriesInSelection
+        let entries = filteredEntries(from: allEntries)
+        let destinations = moveDestinations
+
+        if entries.isEmpty {
+            PlainCard {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(allEntries.isEmpty ? "No terms in \(activeDictionaryName) yet" : "No matching terms")
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(AppTheme.textBase)
+                    Text(emptyStateSubtitle(hasAnyEntries: !allEntries.isEmpty))
+                        .font(.footnote)
+                        .foregroundStyle(AppTheme.textMuted)
+                }
+                .padding(16)
+            }
+        } else {
+            PlainCard {
+                ForEach(entries) { entry in
+                    if entry.id != entries.first?.id {
+                        PlainDivider()
+                    }
+                    Button {
+                        editingEntry = DictionaryEntryItem(term: entry.term, rule: entry.rule)
+                    } label: {
+                        HStack(spacing: 12) {
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text(entry.term)
+                                    .font(.body.weight(.medium))
+                                    .foregroundStyle(AppTheme.textBase)
+                                if !entry.rule.isEmpty {
+                                    Text(entry.rule)
+                                        .font(.footnote)
+                                        .foregroundStyle(AppTheme.textMuted)
+                                        .lineLimit(2)
+                                        .multilineTextAlignment(.leading)
+                                }
+                            }
+                            Spacer(minLength: 8)
+                            Image(systemName: "chevron.right")
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundStyle(AppTheme.textFaint)
+                        }
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 12)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .contextMenu {
+                        if !destinations.isEmpty {
+                            ForEach(destinations, id: \.selection) { dest in
+                                Button {
+                                    viewModel.moveVocabularyTerm(
+                                        entry.term,
+                                        rule: entry.rule,
+                                        from: effectiveSelection,
+                                        to: dest.selection
+                                    )
+                                } label: {
+                                    Label("Move to \(dest.name)", systemImage: "arrow.right.doc.on.clipboard")
+                                }
+                            }
+                        }
+                        Button(role: .destructive) {
+                            viewModel.deleteVocabularyTerm(entry.term, in: effectiveSelection)
+                        } label: {
+                            Label("Delete", systemImage: "trash")
+                        }
+                    }
+                }
+            }
+        }
+
+        if !allEntries.isEmpty {
+            Button {
+                showClearConfirmation = true
+            } label: {
+                Text("Clear \(activeDictionaryName) terms")
+                    .font(.footnote.weight(.medium))
+                    .foregroundStyle(AppTheme.danger)
+                    .padding(.horizontal, 16)
+                    .padding(.top, 4)
+            }
+            .buttonStyle(.plain)
+        }
+    }
+
+    @ViewBuilder
+    private var snippetsListContent: some View {
+        let allSnippets = viewModel.sortedSnippets
+        let snippets = filteredSnippets
+
+        if snippets.isEmpty {
+            PlainCard {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(allSnippets.isEmpty ? "No voice snippets yet" : "No matching snippets")
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(AppTheme.textBase)
+                    Text(allSnippets.isEmpty
+                        ? "Tap + to expand spoken shortcuts like \"my email\" or \"my calendar link\" into exact text during cleanup."
+                        : "Try a different search term or tap + to add a new snippet.")
+                        .font(.footnote)
+                        .foregroundStyle(AppTheme.textMuted)
+                }
+                .padding(16)
+            }
+        } else {
+            PlainCard {
+                ForEach(snippets) { snippet in
+                    if snippet.id != snippets.first?.id {
+                        PlainDivider()
+                    }
+                    Button {
+                        editingSnippet = snippet
+                    } label: {
+                        HStack(spacing: 12) {
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text(snippet.trigger)
+                                    .font(.body.weight(.medium))
+                                    .foregroundStyle(AppTheme.textBase)
+                                Text(snippet.expansion)
+                                    .font(.footnote)
+                                    .foregroundStyle(AppTheme.textMuted)
+                                    .lineLimit(2)
+                                    .multilineTextAlignment(.leading)
+                            }
+                            Spacer(minLength: 8)
+                            Image(systemName: "chevron.right")
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundStyle(AppTheme.textFaint)
+                        }
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 12)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .contextMenu {
+                        Button(role: .destructive) {
+                            viewModel.deleteSnippet(id: snippet.id)
+                        } label: {
+                            Label("Delete", systemImage: "trash")
+                        }
+                    }
+                }
+            }
+        }
+
+        if !viewModel.isAppleCleanupSupported {
+            PlainSectionFooter(
+                text: "Voice snippets expand automatically when AI cleanup is available on an Apple Intelligence–compatible device."
+            )
+        }
+
+        if !allSnippets.isEmpty {
+            Button {
+                showClearConfirmation = true
+            } label: {
+                Text("Clear snippets")
+                    .font(.footnote.weight(.medium))
+                    .foregroundStyle(AppTheme.danger)
+                    .padding(.horizontal, 16)
+                    .padding(.top, 4)
+            }
+            .buttonStyle(.plain)
         }
     }
 
@@ -336,6 +477,14 @@ struct DictionaryView: View {
                     }
                 }
 
+                dictionaryPill(
+                    title: "Snippets",
+                    count: viewModel.config.snippets.count,
+                    isSelected: isSnippetsSelected
+                ) {
+                    selection = .snippets
+                }
+
                 Button {
                     isCreatingDictionary = true
                 } label: {
@@ -359,6 +508,7 @@ struct DictionaryView: View {
             }
             .padding(.vertical, 2)
         }
+        .scrollEdgeEffectHidden(true, for: .all)
     }
 
     private func dictionaryPill(
@@ -622,6 +772,100 @@ private struct CustomDictionaryConfigSheet: View {
             } message: {
                 let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
                 Text("This permanently deletes all terms inside \(trimmedName.isEmpty ? "this dictionary" : trimmedName).")
+            }
+        }
+    }
+}
+
+private struct SnippetEditorSheet: View {
+    let title: String
+    let onSave: (String, String) -> Void
+    let onDelete: (() -> Void)?
+
+    @Environment(\.dismiss) private var dismiss
+    @State private var trigger: String
+    @State private var expansion: String
+
+    init(
+        title: String,
+        initialTrigger: String,
+        initialExpansion: String,
+        onSave: @escaping (String, String) -> Void,
+        onDelete: (() -> Void)?
+    ) {
+        self.title = title
+        self.onSave = onSave
+        self.onDelete = onDelete
+        _trigger = State(initialValue: initialTrigger)
+        _expansion = State(initialValue: initialExpansion)
+    }
+
+    private var canSave: Bool {
+        !trigger.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            && !expansion.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    var body: some View {
+        NavigationStack {
+            PlainPageScaffold(title: title) {
+                PlainSectionHeader(title: "Spoken Trigger")
+                PlainCard {
+                    TextField(
+                        "",
+                        text: $trigger,
+                        prompt: Text("e.g. my email, my calendar link").foregroundStyle(AppTheme.textFaint)
+                    )
+                    .font(.body)
+                    .foregroundStyle(AppTheme.textBase)
+                    .padding(16)
+                    .accessibilityLabel("Spoken trigger")
+                }
+
+                PlainSectionHeader(title: "Exact Replacement")
+                PlainCard {
+                    TextField(
+                        "",
+                        text: $expansion,
+                        prompt: Text("e.g. name@domain.com or https://cal.com/you").foregroundStyle(AppTheme.textFaint),
+                        axis: .vertical
+                    )
+                    .font(.subheadline)
+                    .foregroundStyle(AppTheme.textBase)
+                    .autocorrectionDisabled()
+                    .textInputAutocapitalization(.never)
+                    .lineLimit(2...6)
+                    .padding(16)
+                    .accessibilityLabel("Exact replacement")
+                }
+
+                if let onDelete {
+                    Button {
+                        onDelete()
+                        dismiss()
+                    } label: {
+                        Text("Delete Snippet")
+                            .font(.subheadline.weight(.medium))
+                            .foregroundStyle(AppTheme.danger)
+                            .frame(maxWidth: .infinity)
+                            .frame(height: 44)
+                            .background(AppTheme.dangerSurface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                    .padding(.top, 8)
+                }
+            }
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Cancel") { dismiss() }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Save") {
+                        onSave(trigger, expansion)
+                        dismiss()
+                    }
+                    .fontWeight(.semibold)
+                    .disabled(!canSave)
+                }
             }
         }
     }

@@ -178,12 +178,32 @@ public struct CustomDictionary: Codable, Identifiable, Equatable, Sendable {
     }
 }
 
+public struct DictationSnippet: Codable, Identifiable, Equatable, Sendable {
+    public let id: UUID
+    public var trigger: String
+    public var expansion: String
+
+    public init(id: UUID = UUID(), trigger: String, expansion: String) {
+        self.id = id
+        self.trigger = trigger
+        self.expansion = expansion
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try container.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
+        self.trigger = try container.decodeIfPresent(String.self, forKey: .trigger) ?? ""
+        self.expansion = try container.decodeIfPresent(String.self, forKey: .expansion) ?? ""
+    }
+}
+
 public struct DictationConfig: Codable, Equatable, Sendable {
     public var transcriptionEngine: TranscriptionEngine
     public var provider: CleanupProvider
     public var language: String
     public var vocabulary: [String: String]
     public var customDictionaries: [CustomDictionary]
+    public var snippets: [DictationSnippet]
     public var style: DictationStyle
     public var customInstructions: String
     public var hapticsEnabled: Bool
@@ -197,6 +217,7 @@ public struct DictationConfig: Codable, Equatable, Sendable {
         language: String = "en",
         vocabulary: [String: String] = ClearDictationConstants.defaultVocabulary,
         customDictionaries: [CustomDictionary] = [.defaultWork],
+        snippets: [DictationSnippet] = [],
         style: DictationStyle = .naturalClean,
         customInstructions: String = "",
         hapticsEnabled: Bool = true,
@@ -209,6 +230,7 @@ public struct DictationConfig: Codable, Equatable, Sendable {
         self.language = language
         self.vocabulary = vocabulary
         self.customDictionaries = customDictionaries
+        self.snippets = snippets
         self.style = style
         self.customInstructions = customInstructions
         self.hapticsEnabled = hapticsEnabled
@@ -227,6 +249,7 @@ public struct DictationConfig: Codable, Equatable, Sendable {
         self.language = (try? container.decodeIfPresent(String.self, forKey: .language)) ?? defaults.language
         self.vocabulary = (try? container.decodeIfPresent([String: String].self, forKey: .vocabulary)) ?? defaults.vocabulary
         self.customDictionaries = (try? container.decodeIfPresent([CustomDictionary].self, forKey: .customDictionaries)) ?? defaults.customDictionaries
+        self.snippets = (try? container.decodeIfPresent([DictationSnippet].self, forKey: .snippets)) ?? defaults.snippets
         self.style = (try? container.decodeIfPresent(DictationStyle.self, forKey: .style)) ?? defaults.style
         self.customInstructions = (try? container.decodeIfPresent(String.self, forKey: .customInstructions)) ?? defaults.customInstructions
         self.hapticsEnabled = (try? container.decodeIfPresent(Bool.self, forKey: .hapticsEnabled)) ?? defaults.hapticsEnabled
@@ -260,6 +283,18 @@ public struct DictationConfig: Codable, Equatable, Sendable {
     /// Total number of terms across the General dictionary and all custom dictionaries.
     public var totalVocabularyCount: Int {
         vocabulary.count + customDictionaries.reduce(0) { $0 + $1.entries.count }
+    }
+
+    /// Valid voice snippets mapped as `Spoken Trigger -> Exact Replacement`.
+    public var effectiveSnippets: [String: String] {
+        var result: [String: String] = [:]
+        for snippet in snippets {
+            let trigger = snippet.trigger.trimmingCharacters(in: .whitespacesAndNewlines)
+            let expansion = snippet.expansion.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trigger.isEmpty, !expansion.isEmpty else { continue }
+            result[trigger] = expansion
+        }
+        return result
     }
 }
 

@@ -77,9 +77,10 @@ private struct AppleCleanedDictation {
 #endif
 
 public enum AppleOnDeviceCleaner {
-    /// Conservative character cap for the dictionary block so instructions + dictionary + transcript
+    /// Conservative character cap for the dictionary block so instructions + dictionary + snippets + transcript
     /// + response stay comfortably inside Apple's 4,096-token context window.
     public static let maxDictionaryCharacters = 3_200
+    public static let maxSnippetsCharacters = 1_200
 
     public static func availability() -> AppleOnDeviceAvailability {
         #if canImport(FoundationModels)
@@ -126,7 +127,7 @@ public enum AppleOnDeviceCleaner {
         }
         let custom = ClearDictationConstants.escapeDelimiterTags(
             config.customInstructions.trimmingCharacters(in: .whitespacesAndNewlines),
-            tags: ["transcript", "style_instructions", "vocabulary"]
+            tags: ["transcript", "style_instructions", "vocabulary", "snippets", "surrounding_text"]
         )
         if !custom.isEmpty {
             styleLines.append(custom)
@@ -142,6 +143,15 @@ public enum AppleOnDeviceCleaner {
         )
         if !dictionaryBlock.isEmpty {
             sections.append("DICTIONARY (Target Spelling -> Context/Rule):\n" + dictionaryBlock)
+        }
+
+        let snippetsBlock = formatBudgetedDictionary(
+            config.effectiveSnippets,
+            transcript: rawTranscript,
+            maxCharacters: maxSnippetsCharacters
+        )
+        if !snippetsBlock.isEmpty {
+            sections.append("SNIPPETS (Spoken Trigger -> Exact Replacement):\n" + snippetsBlock)
         }
 
         return sections.joined(separator: "\n\n")
