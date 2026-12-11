@@ -25,16 +25,16 @@ public enum ClearDictationPalette {
     }
 
     // Cool-neutral dark surfaces (base)
-    public static let bgDeep = RGBA(hex: 0x0A0B0D)
-    public static let bgBase = RGBA(hex: 0x14171B)
-    public static let layer01 = RGBA(hex: 0x1B1F25)
-    public static let layer02 = RGBA(hex: 0x242931)
+    public static let bgDeep = RGBA(hex: 0x000000)
+    public static let bgBase = RGBA(hex: 0x151517)
+    public static let layer01 = RGBA(hex: 0x202023)
+    public static let layer02 = RGBA(hex: 0x29292D)
 
     // Cool-neutral dark surfaces (elevated modal sheets)
-    public static let bgDeepDarkElevated = RGBA(hex: 0x121418)
-    public static let bgBaseDarkElevated = RGBA(hex: 0x1B1F25)
-    public static let layer01DarkElevated = RGBA(hex: 0x232830)
-    public static let layer02DarkElevated = RGBA(hex: 0x2C323C)
+    public static let bgDeepDarkElevated = RGBA(hex: 0x0D0D0F)
+    public static let bgBaseDarkElevated = RGBA(hex: 0x202023)
+    public static let layer01DarkElevated = RGBA(hex: 0x242427)
+    public static let layer02DarkElevated = RGBA(hex: 0x303034)
 
     // Cool-neutral light surfaces
     public static let bgDeepLight = RGBA(hex: 0xF2F4F7)
@@ -44,8 +44,8 @@ public enum ClearDictationPalette {
 
     // Dark ink / monochrome accents (WCAG AA/AAA verified on bgDeep..layer02)
     public static let textBaseDark = RGBA(r: 1, g: 1, b: 1, a: 0.95)
-    public static let textMutedDark = RGBA(r: 1, g: 1, b: 1, a: 0.64)
-    public static let textFaintDark = RGBA(r: 1, g: 1, b: 1, a: 0.52)
+    public static let textMutedDark = RGBA(r: 1, g: 1, b: 1, a: 0.71)
+    public static let textFaintDark = RGBA(r: 1, g: 1, b: 1, a: 0.60)
     public static let textMutedDarkHighContrast = RGBA(r: 1, g: 1, b: 1, a: 0.80)
     public static let textFaintDarkHighContrast = RGBA(r: 1, g: 1, b: 1, a: 0.68)
     public static let bgContrastDark = RGBA(r: 1, g: 1, b: 1, a: 0.96)
@@ -78,8 +78,4 @@ public enum ClearDictationPalette {
     public static let dangerSurfaceLight = RGBA(hex: 0xB32018, a: 0.10)
     public static let warningLight = RGBA(hex: 0x994F00)
     public static let successLight = RGBA(hex: 0x106C2B)
-
-    // Waveform dot tints (cool-neutral to match the monochrome palette)
-    public static let waveformDotDark = RGBA(hex: 0xEBEFF5)
-    public static let waveformDotLight = RGBA(hex: 0x4B5260)
 }

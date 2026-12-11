@@ -40,13 +40,13 @@ struct SnippetsView: View {
         List {
             Section {
                 if snippets.isEmpty {
-                    emptyStateRow(
-                        title: allSnippets.isEmpty ? "No Voice Snippets Yet" : "No Matching Snippets",
-                        subtitle: allSnippets.isEmpty
-                            ? "Expand spoken shortcuts like \"my email\" or \"my calendar link\" into exact text during cleanup."
-                            : "Try a different search term or add a new voice snippet.",
-                        showActions: allSnippets.isEmpty
-                    )
+                    if allSnippets.isEmpty {
+                        LibraryStart(title: "Turn a phrase into longer text", action: "Add Snippet") {
+                            activeSheet = .addSnippet
+                        }
+                    } else {
+                        Text("No matching snippets").foregroundStyle(AppTheme.textMuted)
+                    }
                 } else {
                     ForEach(snippets) { snippet in
                         Button {
@@ -97,49 +97,30 @@ struct SnippetsView: View {
                 }
             } footer: {
                 if viewModel.config.provider == .off {
-                    Text("Voice snippets expand automatically when AI cleanup is enabled in Settings.")
+                    Text("Turn on cleanup in Settings to use snippets.")
                         .font(.footnote)
                         .foregroundStyle(AppTheme.textFaint)
                 } else if !viewModel.isAppleCleanupSupported {
-                    Text("Voice snippets expand automatically when AI cleanup is available on an Apple Intelligence–compatible iPhone.")
+                    Text("Snippets require Apple Intelligence.")
                         .font(.footnote)
                         .foregroundStyle(AppTheme.textFaint)
                 }
             }
-            .listRowBackground(AppTheme.bgBase)
+            .listRowBackground(snippets.isEmpty ? Color.clear : AppTheme.bgBase)
             .listRowSeparatorTint(AppTheme.borderWeak)
-
-            if !allSnippets.isEmpty {
-                Section {
-                    Button(role: .destructive) {
-                        showClearConfirmation = true
-                    } label: {
-                        Text("Clear Snippets")
-                            .font(.subheadline.weight(.medium))
-                            .foregroundStyle(AppTheme.danger)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                    }
-                }
-                .listRowBackground(AppTheme.bgBase)
-            }
         }
         .listStyle(.insetGrouped)
         .scrollContentBackground(.hidden)
         .scrollDismissesKeyboard(.interactively)
         .background(AppTheme.bgDeep.ignoresSafeArea())
         .navigationTitle("Snippets")
-        .navigationBarTitleDisplayMode(.inline)
+        .navigationBarTitleDisplayMode(.large)
         .searchable(text: $searchText, prompt: "Search snippets")
         .toolbar {
             ToolbarItemGroup(placement: .topBarTrailing) {
-                // Primary Add action placed first so it sits at the top of iPhone Duo's vertical rail.
-                Button {
-                    activeSheet = .addSnippet
-                } label: {
-                    Label("Add Snippet", systemImage: "plus")
+                if !allSnippets.isEmpty {
+                    Button("Add Snippet", systemImage: "plus") { activeSheet = .addSnippet }
                 }
-
-                // Distinct Share & Import icon (reserving bare ellipsis for system overflow on iPhone Duo).
                 Menu {
                     if let exportTemplate = viewModel.makeSnippetsTemplate() {
                         ShareLink(
@@ -158,8 +139,14 @@ struct SnippetsView: View {
                     } label: {
                         Label("Import Template…", systemImage: "square.and.arrow.down")
                     }
+                    if !allSnippets.isEmpty {
+                        Divider()
+                        Button("Clear Snippets", systemImage: "trash", role: .destructive) {
+                            showClearConfirmation = true
+                        }
+                    }
                 } label: {
-                    Label("Share & Import", systemImage: "square.and.arrow.up")
+                    Label("Snippet Actions", systemImage: "ellipsis")
                 }
             }
         }
@@ -186,7 +173,7 @@ struct SnippetsView: View {
                 switch sheet {
                 case .addSnippet:
                     SnippetEditorSheet(
-                        title: "Add Voice Snippet",
+                        title: "Add Snippet",
                         initialTrigger: "",
                         initialExpansion: "",
                         onSave: { trigger, expansion in
@@ -197,7 +184,7 @@ struct SnippetsView: View {
 
                 case .editSnippet(let snippet):
                     SnippetEditorSheet(
-                        title: "Edit Voice Snippet",
+                        title: "Edit Snippet",
                         initialTrigger: snippet.trigger,
                         initialExpansion: snippet.expansion,
                         onSave: { trigger, expansion in
@@ -209,102 +196,16 @@ struct SnippetsView: View {
                     )
                 }
             }
-            .tint(AppTheme.textBase)
+            .tint(AppTheme.accent)
             .presentationDetents([.medium, .large])
             .presentationDragIndicator(.visible)
         }
-        .alert("Clear All Voice Snippets?", isPresented: $showClearConfirmation) {
+        .alert("Clear All Snippets?", isPresented: $showClearConfirmation) {
             Button("Clear Snippets", role: .destructive) {
                 viewModel.clearSnippets()
             }
             Button("Cancel", role: .cancel) {}
         }
-    }
-
-    @ViewBuilder
-    private func emptyStateRow(
-        title: String,
-        subtitle: String,
-        showActions: Bool
-    ) -> some View {
-        VStack(alignment: .leading, spacing: 12) {
-            VStack(alignment: .leading, spacing: 5) {
-                Text(title)
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(AppTheme.textBase)
-                Text(subtitle)
-                    .font(.footnote)
-                    .foregroundStyle(AppTheme.textMuted)
-            }
-
-            if showActions {
-                if dynamicTypeSize.isAccessibilitySize {
-                    VStack(alignment: .leading, spacing: 8) {
-                        emptyStateActionButtons(singleLine: false)
-                    }
-                } else {
-                    ViewThatFits(in: .horizontal) {
-                        HStack(spacing: 10) {
-                            emptyStateActionButtons(singleLine: true)
-                        }
-                        VStack(alignment: .leading, spacing: 8) {
-                            emptyStateActionButtons(singleLine: false)
-                        }
-                    }
-                }
-            }
-        }
-        .padding(.vertical, 6)
-    }
-
-    @ViewBuilder
-    private func emptyStateActionButtons(singleLine: Bool) -> some View {
-        let shape = RoundedRectangle(
-            cornerRadius: singleLine ? 999 : 16,
-            style: .continuous
-        )
-
-        Button {
-            activeSheet = .addSnippet
-        } label: {
-            HStack(spacing: 6) {
-                Image(systemName: "plus")
-                    .accessibilityHidden(true)
-                Text("Add Snippet")
-                    .multilineTextAlignment(.leading)
-            }
-            .font(.footnote.weight(.semibold))
-            .lineLimit(singleLine ? 1 : nil)
-            .fixedSize(horizontal: singleLine, vertical: true)
-            .foregroundStyle(AppTheme.textContrast)
-            .padding(.horizontal, 14)
-            .padding(.vertical, 10)
-            .frame(maxWidth: singleLine ? nil : .infinity, minHeight: 44, alignment: singleLine ? .center : .leading)
-            .background(AppTheme.bgContrast, in: shape)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(PlainActionButtonStyle())
-
-        Button {
-            isImportingTemplate = true
-        } label: {
-            HStack(spacing: 6) {
-                Image(systemName: "square.and.arrow.down")
-                    .accessibilityHidden(true)
-                Text("Import Template")
-                    .multilineTextAlignment(.leading)
-            }
-            .font(.footnote.weight(.medium))
-            .lineLimit(singleLine ? 1 : nil)
-            .fixedSize(horizontal: singleLine, vertical: true)
-            .foregroundStyle(AppTheme.textBase)
-            .padding(.horizontal, 14)
-            .padding(.vertical, 10)
-            .frame(maxWidth: singleLine ? nil : .infinity, minHeight: 44, alignment: singleLine ? .center : .leading)
-            .background(AppTheme.layer02, in: shape)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(PlainActionButtonStyle())
     }
 }
 
@@ -353,12 +254,12 @@ private struct SnippetEditorSheet: View {
     var body: some View {
         NavigationStack {
             PlainPageScaffold(title: title) {
-                PlainSectionHeader(title: "Spoken Trigger")
+                PlainSectionHeader(title: "Say")
                 PlainCard {
                     TextField(
                         "",
                         text: $trigger,
-                        prompt: Text("e.g. my email, my calendar link").foregroundStyle(AppTheme.textFaint)
+                        prompt: Text("My email").foregroundStyle(AppTheme.textFaint)
                     )
                     .font(.body)
                     .foregroundStyle(AppTheme.textBase)
@@ -369,12 +270,12 @@ private struct SnippetEditorSheet: View {
                     .accessibilityLabel("Spoken trigger")
                 }
 
-                PlainSectionHeader(title: "Exact Replacement")
+                PlainSectionHeader(title: "Insert")
                 PlainCard {
                     TextField(
                         "",
                         text: $expansion,
-                        prompt: Text("e.g. name@domain.com or https://cal.com/you").foregroundStyle(AppTheme.textFaint),
+                        prompt: Text("me@example.com").foregroundStyle(AppTheme.textFaint),
                         axis: .vertical
                     )
                     .font(.subheadline)

@@ -6,28 +6,37 @@ struct ContentView: View {
     @Environment(\.undoManager) private var undoManager
 
     var body: some View {
-        NavigationStack(path: $viewModel.navigationPath) {
-            HomeView(viewModel: viewModel)
-                .navigationDestination(for: AppRoute.self) { route in
-                    switch route {
-                    case .settings:
-                        SettingsPage(viewModel: viewModel)
-                    case .dictionary:
-                        DictionaryView(viewModel: viewModel)
-                    case .snippets:
-                        SnippetsView(viewModel: viewModel)
-                    case .history:
-                        HistoryPage(viewModel: viewModel)
-                    case .historyDetail(let id):
-                        HistoryDetailDestination(viewModel: viewModel, itemID: id)
-                    case .scratchpad:
-                        ScratchpadView(viewModel: viewModel)
-                    case .licenses:
-                        ThirdPartyLicensesPage()
-                    }
+        TabView(selection: $viewModel.selectedTab) {
+            Tab("Scratchpad", systemImage: "square.and.pencil", value: AppTab.scratchpad) {
+                NavigationStack(path: $viewModel.navigationPath) {
+                    HomeView(viewModel: viewModel)
+                        .navigationDestination(for: AppRoute.self) { route in
+                            switch route {
+                            case .settings:
+                                SettingsPage(viewModel: viewModel)
+                            case .licenses:
+                                ThirdPartyLicensesPage()
+                            }
+                        }
                 }
+            }
+            Tab("Dictionary", systemImage: "text.book.closed", value: AppTab.dictionary) {
+                NavigationStack { DictionaryView(viewModel: viewModel) }
+            }
+            Tab("Snippets", systemImage: "text.quote", value: AppTab.snippets) {
+                NavigationStack { SnippetsView(viewModel: viewModel) }
+            }
+            Tab("History", systemImage: "clock", value: AppTab.history) {
+                NavigationStack(path: $viewModel.historyPath) {
+                    HistoryPage(viewModel: viewModel)
+                        .navigationDestination(for: UUID.self) { id in
+                            HistoryDetailDestination(viewModel: viewModel, itemID: id)
+                        }
+                }
+            }
         }
-        .tint(AppTheme.textBase)
+        .preferredColorScheme(.dark)
+        .tint(AppTheme.accent)
         .sheet(
             item: $viewModel.activeRootSheet,
             onDismiss: {
@@ -40,14 +49,14 @@ struct ContentView: View {
                     viewModel: viewModel,
                     onOpenSettings: {
                         viewModel.isOnboardingPresented = false
-                        viewModel.navigationPath = [.settings]
+                        viewModel.showSettings()
                     }
                 )
-                .tint(AppTheme.textBase)
+                .tint(AppTheme.accent)
 
             case .importTemplate(let template):
                 TemplateImportSheet(viewModel: viewModel, template: template)
-                    .tint(AppTheme.textBase)
+                    .tint(AppTheme.accent)
             }
         }
         .overlay(alignment: .bottom) {
@@ -59,7 +68,7 @@ struct ContentView: View {
                     onAction: viewModel.toastActionTitle != nil ? { viewModel.performToastAction() } : nil
                 )
                 .padding(.horizontal, 16)
-                .padding(.bottom, 20)
+                .padding(.bottom, 82)
                 .allowsHitTesting(viewModel.toastActionTitle != nil)
                 .transition(
                     reduceMotion

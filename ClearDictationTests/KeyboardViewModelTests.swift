@@ -516,6 +516,21 @@ struct KeyboardViewModelTests {
         #expect(saved[0].model == "Apple Private Cloud")
     }
 
+    @Test("Voice trace follows a new peak from the center out, with no jump at a sample boundary")
+    func voiceTracePropagation() {
+        let peak: [Float] = [0.08, 0.08, 0.48]
+        let next: [Float] = [0.08, 0.48, 0.08]
+        #expect(VoiceTrace.energy([], age: 0, fraction: 1) == 0)
+        #expect(VoiceTrace.energy([0.08], age: 0, fraction: 1) == 0)
+        #expect(VoiceTrace.energy([1], age: 0, fraction: 1) == 1)
+        let rising = VoiceTrace.energy(peak, age: 0, fraction: 0.5)
+        let crest = VoiceTrace.energy(peak, age: 0, fraction: 1)
+        #expect(rising > 0 && rising < crest)
+        #expect(crest == VoiceTrace.energy(next, age: 0, fraction: 0))
+        #expect(crest == VoiceTrace.energy(next, age: 1, fraction: 1))
+        #expect(VoiceTrace.energy(next, age: 0, fraction: 1) == 0)
+    }
+
     @Test("KeyboardUtilityLayout aligns Globe center to Apple keyboard across all four iPhone Duo poses")
     func keyboardUtilityLayoutMatchesDuoPoses() {
         // 1. iPhone Duo Closed Portrait (466x678 screen; view origin x=7, y=491, w=452, h=154)
@@ -569,6 +584,7 @@ struct KeyboardViewModelTests {
             (CGFloat(655), openPortrait),
             (CGFloat(801), openLandscape),
         ] {
+            #expect(layout.globePointSize == 20)
             let fixedWidth =
                 (layout.outerHorizontalInset * 2) +
                 layout.undoWidth +
@@ -1228,18 +1244,26 @@ struct AppViewModelCompatibilityTests {
 
         for target in ["settings", "cleanup", "dictation", "style", "prompt", "keys"] {
             vm.handleDeepLink(URL(string: "cleardictation://\(target)")!)
+            #expect(vm.selectedTab == .scratchpad)
             #expect(vm.navigationPath == [.settings])
             #expect(!vm.isOnboardingPresented)
         }
 
         vm.handleDeepLink(URL(string: "cleardictation://dictionary")!)
-        #expect(vm.navigationPath == [.dictionary])
+        #expect(vm.selectedTab == .dictionary)
 
         vm.handleDeepLink(URL(string: "cleardictation://history")!)
-        #expect(vm.navigationPath == [.history])
+        #expect(vm.selectedTab == .history)
 
+        vm.historyPath = [UUID()]
         vm.handleDeepLink(URL(string: "cleardictation://privacy")!)
-        #expect(vm.navigationPath == [.history])
+        #expect(vm.historyPath.isEmpty)
+        #expect(vm.selectedTab == .history)
+
+        vm.handleDeepLink(URL(string: "cleardictation://playground")!)
+        #expect(vm.selectedTab == .scratchpad)
+        #expect(vm.isEditingScratchpad)
+        #expect(vm.navigationPath.isEmpty)
 
         vm.handleDeepLink(URL(string: "cleardictation://setup")!)
         #expect(vm.isOnboardingPresented)
@@ -1292,7 +1316,7 @@ struct AppViewModelCompatibilityTests {
         )
         #expect(importedDict.name == "Litigation Team")
         #expect(importedDict.entries.count == 2)
-        #expect(vm.navigationPath == [.dictionary])
+        #expect(vm.selectedTab == .dictionary)
         #expect(vm.selectedDictionarySelection == .custom(importedDict.id))
 
         // Merge into General preserves existing custom rule when overwriteExisting is false.
@@ -1310,13 +1334,13 @@ struct AppViewModelCompatibilityTests {
         )
         let snippetSummary = vm.mergeSnippets(from: snippetsPack, overwriteExisting: false)
         #expect(snippetSummary.addedCount == 1)
-        #expect(vm.navigationPath == [.snippets])
+        #expect(vm.selectedTab == .snippets)
         #expect(vm.makeSnippetsTemplate()?.snippets.count == 1)
 
         // Deep link cleardictation://snippets navigates directly to Snippets.
-        vm.navigationPath = []
+        vm.selectedTab = .scratchpad
         vm.handleDeepLink(try #require(URL(string: "cleardictation://snippets")))
-        #expect(vm.navigationPath == [.snippets])
+        #expect(vm.selectedTab == .snippets)
     }
 
     @Test("AppViewModel preserves user files in non-app Inbox folders, merges keyboard style/language safely, deduplicates edits, and queues root sheets")

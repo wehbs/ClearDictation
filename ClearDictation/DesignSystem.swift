@@ -115,9 +115,10 @@ enum AppTheme {
         dark: ClearDictationPalette.success
     ))
 
-    static let cardRadius: CGFloat = 24
+    static let accent = Color(red: 0.60, green: 0.92, blue: 0.90)
+    static let cardRadius: CGFloat = 16
     static let controlRadius: CGFloat = 14
-    static let pageMargin: CGFloat = 16
+    static let pageMargin: CGFloat = 20
     static let maxColumnWidth: CGFloat = 500
 }
 
@@ -146,20 +147,6 @@ struct PlainActionButtonStyle: ButtonStyle {
     }
 }
 
-/// Simple geometric waveform glyph for Clear Dictation (scales with Dynamic Type).
-struct ClearDictationMark: View {
-    var color: Color = AppTheme.textBase
-    @ScaledMetric(relativeTo: .title3) private var size: CGFloat = 20
-
-    var body: some View {
-        Image(systemName: "waveform")
-            .font(.title3.weight(.semibold))
-            .foregroundStyle(color)
-            .frame(minWidth: size, minHeight: size)
-            .accessibilityHidden(true)
-    }
-}
-
 struct PlainStatusDot: View {
     let color: Color
     var size: CGFloat = 7
@@ -172,30 +159,25 @@ struct PlainStatusDot: View {
     }
 }
 
-/// Adaptive rounded card (`bgBase`, 24 pt continuous corners matching iOS 27 grouped lists)
-/// with a crisp hairline stroke that strengthens automatically when Increase Contrast is enabled.
+/// Group related controls on one surface. Avoid outlining every section.
 struct PlainCard<Content: View>: View {
-    @Environment(\.displayScale) private var displayScale
-    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
+    @Environment(\.colorSchemeContrast) private var contrast
     @ViewBuilder var content: Content
 
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: AppTheme.cardRadius, style: .continuous)
-        let strokeWidth: CGFloat = colorSchemeContrast == .increased ? 1.0 : (1.0 / max(displayScale, 1.0))
-
         VStack(alignment: .leading, spacing: 0) {
             content
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(AppTheme.bgBase, in: shape)
         .clipShape(shape)
-        .overlay(
-            shape
-                .strokeBorder(
-                    colorSchemeContrast == .increased ? AppTheme.borderStrong : AppTheme.borderWeak,
-                    lineWidth: strokeWidth
-                )
-        )
+        .overlay {
+            if contrast == .increased {
+                shape.strokeBorder(AppTheme.borderStrong)
+                    .allowsHitTesting(false)
+            }
+        }
     }
 }
 
@@ -216,9 +198,9 @@ struct PlainSectionHeader: View {
 
     var body: some View {
         Text(title)
-            .font(.subheadline.weight(.medium))
-            .foregroundStyle(AppTheme.textMuted)
-            .padding(.leading, 16)
+            .font(.headline)
+            .foregroundStyle(AppTheme.textBase)
+            .padding(.leading, 2)
             .padding(.top, 10)
             .padding(.bottom, 2)
             .accessibilityAddTraits(.isHeader)
@@ -238,56 +220,20 @@ struct PlainSectionFooter: View {
     }
 }
 
-/// Single clean 54 pt navigation or action row inside a `PlainCard`.
-/// Displays an accessible text status alongside any badge color so status is never color-only,
-/// and adapts cleanly at Accessibility Dynamic Type sizes.
 struct PlainLinkRow: View {
-    let title: String
+    let title: LocalizedStringKey
     let icon: String
-    var trailingIcon: String = "chevron.right"
-    var badgeColor: Color? = nil
-    var statusText: String? = nil
-
-    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
-    @ScaledMetric(relativeTo: .body) private var iconWidth: CGFloat = 24
-    @ScaledMetric(relativeTo: .body) private var minHeight: CGFloat = 54
+    var trailingIcon = "chevron.right"
 
     var body: some View {
         HStack(spacing: 12) {
             Image(systemName: icon)
-                .font(.body)
+                .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
                 .foregroundStyle(AppTheme.textMuted)
-                .frame(width: iconWidth, alignment: .center)
+                .frame(width: 24)
                 .accessibilityHidden(true)
-
-            if dynamicTypeSize.isAccessibilitySize {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(title)
-                        .font(.body)
-                        .foregroundStyle(AppTheme.textBase)
-
-                    if let statusText, !statusText.isEmpty {
-                        statusBadge(text: statusText)
-                    }
-                }
-            } else {
-                Text(title)
-                    .font(.body)
-                    .foregroundStyle(AppTheme.textBase)
-
-                Spacer(minLength: 8)
-
-                if let statusText, !statusText.isEmpty {
-                    statusBadge(text: statusText)
-                } else if let badgeColor {
-                    PlainStatusDot(color: badgeColor, size: 7)
-                }
-            }
-
-            if dynamicTypeSize.isAccessibilitySize {
-                Spacer(minLength: 8)
-            }
-
+            Text(title).foregroundStyle(AppTheme.textBase)
+            Spacer(minLength: 8)
             Image(systemName: trailingIcon)
                 .font(.footnote.weight(.semibold))
                 .foregroundStyle(AppTheme.textFaint)
@@ -295,23 +241,8 @@ struct PlainLinkRow: View {
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 10)
-        .frame(minHeight: minHeight)
+        .frame(minHeight: 54)
         .contentShape(Rectangle())
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel(title)
-        .accessibilityValue(statusText ?? "")
-    }
-
-    private func statusBadge(text: String) -> some View {
-        HStack(spacing: 5) {
-            if let badgeColor {
-                PlainStatusDot(color: badgeColor, size: 7)
-            }
-            Text(text)
-                .font(.footnote.weight(.medium))
-                .foregroundStyle(badgeColor ?? AppTheme.textMuted)
-                .lineLimit(dynamicTypeSize.isAccessibilitySize ? 2 : 1)
-        }
     }
 }
 
@@ -359,7 +290,7 @@ struct PlainPrimaryButtonLabel: View {
         .padding(.vertical, 12)
         .frame(maxWidth: .infinity, minHeight: 46)
         .background(
-            AppTheme.bgContrast,
+            AppTheme.accent,
             in: RoundedRectangle(cornerRadius: AppTheme.controlRadius, style: .continuous)
         )
     }
@@ -432,5 +363,30 @@ struct PlainToastBanner: View {
             radius: 12,
             y: 6
         )
+    }
+}
+
+struct LibraryStart: View {
+    let title: LocalizedStringKey
+    let action: LocalizedStringKey
+    let onAdd: () -> Void
+
+    var body: some View {
+        VStack(spacing: 18) {
+            Text(title)
+                .multilineTextAlignment(.center)
+                .foregroundStyle(AppTheme.textMuted)
+            Button(action: onAdd) {
+                Label(action, systemImage: "plus")
+                    .font(.headline)
+                    .foregroundStyle(AppTheme.textContrast)
+                    .padding(.horizontal, 20)
+                    .padding(.vertical, 12)
+                    .background(AppTheme.accent, in: Capsule())
+            }
+            .buttonStyle(PlainActionButtonStyle())
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.vertical, 60)
     }
 }

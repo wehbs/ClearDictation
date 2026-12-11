@@ -5,14 +5,12 @@ import Observation
 import SwiftUI
 import UIKit
 
+enum AppTab: Hashable {
+    case scratchpad, dictionary, snippets, history
+}
+
 enum AppRoute: Hashable {
-    case settings
-    case dictionary
-    case snippets
-    case history
-    case historyDetail(UUID)
-    case scratchpad
-    case licenses
+    case settings, licenses
 }
 
 enum DictionarySelection: Hashable {
@@ -44,7 +42,10 @@ final class AppViewModel {
     @ObservationIgnored private var lastPersistedConfig: DictationConfig
     @ObservationIgnored private var queuedRootSheet: RootSheet?
 
+    var selectedTab: AppTab = .scratchpad
     var navigationPath: [AppRoute] = []
+    var historyPath: [UUID] = []
+    var isEditingScratchpad = false
     var activeRootSheet: RootSheet?
     var selectedDictionarySelection: DictionarySelection = .general
     var config: DictationConfig
@@ -319,6 +320,18 @@ final class AppViewModel {
         }
     }
 
+    func showSettings() {
+        isEditingScratchpad = false
+        selectedTab = .scratchpad
+        navigationPath = [.settings]
+    }
+
+    func showScratchpad(editing: Bool = true) {
+        navigationPath = []
+        selectedTab = .scratchpad
+        isEditingScratchpad = editing
+    }
+
     func handleDeepLink(_ url: URL) {
         if url.isFileURL {
             importTemplate(fromFileURL: url, cleanInboxCopy: true)
@@ -337,29 +350,30 @@ final class AppViewModel {
         case "settings", "keys", "cleanup", "style", "prompt", "dictation":
             queuedRootSheet = nil
             activeRootSheet = nil
-            navigationPath = [.settings]
+            showSettings()
         case "setup", "onboarding":
             presentRootSheet(.onboarding)
         case "dictionary", "vocab", "vocabulary":
             queuedRootSheet = nil
             activeRootSheet = nil
-            navigationPath = [.dictionary]
+            selectedTab = .dictionary
         case "snippets", "snippet":
             queuedRootSheet = nil
             activeRootSheet = nil
-            navigationPath = [.snippets]
+            selectedTab = .snippets
         case "history", "privacy":
             queuedRootSheet = nil
             activeRootSheet = nil
-            navigationPath = [.history]
+            historyPath = []
+            selectedTab = .history
         case "scratchpad", "playground":
             queuedRootSheet = nil
             activeRootSheet = nil
-            navigationPath = [.scratchpad]
+            showScratchpad()
         default:
             queuedRootSheet = nil
             activeRootSheet = nil
-            navigationPath = []
+            showScratchpad(editing: false)
         }
     }
 
@@ -696,9 +710,7 @@ final class AppViewModel {
         )
         config.customDictionaries.append(dictionary)
         selectedDictionarySelection = .custom(dictionary.id)
-        if navigationPath.last != .dictionary {
-            navigationPath = [.dictionary]
-        }
+        selectedTab = .dictionary
         saveConfig()
         triggerLightHaptic()
         let count = dictionary.entries.count
@@ -744,9 +756,7 @@ final class AppViewModel {
             selectedDictionarySelection = .custom(id)
         }
 
-        if navigationPath.last != .dictionary {
-            navigationPath = [.dictionary]
-        }
+        selectedTab = .dictionary
         saveConfig()
         triggerLightHaptic()
         showToast(Self.mergeToastMessage(summary: summary, noun: "term", target: destinationName))
@@ -766,9 +776,7 @@ final class AppViewModel {
             into: config.snippets,
             overwriteExisting: overwriteExisting
         )
-        if navigationPath.last != .snippets {
-            navigationPath = [.snippets]
-        }
+        selectedTab = .snippets
         saveConfig()
         triggerLightHaptic()
         showToast(Self.mergeToastMessage(summary: summary, noun: "snippet", target: "Snippets"))
