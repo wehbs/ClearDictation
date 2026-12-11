@@ -179,6 +179,18 @@ private final class PrewarmedPCCSessionStore: Sendable {
 #endif
 
 public enum ApplePrivateCloudCleaner {
+    private static let logger = Logger(subsystem: "wehbellc.ClearDictation", category: "PCC")
+
+    /// Starts passive network reachability monitoring so offline dictations skip Private Cloud in 0 ms.
+    public static func startNetworkMonitoring() {
+        CleanupNetworkMonitor.shared.startIfNeeded()
+    }
+
+    /// True only once `NWPathMonitor` has observed that the device has no satisfied network route.
+    public static var isDefinitelyOffline: Bool {
+        CleanupNetworkMonitor.shared.isDefinitelyOffline
+    }
+
     public static func availability() -> ApplePrivateCloudAvailability {
         #if canImport(FoundationModels)
         if #available(iOS 27.0, macOS 27.0, *) {
@@ -195,6 +207,7 @@ public enum ApplePrivateCloudCleaner {
     /// Apple's per-device burst rate limits.
     public static func prewarm(config: DictationConfig) {
         guard config.provider == .applePrivateCloud else { return }
+        guard !CleanupNetworkMonitor.shared.isDefinitelyOffline else { return }
         #if canImport(FoundationModels)
         if #available(iOS 27.0, macOS 27.0, *) {
             let store = PrewarmedPCCSessionStore.shared
@@ -329,9 +342,13 @@ public enum ApplePrivateCloudCleaner {
 
         #if canImport(FoundationModels)
         if #available(iOS 27.0, macOS 27.0, *) {
+            if CleanupNetworkMonitor.shared.isDefinitelyOffline {
+                Self.logger.notice("cleanStreaming skipped: device offline")
+                throw ApplePrivateCloudCleanupError.recoverableFallback("No internet connection.")
+            }
+
             let store = PrewarmedPCCSessionStore.shared
-            let model = store.model
-            let status = availability(for: model)
+            let status = availability(for: store.model)
             switch status {
             case .available:
                 break
@@ -346,61 +363,76 @@ public enum ApplePrivateCloudCleaner {
             let instructions = buildInstructions(config: config)
             let escapedTranscript = ClearDictationConstants.escapeDelimiterTags(trimmed, tags: ["transcript"])
             let prompt = "<transcript>\n\(escapedTranscript)\n</transcript>"
-            let session = store.takeSession(matching: instructions) ?? LanguageModelSession(
-                model: model,
-                instructions: Instructions(instructions)
-            )
             let maxResponseTokens = max(1024, trimmed.count * 2 + 256)
-            let options = GenerationOptions(
-                samplingMode: .greedy,
-                maximumResponseTokens: maxResponseTokens
-            )
+            let timeoutPolicy = CleanupStreamTimeoutPolicy.privateCloud(transcriptLength: trimmed.count)
 
             do {
-                let rawContent: String
-                let cachedCount: Int
+                let (rawContent, cachedCount): (String, Int) = try await CleanupTimeoutRace.run(
+                    policy: timeoutPolicy,
+                    timeoutError: { reason in
+                        store.clear()
+                        Self.logger.warning("PCC timeout (\(reason.description, privacy: .public)); falling back")
+                        return ApplePrivateCloudCleanupError.recoverableFallback(reason.description)
+                    },
+                    operation: { progress in
+                        let session = store.takeSession(matching: instructions) ?? LanguageModelSession(
+                            model: store.model,
+                            instructions: Instructions(instructions)
+                        )
+                        let options = GenerationOptions(
+                            samplingMode: .greedy,
+                            maximumResponseTokens: maxResponseTokens
+                        )
 
-                if let onPartialText {
-                    var canStreamLive = true
-                    var sawFirstNonEmpty = false
-                    var lastEmitted = ""
-                    var latestRaw = ""
-                    var latestUsage: LanguageModelSession.Usage?
+                        var canStreamLive = onPartialText != nil
+                        var sawFirstNonEmpty = false
+                        var lastEmitted = ""
+                        var latestRaw = ""
+                        var lastRawLength = 0
+                        var latestUsage: LanguageModelSession.Usage?
 
-                    let responseStream = session.streamResponse(
-                        to: Prompt(prompt),
-                        options: options
-                    )
-                    for try await snapshot in responseStream {
-                        let content = snapshot.content
-                        latestRaw = content
-                        latestUsage = snapshot.usage
-                        guard canStreamLive else { continue }
+                        // Always stream so both live keyboard insertion and batch callers get tight
+                        // first-token (~3.0–4.0 s) and mid-stream stall (2.0 s) timeout protection.
+                        let responseStream = session.streamResponse(
+                            to: Prompt(prompt),
+                            options: options
+                        )
+                        for try await snapshot in responseStream {
+                            try Task.checkCancellation()
+                            if progress.isFinished { break }
 
-                        let hasNonWhitespace = content.contains { !$0.isWhitespace && !$0.isNewline }
-                        guard hasNonWhitespace else { continue }
+                            let content = snapshot.content
+                            latestRaw = content
+                            latestUsage = snapshot.usage
 
-                        if let stable = streamingStablePrefix(from: content, rawTranscript: trimmed) {
-                            sawFirstNonEmpty = true
-                            if stable.count > lastEmitted.count && stable.hasPrefix(lastEmitted) {
-                                lastEmitted = stable
-                                onPartialText(stable)
+                            // Only reset the stall timer once real characters arrive (ignore empty header snapshots).
+                            if content.count > lastRawLength {
+                                lastRawLength = content.count
+                                progress.noteProgress()
                             }
-                        } else if !sawFirstNonEmpty {
-                            // Output started with a quote/XML wrapper — buffer cleanly until stream finishes.
-                            canStreamLive = false
+
+                            guard canStreamLive, let onPartialText, !progress.isFinished else { continue }
+
+                            let hasNonWhitespace = content.contains { !$0.isWhitespace && !$0.isNewline }
+                            guard hasNonWhitespace else { continue }
+
+                            if let stable = streamingStablePrefix(from: content, rawTranscript: trimmed) {
+                                sawFirstNonEmpty = true
+                                if stable.count > lastEmitted.count && stable.hasPrefix(lastEmitted) {
+                                    lastEmitted = stable
+                                    if !progress.isFinished {
+                                        onPartialText(stable)
+                                    }
+                                }
+                            } else if !sawFirstNonEmpty {
+                                // Output started with a quote/XML wrapper — buffer cleanly until stream finishes.
+                                canStreamLive = false
+                            }
                         }
+
+                        return (latestRaw, latestUsage?.input.cachedTokenCount ?? 0)
                     }
-                    rawContent = latestRaw
-                    cachedCount = latestUsage?.input.cachedTokenCount ?? 0
-                } else {
-                    let response = try await session.respond(
-                        to: Prompt(prompt),
-                        options: options
-                    )
-                    rawContent = response.content
-                    cachedCount = response.usage.input.cachedTokenCount
-                }
+                )
 
                 let cleaned = ClearDictationConstants.normalizeAppleCleanupOutput(
                     rawContent,

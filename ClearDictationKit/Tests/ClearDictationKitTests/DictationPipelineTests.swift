@@ -607,4 +607,133 @@ struct DictationPipelineTests {
         #expect(abs(mean) < 1e-4)
         #expect(std > 0.98 && std < 1.02)
     }
+
+    @Test("CleanupStreamTimeoutPolicy stays tight for short clips and scales gently for long transcripts")
+    func cleanupStreamTimeoutPolicyCalibration() {
+        let short = CleanupStreamTimeoutPolicy.privateCloud(transcriptLength: 60)
+        #expect(short.firstToken == .milliseconds(3000))
+        #expect(short.interChunkStall == .seconds(2))
+        #expect(short.totalCeiling == .milliseconds(6000))
+
+        let medium = CleanupStreamTimeoutPolicy.privateCloud(transcriptLength: 400)
+        #expect(medium.firstToken == .milliseconds(3250))
+        #expect(medium.interChunkStall == .seconds(2))
+        #expect(medium.totalCeiling == .milliseconds(10_000))
+
+        let huge = CleanupStreamTimeoutPolicy.privateCloud(transcriptLength: 3_000)
+        #expect(huge.firstToken == .milliseconds(4000))
+        #expect(huge.interChunkStall == .seconds(2))
+        #expect(huge.totalCeiling == .milliseconds(15_000))
+    }
+
+    @Test("CleanupTimeoutRace fires first-token, mid-stream stall, and total ceiling timeouts without blocking on hung XPC")
+    func cleanupTimeoutRaceHandlesHungAndStalledStreams() async throws {
+        enum SyntheticError: Error, Equatable {
+            case timedOut(CleanupTimeoutReason)
+        }
+
+        // 1. First-token timeout fires immediately even if inner operation ignores cancellation completely.
+        let start = ContinuousClock.now
+        let neverFinishGate = AsyncStream<Void>.makeStream()
+        defer { neverFinishGate.continuation.finish() }
+
+        await #expect(throws: SyntheticError.timedOut(.firstToken)) {
+            let _: String = try await CleanupTimeoutRace.run(
+                policy: CleanupStreamTimeoutPolicy(
+                    firstToken: .milliseconds(60),
+                    interChunkStall: .milliseconds(50),
+                    totalCeiling: .milliseconds(400)
+                ),
+                timeoutError: { SyntheticError.timedOut($0) },
+                operation: { _ in
+                    // Deliberately ignore Task cancellation (simulates hung XPC socket).
+                    for await _ in neverFinishGate.stream {}
+                    return "never"
+                }
+            )
+        }
+        let elapsedFirstToken = start.duration(to: ContinuousClock.now)
+        #expect(elapsedFirstToken < .milliseconds(350))
+
+        // 2. Progress resets the timer beyond firstToken, then stalling triggers midStreamStall
+        //    and flips progress.isFinished so late chunks can never mutate UI state.
+        let capturedProgress = OSAllocatedUnfairLock<StreamProgressToken?>(initialState: nil)
+        await #expect(throws: SyntheticError.timedOut(.midStreamStall)) {
+            let _: String = try await CleanupTimeoutRace.run(
+                policy: CleanupStreamTimeoutPolicy(
+                    firstToken: .milliseconds(70),
+                    interChunkStall: .milliseconds(60),
+                    totalCeiling: .milliseconds(500)
+                ),
+                timeoutError: { SyntheticError.timedOut($0) },
+                operation: { progress in
+                    capturedProgress.withLock { $0 = progress }
+                    try await Task.sleep(for: .milliseconds(30))
+                    progress.noteProgress()
+                    try await Task.sleep(for: .milliseconds(30))
+                    progress.noteProgress()
+                    // Now stall longer than interChunkStall.
+                    try await Task.sleep(for: .milliseconds(250))
+                    return "late"
+                }
+            )
+        }
+        #expect(capturedProgress.withLock { $0 }?.isFinished == true)
+
+        // 3. Trickling stream that never stalls still hits totalCeiling.
+        await #expect(throws: SyntheticError.timedOut(.totalCeiling)) {
+            let _: String = try await CleanupTimeoutRace.run(
+                policy: CleanupStreamTimeoutPolicy(
+                    firstToken: .milliseconds(120),
+                    interChunkStall: .milliseconds(120),
+                    totalCeiling: .milliseconds(110)
+                ),
+                timeoutError: { SyntheticError.timedOut($0) },
+                operation: { progress in
+                    for _ in 0..<20 {
+                        try await Task.sleep(for: .milliseconds(25))
+                        progress.noteProgress()
+                    }
+                    return "too slow"
+                }
+            )
+        }
+
+        // 4. Happy path completes promptly with exact value.
+        let value = try await CleanupTimeoutRace.run(
+            policy: CleanupStreamTimeoutPolicy(
+                firstToken: .milliseconds(200),
+                interChunkStall: .milliseconds(200),
+                totalCeiling: .milliseconds(500)
+            ),
+            timeoutError: { SyntheticError.timedOut($0) },
+            operation: { progress in
+                try await Task.sleep(for: .milliseconds(15))
+                progress.noteProgress()
+                return "Clean output."
+            }
+        )
+        #expect(value == "Clean output.")
+
+        // 5. Parent cancellation propagates CancellationError promptly.
+        let parentTask = Task {
+            try await CleanupTimeoutRace.run(
+                policy: CleanupStreamTimeoutPolicy(
+                    firstToken: .seconds(5),
+                    interChunkStall: .seconds(5),
+                    totalCeiling: .seconds(10)
+                ),
+                timeoutError: { SyntheticError.timedOut($0) },
+                operation: { _ in
+                    try await Task.sleep(for: .seconds(10))
+                    return "cancelled"
+                }
+            )
+        }
+        try await Task.sleep(for: .milliseconds(25))
+        parentTask.cancel()
+        await #expect(throws: CancellationError.self) {
+            _ = try await parentTask.value
+        }
+    }
 }

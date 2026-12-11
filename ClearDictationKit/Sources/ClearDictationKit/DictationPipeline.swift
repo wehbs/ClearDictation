@@ -74,6 +74,16 @@ public struct DictationPipeline: Sendable {
         switch config.provider {
         case .applePrivateCloud:
             if privateCloudCleaner == nil {
+                if ApplePrivateCloudCleaner.isDefinitelyOffline {
+                    return try await offlineCleanupFallback(
+                        rawTranscript: trimmedRaw,
+                        config: config,
+                        transcriptionEngine: actualEngine,
+                        transcriptionMs: transcriptionMs,
+                        onStage: onStage,
+                        localCleaner: localCleaner
+                    )
+                }
                 switch ApplePrivateCloudCleaner.availability() {
                 case .deviceNotEligible, .requiresIOS27:
                     return try await offlineCleanupFallback(
