@@ -149,7 +149,8 @@ public enum AppleOnDeviceCleaner {
 
     public static func clean(
         _ rawTranscript: String,
-        config: DictationConfig
+        config: DictationConfig,
+        cursorContext: CursorContext? = nil
     ) async throws -> String {
         let trimmed = rawTranscript.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
@@ -167,8 +168,10 @@ public enum AppleOnDeviceCleaner {
                 throw AppleOnDeviceCleanupError.unavailable(currentAvailability)
             }
 
-            let escapedTranscript = ClearDictationConstants.escapeDelimiterTags(trimmed, tags: ["transcript"])
-            let prompt = "<transcript>\n\(escapedTranscript)\n</transcript>"
+            let prompt = ClearDictationConstants.formatUserPrompt(
+                transcript: trimmed,
+                cursorContext: cursorContext
+            )
             let maxResponseTokens = max(512, trimmed.count + 256)
 
             @Sendable func execute(instructions: String) async throws -> String {

@@ -24,7 +24,8 @@ public struct DictationPipeline: Sendable {
 
     public func cleanupTranscript(
         _ rawTranscript: String,
-        config: DictationConfig
+        config: DictationConfig,
+        cursorContext: CursorContext? = nil
     ) async throws -> (text: String, cachedTokens: Int?) {
         let trimmedTranscript = rawTranscript.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedTranscript.isEmpty else {
@@ -33,9 +34,17 @@ public struct DictationPipeline: Sendable {
 
         switch config.provider {
         case .applePrivateCloud:
-            return try await ApplePrivateCloudCleaner.cleanWithUsage(trimmedTranscript, config: config)
+            return try await ApplePrivateCloudCleaner.cleanWithUsage(
+                trimmedTranscript,
+                config: config,
+                cursorContext: cursorContext
+            )
         case .appleIntelligence:
-            let cleaned = try await AppleOnDeviceCleaner.clean(trimmedTranscript, config: config)
+            let cleaned = try await AppleOnDeviceCleaner.clean(
+                trimmedTranscript,
+                config: config,
+                cursorContext: cursorContext
+            )
             return (text: cleaned, cachedTokens: nil)
         }
     }
@@ -43,6 +52,7 @@ public struct DictationPipeline: Sendable {
     public func run(
         wavURL: URL,
         config: DictationConfig,
+        cursorContext: CursorContext? = nil,
         onStage: (@Sendable (PipelineStage) -> Void)? = nil,
         onPartialCleanup: (@Sendable (String) -> Void)? = nil,
         localTranscriber: LocalTranscriber? = nil,
@@ -78,6 +88,7 @@ public struct DictationPipeline: Sendable {
                     return try await offlineCleanupFallback(
                         rawTranscript: trimmedRaw,
                         config: config,
+                        cursorContext: cursorContext,
                         transcriptionEngine: actualEngine,
                         transcriptionMs: transcriptionMs,
                         onStage: onStage,
@@ -89,6 +100,7 @@ public struct DictationPipeline: Sendable {
                     return try await offlineCleanupFallback(
                         rawTranscript: trimmedRaw,
                         config: config,
+                        cursorContext: cursorContext,
                         transcriptionEngine: actualEngine,
                         transcriptionMs: transcriptionMs,
                         onStage: onStage,
@@ -110,12 +122,17 @@ public struct DictationPipeline: Sendable {
                     let pccResult = try await ApplePrivateCloudCleaner.cleanStreaming(
                         trimmedRaw,
                         config: config,
+                        cursorContext: cursorContext,
                         onPartialText: onPartialCleanup
                     )
                     cleanedText = pccResult.text
                     cachedTokens = pccResult.cachedTokens
                 } else {
-                    let pccResult = try await ApplePrivateCloudCleaner.cleanWithUsage(trimmedRaw, config: config)
+                    let pccResult = try await ApplePrivateCloudCleaner.cleanWithUsage(
+                        trimmedRaw,
+                        config: config,
+                        cursorContext: cursorContext
+                    )
                     cleanedText = pccResult.text
                     cachedTokens = pccResult.cachedTokens
                 }
@@ -124,6 +141,7 @@ public struct DictationPipeline: Sendable {
                     return try await offlineCleanupFallback(
                         rawTranscript: trimmedRaw,
                         config: config,
+                        cursorContext: cursorContext,
                         transcriptionEngine: actualEngine,
                         transcriptionMs: transcriptionMs,
                         onStage: onStage,
@@ -147,6 +165,7 @@ public struct DictationPipeline: Sendable {
                 return try await offlineCleanupFallback(
                     rawTranscript: trimmedRaw,
                     config: config,
+                    cursorContext: cursorContext,
                     transcriptionEngine: actualEngine,
                     transcriptionMs: transcriptionMs,
                     onStage: onStage,
@@ -173,7 +192,11 @@ public struct DictationPipeline: Sendable {
                 if let localCleaner {
                     cleanedText = try await localCleaner(trimmedRaw, config)
                 } else {
-                    cleanedText = try await AppleOnDeviceCleaner.clean(trimmedRaw, config: config)
+                    cleanedText = try await AppleOnDeviceCleaner.clean(
+                        trimmedRaw,
+                        config: config,
+                        cursorContext: cursorContext
+                    )
                 }
                 let finalCleaned = cleanedText.trimmingCharacters(in: .whitespacesAndNewlines)
                 let cleanupMs = millisecondsElapsed(since: cleanupStart)
@@ -219,6 +242,7 @@ public struct DictationPipeline: Sendable {
     private func offlineCleanupFallback(
         rawTranscript: String,
         config: DictationConfig,
+        cursorContext: CursorContext?,
         transcriptionEngine: TranscriptionEngine,
         transcriptionMs: Int,
         onStage: (@Sendable (PipelineStage) -> Void)?,
@@ -232,7 +256,7 @@ public struct DictationPipeline: Sendable {
                 cleanerClosure = localCleaner
             } else if AppleOnDeviceCleaner.availability().isAvailable {
                 cleanerClosure = { transcript, cfg in
-                    try await AppleOnDeviceCleaner.clean(transcript, config: cfg)
+                    try await AppleOnDeviceCleaner.clean(transcript, config: cfg, cursorContext: cursorContext)
                 }
             } else {
                 cleanerClosure = nil

@@ -839,7 +839,36 @@ final class KeyboardViewModel {
         }
     }
 
-    // MARK: - Smart Spacing
+    // MARK: - Smart Spacing & Cursor Context
+
+    static func captureCursorContext(from proxy: UITextDocumentProxy?) -> CursorContext? {
+        guard let proxy else { return nil }
+        // Never read or transmit surrounding text from password, OTP, or payment fields.
+        if proxy.isSecureTextEntry == true {
+            return nil
+        }
+        if let contentType = proxy.textContentType ?? nil {
+            let sensitiveTypes: Set<UITextContentType> = [
+                .password,
+                .newPassword,
+                .oneTimeCode,
+                .creditCardNumber,
+                .creditCardExpiration,
+                .creditCardExpirationMonth,
+                .creditCardExpirationYear,
+                .creditCardSecurityCode,
+                .creditCardName,
+                .creditCardType,
+            ]
+            if sensitiveTypes.contains(contentType) {
+                return nil
+            }
+        }
+        return CursorContext(
+            beforeCursor: proxy.documentContextBeforeInput,
+            afterCursor: proxy.documentContextAfterInput
+        )
+    }
 
     static func formattedInsertion(for text: String, contextBeforeInput: String?) -> String {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1063,6 +1092,8 @@ final class KeyboardViewModel {
         let streamSession = StreamingInsertionSession()
         activeStreamingSession = streamSession
 
+        let cursorContext = Self.captureCursorContext(from: proxyProvider?())
+
         pipelineTask = Task { @MainActor [weak self] in
             guard let self else { return }
 
@@ -1070,6 +1101,7 @@ final class KeyboardViewModel {
                 let result = try await self.pipeline.run(
                     wavURL: wavURL,
                     config: activeConfig,
+                    cursorContext: cursorContext,
                     onStage: { [weak self] stage in
                         Task { @MainActor [weak self] in
                             guard let self,

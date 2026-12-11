@@ -18,6 +18,8 @@ struct KeyboardViewModelTests {
         var selectedText: String? = nil
         var documentInputMode: UITextInputMode? = nil
         var documentIdentifier: UUID = UUID()
+        var isSecureTextEntry: Bool = false
+        var textContentType: UITextContentType! = nil
         var hasText: Bool { !(documentContextBeforeInput ?? "").isEmpty }
 
         func insertText(_ text: String) {
@@ -818,6 +820,36 @@ struct KeyboardViewModelTests {
         #expect(vm.activeLanguage == .english)
         #expect(vm.config.language == "en")
         #expect(store.loadConfig().language == "en")
+    }
+
+    @Test("Cursor context captures surrounding text for normal fields and skips password/OTP/card fields")
+    func cursorContextCapturesSurroundingTextAndSkipsSensitiveFields() {
+        let proxy = MockTextProxy()
+        proxy.documentContextBeforeInput = "Hey Alex, let's meet at "
+        proxy.documentContextAfterInput = " tomorrow"
+
+        let context = KeyboardViewModel.captureCursorContext(from: proxy)
+        #expect(context?.beforeCursor == "Hey Alex, let's meet at ")
+        #expect(context?.afterCursor == " tomorrow")
+
+        // Password / secure fields must never expose surrounding text.
+        proxy.isSecureTextEntry = true
+        #expect(KeyboardViewModel.captureCursorContext(from: proxy) == nil)
+        proxy.isSecureTextEntry = false
+
+        for sensitiveType: UITextContentType in [.password, .newPassword, .oneTimeCode, .creditCardNumber] {
+            proxy.textContentType = sensitiveType
+            #expect(KeyboardViewModel.captureCursorContext(from: proxy) == nil)
+        }
+
+        // Regular non-sensitive content types still work cleanly.
+        proxy.textContentType = .emailAddress
+        #expect(KeyboardViewModel.captureCursorContext(from: proxy) != nil)
+
+        // Empty / whitespace-only field returns nil.
+        proxy.documentContextBeforeInput = "   "
+        proxy.documentContextAfterInput = nil
+        #expect(KeyboardViewModel.captureCursorContext(from: proxy) == nil)
     }
 }
 

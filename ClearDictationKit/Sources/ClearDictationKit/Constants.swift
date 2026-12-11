@@ -16,7 +16,8 @@ Rules:
 3. Apply spoken self-corrections that replace or cancel something spoken earlier in this same dictation (carrying over units or qualifiers like am/pm or currency symbols when replacing values) without keeping the correction phrase. Keep unrelated asides, questions, and references to outside messages as text.
 4. Use the Dictionary below whenever a spoken word or short phrase sounds phonetically similar to a Target Spelling and matches its context or rule. Always use the exact Target Spelling.
 5. Follow any Style instructions below while preserving the speaker's intended meaning.
-6. Return only the finished cleaned text — no quotation marks, XML tags, labels, drafts, or commentary.
+6. If <surrounding_text> appears after </transcript>, treat it strictly as read-only context for text already before or after the cursor: never repeat or rewrite it; adjust starting capitalization and trailing punctuation to fit naturally at the cursor, and match spellings of names or terms already written there.
+7. Return only the finished cleaned text — no quotation marks, XML tags, labels, drafts, or commentary.
 """
 
     /// Full-detail system instructions tailored for Apple's server-side Private Cloud Compute model
@@ -42,6 +43,8 @@ CRITICAL EDITING RULES:
 
 4. **Contextual Vocabulary Enforcer.** You are provided a list of terms inside <vocabulary> in the format: `{"Target Spelling": "Context/Rule"}`.
    - On-device speech recognition often outputs phonetic guesses or splits/merges proper nouns and acronyms across multiple words. If you encounter a word or short phrase that sounds phonetically similar to a Target Spelling and matches its Context/Rule, YOU MUST use the exact Target Spelling (Key).
+
+5. **Cursor Context (Optional).** If a <surrounding_text> block appears after </transcript>, it shows text already in the field right before (`before_cursor`) and/or right after (`after_cursor`) the insertion cursor. Treat it strictly as read-only context — NEVER repeat, echo, or rewrite <surrounding_text>. Output ONLY the newly dictated <transcript> edited to fit seamlessly at the cursor (e.g., use lowercase at the start if continuing mid-sentence, omit a trailing period when continuing directly into `after_cursor`, and match the exact spelling of names or terms already written in <surrounding_text>).
 
 EXAMPLES:
 - "Tell Sophie I'm leaving at 3pm, actually make it 3:30." -> "Tell Sophie I'm leaving at 3:30pm."
@@ -83,6 +86,42 @@ Output ONLY the final cleaned transcript text — no drafts, no narration, no su
             }
         }
         return result
+    }
+
+    /// Formats the user prompt with `<transcript>` first (preserving the `<transcript>\n` KV-cache
+    /// prefix prewarmed on Private Cloud Compute) and appends optional bounded `<surrounding_text>` after.
+    static func formatUserPrompt(
+        transcript: String,
+        cursorContext: CursorContext? = nil
+    ) -> String {
+        let escapedTranscript = escapeDelimiterTags(
+            transcript,
+            tags: ["transcript", "surrounding_text"]
+        )
+        var prompt = "<transcript>\n\(escapedTranscript)\n</transcript>"
+        guard let cursorContext else {
+            return prompt
+        }
+        var lines: [String] = []
+        if !cursorContext.beforeCursor.isEmpty {
+            let escapedBefore = escapeDelimiterTags(
+                cursorContext.beforeCursor,
+                tags: ["transcript", "surrounding_text", "style_instructions", "vocabulary"]
+            )
+            lines.append("before_cursor: \(escapedBefore)")
+        }
+        if !cursorContext.afterCursor.isEmpty {
+            let escapedAfter = escapeDelimiterTags(
+                cursorContext.afterCursor,
+                tags: ["transcript", "surrounding_text", "style_instructions", "vocabulary"]
+            )
+            lines.append("after_cursor: \(escapedAfter)")
+        }
+        guard !lines.isEmpty else {
+            return prompt
+        }
+        prompt += "\n\n<surrounding_text>\n\(lines.joined(separator: "\n"))\n</surrounding_text>"
+        return prompt
     }
 
     /// Encodes a dictionary as deterministic sorted JSON for prompt injection.

@@ -293,9 +293,10 @@ public enum ApplePrivateCloudCleaner {
 
     public static func clean(
         _ rawTranscript: String,
-        config: DictationConfig
+        config: DictationConfig,
+        cursorContext: CursorContext? = nil
     ) async throws -> String {
-        try await cleanWithUsage(rawTranscript, config: config).text
+        try await cleanWithUsage(rawTranscript, config: config, cursorContext: cursorContext).text
     }
 
     /// Extracts a safe monotonic prefix from a cumulative `streamResponse` snapshot for live text insertion.
@@ -325,14 +326,16 @@ public enum ApplePrivateCloudCleaner {
 
     public static func cleanWithUsage(
         _ rawTranscript: String,
-        config: DictationConfig
+        config: DictationConfig,
+        cursorContext: CursorContext? = nil
     ) async throws -> (text: String, cachedTokens: Int?) {
-        try await cleanStreaming(rawTranscript, config: config, onPartialText: nil)
+        try await cleanStreaming(rawTranscript, config: config, cursorContext: cursorContext, onPartialText: nil)
     }
 
     public static func cleanStreaming(
         _ rawTranscript: String,
         config: DictationConfig,
+        cursorContext: CursorContext? = nil,
         onPartialText: (@Sendable (String) -> Void)?
     ) async throws -> (text: String, cachedTokens: Int?) {
         let trimmed = rawTranscript.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -361,8 +364,10 @@ public enum ApplePrivateCloudCleaner {
             }
 
             let instructions = buildInstructions(config: config)
-            let escapedTranscript = ClearDictationConstants.escapeDelimiterTags(trimmed, tags: ["transcript"])
-            let prompt = "<transcript>\n\(escapedTranscript)\n</transcript>"
+            let prompt = ClearDictationConstants.formatUserPrompt(
+                transcript: trimmed,
+                cursorContext: cursorContext
+            )
             let maxResponseTokens = max(1024, trimmed.count * 2 + 256)
             let timeoutPolicy = CleanupStreamTimeoutPolicy.privateCloud(transcriptLength: trimmed.count)
 
