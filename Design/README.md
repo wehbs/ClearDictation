@@ -1,6 +1,6 @@
 # Clear Dictation UI review
 
-The old home screen gave the test field, preferences, system settings and saved text roughly equal weight. The proposal gives the first screen one job. Open the keyboard, try a draft and return to it later in the same session.
+The companion opens to a single page. The waveform and scratchpad sit above the language and style menus. Dictionary, Snippets and History open from a short list below them. The gear opens Settings.
 
 ![Keyboard moving from idle through recording, processing and insertion](VoiceTrace.gif)
 
@@ -14,7 +14,7 @@ The clip shows the SwiftUI keyboard running in the simulator with synthetic audi
 | --- | --- | --- | --- |
 | High | Keyboard | A separate waveform button and a recessed dotted strip both started dictation. The animation kept moving through quiet speech. | One 44-point key accepts a tap or hold. Speech fans the strands apart and sends peaks out from the center. The strands converge during pauses. A smaller traveling pulse marks processing. |
 | High | Home | A test box, an expand icon and a second scratchpad repeated the same job. | Use one editor. Done keeps the draft in memory. Continue Writing returns to it. Held text and download failures still surface on home. |
-| High | Navigation | Switching between saved words, snippets and history required returning home. | Give each a native tab. Use the gear for Settings and keep iOS Settings beside keyboard setup. |
+| High | Navigation | Four tabs kept a navigation bar on screen during writing and took up space on the Duo’s side rail. | Put the three library links on the home page. Back returns home, and Continue Writing restores the draft. |
 | Medium | Setup | Completed steps kept showing instructions, status labels and actions. | Collapse completed steps to checkmarks. Keep the microphone explanation, Full Access instructions and a way to try the keyboard. |
 | Medium | Settings | Every model and style had a description, status or recommendation. | Show current choices in menus. Keep storage, privacy, fallback and availability information close to the affected choice. |
 | Medium | Dictionary and snippets | Empty lists repeated toolbar actions. Bulk deletion sat beside everyday edits. | Offer one add action. Keep transfer and bulk actions in the menu. Use Say and Insert in snippet editing. |
@@ -22,6 +22,8 @@ The clip shows the SwiftUI keyboard running in the simulator with synthetic audi
 | Medium | Globe | The custom symbol measured 16 points across on the closed Duo. Apple's measured 20. | Draw the globe at 20 points. Keep the button frame, center, long press and utility row unchanged. |
 
 ## Visual checks
+
+At the default text size, all three links fit on screen on both the iPhone Duo during setup and the iPhone 17 Pro after setup. On the Duo, each link opens its destination and Back returns home. On the 17 Pro, a draft survived a trip to Dictionary and back.
 
 Violet and coral strands cross a bright central line on a near-black indigo background. The keyboard follows its host and uses deeper colors on light backgrounds. The calculated contrast of the label on the lavender primary action is 14.6 to 1. Secondary text at 60% white over the base surface is approximately 7.0 to 1.
 
