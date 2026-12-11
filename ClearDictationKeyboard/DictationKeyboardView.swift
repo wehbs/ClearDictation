@@ -276,6 +276,14 @@ struct DictationKeyboardView: View {
                     showStyleTray = true
                 } label: {
                     HStack(spacing: 4) {
+                        if viewModel.activeLanguage != .english {
+                            Text(viewModel.activeLanguage.rawValue.uppercased())
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundStyle(p.textBase)
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 2)
+                                .background(p.chipActiveFill, in: Capsule())
+                        }
                         Text(viewModel.config.style.displayName)
                             .font(.system(size: 13, weight: .medium))
                             .lineLimit(1)
@@ -288,13 +296,41 @@ struct DictationKeyboardView: View {
                     .frame(height: 26)
                 }
                 .buttonStyle(.plain)
-                .accessibilityLabel("Style: \(viewModel.config.style.displayName)")
+                .accessibilityLabel("Style: \(viewModel.config.style.displayName), Language: \(viewModel.activeLanguage.displayName)")
             }
         }
     }
 
     private func styleTrayBar(palette p: KeyboardChromePalette, horizontalInset: CGFloat) -> some View {
         HStack(spacing: 6) {
+            // Compact pinned EN / ES segmented switch so bilingual users can flip language in one tap
+            // without scrolling past style presets or leaving the host app.
+            HStack(spacing: 2) {
+                ForEach(DictationLanguage.allCases, id: \.self) { language in
+                    let active = viewModel.activeLanguage == language
+                    Button {
+                        viewModel.selectLanguage(language)
+                        showStyleTray = false
+                    } label: {
+                        Text(language.rawValue.uppercased())
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(active ? p.textBase : p.textMuted)
+                            .frame(width: 30, height: 22)
+                            .background(active ? p.chipActiveFill : Color.clear, in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(language.displayName)
+                    .accessibilityAddTraits(active ? AccessibilityTraits.isSelected : [])
+                }
+            }
+            .padding(2)
+            .background(p.chipIdleFill, in: Capsule())
+            .padding(.leading, horizontalInset)
+
+            Rectangle()
+                .fill(p.wellBorder)
+                .frame(width: 1, height: 16)
+
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 6) {
                     ForEach(DictationStyle.allCases) { style in
@@ -313,9 +349,10 @@ struct DictationKeyboardView: View {
                         .buttonStyle(.plain)
                     }
                 }
-                .padding(.leading, horizontalInset)
+                .padding(.leading, 2)
                 .padding(.trailing, 4)
             }
+            .scrollEdgeEffectHidden(true, for: .all)
 
             Button {
                 showStyleTray = false
@@ -328,7 +365,7 @@ struct DictationKeyboardView: View {
             }
             .buttonStyle(.plain)
             .padding(.trailing, horizontalInset)
-            .accessibilityLabel("Close styles")
+            .accessibilityLabel("Close styles and language")
         }
         .frame(height: Self.topBarHeight)
     }

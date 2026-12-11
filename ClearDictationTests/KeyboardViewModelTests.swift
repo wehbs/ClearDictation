@@ -780,6 +780,45 @@ struct KeyboardViewModelTests {
         #expect(onDeviceProxy.insertedTexts == ["Checking weak cell fallback."])
         #expect(store.loadHistory().first?.model == "Apple On-Device (Fallback)")
     }
+
+    @Test("Keyboard language switch updates config, persists to App Group store, and cancels auto-start")
+    func selectLanguagePersistsAndCancelsAutoStart() async {
+        let (store, suite) = makeIsolatedStore()
+        defer { UserDefaults.standard.removePersistentDomain(forName: suite) }
+
+        var cfg = store.loadConfig()
+        cfg.language = "en"
+        cfg.autoStartOnOpen = true
+        store.saveConfig(cfg)
+
+        let capture = MockAudioCapture()
+        let vm = KeyboardViewModel(
+            settingsStore: store,
+            webCapture: capture,
+            autoStartDelay: .milliseconds(60)
+        )
+        vm.bind(proxyProvider: { nil }, advanceInputMode: {}, handleInputModeList: { _, _ in }, openURL: { _ in })
+        vm.handleAppear(hostView: UIView(), hasFullAccess: true, needsInputModeSwitchKey: false)
+        vm.handleDidAppear()
+
+        #expect(vm.activeLanguage == .english)
+
+        // Switching to Spanish while auto-start is pending persists "es" and cancels auto-start.
+        vm.selectLanguage(.spanish)
+        #expect(vm.activeLanguage == .spanish)
+        #expect(vm.config.language == "es")
+        #expect(store.loadConfig().language == "es")
+
+        try? await Task.sleep(for: .milliseconds(90))
+        #expect(vm.state == .idle)
+        #expect(capture.startCalls == 0)
+
+        // Switching back to English persists "en".
+        vm.selectLanguage(.english)
+        #expect(vm.activeLanguage == .english)
+        #expect(vm.config.language == "en")
+        #expect(store.loadConfig().language == "en")
+    }
 }
 
 @Suite("AppViewModel")

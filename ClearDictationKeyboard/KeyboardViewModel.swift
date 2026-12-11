@@ -119,6 +119,10 @@ final class KeyboardViewModel {
         }
     }
 
+    var activeLanguage: DictationLanguage {
+        DictationLanguage.resolved(from: config.language)
+    }
+
     func selectStyle(_ style: DictationStyle) {
         cancelAutoStart()
         guard config.style != style else { return }
@@ -127,6 +131,16 @@ final class KeyboardViewModel {
         settingsStore.saveConfig(updated)
         config = updated
         privateCloudCacheClearer()
+        triggerImpact(.light)
+    }
+
+    func selectLanguage(_ language: DictationLanguage) {
+        cancelAutoStart()
+        guard activeLanguage != language else { return }
+        var updated = settingsStore.loadConfig()
+        updated.language = language.rawValue
+        settingsStore.saveConfig(updated)
+        config = updated
         triggerImpact(.light)
     }
 
