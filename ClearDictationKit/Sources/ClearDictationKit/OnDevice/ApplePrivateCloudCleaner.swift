@@ -392,7 +392,7 @@ public enum ApplePrivateCloudCleaner {
                         var latestUsage: LanguageModelSession.Usage?
 
                         // Always stream so both live keyboard insertion and batch callers get tight
-                        // first-token (~2.5–3.5 s) and mid-stream stall (2.0 s) timeout protection.
+                        // first-token (~3.0–4.0 s) and mid-stream stall (2.0 s) timeout protection.
                         let responseStream = session.streamResponse(
                             to: Prompt(prompt),
                             options: options

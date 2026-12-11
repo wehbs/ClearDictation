@@ -12,12 +12,12 @@ struct CleanupStreamTimeoutPolicy: Equatable, Sendable {
     let totalCeiling: Duration
 
     /// Default tight policy tuned against real on-device 5G/Wi-Fi PCC benchmarks (~0.5–1.0 s TTFT):
-    /// - First token: 2.5 s for typical clips (<= 250 chars), scaling up to 3.5 s max for long dictations.
+    /// - First token: 3.0 s for typical clips (<= 250 chars), scaling up to 4.0 s max for long dictations.
     /// - Mid-stream stall: 2.0 s without new text once tokens start arriving.
     /// - Total ceiling: 6.0 s minimum, scaling up to 15.0 s max for very long multi-paragraph transcripts.
     static func privateCloud(transcriptLength: Int) -> CleanupStreamTimeoutPolicy {
         let extraFirstTokenSeconds = min(1.0, max(0.0, Double(transcriptLength - 250)) / 600.0)
-        let firstTokenMs = Int(((2.5 + extraFirstTokenSeconds) * 1000.0).rounded())
+        let firstTokenMs = Int(((3.0 + extraFirstTokenSeconds) * 1000.0).rounded())
         let totalSeconds = max(6.0, min(15.0, 5.0 + Double(transcriptLength) / 80.0))
         let totalMs = Int((totalSeconds * 1000.0).rounded())
         return CleanupStreamTimeoutPolicy(

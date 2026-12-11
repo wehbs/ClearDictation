@@ -611,17 +611,17 @@ struct DictationPipelineTests {
     @Test("CleanupStreamTimeoutPolicy stays tight for short clips and scales gently for long transcripts")
     func cleanupStreamTimeoutPolicyCalibration() {
         let short = CleanupStreamTimeoutPolicy.privateCloud(transcriptLength: 60)
-        #expect(short.firstToken == .milliseconds(2500))
+        #expect(short.firstToken == .milliseconds(3000))
         #expect(short.interChunkStall == .seconds(2))
         #expect(short.totalCeiling == .milliseconds(6000))
 
         let medium = CleanupStreamTimeoutPolicy.privateCloud(transcriptLength: 400)
-        #expect(medium.firstToken == .milliseconds(2750))
+        #expect(medium.firstToken == .milliseconds(3250))
         #expect(medium.interChunkStall == .seconds(2))
         #expect(medium.totalCeiling == .milliseconds(10_000))
 
         let huge = CleanupStreamTimeoutPolicy.privateCloud(transcriptLength: 3_000)
-        #expect(huge.firstToken == .milliseconds(3500))
+        #expect(huge.firstToken == .milliseconds(4000))
         #expect(huge.interChunkStall == .seconds(2))
         #expect(huge.totalCeiling == .milliseconds(15_000))
     }
