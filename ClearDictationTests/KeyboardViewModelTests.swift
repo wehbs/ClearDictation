@@ -851,6 +851,176 @@ struct KeyboardViewModelTests {
         proxy.documentContextAfterInput = nil
         #expect(KeyboardViewModel.captureCursorContext(from: proxy) == nil)
     }
+
+    @Test("Host returning active after resign-active restores direct insertion and records Full Access verification")
+    func hostDidBecomeActiveRestoresVisibility() async throws {
+        let suite = "test.cleardictation.hostactive.\(UUID().uuidString)"
+        let store = DictationSettingsStore(suiteName: suite)
+        defer { UserDefaults.standard.removePersistentDomain(forName: suite) }
+
+        let capture = MockAudioCapture()
+        let proxy = MockTextProxy()
+        let vm = KeyboardViewModel(
+            settingsStore: store,
+            webCapture: capture,
+            localTranscriber: { _, _ in "hello after permission alert" },
+            privateCloudCleaner: { _, _ in "Hello after permission alert." },
+            privateCloudPrewarmer: { _ in },
+            privateCloudCacheClearer: {}
+        )
+        vm.bind(proxyProvider: { proxy }, advanceInputMode: {}, handleInputModeList: { _, _ in })
+        let hostView = UIView()
+        vm.handleAppear(hostView: hostView, hasFullAccess: true, needsInputModeSwitchKey: false)
+        #expect(store.hasVerifiedKeyboardFullAccess() == true)
+
+        // Simulate `.NSExtensionHostWillResignActive` (e.g., mic alert or Control Center) followed
+        // by `.NSExtensionHostDidBecomeActive` without `viewWillAppear` firing again.
+        vm.handleDisappear()
+        vm.handleHostDidBecomeActive(hostView: hostView, hasFullAccess: true, needsInputModeSwitchKey: false)
+
+        vm.toggleHandsFreeLock()
+        #expect(await waitUntil { vm.state.isRecording })
+        vm.finishRecording()
+        #expect(await waitUntil { vm.state == .inserted(.cleaned) })
+
+        #expect(proxy.insertedTexts.joined() == "Hello after permission alert.")
+        #expect(vm.heldDictation == nil)
+    }
+
+    @Test("StreamingInsertionSession handles NBSP/smart-quote reconciliation, secure field skip, fallback reset, and disappear rollback")
+    func streamingSessionAndUndoHardening() {
+        let proxy = MockTextProxy()
+        let session = KeyboardViewModel.StreamingInsertionSession()
+
+        // Secure fields must never receive live streaming partials.
+        proxy.isSecureTextEntry = true
+        session.applyPartial("secret", to: proxy)
+        #expect(session.hasInserted == false)
+        #expect(proxy.insertedTexts.isEmpty)
+
+        // Regular field: stream partial, host normalizes apostrophe & NBSP, then resetForFallback rolls it back cleanly.
+        proxy.isSecureTextEntry = false
+        session.applyPartial("It's ready", to: proxy)
+        #expect(session.hasInserted == true)
+        proxy.documentContextBeforeInput = "It\u{2019}s\u{00A0}ready"
+        session.resetForFallback(on: proxy)
+        #expect(session.hasInserted == false)
+        #expect(proxy.deletedCount == "It's ready".count)
+
+        // After resetForFallback, finalize inserts the full fallback text cleanly.
+        proxy.documentContextBeforeInput = ""
+        let finalized = session.finalize(with: "It is completely ready.", on: proxy)
+        #expect(finalized == "It is completely ready.")
+        #expect(session.didFailDivergentReconciliation == false)
+
+        // Mid-stream disappear rollback deletes partial while proxy is attached so HeldDictation never duplicates.
+        let dismissProxy = MockTextProxy()
+        let dismissSession = KeyboardViewModel.StreamingInsertionSession()
+        dismissSession.applyPartial("Let's meet", to: dismissProxy)
+        dismissProxy.documentContextBeforeInput = "Let's meet"
+        #expect(dismissSession.rollbackOnDisappear(on: dismissProxy) == true)
+        #expect(dismissSession.hasInserted == false)
+        #expect(dismissProxy.deletedCount == "Let's meet".count)
+    }
+
+    @Test("Formatted insertion respects Spanish opening punctuation and attaching punctuation; Undo clears on empty field")
+    func formattedInsertionAndUndoEmptyField() async throws {
+        #expect(KeyboardViewModel.formattedInsertion(for: "Cómo estás?", contextBeforeInput: "¿") == "Cómo estás?")
+        #expect(KeyboardViewModel.formattedInsertion(for: "Listo!", contextBeforeInput: "¡") == "Listo!")
+        #expect(KeyboardViewModel.formattedInsertion(for: ", thanks", contextBeforeInput: "Hello") == ", thanks")
+        #expect(KeyboardViewModel.formattedInsertion(for: "world", contextBeforeInput: "Hello") == " world")
+
+        let suite = "test.cleardictation.undo.\(UUID().uuidString)"
+        let store = DictationSettingsStore(suiteName: suite)
+        defer { UserDefaults.standard.removePersistentDomain(forName: suite) }
+
+        let capture = MockAudioCapture()
+        let proxy = MockTextProxy()
+        let vm = KeyboardViewModel(
+            settingsStore: store,
+            webCapture: capture,
+            localTranscriber: { _, _ in "hello world" },
+            privateCloudCleaner: { _, _ in "Hello world." },
+            privateCloudPrewarmer: { _ in },
+            privateCloudCacheClearer: {}
+        )
+        vm.bind(proxyProvider: { proxy }, advanceInputMode: {}, handleInputModeList: { _, _ in })
+        vm.handleAppear(hostView: UIView(), hasFullAccess: true, needsInputModeSwitchKey: false)
+
+        vm.toggleHandsFreeLock()
+        #expect(await waitUntil { vm.state.isRecording })
+        vm.finishRecording()
+        #expect(await waitUntil { vm.state == .inserted(.cleaned) })
+        #expect(vm.canUndoLastDictation == true)
+
+        // Host field becomes empty (`documentContextBeforeInput == nil`): Undo must clear immediately.
+        proxy.documentContextBeforeInput = nil
+        vm.handleTextDidChange()
+        #expect(vm.canUndoLastDictation == false)
+    }
+
+    @Test("Style and language switches are ignored when Full Access is off or recording is active")
+    func styleAndLanguageGuardedDuringRecordingAndNoFullAccess() async throws {
+        let suite = "test.cleardictation.guard.\(UUID().uuidString)"
+        let store = DictationSettingsStore(suiteName: suite)
+        defer { UserDefaults.standard.removePersistentDomain(forName: suite) }
+
+        let capture = MockAudioCapture()
+        let vm = KeyboardViewModel(
+            settingsStore: store,
+            webCapture: capture,
+            privateCloudPrewarmer: { _ in },
+            privateCloudCacheClearer: {}
+        )
+        vm.bind(proxyProvider: { nil }, advanceInputMode: {}, handleInputModeList: { _, _ in })
+        vm.handleAppear(hostView: UIView(), hasFullAccess: false, needsInputModeSwitchKey: true)
+
+        vm.selectStyle(.work)
+        vm.selectLanguage(.spanish)
+        #expect(vm.config.style == .naturalClean)
+        #expect(vm.activeLanguage == .english)
+
+        // With Full Access on, switching during active recording is also blocked.
+        vm.handleAppear(hostView: UIView(), hasFullAccess: true, needsInputModeSwitchKey: true)
+        vm.toggleHandsFreeLock()
+        #expect(await waitUntil { vm.state.isRecording })
+        vm.selectStyle(.conciseChat)
+        vm.selectLanguage(.spanish)
+        #expect(vm.config.style == .naturalClean)
+        #expect(vm.activeLanguage == .english)
+        vm.cancelActiveOperation()
+    }
+
+    @Test("StreamingInsertionSession tolerates lagged XPC textDidChange snapshots and blocks late partials after resetForFallback")
+    func streamingSessionLaggedEchoAndFallbackGate() {
+        let proxy = MockTextProxy()
+        let session = KeyboardViewModel.StreamingInsertionSession()
+
+        session.applyPartial("Hello", to: proxy)
+        session.applyPartial("Hello world", to: proxy)
+        #expect(proxy.documentContextBeforeInput == "Hello world")
+
+        // Lagged XPC textDidChange echoing Chunk 1 ("Hello") must still match active stream history.
+        #expect(session.matchesActiveStreamContext(before: "Hello") == true)
+        #expect(session.matchesActiveStreamContext(before: "Hello world") == true)
+        // Genuine external edit to unrelated text still fails match.
+        #expect(session.matchesActiveStreamContext(before: "Completely different field") == false)
+
+        // Resetting for fallback must roll back streamed text AND reject any late timed-out partials.
+        session.resetForFallback(on: proxy)
+        #expect(proxy.documentContextBeforeInput == "")
+        #expect(session.hasInserted == false)
+        #expect(session.acceptsPartials == false)
+
+        session.applyPartial("Late timed-out chunk", to: proxy)
+        #expect(proxy.documentContextBeforeInput == "")
+        #expect(session.hasInserted == false)
+
+        // Final fallback text still inserts cleanly.
+        let final = session.finalize(with: "Fallback transcript.", on: proxy)
+        #expect(final == "Fallback transcript.")
+        #expect(proxy.documentContextBeforeInput == "Fallback transcript.")
+    }
 }
 
 @Suite("AppViewModel")
@@ -1064,5 +1234,72 @@ struct AppViewModelCompatibilityTests {
         #expect(snippetSummary.addedCount == 1)
         #expect(vm.selectedDictionarySelection == .snippets)
         #expect(vm.makeTemplate(for: .snippets)?.snippets.count == 1)
+    }
+
+    @Test("AppViewModel preserves user files in non-app Inbox folders, merges keyboard style/language safely, deduplicates edits, and queues root sheets")
+    func inboxSafetyConfigMergeDedupAndSheetQueuing() throws {
+        let suite = "test.cleardictation.appvm.hardening.\(UUID().uuidString)"
+        let store = DictationSettingsStore(suiteName: suite)
+        defer { UserDefaults.standard.removePersistentDomain(forName: suite) }
+
+        let vm = AppViewModel(
+            settingsStore: store,
+            micPermission: .granted,
+            isKeyboardEnabled: true,
+            appleAvailability: .available,
+            pccAvailability: .available(approachingLimit: false)
+        )
+
+        // 1. A user file inside an arbitrary folder named "Inbox" must NEVER be deleted on import.
+        let fakeInboxDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("user-\(UUID().uuidString)", isDirectory: true)
+            .appendingPathComponent("Inbox", isDirectory: true)
+        try FileManager.default.createDirectory(at: fakeInboxDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: fakeInboxDir.deletingLastPathComponent()) }
+
+        let templateFile = fakeInboxDir.appendingPathComponent("keepme.cleardict")
+        let template = ClearDictTemplate.dictionary(name: "KeepMe", entries: ["SwiftUI": "Apple UI framework"])
+        try template.encodeJSON().write(to: templateFile)
+        #expect(AppViewModel.isInsideAppDocumentsInbox(templateFile) == false)
+
+        // Open onboarding first so we also test root sheet queuing without UIKit collision.
+        vm.isOnboardingPresented = true
+        vm.importTemplate(fromFileURL: templateFile, cleanInboxCopy: true)
+        #expect(FileManager.default.fileExists(atPath: templateFile.path))
+        #expect(vm.activeRootSheet == nil) // Dismissed onboarding first...
+        #expect(vm.pendingImportTemplate?.name == "KeepMe")
+        vm.presentQueuedRootSheetIfNeeded()
+        if case .importTemplate(let presented) = vm.activeRootSheet {
+            #expect(presented.name == "KeepMe")
+        } else {
+            Issue.record("Expected queued importTemplate sheet to become active on dismiss")
+        }
+
+        // 2. 3-way config merge: keyboard changes style & language on disk while app edits dictionary.
+        var diskConfig = store.loadConfig()
+        diskConfig.style = .work
+        diskConfig.language = "es"
+        store.saveConfig(diskConfig)
+
+        vm.upsertVocabularyTerm(in: .general, term: "PostgreSQL", rule: "Database")
+        let afterSave = store.loadConfig()
+        #expect(afterSave.style == .work)
+        #expect(afterSave.language == "es")
+        #expect(afterSave.vocabulary["PostgreSQL"] == "Database")
+
+        // 3. Case-insensitive deduplication on vocabulary upsert and snippet edit.
+        vm.upsertVocabularyTerm(in: .general, term: "postgresql", rule: "Relational DB")
+        #expect(vm.config.vocabulary.count == 1)
+        #expect(vm.config.vocabulary["postgresql"] == "Relational DB")
+
+        vm.upsertSnippet(trigger: "my email", expansion: "a@example.com")
+        vm.upsertSnippet(trigger: "work email", expansion: "b@example.com")
+        #expect(vm.config.snippets.count == 2)
+        if let secondID = vm.config.snippets.first(where: { $0.trigger == "work email" })?.id {
+            // Renaming snippet B onto snippet A's trigger must merge/deduplicate instead of keeping two.
+            vm.upsertSnippet(id: secondID, trigger: "MY EMAIL", expansion: "merged@example.com")
+        }
+        #expect(vm.config.snippets.count == 1)
+        #expect(vm.config.snippets.first?.expansion == "merged@example.com")
     }
 }

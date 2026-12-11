@@ -6,6 +6,8 @@ final class KeyboardViewController: UIInputViewController {
 
     private let viewModel = KeyboardViewModel()
     private var hostLifecycleObservers: [NSObjectProtocol] = []
+    private var heightConstraint: NSLayoutConstraint?
+    private weak var hostingController: UIHostingController<DictationKeyboardView>?
 
     isolated deinit {
         for observer in hostLifecycleObservers {
@@ -29,20 +31,20 @@ final class KeyboardViewController: UIInputViewController {
             },
             handleInputModeList: { [weak self] fromView, event in
                 self?.handleInputModeList(from: fromView, with: event)
-            },
-            openURL: { [weak self] url in
-                self?.openURLInHostApp(url)
             }
         )
 
         installHeightConstraint()
         installKeyboardView()
         installHostLifecycleObservers()
+        syncKeyboardAppearance()
         viewModel.handleLoad(hostView: view, hasFullAccess: hasFullAccess)
     }
 
     override func viewWillAppear(_ animated: Bool) {
         super.viewWillAppear(animated)
+        syncKeyboardAppearance()
+        updateHeightForSafeAreaIfNeeded()
         viewModel.handleAppear(
             hostView: view,
             hasFullAccess: hasFullAccess,
@@ -56,6 +58,8 @@ final class KeyboardViewController: UIInputViewController {
 
     override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
+        syncKeyboardAppearance()
+        updateHeightForSafeAreaIfNeeded()
         viewModel.handleLayoutMetricsChanged(
             needsInputModeSwitchKey: needsInputModeSwitchKey,
             isLandscape: currentIsLandscape()
@@ -63,8 +67,14 @@ final class KeyboardViewController: UIInputViewController {
         viewModel.handleDidAppear()
     }
 
+    override func viewSafeAreaInsetsDidChange() {
+        super.viewSafeAreaInsetsDidChange()
+        updateHeightForSafeAreaIfNeeded()
+    }
+
     override func viewWillLayoutSubviews() {
         super.viewWillLayoutSubviews()
+        updateHeightForSafeAreaIfNeeded()
         viewModel.handleLayoutMetricsChanged(
             needsInputModeSwitchKey: needsInputModeSwitchKey,
             isLandscape: currentIsLandscape()
@@ -73,6 +83,7 @@ final class KeyboardViewController: UIInputViewController {
 
     override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
+        updateHeightForSafeAreaIfNeeded()
         viewModel.handleLayoutMetricsChanged(
             needsInputModeSwitchKey: needsInputModeSwitchKey,
             isLandscape: currentIsLandscape()
@@ -83,6 +94,7 @@ final class KeyboardViewController: UIInputViewController {
         super.viewWillTransition(to: size, with: coordinator)
         coordinator.animate(alongsideTransition: nil) { [weak self] _ in
             guard let self else { return }
+            self.updateHeightForSafeAreaIfNeeded()
             self.viewModel.handleLayoutMetricsChanged(
                 needsInputModeSwitchKey: self.needsInputModeSwitchKey,
                 isLandscape: self.currentIsLandscape()
@@ -97,6 +109,7 @@ final class KeyboardViewController: UIInputViewController {
 
     override func textDidChange(_ textInput: (any UITextInput)?) {
         super.textDidChange(textInput)
+        syncKeyboardAppearance()
         viewModel.handleLayoutMetricsChanged(
             needsInputModeSwitchKey: needsInputModeSwitchKey,
             isLandscape: currentIsLandscape()
@@ -116,6 +129,35 @@ final class KeyboardViewController: UIInputViewController {
         let constraint = targetView.heightAnchor.constraint(equalToConstant: Self.keyboardHeight)
         constraint.priority = UILayoutPriority(999)
         constraint.isActive = true
+        heightConstraint = constraint
+    }
+
+    private func updateHeightForSafeAreaIfNeeded() {
+        guard let heightConstraint else { return }
+        let extraBottom = UIDevice.current.userInterfaceIdiom == .pad ? view.safeAreaInsets.bottom : 0
+        let desired = Self.keyboardHeight + extraBottom
+        if abs(heightConstraint.constant - desired) > 0.5 {
+            heightConstraint.constant = desired
+        }
+    }
+
+    private func syncKeyboardAppearance() {
+        let appearance = textDocumentProxy.keyboardAppearance ?? .default
+        viewModel.handleKeyboardAppearanceChanged(appearance)
+        let style: UIUserInterfaceStyle
+        switch appearance {
+        case .dark:
+            style = .dark
+        case .light:
+            style = .light
+        case .default:
+            style = .unspecified
+        @unknown default:
+            style = .unspecified
+        }
+        if hostingController?.overrideUserInterfaceStyle != style {
+            hostingController?.overrideUserInterfaceStyle = style
+        }
     }
 
     private func installKeyboardView() {
@@ -135,6 +177,7 @@ final class KeyboardViewController: UIInputViewController {
         ])
 
         controller.didMove(toParent: self)
+        hostingController = controller
     }
 
     private func installHostLifecycleObservers() {
@@ -157,7 +200,40 @@ final class KeyboardViewController: UIInputViewController {
                 self?.viewModel.handleDisappear()
             }
         }
-        hostLifecycleObservers = [resignObserver, backgroundObserver]
+        let activeObserver = center.addObserver(
+            forName: .NSExtensionHostDidBecomeActive,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.handleHostReturnedActive()
+            }
+        }
+        let foregroundObserver = center.addObserver(
+            forName: .NSExtensionHostWillEnterForeground,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.handleHostReturnedActive()
+            }
+        }
+        hostLifecycleObservers = [resignObserver, backgroundObserver, activeObserver, foregroundObserver]
+    }
+
+    private func handleHostReturnedActive() {
+        guard isViewLoaded, view.window != nil else { return }
+        syncKeyboardAppearance()
+        updateHeightForSafeAreaIfNeeded()
+        viewModel.handleHostDidBecomeActive(
+            hostView: view,
+            hasFullAccess: hasFullAccess,
+            needsInputModeSwitchKey: needsInputModeSwitchKey
+        )
+        viewModel.handleLayoutMetricsChanged(
+            needsInputModeSwitchKey: needsInputModeSwitchKey,
+            isLandscape: currentIsLandscape()
+        )
     }
 
     private func currentIsLandscape() -> Bool {
@@ -176,9 +252,5 @@ final class KeyboardViewController: UIInputViewController {
             return screenBounds.width > screenBounds.height
         }
         return traitCollection.verticalSizeClass == .compact
-    }
-
-    private func openURLInHostApp(_ url: URL) {
-        extensionContext?.open(url, completionHandler: nil)
     }
 }

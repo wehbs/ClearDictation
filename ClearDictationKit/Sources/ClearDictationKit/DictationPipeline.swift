@@ -1,4 +1,5 @@
 import Foundation
+import os
 
 public enum DictationPipelineError: LocalizedError, Equatable, Sendable {
     case emptyAudio
@@ -57,6 +58,7 @@ public struct DictationPipeline: Sendable {
         cursorContext: CursorContext? = nil,
         onStage: (@Sendable (PipelineStage) -> Void)? = nil,
         onPartialCleanup: (@Sendable (String) -> Void)? = nil,
+        onStreamingReset: (@Sendable () -> Void)? = nil,
         localTranscriber: LocalTranscriber? = nil,
         localTranscriberWithEngine: LocalTranscriberWithEngine? = nil,
         localCleaner: LocalCleaner? = nil,
@@ -98,7 +100,7 @@ public struct DictationPipeline: Sendable {
                     )
                 }
                 switch ApplePrivateCloudCleaner.availability() {
-                case .deviceNotEligible, .requiresIOS27:
+                case .deviceNotEligible, .requiresIOS27, .quotaLimitReached:
                     return try await offlineCleanupFallback(
                         rawTranscript: trimmedRaw,
                         config: config,
@@ -108,12 +110,29 @@ public struct DictationPipeline: Sendable {
                         onStage: onStage,
                         localCleaner: localCleaner
                     )
-                case .available, .quotaLimitReached, .systemNotReady:
+                case .systemNotReady:
+                    if AppleOnDeviceCleaner.availability() == .appleIntelligenceNotEnabled {
+                        return try await offlineCleanupFallback(
+                            rawTranscript: trimmedRaw,
+                            config: config,
+                            cursorContext: cursorContext,
+                            transcriptionEngine: actualEngine,
+                            transcriptionMs: transcriptionMs,
+                            onStage: onStage,
+                            localCleaner: localCleaner
+                        )
+                    }
+                case .available:
                     break
                 }
             }
             onStage?(.cleaningUp)
             let cleanupStart = ContinuousClock.now
+            struct PartialStreamGate: Sendable {
+                var closed = false
+                var emitted = false
+            }
+            let partialGate = OSAllocatedUnfairLock(initialState: PartialStreamGate())
             do {
                 let cleanedText: String
                 let cachedTokens: Int?
@@ -125,7 +144,16 @@ public struct DictationPipeline: Sendable {
                         trimmedRaw,
                         config: config,
                         cursorContext: cursorContext,
-                        onPartialText: onPartialCleanup
+                        onPartialText: { partial in
+                            let shouldForward = partialGate.withLock { state -> Bool in
+                                guard !state.closed else { return false }
+                                state.emitted = true
+                                return true
+                            }
+                            if shouldForward {
+                                onPartialCleanup(partial)
+                            }
+                        }
                     )
                     cleanedText = pccResult.text
                     cachedTokens = pccResult.cachedTokens
@@ -140,6 +168,13 @@ public struct DictationPipeline: Sendable {
                 }
                 let finalCleaned = cleanedText.trimmingCharacters(in: .whitespacesAndNewlines)
                 guard !finalCleaned.isEmpty else {
+                    let shouldReset = partialGate.withLock { state -> Bool in
+                        state.closed = true
+                        return state.emitted || onPartialCleanup != nil
+                    }
+                    if shouldReset {
+                        onStreamingReset?()
+                    }
                     return try await offlineCleanupFallback(
                         rawTranscript: trimmedRaw,
                         config: config,
@@ -164,6 +199,13 @@ public struct DictationPipeline: Sendable {
                 // Any Private Cloud unavailability (ineligible device, Apple Intelligence off,
                 // quota reached, offline, or transient error) falls back cleanly instead of
                 // discarding the user's dictated speech.
+                let shouldReset = partialGate.withLock { state -> Bool in
+                    state.closed = true
+                    return state.emitted || onPartialCleanup != nil
+                }
+                if shouldReset {
+                    onStreamingReset?()
+                }
                 return try await offlineCleanupFallback(
                     rawTranscript: trimmedRaw,
                     config: config,

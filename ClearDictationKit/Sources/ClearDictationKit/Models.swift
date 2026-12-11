@@ -20,7 +20,7 @@ public enum CleanupProvider: String, Codable, CaseIterable, Sendable, Identifiab
         case .applePrivateCloud:
             "Best accuracy via Apple Private Cloud Compute · private, zero accounts"
         case .appleIntelligence:
-            "Runs 100% offline on your iPhone using Apple Intelligence"
+            "Runs 100% offline on your device using Apple Intelligence"
         case .off:
             "Instant speech-to-text with no AI rewrite · Cohere Nano strips fillers natively"
         }
@@ -163,9 +163,9 @@ public struct CustomDictionary: Codable, Identifiable, Equatable, Sendable {
 
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
-        self.id = try container.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
-        self.name = try container.decodeIfPresent(String.self, forKey: .name) ?? "Untitled"
-        self.entries = try container.decodeIfPresent([String: String].self, forKey: .entries) ?? [:]
+        self.id = (try? container.decodeIfPresent(UUID.self, forKey: .id)) ?? UUID()
+        self.name = (try? container.decodeIfPresent(String.self, forKey: .name)) ?? "Untitled"
+        self.entries = (try? container.decodeIfPresent([String: String].self, forKey: .entries)) ?? [:]
         let rawStyleStrings = (try? container.decodeIfPresent([String].self, forKey: .linkedStyles)) ?? []
         self.linkedStyles = Self.normalizedStyles(rawStyleStrings.compactMap(DictationStyle.init(rawValue:)))
     }
@@ -195,9 +195,9 @@ public struct DictationSnippet: Codable, Identifiable, Equatable, Sendable {
 
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
-        self.id = try container.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
-        self.trigger = try container.decodeIfPresent(String.self, forKey: .trigger) ?? ""
-        self.expansion = try container.decodeIfPresent(String.self, forKey: .expansion) ?? ""
+        self.id = (try? container.decodeIfPresent(UUID.self, forKey: .id)) ?? UUID()
+        self.trigger = (try? container.decodeIfPresent(String.self, forKey: .trigger)) ?? ""
+        self.expansion = (try? container.decodeIfPresent(String.self, forKey: .expansion)) ?? ""
     }
 }
 
@@ -252,8 +252,8 @@ public struct DictationConfig: Codable, Equatable, Sendable {
         self.provider = (try? container.decodeIfPresent(CleanupProvider.self, forKey: .provider)) ?? defaults.provider
         self.language = (try? container.decodeIfPresent(String.self, forKey: .language)) ?? defaults.language
         self.vocabulary = (try? container.decodeIfPresent([String: String].self, forKey: .vocabulary)) ?? defaults.vocabulary
-        self.customDictionaries = (try? container.decodeIfPresent([CustomDictionary].self, forKey: .customDictionaries)) ?? defaults.customDictionaries
-        self.snippets = (try? container.decodeIfPresent([DictationSnippet].self, forKey: .snippets)) ?? defaults.snippets
+        self.customDictionaries = (try? container.decodeIfPresent(LossyCodableArray<CustomDictionary>.self, forKey: .customDictionaries))?.elements ?? defaults.customDictionaries
+        self.snippets = (try? container.decodeIfPresent(LossyCodableArray<DictationSnippet>.self, forKey: .snippets))?.elements ?? defaults.snippets
         self.style = (try? container.decodeIfPresent(DictationStyle.self, forKey: .style)) ?? defaults.style
         self.customInstructions = (try? container.decodeIfPresent(String.self, forKey: .customInstructions)) ?? defaults.customInstructions
         self.hapticsEnabled = (try? container.decodeIfPresent(Bool.self, forKey: .hapticsEnabled)) ?? defaults.hapticsEnabled
@@ -263,13 +263,28 @@ public struct DictationConfig: Codable, Equatable, Sendable {
     }
 
     /// Returns the General dictionary merged with every custom dictionary linked to `targetStyle`.
-    /// Linked style-specific dictionary entries override General entries on key collision.
+    /// Linked style-specific dictionary entries override General entries case-insensitively on collision.
     public func effectiveVocabulary(for targetStyle: DictationStyle) -> [String: String] {
-        var merged = vocabulary
-        for dictionary in customDictionaries where dictionary.linkedStyles.contains(targetStyle) {
-            for (term, rule) in dictionary.entries {
-                merged[term] = rule
+        var merged: [String: String] = [:]
+        var canonicalKeyByLower: [String: String] = [:]
+
+        func insert(_ entries: [String: String]) {
+            for term in entries.keys.sorted() {
+                let cleanTerm = term.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !cleanTerm.isEmpty else { continue }
+                let cleanRule = (entries[term] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                let key = cleanTerm.precomposedStringWithCanonicalMapping.lowercased()
+                if let prior = canonicalKeyByLower[key], prior != cleanTerm {
+                    merged.removeValue(forKey: prior)
+                }
+                merged[cleanTerm] = cleanRule
+                canonicalKeyByLower[key] = cleanTerm
             }
+        }
+
+        insert(vocabulary)
+        for dictionary in customDictionaries where dictionary.linkedStyles.contains(targetStyle) {
+            insert(dictionary.entries)
         }
         return merged
     }
@@ -289,14 +304,20 @@ public struct DictationConfig: Codable, Equatable, Sendable {
         vocabulary.count + customDictionaries.reduce(0) { $0 + $1.entries.count }
     }
 
-    /// Valid voice snippets mapped as `Spoken Trigger -> Exact Replacement`.
+    /// Valid voice snippets mapped as `Spoken Trigger -> Exact Replacement` (deduplicated case-insensitively).
     public var effectiveSnippets: [String: String] {
         var result: [String: String] = [:]
+        var canonicalTriggerByLower: [String: String] = [:]
         for snippet in snippets {
             let trigger = snippet.trigger.trimmingCharacters(in: .whitespacesAndNewlines)
             let expansion = snippet.expansion.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !trigger.isEmpty, !expansion.isEmpty else { continue }
+            let key = trigger.precomposedStringWithCanonicalMapping.lowercased()
+            if let prior = canonicalTriggerByLower[key], prior != trigger {
+                result.removeValue(forKey: prior)
+            }
             result[trigger] = expansion
+            canonicalTriggerByLower[key] = trigger
         }
         return result
     }
@@ -340,20 +361,50 @@ public struct DictationHistoryItem: Codable, Identifiable, Equatable, Sendable {
 
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
-        self.id = try container.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
-        self.createdAt = try container.decodeIfPresent(Date.self, forKey: .createdAt) ?? Date()
-        self.rawTranscript = try container.decodeIfPresent(String.self, forKey: .rawTranscript) ?? ""
-        self.cleanedText = try container.decodeIfPresent(String.self, forKey: .cleanedText) ?? ""
+        self.id = (try? container.decodeIfPresent(UUID.self, forKey: .id)) ?? UUID()
+        self.createdAt = (try? container.decodeIfPresent(Date.self, forKey: .createdAt)) ?? Date()
+        self.rawTranscript = (try? container.decodeIfPresent(String.self, forKey: .rawTranscript)) ?? ""
+        self.cleanedText = (try? container.decodeIfPresent(String.self, forKey: .cleanedText)) ?? ""
         if let rawEngine = try? container.decodeIfPresent(String.self, forKey: .transcriptionEngine) {
             self.transcriptionEngine = TranscriptionEngine(rawValue: rawEngine)
         } else {
             self.transcriptionEngine = nil
         }
         self.provider = (try? container.decodeIfPresent(CleanupProvider.self, forKey: .provider)) ?? .applePrivateCloud
-        self.model = try container.decodeIfPresent(String.self, forKey: .model) ?? ""
-        self.transcriptionMs = try container.decodeIfPresent(Int.self, forKey: .transcriptionMs) ?? 0
-        self.cleanupMs = try container.decodeIfPresent(Int.self, forKey: .cleanupMs) ?? 0
-        self.cachedInputTokens = try container.decodeIfPresent(Int.self, forKey: .cachedInputTokens)
+        self.model = (try? container.decodeIfPresent(String.self, forKey: .model)) ?? ""
+        self.transcriptionMs = (try? container.decodeIfPresent(Int.self, forKey: .transcriptionMs)) ?? 0
+        self.cleanupMs = (try? container.decodeIfPresent(Int.self, forKey: .cleanupMs)) ?? 0
+        self.cachedInputTokens = try? container.decodeIfPresent(Int.self, forKey: .cachedInputTokens)
+    }
+}
+
+/// Decodes a JSON array element-by-element so a single malformed item never wipes out valid siblings.
+struct LossyCodableArray<Element: Decodable>: Decodable {
+    let elements: [Element]
+
+    private struct IgnoredValue: Decodable {}
+
+    init(from decoder: Decoder) throws {
+        var container = try decoder.unkeyedContainer()
+        var decoded: [Element] = []
+        if let count = container.count {
+            decoded.reserveCapacity(count)
+        }
+        while !container.isAtEnd {
+            let indexBefore = container.currentIndex
+            if (try? container.decodeNil()) == true {
+                continue
+            }
+            if let element = try? container.decode(Element.self) {
+                decoded.append(element)
+            } else {
+                _ = try? container.decode(IgnoredValue.self)
+            }
+            if container.currentIndex == indexBefore {
+                break
+            }
+        }
+        self.elements = decoded
     }
 }
 
@@ -391,6 +442,7 @@ public struct CursorContext: Equatable, Sendable {
         guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return "" }
         let lines = text.split(separator: "\n", omittingEmptySubsequences: false)
         let recentLines = lines.suffix(2).joined(separator: "\n")
+        guard !recentLines.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return "" }
         guard recentLines.count > maxCharacters else {
             return recentLines
         }
@@ -401,7 +453,7 @@ public struct CursorContext: Equatable, Sendable {
                 return String(afterWS)
             }
         }
-        return slice
+        return slice.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "" : slice
     }
 
     private static func boundedPrefix(_ text: String, maxCharacters: Int) -> String {
@@ -409,6 +461,7 @@ public struct CursorContext: Equatable, Sendable {
         let firstLine = text.split(separator: "\n", maxSplits: 1, omittingEmptySubsequences: false)
             .first
             .map(String.init) ?? text
+        guard !firstLine.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return "" }
         guard firstLine.count > maxCharacters else {
             return firstLine
         }
@@ -419,7 +472,7 @@ public struct CursorContext: Equatable, Sendable {
                 return beforeWS
             }
         }
-        return slice
+        return slice.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "" : slice
     }
 }
 

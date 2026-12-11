@@ -32,7 +32,7 @@ public struct ClearDictTemplate: Codable, Equatable, Identifiable, Sendable {
     }
 
     public struct SnippetEntry: Codable, Equatable, Sendable, Identifiable {
-        public var id: String { trigger.lowercased() }
+        public var id: String { ClearDictTemplate.normalizedKey(trigger) }
         public var trigger: String
         public var expansion: String
 
@@ -71,6 +71,27 @@ public struct ClearDictTemplate: Codable, Equatable, Identifiable, Sendable {
     public var entries: [String: String]
     public var snippets: [SnippetEntry]
 
+    private init(
+        validatedID: UUID,
+        formatVersion: Int,
+        kind: Kind,
+        name: String,
+        linkedStyles: [DictationStyle],
+        sanitizedEntries: [String: String],
+        sanitizedSnippets: [SnippetEntry]
+    ) {
+        self.id = validatedID
+        self.formatVersion = formatVersion
+        self.kind = kind
+        let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.name = trimmedName.isEmpty
+            ? (kind == .snippets ? "Voice Snippets" : "Shared Dictionary")
+            : trimmedName
+        self.linkedStyles = CustomDictionary.normalizedStyles(linkedStyles)
+        self.entries = sanitizedEntries
+        self.snippets = sanitizedSnippets
+    }
+
     public init(
         id: UUID = UUID(),
         formatVersion: Int = currentFormatVersion,
@@ -80,16 +101,15 @@ public struct ClearDictTemplate: Codable, Equatable, Identifiable, Sendable {
         entries: [String: String] = [:],
         snippets: [SnippetEntry] = []
     ) {
-        self.id = id
-        self.formatVersion = formatVersion
-        self.kind = kind
-        let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        self.name = trimmedName.isEmpty
-            ? (kind == .snippets ? "Voice Snippets" : "Shared Dictionary")
-            : trimmedName
-        self.linkedStyles = CustomDictionary.normalizedStyles(linkedStyles)
-        self.entries = Self.sanitizeEntries(entries)
-        self.snippets = Self.sanitizeSnippets(snippets)
+        self.init(
+            validatedID: id,
+            formatVersion: formatVersion,
+            kind: kind,
+            name: name,
+            linkedStyles: linkedStyles,
+            sanitizedEntries: Self.sanitizeEntries(entries),
+            sanitizedSnippets: Self.sanitizeSnippets(snippets)
+        )
     }
 
     public static func dictionary(
@@ -147,8 +167,9 @@ public struct ClearDictTemplate: Codable, Equatable, Identifiable, Sendable {
     }
 
     public var suggestedFileName: String {
+        let precomposed = name.precomposedStringWithCanonicalMapping
         let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: " -_"))
-        let cleanedScalars = name.unicodeScalars.map { allowed.contains($0) ? Character($0) : " " }
+        let cleanedScalars = precomposed.unicodeScalars.map { allowed.contains($0) ? Character($0) : " " }
         let collapsed = String(cleanedScalars)
             .split(whereSeparator: { $0.isWhitespace })
             .joined(separator: "-")
@@ -171,7 +192,10 @@ public struct ClearDictTemplate: Codable, Equatable, Identifiable, Sendable {
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         let version = try container.decodeIfPresent(Int.self, forKey: .formatVersion) ?? Self.currentFormatVersion
-        guard version >= 1, version <= Self.currentFormatVersion else {
+        guard version >= 1 else {
+            throw ClearDictTemplateError.invalidFormat
+        }
+        guard version <= Self.currentFormatVersion else {
             throw ClearDictTemplateError.unsupportedVersion(version)
         }
 
@@ -196,12 +220,13 @@ public struct ClearDictTemplate: Codable, Equatable, Identifiable, Sendable {
         let decodedName = try container.decodeIfPresent(String.self, forKey: .name) ?? ""
 
         self.init(
+            validatedID: UUID(),
             formatVersion: version,
             kind: decodedKind,
             name: decodedName,
             linkedStyles: decodedStyles,
-            entries: decodedKind == .dictionary ? cleanEntries : [:],
-            snippets: decodedKind == .snippets ? cleanSnippets : []
+            sanitizedEntries: decodedKind == .dictionary ? cleanEntries : [:],
+            sanitizedSnippets: decodedKind == .snippets ? cleanSnippets : []
         )
 
         if self.itemCount == 0 {
@@ -254,16 +279,18 @@ public struct ClearDictTemplate: Codable, Equatable, Identifiable, Sendable {
                 url.stopAccessingSecurityScopedResource()
             }
         }
-        if let values = try? url.resourceValues(forKeys: [.fileSizeKey]),
-           let fileSize = values.fileSize,
-           fileSize > maxImportBytes {
-            throw ClearDictTemplateError.fileTooLarge
-        }
+        // Read at most `maxImportBytes + 1` bytes via FileHandle so symlinks or unmaterialized
+        // File Provider URLs cannot trigger an unbounded RAM spike before size validation.
         let data: Data
         do {
-            data = try Data(contentsOf: url)
+            let handle = try FileHandle(forReadingFrom: url)
+            defer { try? handle.close() }
+            data = try handle.read(upToCount: maxImportBytes + 1) ?? Data()
         } catch {
             throw ClearDictTemplateError.unreadableFile
+        }
+        if data.count > maxImportBytes {
+            throw ClearDictTemplateError.fileTooLarge
         }
         return try decode(from: data)
     }
@@ -275,18 +302,23 @@ public struct ClearDictTemplate: Codable, Equatable, Identifiable, Sendable {
         into existing: [String: String],
         overwriteExisting: Bool = false
     ) -> MergeSummary {
-        var existingByLower: [String: (key: String, value: String)] = [:]
-        existingByLower.reserveCapacity(existing.count)
-        for (k, v) in existing {
-            existingByLower[k.lowercased()] = (k, v)
+        var existingByKey: [String: [(key: String, value: String)]] = [:]
+        existingByKey.reserveCapacity(existing.count)
+        for key in existing.keys.sorted() {
+            let norm = Self.normalizedKey(key)
+            existingByKey[norm, default: []].append((key, existing[key] ?? ""))
         }
 
         var added = 0
         var updated = 0
         var unchanged = 0
-        for (term, rule) in entries {
-            if let match = existingByLower[term.lowercased()] {
-                if overwriteExisting && (match.key != term || match.value != rule) {
+        for (term, rule) in sortedEntries {
+            let norm = Self.normalizedKey(term)
+            if let matches = existingByKey[norm], !matches.isEmpty {
+                let alreadyExactSingle = matches.count == 1
+                    && matches[0].key == term
+                    && matches[0].value == rule
+                if overwriteExisting && !alreadyExactSingle {
                     updated += 1
                 } else {
                     unchanged += 1
@@ -309,24 +341,24 @@ public struct ClearDictTemplate: Codable, Equatable, Identifiable, Sendable {
         overwriteExisting: Bool = false
     ) -> [String: String] {
         var result = existing
-        var existingKeysByLower: [String: String] = [:]
-        existingKeysByLower.reserveCapacity(existing.count)
-        for key in existing.keys {
-            existingKeysByLower[key.lowercased()] = key
+        var existingKeysByNorm: [String: [String]] = [:]
+        existingKeysByNorm.reserveCapacity(existing.count)
+        for key in existing.keys.sorted() {
+            existingKeysByNorm[Self.normalizedKey(key), default: []].append(key)
         }
 
         for (term, rule) in sortedEntries {
-            let lower = term.lowercased()
-            if let matchedKey = existingKeysByLower[lower] {
+            let norm = Self.normalizedKey(term)
+            if let matchedKeys = existingKeysByNorm[norm], !matchedKeys.isEmpty {
                 guard overwriteExisting else { continue }
-                if matchedKey != term {
+                for matchedKey in matchedKeys where matchedKey != term {
                     result.removeValue(forKey: matchedKey)
                 }
                 result[term] = rule
-                existingKeysByLower[lower] = term
+                existingKeysByNorm[norm] = [term]
             } else {
                 result[term] = rule
-                existingKeysByLower[lower] = term
+                existingKeysByNorm[norm] = [term]
             }
         }
         return result
@@ -337,18 +369,22 @@ public struct ClearDictTemplate: Codable, Equatable, Identifiable, Sendable {
         into existing: [DictationSnippet],
         overwriteExisting: Bool = false
     ) -> MergeSummary {
-        var existingByLower: [String: DictationSnippet] = [:]
-        existingByLower.reserveCapacity(existing.count)
+        var existingByKey: [String: [DictationSnippet]] = [:]
+        existingByKey.reserveCapacity(existing.count)
         for item in existing {
-            existingByLower[item.trigger.lowercased()] = item
+            existingByKey[Self.normalizedKey(item.trigger), default: []].append(item)
         }
 
         var added = 0
         var updated = 0
         var unchanged = 0
-        for incoming in snippets {
-            if let match = existingByLower[incoming.trigger.lowercased()] {
-                if overwriteExisting && (match.trigger != incoming.trigger || match.expansion != incoming.expansion) {
+        for incoming in sortedSnippets {
+            let norm = Self.normalizedKey(incoming.trigger)
+            if let matches = existingByKey[norm], !matches.isEmpty {
+                let alreadyExactSingle = matches.count == 1
+                    && matches[0].trigger == incoming.trigger
+                    && matches[0].expansion == incoming.expansion
+                if overwriteExisting && !alreadyExactSingle {
                     updated += 1
                 } else {
                     unchanged += 1
@@ -371,15 +407,34 @@ public struct ClearDictTemplate: Codable, Equatable, Identifiable, Sendable {
         overwriteExisting: Bool = false
     ) -> [DictationSnippet] {
         var result = existing
+        var firstIndexByKey: [String: Int] = [:]
+        firstIndexByKey.reserveCapacity(existing.count)
+        for (index, item) in result.enumerated() {
+            let norm = Self.normalizedKey(item.trigger)
+            if firstIndexByKey[norm] == nil {
+                firstIndexByKey[norm] = index
+            }
+        }
+
+        var duplicateIndicesToRemove = Set<Int>()
         for incoming in sortedSnippets {
-            if let idx = result.firstIndex(where: {
-                $0.trigger.localizedCaseInsensitiveCompare(incoming.trigger) == .orderedSame
-            }) {
+            let norm = Self.normalizedKey(incoming.trigger)
+            if let idx = firstIndexByKey[norm] {
                 guard overwriteExisting else { continue }
                 result[idx].trigger = incoming.trigger
                 result[idx].expansion = incoming.expansion
+                // Mark any extra case-colliding existing duplicates for removal.
+                for otherIdx in (idx + 1)..<result.count where Self.normalizedKey(result[otherIdx].trigger) == norm {
+                    duplicateIndicesToRemove.insert(otherIdx)
+                }
             } else {
+                firstIndexByKey[norm] = result.count
                 result.append(DictationSnippet(trigger: incoming.trigger, expansion: incoming.expansion))
+            }
+        }
+        if !duplicateIndicesToRemove.isEmpty {
+            result = result.enumerated().compactMap { idx, item in
+                duplicateIndicesToRemove.contains(idx) ? nil : item
             }
         }
         return result
@@ -387,20 +442,33 @@ public struct ClearDictTemplate: Codable, Equatable, Identifiable, Sendable {
 
     // MARK: - Sanitization
 
+    static func normalizedKey(_ text: String) -> String {
+        text.trimmingCharacters(in: .whitespacesAndNewlines)
+            .precomposedStringWithCanonicalMapping
+            .lowercased()
+    }
+
     private static func sanitizeEntries(_ raw: [String: String]) -> [String: String] {
         var result: [String: String] = [:]
         result.reserveCapacity(raw.count)
-        var keysByLower: [String: String] = [:]
+        var keysByNorm: [String: String] = [:]
         for key in raw.keys.sorted() {
             let cleanKey = key.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !cleanKey.isEmpty else { continue }
             let cleanValue = (raw[key] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-            let lower = cleanKey.lowercased()
-            if let prior = keysByLower[lower], prior != cleanKey {
-                result.removeValue(forKey: prior)
+            let norm = normalizedKey(cleanKey)
+            if let prior = keysByNorm[norm] {
+                let priorValue = result[prior] ?? ""
+                // Prefer preserving an entry with a non-empty rule when keys differ only by case.
+                if !priorValue.isEmpty && cleanValue.isEmpty {
+                    continue
+                }
+                if prior != cleanKey {
+                    result.removeValue(forKey: prior)
+                }
             }
             result[cleanKey] = cleanValue
-            keysByLower[lower] = cleanKey
+            keysByNorm[norm] = cleanKey
         }
         return result
     }
@@ -408,15 +476,17 @@ public struct ClearDictTemplate: Codable, Equatable, Identifiable, Sendable {
     private static func sanitizeSnippets(_ raw: [SnippetEntry]) -> [SnippetEntry] {
         var result: [SnippetEntry] = []
         result.reserveCapacity(raw.count)
+        var indexByNorm: [String: Int] = [:]
+        indexByNorm.reserveCapacity(raw.count)
         for entry in raw {
             let trigger = entry.trigger.trimmingCharacters(in: .whitespacesAndNewlines)
             let expansion = entry.expansion.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !trigger.isEmpty, !expansion.isEmpty else { continue }
-            if let idx = result.firstIndex(where: {
-                $0.trigger.localizedCaseInsensitiveCompare(trigger) == .orderedSame
-            }) {
+            let norm = normalizedKey(trigger)
+            if let idx = indexByNorm[norm] {
                 result[idx] = SnippetEntry(trigger: trigger, expansion: expansion)
             } else {
+                indexByNorm[norm] = result.count
                 result.append(SnippetEntry(trigger: trigger, expansion: expansion))
             }
         }

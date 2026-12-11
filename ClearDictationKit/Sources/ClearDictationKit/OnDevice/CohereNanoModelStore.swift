@@ -221,7 +221,7 @@ public enum CohereNanoModelStore {
         }
 
         public static func current() -> KeyboardMemorySnapshot {
-            #if os(macOS)
+            #if os(macOS) || targetEnvironment(simulator)
             return KeyboardMemorySnapshot(footprint: 0, available: 0, neural: 0)
             #else
             var info = task_vm_info_data_t()
@@ -296,6 +296,15 @@ public enum CohereNanoModelStore {
 
     private static let aneVerifiedSHAKey = "cleardictation.cohereNano.aneVerifiedSHA"
 
+    /// Combines the model SHA-256 with the host OS build string so iOS updates that invalidate
+    /// `aned`'s plan cache trigger a fresh companion-app warm-up.
+    public static func aneVerificationToken(
+        for sha256: String = release.sha256,
+        osVersion: String = ProcessInfo.processInfo.operatingSystemVersionString
+    ) -> String {
+        "\(sha256)|\(osVersion)"
+    }
+
     private static var sharedDefaults: UserDefaults {
         UserDefaults(suiteName: ClearDictationConstants.appGroupID) ?? .standard
     }
@@ -305,7 +314,7 @@ public enum CohereNanoModelStore {
         defaults: UserDefaults? = nil
     ) -> Bool {
         let store = defaults ?? sharedDefaults
-        return store.string(forKey: aneVerifiedSHAKey) == sha256
+        return store.string(forKey: aneVerifiedSHAKey) == aneVerificationToken(for: sha256)
     }
 
     public static func markANEPlanVerified(
@@ -313,7 +322,7 @@ public enum CohereNanoModelStore {
         defaults: UserDefaults? = nil
     ) {
         let store = defaults ?? sharedDefaults
-        store.set(sha256, forKey: aneVerifiedSHAKey)
+        store.set(aneVerificationToken(for: sha256), forKey: aneVerifiedSHAKey)
     }
 
     public static func clearANEPlanVerification(defaults: UserDefaults? = nil) {
@@ -336,7 +345,9 @@ public enum CohereNanoModelStore {
             mem = .current()
             #endif
         }
-        guard mem.available > 0 else { return true }
+        // Only treat an all-zero telemetry snapshot (macOS/simulator) as unconstrained; on a real
+        // iOS device, `footprint > 0 && available == 0` means the process is at/over its Jetsam cap.
+        guard !(mem.footprint == 0 && mem.available == 0) else { return true }
         return mem.limit >= minimumKeyboardProcessLimit && mem.available >= minimumKeyboardLoadHeadroom
     }
 
@@ -356,7 +367,7 @@ public enum CohereNanoModelStore {
             mem = .current()
             #endif
         }
-        guard mem.available > 0 else { return true }
+        guard !(mem.footprint == 0 && mem.available == 0) else { return true }
         let audioHeadroom = UInt64(max(0, audioSeconds) * Double(keyboardAudioCostPerSecondBytes))
         let requiredAvailable = minimumKeyboardTranscribeHeadroom &+ audioHeadroom
         return mem.limit >= minimumKeyboardProcessLimit && mem.available >= requiredAvailable
@@ -365,11 +376,11 @@ public enum CohereNanoModelStore {
     // MARK: - File & Checksum Utilities
 
     public static func fileSize(of url: URL) -> Int64? {
-        guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
-              let size = attrs[.size] as? NSNumber else {
+        guard let values = try? url.resourceValues(forKeys: [.fileSizeKey]),
+              let size = values.fileSize else {
             return nil
         }
-        return size.int64Value
+        return Int64(size)
     }
 
     public static func bytesOnDisk(at url: URL) -> Int64 {
@@ -496,6 +507,7 @@ public struct CohereNanoLoadGuard: Sendable {
     private var defaults: UserDefaults { store.defaults }
 
     private var loadingKey: String { "\(keyPrefix).loading" }
+    private var loadingBuildKey: String { "\(keyPrefix).loadingBuild" }
     private var interruptionsKey: String { "\(keyPrefix).interruptions" }
     private var interruptedKey: String { "\(keyPrefix).interrupted" }
     private var interruptedAtKey: String { "\(keyPrefix).interruptedAt" }
@@ -533,7 +545,14 @@ public struct CohereNanoLoadGuard: Sendable {
     public func noteLaunch() {
         let store = defaults
         guard store.bool(forKey: loadingKey) else { return }
+        let recordedLoadingBuild = store.string(forKey: loadingBuildKey)
         store.set(false, forKey: loadingKey)
+        store.removeObject(forKey: loadingBuildKey)
+        // Do not attribute an interrupted load from an older app build to a freshly updated build.
+        if !currentBuild.isEmpty, let recordedLoadingBuild, !recordedLoadingBuild.isEmpty, recordedLoadingBuild != currentBuild {
+            clearInterruptionState()
+            return
+        }
         let count = store.integer(forKey: interruptionsKey) + 1
         store.set(count, forKey: interruptionsKey)
         if count >= Self.interruptionThreshold {
@@ -544,18 +563,25 @@ public struct CohereNanoLoadGuard: Sendable {
     }
 
     public func beginLoad() {
-        defaults.set(true, forKey: loadingKey)
+        let store = defaults
+        store.set(true, forKey: loadingKey)
+        if !currentBuild.isEmpty {
+            store.set(currentBuild, forKey: loadingBuildKey)
+        }
     }
 
     /// Clears the in-flight `loading` flag when the keyboard dismisses cleanly so a routine iOS
     /// background extension termination afterward is not misclassified as a Jetsam OOM crash.
     public func markCleanDismissal() {
-        defaults.set(false, forKey: loadingKey)
+        let store = defaults
+        store.set(false, forKey: loadingKey)
+        store.removeObject(forKey: loadingBuildKey)
     }
 
     public func finishLoad(succeeded: Bool) {
         let store = defaults
         store.set(false, forKey: loadingKey)
+        store.removeObject(forKey: loadingBuildKey)
         if succeeded {
             clearInterruptionState()
         }
@@ -564,6 +590,7 @@ public struct CohereNanoLoadGuard: Sendable {
     public func reset() {
         let store = defaults
         store.removeObject(forKey: loadingKey)
+        store.removeObject(forKey: loadingBuildKey)
         store.removeObject(forKey: diagnosticKey)
         clearInterruptionState()
     }

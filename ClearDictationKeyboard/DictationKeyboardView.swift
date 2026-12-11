@@ -19,8 +19,21 @@ struct DictationKeyboardView: View {
     private static let cancelWidth: CGFloat = 34
     private static let doneWidth: CGFloat = 66
 
+    private var resolvedIsDark: Bool {
+        switch viewModel.keyboardAppearance {
+        case .dark:
+            true
+        case .light:
+            false
+        case .default:
+            colorScheme == .dark
+        @unknown default:
+            colorScheme == .dark
+        }
+    }
+
     private var palette: KeyboardChromePalette {
-        KeyboardChromePalette(isDark: colorScheme == .dark)
+        KeyboardChromePalette(isDark: resolvedIsDark)
     }
 
     private var isStageActive: Bool {
@@ -51,9 +64,10 @@ struct DictationKeyboardView: View {
             }
             .frame(width: proxy.size.width, height: proxy.size.height, alignment: .top)
         }
-        .ignoresSafeArea(.container, edges: viewModel.needsInputModeSwitchKey ? .bottom : [])
+        .ignoresSafeArea(.container, edges: (viewModel.needsInputModeSwitchKey && !viewModel.isPadIdiom) ? .bottom : [])
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(Color.clear)
+        .environment(\.colorScheme, resolvedIsDark ? .dark : .light)
         .onChange(of: viewModel.state) { _, newState in
             if showStyleTray && (newState.isActiveCapture || newState.isProcessing || isErrorState(newState)) {
                 showStyleTray = false
@@ -75,13 +89,13 @@ struct DictationKeyboardView: View {
         let p = palette
         let trayVisible = showStyleTray && viewModel.config.provider != .off
         return ZStack {
-            defaultTopBar(palette: p, horizontalInset: horizontalInset)
-                .opacity(trayVisible ? 0 : 1)
-                .allowsHitTesting(!trayVisible)
-
-            styleTrayBar(palette: p, horizontalInset: horizontalInset)
-                .opacity(trayVisible ? 1 : 0)
-                .allowsHitTesting(trayVisible)
+            if trayVisible {
+                styleTrayBar(palette: p, horizontalInset: horizontalInset)
+                    .transition(.opacity)
+            } else {
+                defaultTopBar(palette: p, horizontalInset: horizontalInset)
+                    .transition(.opacity)
+            }
         }
         .frame(height: Self.topBarHeight)
         .animation(reduceMotion ? .easeInOut(duration: 0.16) : .spring(duration: 0.24, bounce: 0), value: trayVisible)
@@ -110,6 +124,7 @@ struct DictationKeyboardView: View {
             Spacer(minLength: 4)
 
             trailingActions(palette: p)
+                .layoutPriority(1)
         }
         .padding(.horizontal, horizontalInset)
         .frame(height: Self.topBarHeight)
@@ -191,15 +206,17 @@ struct DictationKeyboardView: View {
 
         case .error(let message):
             Text(message)
-                .font(.system(size: 13, weight: .medium))
+                .font(.system(size: 12.5, weight: .medium))
                 .foregroundStyle(p.danger)
-                .lineLimit(1)
+                .lineLimit(2)
+                .minimumScaleFactor(0.82)
                 .truncationMode(.tail)
         }
     }
 
     @ViewBuilder
     private func trailingActions(palette p: KeyboardChromePalette) -> some View {
+        let canAdjustStyleOrLanguage = !isStageActive && viewModel.setupIssue == nil
         if case .error = viewModel.state {
             HStack(spacing: 6) {
                 if viewModel.canRetryLastCapture {
@@ -208,6 +225,8 @@ struct DictationKeyboardView: View {
                     } label: {
                         Text("Retry")
                             .font(.system(size: 13, weight: .medium))
+                            .lineLimit(1)
+                            .fixedSize()
                             .foregroundStyle(p.textBase)
                             .padding(.horizontal, 10)
                             .frame(height: 26)
@@ -224,6 +243,8 @@ struct DictationKeyboardView: View {
                         .foregroundStyle(p.textMuted)
                         .frame(width: 26, height: 26)
                         .background(p.chipIdleFill, in: Circle())
+                        .frame(width: 32, height: 36)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("Dismiss error")
@@ -237,6 +258,8 @@ struct DictationKeyboardView: View {
                         } label: {
                             Text("Paste")
                                 .font(.system(size: 13, weight: .medium))
+                                .lineLimit(1)
+                                .fixedSize()
                                 .foregroundStyle(p.textBase)
                                 .padding(.horizontal, 10)
                                 .frame(height: 26)
@@ -252,6 +275,8 @@ struct DictationKeyboardView: View {
                                 .foregroundStyle(p.textMuted)
                                 .frame(width: 24, height: 26)
                                 .background(p.chipIdleFill, in: Circle())
+                                .frame(width: 28, height: 36)
+                                .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
                         .accessibilityLabel("Dismiss held dictation")
@@ -262,6 +287,8 @@ struct DictationKeyboardView: View {
                     } label: {
                         Text("Undo")
                             .font(.system(size: 13, weight: .medium))
+                            .lineLimit(1)
+                            .fixedSize()
                             .foregroundStyle(p.textMuted)
                             .padding(.horizontal, 9)
                             .frame(height: 26)
@@ -272,6 +299,8 @@ struct DictationKeyboardView: View {
 
                 if viewModel.config.provider == .off {
                     languageSegmentedSwitch(palette: p, closesStyleTray: false)
+                        .disabled(!canAdjustStyleOrLanguage)
+                        .opacity(canAdjustStyleOrLanguage ? 1 : 0.45)
                 } else {
                     Button {
                         showStyleTray = true
@@ -280,6 +309,8 @@ struct DictationKeyboardView: View {
                             if viewModel.activeLanguage != .english {
                                 Text(viewModel.activeLanguage.rawValue.uppercased())
                                     .font(.system(size: 11, weight: .semibold))
+                                    .lineLimit(1)
+                                    .fixedSize()
                                     .foregroundStyle(p.textBase)
                                     .padding(.horizontal, 5)
                                     .padding(.vertical, 2)
@@ -288,15 +319,19 @@ struct DictationKeyboardView: View {
                             Text(viewModel.config.style.displayName)
                                 .font(.system(size: 13, weight: .medium))
                                 .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
                             Image(systemName: "chevron.down")
                                 .font(.system(size: 10, weight: .medium))
                                 .foregroundStyle(p.textMuted)
                         }
                         .foregroundStyle(p.textMuted)
                         .padding(.horizontal, 8)
-                        .frame(height: 26)
+                        .frame(height: 32)
+                        .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
+                    .disabled(!canAdjustStyleOrLanguage)
+                    .opacity(canAdjustStyleOrLanguage ? 1 : 0.45)
                     .accessibilityLabel("Style: \(viewModel.config.style.displayName), Language: \(viewModel.activeLanguage.displayName)")
                 }
             }
@@ -358,6 +393,7 @@ struct DictationKeyboardView: View {
                                 .background(active ? p.chipActiveFill : p.chipIdleFill, in: Capsule())
                         }
                         .buttonStyle(.plain)
+                        .accessibilityAddTraits(active ? .isSelected : [])
                     }
                 }
                 .padding(.leading, 2)
@@ -492,6 +528,7 @@ struct DictationKeyboardView: View {
             // Keep hit testing active while a Hold-to-Talk finger is still down so SwiftUI
             // does not cancel the DragGesture the moment `state` enters `.connecting`.
             .allowsHitTesting(showIdle || isPressingDictate)
+            .accessibilityHidden(!showIdle)
 
             // Active controls: Cancel (left) and Spinner / Done (right)
             if showCancel {
@@ -513,6 +550,7 @@ struct DictationKeyboardView: View {
                     if showConnecting {
                         ProgressView()
                             .controlSize(.small)
+                            .tint(p.textBase)
                             .frame(width: Self.doneWidth, height: Self.controlHeight)
                     } else if showRecording {
                         Button {
@@ -540,6 +578,7 @@ struct DictationKeyboardView: View {
     private func utilityRow(layout: KeyboardUtilityLayout) -> some View {
         let p = palette
         let canUndo = viewModel.canUndoLastDictation && !isStageActive
+        let keysLockedForStreaming = viewModel.hasStreamedPartialText
         return HStack(spacing: layout.keySpacing) {
             if layout.showsBottomUndoAndGlobe {
                 Button {
@@ -557,10 +596,14 @@ struct DictationKeyboardView: View {
                 InputModeSwitchKey(
                     isDark: p.isDark,
                     glyphPointSize: layout.glyphPointSize,
-                    cornerRadius: layout.cornerRadius
-                ) { fromView, event in
-                    viewModel.handleInputModeList(from: fromView, with: event)
-                }
+                    cornerRadius: layout.cornerRadius,
+                    onTouchEvent: { fromView, event in
+                        viewModel.handleInputModeList(from: fromView, with: event)
+                    },
+                    onActivate: {
+                        viewModel.advanceToNextInputMode()
+                    }
+                )
                 .frame(width: layout.globeWidth, height: layout.keyHeight)
             }
 
@@ -569,11 +612,12 @@ struct DictationKeyboardView: View {
             } label: {
                 Text("space")
                     .font(.system(size: 15, weight: .regular))
-                    .foregroundStyle(p.textMuted)
+                    .foregroundStyle(keysLockedForStreaming ? p.textMuted.opacity(0.42) : p.textMuted)
                     .frame(maxWidth: .infinity)
                     .frame(height: layout.keyHeight)
             }
-            .buttonStyle(PlainKeycapStyle(palette: p, cornerRadius: layout.cornerRadius))
+            .buttonStyle(PlainKeycapStyle(palette: p, cornerRadius: layout.cornerRadius, isDimmed: keysLockedForStreaming))
+            .disabled(keysLockedForStreaming)
             .accessibilityLabel("Space")
 
             Button {
@@ -581,10 +625,11 @@ struct DictationKeyboardView: View {
             } label: {
                 Image(systemName: "return")
                     .font(.system(size: max(15, layout.glyphPointSize - 1), weight: .medium))
-                    .foregroundStyle(p.textBase)
+                    .foregroundStyle(keysLockedForStreaming ? p.textMuted.opacity(0.42) : p.textBase)
                     .frame(width: layout.returnWidth, height: layout.keyHeight)
             }
-            .buttonStyle(PlainKeycapStyle(palette: p, cornerRadius: layout.cornerRadius))
+            .buttonStyle(PlainKeycapStyle(palette: p, cornerRadius: layout.cornerRadius, isDimmed: keysLockedForStreaming))
+            .disabled(keysLockedForStreaming)
             .accessibilityLabel("Return")
 
             RepeatingBackspaceKey(
@@ -592,7 +637,8 @@ struct DictationKeyboardView: View {
                 width: layout.backspaceWidth,
                 height: layout.keyHeight,
                 glyphPointSize: max(15, layout.glyphPointSize - 1),
-                cornerRadius: layout.cornerRadius
+                cornerRadius: layout.cornerRadius,
+                isDisabled: keysLockedForStreaming
             ) { isRepeat in
                 viewModel.deleteBackward(withHaptic: !isRepeat)
             }
@@ -672,14 +718,16 @@ private struct InputModeSwitchKey: UIViewRepresentable {
     let glyphPointSize: CGFloat
     let cornerRadius: CGFloat
     let onTouchEvent: (UIView, UIEvent) -> Void
+    let onActivate: () -> Void
 
     func makeCoordinator() -> Coordinator {
-        Coordinator(onTouchEvent: onTouchEvent)
+        Coordinator(onTouchEvent: onTouchEvent, onActivate: onActivate)
     }
 
     func makeUIView(context: Context) -> GlobeKeycapButton {
         let button = GlobeKeycapButton(type: .custom)
         button.accessibilityLabel = "Next keyboard"
+        button.onAccessibilityActivate = onActivate
         button.addTarget(
             context.coordinator,
             action: #selector(Coordinator.handleTouch(_:forEvent:)),
@@ -691,24 +739,38 @@ private struct InputModeSwitchKey: UIViewRepresentable {
 
     func updateUIView(_ uiView: GlobeKeycapButton, context: Context) {
         context.coordinator.onTouchEvent = onTouchEvent
+        context.coordinator.onActivate = onActivate
+        uiView.onAccessibilityActivate = onActivate
         uiView.applyStyle(isDark: isDark, glyphPointSize: glyphPointSize, cornerRadius: cornerRadius)
     }
 
     @MainActor
     final class Coordinator: NSObject {
         var onTouchEvent: (UIView, UIEvent) -> Void
+        var onActivate: () -> Void
 
-        init(onTouchEvent: @escaping (UIView, UIEvent) -> Void) {
+        init(
+            onTouchEvent: @escaping (UIView, UIEvent) -> Void,
+            onActivate: @escaping () -> Void
+        ) {
             self.onTouchEvent = onTouchEvent
+            self.onActivate = onActivate
         }
 
-        @objc func handleTouch(_ sender: UIButton, forEvent event: UIEvent) {
-            onTouchEvent(sender, event)
+        @objc func handleTouch(_ sender: UIButton, forEvent event: UIEvent?) {
+            // VoiceOver / Switch Control can fire UIControl actions with `event == nil` or empty touches;
+            // advance input mode directly instead of passing nil to `handleInputModeList(from:with:)`.
+            if let event, event.allTouches?.isEmpty == false {
+                onTouchEvent(sender, event)
+            } else {
+                onActivate()
+            }
         }
     }
 }
 
 private final class GlobeKeycapButton: UIButton {
+    var onAccessibilityActivate: (() -> Void)?
     private var isDarkAppearance = true
     private var currentGlyphPointSize: CGFloat = 0
 
@@ -725,6 +787,11 @@ private final class GlobeKeycapButton: UIButton {
     @available(*, unavailable)
     required init?(coder: NSCoder) {
         fatalError("init(coder:) has not been implemented")
+    }
+
+    override func accessibilityActivate() -> Bool {
+        onAccessibilityActivate?()
+        return true
     }
 
     override var isHighlighted: Bool {
@@ -789,32 +856,42 @@ private struct RepeatingBackspaceKey: View {
     let height: CGFloat
     let glyphPointSize: CGFloat
     let cornerRadius: CGFloat
+    var isDisabled: Bool = false
     let onDelete: (_ isRepeat: Bool) -> Void
 
     @GestureState private var isPressing = false
     @State private var repeatTask: Task<Void, Never>?
 
+    private var hitBounds: CGRect {
+        CGRect(x: -16, y: -16, width: width + 32, height: height + 32)
+    }
+
     var body: some View {
         Image(systemName: "delete.left")
             .font(.system(size: glyphPointSize, weight: .medium))
-            .foregroundStyle(palette.textBase)
+            .foregroundStyle(isDisabled ? palette.textMuted.opacity(0.42) : palette.textBase)
             .frame(width: width, height: height)
             .background(
-                isPressing ? palette.keyPressedFill : palette.keyFill,
+                (isPressing && !isDisabled) ? palette.keyPressedFill : (isDisabled ? palette.keyFill.opacity(0.65) : palette.keyFill),
                 in: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
             )
-            .shadow(color: palette.keyShadow, radius: 0.5, x: 0, y: 1)
+            .shadow(color: palette.keyShadow.opacity(isDisabled ? 0.5 : 1), radius: 0.5, x: 0, y: 1)
             .contentShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+            .allowsHitTesting(!isDisabled)
             .gesture(
                 DragGesture(minimumDistance: 0)
-                    .updating($isPressing) { _, pressing, _ in
-                        if !pressing {
-                            pressing = true
-                        }
+                    .updating($isPressing) { value, pressing, _ in
+                        pressing = hitBounds.contains(value.location)
                     }
             )
+            .onChange(of: isDisabled) { _, disabled in
+                if disabled {
+                    repeatTask?.cancel()
+                    repeatTask = nil
+                }
+            }
             .onChange(of: isPressing) { wasPressing, nowPressing in
-                if !wasPressing && nowPressing {
+                if !wasPressing && nowPressing && !isDisabled {
                     onDelete(false)
                     repeatTask?.cancel()
                     repeatTask = Task { @MainActor in
@@ -837,7 +914,9 @@ private struct RepeatingBackspaceKey: View {
             .accessibilityAddTraits(.isButton)
             .accessibilityLabel("Delete")
             .accessibilityAction {
-                onDelete(false)
+                if !isDisabled {
+                    onDelete(false)
+                }
             }
     }
 }

@@ -217,15 +217,48 @@ public enum AppleOnDeviceTranscriber {
             return candidates.filter { seen.insert($0).inserted }
         }()
 
-        for id in candidateIdentifiers {
-            let locale = Locale(identifier: id)
-            if SpeechTranscriber.isAvailable,
-               let supported = await SpeechTranscriber.supportedLocale(equivalentTo: locale) {
+        // Prefer already-installed SpeechTranscriber locales, then supported SpeechTranscriber locales,
+        // before falling back to DictationTranscriber (installed first, then supported). This avoids
+        // redundant downloads or offline failures when a regional variant (e.g. es-ES/es-MX) is already
+        // installed, and prevents premature downgrade to legacy DictationTranscriber.
+        if SpeechTranscriber.isAvailable {
+            let installedSpeechKeys = Set(
+                await SpeechTranscriber.installedLocales.map { $0.identifier(.bcp47).lowercased() }
+            )
+            var firstSupportedSpeech: Locale?
+            for id in candidateIdentifiers {
+                let locale = Locale(identifier: id)
+                if let supported = await SpeechTranscriber.supportedLocale(equivalentTo: locale) {
+                    if installedSpeechKeys.contains(supported.identifier(.bcp47).lowercased()) {
+                        return .speech(SpeechTranscriber(locale: supported, preset: .transcription), supported)
+                    }
+                    if firstSupportedSpeech == nil {
+                        firstSupportedSpeech = supported
+                    }
+                }
+            }
+            if let supported = firstSupportedSpeech {
                 return .speech(SpeechTranscriber(locale: supported, preset: .transcription), supported)
             }
+        }
+
+        let installedDictationKeys = Set(
+            await DictationTranscriber.installedLocales.map { $0.identifier(.bcp47).lowercased() }
+        )
+        var firstSupportedDictation: Locale?
+        for id in candidateIdentifiers {
+            let locale = Locale(identifier: id)
             if let supported = await DictationTranscriber.supportedLocale(equivalentTo: locale) {
-                return .dictation(DictationTranscriber(locale: supported, preset: .longDictation), supported)
+                if installedDictationKeys.contains(supported.identifier(.bcp47).lowercased()) {
+                    return .dictation(DictationTranscriber(locale: supported, preset: .longDictation), supported)
+                }
+                if firstSupportedDictation == nil {
+                    firstSupportedDictation = supported
+                }
             }
+        }
+        if let supported = firstSupportedDictation {
+            return .dictation(DictationTranscriber(locale: supported, preset: .longDictation), supported)
         }
         throw AppleOnDeviceTranscriberError.unsupportedLanguage(trimmed.isEmpty ? Locale.current.identifier : trimmed)
     }
@@ -296,48 +329,104 @@ public enum AppleOnDeviceTranscriber {
         languageCode: String,
         vocabularyTerms: [String]
     ) async throws -> String {
-        let resolved = try await resolveModule(languageCode: languageCode)
-        try await ensureAssetsInstalled(for: resolved)
-
-        let analyzer = SpeechAnalyzer(
-            modules: [resolved.speechModule],
-            options: SpeechAnalyzer.Options(
-                priority: .userInitiated,
-                modelRetention: .lingering
-            )
-        )
-
-        let cleanTerms = sanitizeVocabularyTerms(vocabularyTerms)
-        if !cleanTerms.isEmpty {
-            let context = AnalysisContext()
-            context.contextualStrings[.general] = cleanTerms
-            try? await analyzer.setContext(context)
+        struct TranscribeCancelState: Sendable {
+            var cancelled = false
+            var analyzer: (any Sendable)?
+            var collector: Task<String, Error>?
+        }
+        let cancelState = OSAllocatedUnfairLock(initialState: TranscribeCancelState())
+        let cancelAnalyzer: @Sendable () -> Void = {
+            let (boxed, collector) = cancelState.withLock { state -> ((any Sendable)?, Task<String, Error>?) in
+                state.cancelled = true
+                let active = state.analyzer
+                let activeCollector = state.collector
+                state.analyzer = nil
+                state.collector = nil
+                return (active, activeCollector)
+            }
+            collector?.cancel()
+            if let analyzer = boxed as? SpeechAnalyzer {
+                Task.detached(priority: .utility) {
+                    await analyzer.cancelAndFinishNow()
+                }
+            }
         }
 
-        let audioFile = try AVAudioFile(forReading: wavURL)
         return try await withTaskCancellationHandler {
-            try await withThrowingTaskGroup(of: String.self) { group in
-                group.addTask {
-                    async let transcript = resolved.collectFinalText()
-                    try await analyzer.start(inputAudioFile: audioFile, finishAfterFile: true)
-                    return try await transcript
+            try await CleanupTimeoutRace.run(
+                timeout: .seconds(20),
+                timeoutError: {
+                    cancelAnalyzer()
+                    return AppleOnDeviceTranscriberError.timedOut
+                },
+                operation: {
+                    let resolved = try await resolveModule(languageCode: languageCode)
+                    try await ensureAssetsInstalled(for: resolved)
+                    try Task.checkCancellation()
+
+                    let analyzer = SpeechAnalyzer(
+                        modules: [resolved.speechModule],
+                        options: SpeechAnalyzer.Options(
+                            priority: .userInitiated,
+                            modelRetention: .lingering
+                        )
+                    )
+                    let alreadyCancelled = cancelState.withLock { state -> Bool in
+                        if state.cancelled || Task.isCancelled {
+                            state.cancelled = true
+                            return true
+                        }
+                        state.analyzer = analyzer
+                        return false
+                    }
+                    if alreadyCancelled {
+                        await analyzer.cancelAndFinishNow()
+                        throw CancellationError()
+                    }
+                    defer {
+                        cancelState.withLock { state in
+                            state.analyzer = nil
+                            state.collector = nil
+                        }
+                    }
+
+                    let cleanTerms = sanitizeVocabularyTerms(vocabularyTerms)
+                    if !cleanTerms.isEmpty {
+                        let context = AnalysisContext()
+                        context.contextualStrings[.general] = cleanTerms
+                        try? await analyzer.setContext(context)
+                    }
+
+                    let audioFile = try AVAudioFile(forReading: wavURL)
+                    let collector = Task {
+                        try await resolved.collectFinalText()
+                    }
+                    defer { collector.cancel() }
+                    let cancelledBeforeStart = cancelState.withLock { state -> Bool in
+                        if state.cancelled || Task.isCancelled {
+                            state.cancelled = true
+                            return true
+                        }
+                        state.collector = collector
+                        return false
+                    }
+                    if cancelledBeforeStart {
+                        collector.cancel()
+                        await analyzer.cancelAndFinishNow()
+                        throw CancellationError()
+                    }
+                    do {
+                        try await analyzer.start(inputAudioFile: audioFile, finishAfterFile: true)
+                    } catch {
+                        collector.cancel()
+                        await analyzer.cancelAndFinishNow()
+                        throw error
+                    }
+                    return try await collector.value
                 }
-                group.addTask {
-                    try await Task.sleep(for: .seconds(20))
-                    await analyzer.cancelAndFinishNow()
-                    throw AppleOnDeviceTranscriberError.timedOut
-                }
-                defer { group.cancelAll() }
-                guard let first = try await group.next() else {
-                    await analyzer.cancelAndFinishNow()
-                    throw AppleOnDeviceTranscriberError.timedOut
-                }
-                return first
-            }
+            )
         } onCancel: {
-            Task {
-                await analyzer.cancelAndFinishNow()
-            }
+            cancelAnalyzer()
         }
     }
 
@@ -468,6 +557,7 @@ public final class AppleSpeechLiveSession: Sendable {
     #if canImport(Speech)
     private struct State: Sendable {
         var closed = false
+        var cancelled = false
         var failed = false
         var analyzerBox: (any Sendable)?
     }
@@ -503,8 +593,11 @@ public final class AppleSpeechLiveSession: Sendable {
                 )
                 activeAnalyzer = analyzer
                 let alreadyCancelled = stateLock.withLock { state -> Bool in
+                    if state.cancelled || Task.isCancelled {
+                        return true
+                    }
                     state.analyzerBox = analyzer
-                    return state.closed && Task.isCancelled
+                    return false
                 }
                 if alreadyCancelled {
                     await analyzer.cancelAndFinishNow()
@@ -529,7 +622,13 @@ public final class AppleSpeechLiveSession: Sendable {
                     throw AppleOnDeviceTranscriberError.assetInstallFailed("No compatible audio format for Apple Speech.")
                 }
 
+                if Task.isCancelled || stateLock.withLock({ $0.cancelled }) {
+                    await analyzer.cancelAndFinishNow()
+                    throw CancellationError()
+                }
+
                 let (analyzerStream, analyzerContinuation) = AsyncStream<AnalyzerInput>.makeStream()
+                defer { analyzerContinuation.finish() }
                 let collector = Task {
                     try await resolved.collectFinalText()
                 }
@@ -603,27 +702,18 @@ public final class AppleSpeechLiveSession: Sendable {
         chunkContinuation.finish()
 
         let task = workerTask
+        let boundedTimeout = max(0.05, timeoutSeconds)
         return try await withTaskCancellationHandler {
-            try await withThrowingTaskGroup(of: String.self) { group in
-                group.addTask {
+            try await CleanupTimeoutRace.run(
+                timeout: .seconds(boundedTimeout),
+                timeoutError: { [weak self] in
+                    self?.cancel()
+                    return AppleOnDeviceTranscriberError.timedOut
+                },
+                operation: {
                     try await task.value
                 }
-                group.addTask {
-                    try await Task.sleep(for: .seconds(timeoutSeconds))
-                    throw AppleOnDeviceTranscriberError.timedOut
-                }
-                defer { group.cancelAll() }
-                do {
-                    guard let result = try await group.next() else {
-                        self.cancel()
-                        throw AppleOnDeviceTranscriberError.timedOut
-                    }
-                    return result
-                } catch {
-                    self.cancel()
-                    throw error
-                }
-            }
+            )
         } onCancel: {
             self.cancel()
         }
@@ -633,6 +723,7 @@ public final class AppleSpeechLiveSession: Sendable {
     public func cancel() {
         let analyzerToCancel: (any Sendable)? = state.withLock { state in
             state.closed = true
+            state.cancelled = true
             let box = state.analyzerBox
             state.analyzerBox = nil
             return box

@@ -193,10 +193,12 @@ struct PlainPrimaryButtonLabel: View {
             }
             Text(title)
                 .font(.subheadline.weight(.semibold))
+                .multilineTextAlignment(.center)
         }
         .foregroundStyle(AppTheme.textContrast)
-        .frame(maxWidth: .infinity)
-        .frame(height: 46)
+        .padding(.horizontal, 14)
+        .padding(.vertical, 12)
+        .frame(maxWidth: .infinity, minHeight: 46)
         .background(
             AppTheme.bgContrast,
             in: RoundedRectangle(cornerRadius: 12, style: .continuous)
@@ -206,22 +208,25 @@ struct PlainPrimaryButtonLabel: View {
 
 struct PlainToastBanner: View {
     let message: String
+    var isError: Bool = false
 
     var body: some View {
         HStack(spacing: 8) {
-            PlainStatusDot(color: AppTheme.success, size: 6)
+            PlainStatusDot(color: isError ? AppTheme.danger : AppTheme.success, size: 6)
             Text(message)
                 .font(.subheadline.weight(.medium))
                 .foregroundStyle(AppTheme.textBase)
+                .lineLimit(2)
+                .multilineTextAlignment(.leading)
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 10)
         .background(
             AppTheme.layer02,
-            in: Capsule()
+            in: RoundedRectangle(cornerRadius: 20, style: .continuous)
         )
         .overlay(
-            Capsule()
+            RoundedRectangle(cornerRadius: 20, style: .continuous)
                 .strokeBorder(AppTheme.borderStrong, lineWidth: 1)
         )
         .shadow(color: Color.black.opacity(0.35), radius: 12, y: 6)

@@ -6,8 +6,10 @@ public final class DictationSettingsStore: @unchecked Sendable {
 
     private enum StorageKey {
         static let config = "clearDictation.config.v1"
+        static let configCorruptBackup = "clearDictation.config.v1.corruptBackup"
         static let history = "clearDictation.history.v1"
         static let heldDictation = "clearDictation.heldDictation.v1"
+        static let keyboardVerifiedFullAccessAt = "clearDictation.keyboardVerifiedFullAccessAt.v1"
     }
 
     private static let maxHistoryItems = 100
@@ -27,12 +29,17 @@ public final class DictationSettingsStore: @unchecked Sendable {
 
     public func loadConfig() -> DictationConfig {
         lock.withLock {
-            guard let data = defaults.data(forKey: StorageKey.config),
-                  let decoded = try? decoder.decode(DictationConfig.self, from: data)
-            else {
+            guard let data = defaults.data(forKey: StorageKey.config) else {
                 return .default
             }
-            return decoded
+            if let decoded = try? decoder.decode(DictationConfig.self, from: data) {
+                return decoded
+            }
+            // Preserve the unreadable raw blob before falling back so unexpected corruption isn't silently lost.
+            if defaults.data(forKey: StorageKey.configCorruptBackup) == nil {
+                defaults.set(data, forKey: StorageKey.configCorruptBackup)
+            }
+            return .default
         }
     }
 
@@ -109,14 +116,30 @@ public final class DictationSettingsStore: @unchecked Sendable {
         }
     }
 
+    /// Records from the keyboard extension (when `hasFullAccess == true`) that the user has both
+    /// enabled Clear Dictation in iOS Settings and granted Allow Full Access (App Group `1C8F.1`).
+    public func recordKeyboardFullAccessVerified(at date: Date = Date()) {
+        lock.withLock {
+            defaults.set(date.timeIntervalSince1970, forKey: StorageKey.keyboardVerifiedFullAccessAt)
+        }
+    }
+
+    /// True once the keyboard extension has opened with Allow Full Access enabled.
+    public func hasVerifiedKeyboardFullAccess() -> Bool {
+        lock.withLock {
+            defaults.double(forKey: StorageKey.keyboardVerifiedFullAccessAt) > 0
+        }
+    }
+
     // MARK: - Private
 
     private func loadHistoryUnlocked() -> [DictationHistoryItem] {
-        guard let data = defaults.data(forKey: StorageKey.history),
-              let decoded = try? decoder.decode([DictationHistoryItem].self, from: data)
-        else {
+        guard let data = defaults.data(forKey: StorageKey.history) else {
             return []
         }
-        return decoded
+        if let decoded = try? decoder.decode(LossyCodableArray<DictationHistoryItem>.self, from: data) {
+            return decoded.elements
+        }
+        return []
     }
 }

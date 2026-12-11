@@ -82,6 +82,7 @@ enum CleanupTimeoutRace {
             var continuation: CheckedContinuation<Value, Error>?
             var pendingResult: Result<Value, Error>?
             var finished = false
+            var progressGeneration: UInt64 = 0
             var workTask: Task<Void, Never>?
             var progressTimer: Task<Void, Never>?
             var totalTimer: Task<Void, Never>?
@@ -138,12 +139,62 @@ enum CleanupTimeoutRace {
             return true
         }
 
+        @discardableResult
+        func resolveTimeout(
+            expectedProgressGeneration: UInt64?,
+            makeError: () -> Error
+        ) -> Bool {
+            let cleanup: (
+                continuation: CheckedContinuation<Value, Error>?,
+                work: Task<Void, Never>?,
+                progress: Task<Void, Never>?,
+                total: Task<Void, Never>?
+            )? = state.withLock { storage in
+                guard !storage.finished else { return nil }
+                if let expectedProgressGeneration,
+                   storage.progressGeneration != expectedProgressGeneration {
+                    return nil
+                }
+                storage.finished = true
+                let cont = storage.continuation
+                storage.continuation = nil
+                let work = storage.workTask
+                let progress = storage.progressTimer
+                let total = storage.totalTimer
+                storage.workTask = nil
+                storage.progressTimer = nil
+                storage.totalTimer = nil
+                return (cont, work, progress, total)
+            }
+            guard let cleanup else { return false }
+            cleanup.progress?.cancel()
+            cleanup.total?.cancel()
+            cleanup.work?.cancel()
+            let error = makeError()
+            if let continuation = cleanup.continuation {
+                continuation.resume(with: .failure(error))
+            } else {
+                let lateContinuation: CheckedContinuation<Value, Error>? = state.withLock { storage in
+                    if let cont = storage.continuation {
+                        storage.continuation = nil
+                        return cont
+                    }
+                    storage.pendingResult = .failure(error)
+                    return nil
+                }
+                lateContinuation?.resume(with: .failure(error))
+            }
+            return true
+        }
+
         func armProgressTimer(
             duration: Duration,
             makeError: @escaping @Sendable () -> Error
         ) {
             let previous: Task<Void, Never>? = state.withLock { storage in
                 guard !storage.finished else { return nil }
+                storage.progressGeneration &+= 1
+                let expectedGen = storage.progressGeneration
                 let prev = storage.progressTimer
                 let next = Task.detached(priority: .userInitiated) { [weak self] in
                     do {
@@ -151,8 +202,11 @@ enum CleanupTimeoutRace {
                     } catch {
                         return
                     }
-                    guard let self else { return }
-                    _ = self.resolve(.failure(makeError()))
+                    guard !Task.isCancelled, let self else { return }
+                    _ = self.resolveTimeout(
+                        expectedProgressGeneration: expectedGen,
+                        makeError: makeError
+                    )
                 }
                 storage.progressTimer = next
                 return prev
@@ -173,8 +227,11 @@ enum CleanupTimeoutRace {
                     } catch {
                         return
                     }
-                    guard let self else { return }
-                    _ = self.resolve(.failure(makeError()))
+                    guard !Task.isCancelled, let self else { return }
+                    _ = self.resolveTimeout(
+                        expectedProgressGeneration: nil,
+                        makeError: makeError
+                    )
                 }
                 storage.totalTimer = next
                 return prev
@@ -247,16 +304,29 @@ enum CleanupTimeoutRace {
         timeoutError: @escaping @Sendable () -> Error,
         operation: @escaping @Sendable () async throws -> Value
     ) async throws -> Value {
-        let policy = CleanupStreamTimeoutPolicy(
-            firstToken: timeout,
-            interChunkStall: timeout,
-            totalCeiling: timeout
-        )
-        return try await run(
-            policy: policy,
-            timeoutError: { _ in timeoutError() },
-            operation: { _ in try await operation() }
-        )
+        try Task.checkCancellation()
+
+        let race = RaceBox<Value>()
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                race.installContinuation(continuation)
+                guard !race.isFinished else { return }
+
+                race.armTotalTimer(duration: timeout, makeError: timeoutError)
+
+                let work = Task.detached(priority: .userInitiated) {
+                    do {
+                        let value = try await operation()
+                        _ = race.resolve(.success(value))
+                    } catch {
+                        _ = race.resolve(.failure(error))
+                    }
+                }
+                race.setWorkTask(work)
+            }
+        } onCancel: {
+            _ = race.resolve(.failure(CancellationError()))
+        }
     }
 }
 
@@ -268,7 +338,7 @@ final class CleanupNetworkMonitor: Sendable {
     private struct State: Sendable {
         var started = false
         var hasObservedPath = false
-        var isSatisfied = true
+        var isOffline = false
     }
 
     private let state = OSAllocatedUnfairLock(initialState: State())
@@ -290,7 +360,9 @@ final class CleanupNetworkMonitor: Sendable {
         pathMonitor.pathUpdateHandler = { [weak self] path in
             self?.state.withLock { storage in
                 storage.hasObservedPath = true
-                storage.isSatisfied = (path.status == .satisfied)
+                // Only `.unsatisfied` means definitely offline; `.requiresConnection` (e.g., on-demand VPN
+                // or dormant cellular interface) can still bring up connectivity when PCC connects.
+                storage.isOffline = (path.status == .unsatisfied)
             }
         }
         monitor = pathMonitor
@@ -298,9 +370,9 @@ final class CleanupNetworkMonitor: Sendable {
         #endif
     }
 
-    /// True only once `NWPathMonitor` has confirmed there is no satisfied network route.
+    /// True only once `NWPathMonitor` has confirmed the device is unsatisfied/offline.
     var isDefinitelyOffline: Bool {
         startIfNeeded()
-        return state.withLock { $0.hasObservedPath && !$0.isSatisfied }
+        return state.withLock { $0.hasObservedPath && $0.isOffline }
     }
 }

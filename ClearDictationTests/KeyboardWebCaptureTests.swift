@@ -334,4 +334,71 @@ struct KeyboardWebCaptureTests {
         let energy = try AudioWAVWriter.analyzeEnergy(at: result.wavURL)
         #expect(energy.hasAudibleAudio == true)
     }
+
+    @Test("Rapid cancel + restart does not allow a stale startCaptureAsync to kill the new live recording")
+    func staleStartDoesNotKillNewLiveSession() async throws {
+        let host = makeHostContainer()
+        defer { host.removeFromSuperview() }
+
+        // Delay the FIRST resume() by 220 ms so Session 1 resolves AFTER Session 2 is already live.
+        let slowFirstResumePatch = """
+        (function () {
+          const AC = window.AudioContext || window.webkitAudioContext;
+          if (!AC || !AC.prototype.resume) return;
+          const origResume = AC.prototype.resume;
+          let calls = 0;
+          AC.prototype.resume = function () {
+            calls += 1;
+            const self = this;
+            if (calls === 1) {
+              return new Promise((resolve, reject) => {
+                setTimeout(() => {
+                  Promise.resolve(origResume.call(self)).then(resolve, reject);
+                }, 220);
+              });
+            }
+            return origResume.call(this);
+          };
+        })();
+        """
+
+        let capture = KeyboardWebCapture()
+        capture.debugAtDocumentStartScript = syntheticMicScript() + "\n" + slowFirstResumePatch
+        defer { capture.teardown() }
+
+        capture.attach(to: host)
+        var loaded = false
+        capture.prewarmIfPermitted(hasFullAccess: true) {
+            loaded = true
+        }
+        #expect(await waitUntil(timeout: .seconds(6)) { loaded && capture.debugIsPageLoaded })
+
+        // Start Session 1 (suspends inside slow resume()), then rapidly cancel it after 40 ms.
+        let session1Task = Task {
+            try? await capture.startCapture(onLive: {}, onLevel: { _ in }, onError: { _ in })
+        }
+        try? await Task.sleep(for: .milliseconds(40))
+        capture.cancelCapture()
+        _ = await session1Task.value
+
+        // Immediately start Session 2 — it must go live and stay alive past Session 1's 220 ms wakeup.
+        var session2Live = false
+        var session2Error: String?
+        try await capture.startCapture(
+            onLive: { session2Live = true },
+            onLevel: { _ in },
+            onError: { session2Error = $0 }
+        )
+        #expect(await waitUntil(timeout: .seconds(3)) { session2Live })
+        // Wait well past Session 1's 220 ms stale resume wakeup to prove Session 2 stays capturing!
+        try? await Task.sleep(for: .milliseconds(450))
+        #expect(session2Error == nil)
+
+        let result = try #require(await capture.stopCapture())
+        defer { try? FileManager.default.removeItem(at: result.wavURL) }
+        #expect(result.frames > 3_200)
+        #expect(result.durationSeconds >= 0.25)
+        let energy = try AudioWAVWriter.analyzeEnergy(at: result.wavURL)
+        #expect(energy.hasAudibleAudio == true)
+    }
 }

@@ -44,9 +44,11 @@ struct OnboardingSheetView: View {
                             } label: {
                                 Text(viewModel.isMicDenied ? "Open iOS Settings" : "Allow Microphone")
                                     .font(.subheadline.weight(.semibold))
+                                    .multilineTextAlignment(.center)
                                     .foregroundStyle(AppTheme.textContrast)
-                                    .frame(maxWidth: .infinity)
-                                    .frame(height: 40)
+                                    .padding(.horizontal, 14)
+                                    .padding(.vertical, 10)
+                                    .frame(maxWidth: .infinity, minHeight: 44)
                                     .background(AppTheme.bgContrast, in: RoundedRectangle(cornerRadius: AppTheme.controlRadius, style: .continuous))
                             }
                             .buttonStyle(.plain)
@@ -72,9 +74,11 @@ struct OnboardingSheetView: View {
                                 } label: {
                                     Text("Check Settings")
                                         .font(.subheadline.weight(.semibold))
+                                        .multilineTextAlignment(.center)
                                         .foregroundStyle(AppTheme.textContrast)
-                                        .frame(maxWidth: .infinity)
-                                        .frame(height: 40)
+                                        .padding(.horizontal, 14)
+                                        .padding(.vertical, 10)
+                                        .frame(maxWidth: .infinity, minHeight: 44)
                                         .background(AppTheme.bgContrast, in: RoundedRectangle(cornerRadius: AppTheme.controlRadius, style: .continuous))
                                 }
                                 .buttonStyle(.plain)
@@ -91,20 +95,22 @@ struct OnboardingSheetView: View {
                             number: viewModel.isAppleCleanupSupported ? 3 : 2,
                             title: "Enable Keyboard & Full Access",
                             subtitle: viewModel.isKeyboardEnabled
-                                ? "Keyboard added. Verify Allow Full Access is turned on under Settings → Apps → Clear Dictation → Keyboards."
-                                : "Settings → Apps → Clear Dictation → Keyboards → enable Clear Dictation and Allow Full Access.",
+                                ? "Clear Dictation keyboard and Allow Full Access are verified and ready."
+                                : "Go to Settings → Apps → Clear Dictation → Keyboards, turn on Clear Dictation and Allow Full Access, then switch to Clear Dictation once in the Home test box to verify.",
                             done: viewModel.isKeyboardEnabled,
-                            doneLabel: "Added"
+                            doneLabel: "Verified"
                         )
 
                         Button {
                             openAppSettings()
                         } label: {
-                            Text(viewModel.isKeyboardEnabled ? "Verify Full Access in Settings" : "Open iOS Settings")
+                            Text(viewModel.isKeyboardEnabled ? "Open Keyboard Settings" : "Open iOS Settings")
                                 .font(.subheadline.weight(.medium))
+                                .multilineTextAlignment(.center)
                                 .foregroundStyle(AppTheme.textBase)
-                                .frame(maxWidth: .infinity)
-                                .frame(height: 40)
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 10)
+                                .frame(maxWidth: .infinity, minHeight: 44)
                                 .background(AppTheme.layer02, in: RoundedRectangle(cornerRadius: AppTheme.controlRadius, style: .continuous))
                         }
                         .buttonStyle(.plain)
@@ -121,7 +127,7 @@ struct OnboardingSheetView: View {
                                     .font(.subheadline.weight(.semibold))
                                     .foregroundStyle(AppTheme.textBase)
                             }
-                            Text("AI cleanup requires an Apple Intelligence–compatible device (iPhone 15 Pro or newer). Clear Dictation still transcribes locally on this device.")
+                            Text("AI cleanup requires an Apple Intelligence–compatible device (iPhone 15 Pro or newer, or an Apple Silicon iPad). Clear Dictation still transcribes locally on this device.")
                                 .font(.footnote)
                                 .foregroundStyle(AppTheme.textMuted)
                         }
@@ -192,7 +198,7 @@ struct OnboardingSheetView: View {
                 )
         case .appleIntelligence:
             return viewModel.appleAvailability.isAvailable
-                ? "Apple On-Device is ready — runs 100% offline on your iPhone."
+                ? "Apple On-Device is ready — runs 100% offline on your device."
                 : viewModel.appleAvailability.detailMessage
         case .off:
             return "Cleanup is turned off — Clear Dictation inserts on-device speech directly."

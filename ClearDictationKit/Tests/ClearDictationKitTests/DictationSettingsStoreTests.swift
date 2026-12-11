@@ -285,4 +285,64 @@ struct DictationSettingsStoreTests {
         store.clearHeldDictation()
         #expect(store.loadHeldDictation() == nil)
     }
+
+    @Test("Lossy array decoding preserves valid history entries alongside a corrupt entry, and keyboard Full Access verification persists")
+    func lossyDecodingAndKeyboardVerification() throws {
+        let (store, suiteName) = makeIsolatedStore()
+        defer { cleanupSuite(suiteName) }
+
+        #expect(store.hasVerifiedKeyboardFullAccess() == false)
+        store.recordKeyboardFullAccessVerified()
+        #expect(store.hasVerifiedKeyboardFullAccess() == true)
+
+        // Inject raw history array containing 2 valid items + 1 corrupt non-object element.
+        let valid1 = DictationHistoryItem(
+            rawTranscript: "first raw",
+            cleanedText: "First clean.",
+            provider: .applePrivateCloud,
+            model: "Apple Private Cloud",
+            transcriptionMs: 50,
+            cleanupMs: 80
+        )
+        let valid2 = DictationHistoryItem(
+            rawTranscript: "second raw",
+            cleanedText: "Second clean.",
+            provider: .off,
+            model: "Off",
+            transcriptionMs: 40,
+            cleanupMs: 0
+        )
+        let encoder = JSONEncoder()
+        let obj1 = try String(decoding: encoder.encode(valid1), as: UTF8.self)
+        let obj2 = try String(decoding: encoder.encode(valid2), as: UTF8.self)
+        let mixedJSON = Data("[\(obj1), null, \"corrupt-entry\", \(obj2), null]".utf8)
+        UserDefaults(suiteName: suiteName)?.set(mixedJSON, forKey: "clearDictation.history.v1")
+
+        let recovered = store.loadHistory()
+        #expect(recovered.count == 2)
+        #expect(recovered[0].cleanedText == "First clean.")
+        #expect(recovered[1].cleanedText == "Second clean.")
+
+        // JSON null elements inside customDictionaries/snippets must decode without hanging.
+        let nullArrayConfig = Data(
+            """
+            {
+              "customDictionaries": [null, {"name": "Eng", "entries": {"Swift": "lang"}, "linkedStyles": ["work"]}, null],
+              "snippets": [null, {"trigger": "sig", "expansion": "Best,\\nShamir"}, null]
+            }
+            """.utf8
+        )
+        UserDefaults(suiteName: suiteName)?.set(nullArrayConfig, forKey: "clearDictation.config.v1")
+        let loadedNullSafe = store.loadConfig()
+        #expect(loadedNullSafe.customDictionaries.count == 1)
+        #expect(loadedNullSafe.customDictionaries.first?.name == "Eng")
+        #expect(loadedNullSafe.snippets.count == 1)
+        #expect(loadedNullSafe.snippets.first?.trigger == "sig")
+
+        // Corrupt top-level config JSON backs up original bytes before returning default.
+        let corruptConfig = Data("{not valid json".utf8)
+        UserDefaults(suiteName: suiteName)?.set(corruptConfig, forKey: "clearDictation.config.v1")
+        #expect(store.loadConfig() == .default)
+        #expect(UserDefaults(suiteName: suiteName)?.data(forKey: "clearDictation.config.v1.corruptBackup") == corruptConfig)
+    }
 }

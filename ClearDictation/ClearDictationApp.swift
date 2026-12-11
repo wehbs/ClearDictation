@@ -1,4 +1,6 @@
+import ClearDictationKit
 import SwiftUI
+import UIKit
 
 @main
 struct ClearDictationApp: App {
@@ -16,11 +18,21 @@ struct ClearDictationApp: App {
                     case .active:
                         viewModel.refreshLiveState()
                         CohereNanoDownloadManager.shared.refreshStatus()
+                        if viewModel.config.transcriptionEngine == .appleSpeech {
+                            let code = DictationLanguage.resolved(from: viewModel.config.language).rawValue
+                            CohereNanoDownloadManager.shared.refreshAppleSpeechStatus(languageCode: code)
+                        }
                     case .inactive, .background:
                         viewModel.flushPendingConfigSave()
                     @unknown default:
                         break
                     }
+                }
+                .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardDidShowNotification)) { _ in
+                    viewModel.refreshLiveState()
+                }
+                .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardDidHideNotification)) { _ in
+                    viewModel.refreshLiveState()
                 }
         }
     }

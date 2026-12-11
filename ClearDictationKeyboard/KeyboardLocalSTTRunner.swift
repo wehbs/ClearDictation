@@ -36,6 +36,8 @@ final class KeyboardLocalSTTRunner {
     private var cachedRuntime: CohereNanoRuntime?
     private var setAsideInProcess = false
     private var loadTask: Task<Void, Never>?
+    private var lastLoadWorkTask: Task<Void, Never>?
+    private let dismissedLoadGeneration = OSAllocatedUnfairLock<UInt64>(initialState: 0)
     private var liveSession: LiveChunkSession?
     private var liveAppleSpeechSession: AppleSpeechLiveSession?
     private var liveAppleSpeechLanguage: String?
@@ -81,6 +83,9 @@ final class KeyboardLocalSTTRunner {
         let startedAt = Date()
         let guardCopy = loadGuard
 
+        let priorLoadWork = lastLoadWorkTask
+        let dismissedGenBox = dismissedLoadGeneration
+
         enum LoadOutcome: Sendable {
             case notInstalled
             case lowMemory
@@ -88,60 +93,77 @@ final class KeyboardLocalSTTRunner {
             case loaded(CohereNanoRuntime)
         }
 
-        loadTask = Task { [weak self] in
-            let work = Task.detached(priority: .utility) { () async throws -> LoadOutcome in
-                try Task.checkCancellation()
-                guard let installed = CohereNanoModelStore.installed() else { return .notInstalled }
+        let work = Task.detached(priority: .utility) { () async throws -> LoadOutcome in
+            // Serialize Core ML loads so a cancelled prior load exits before another 418 MB load starts.
+            await priorLoadWork?.value
+            try Task.checkCancellation()
+            guard let installed = CohereNanoModelStore.installed() else { return .notInstalled }
 
-                let preMem = CohereNanoModelStore.KeyboardMemorySnapshot.current()
-                guard CohereNanoModelStore.allowsKeyboardModelLoad(snapshot: preMem) else {
-                    guardCopy.recordDiagnostic("Low headroom (\(preMem.available >> 20) MB free / \(preMem.limit >> 20) MB limit)")
-                    return .lowMemory
-                }
-
-                guardCopy.recordDiagnostic("Loading (\(preMem.footprint >> 20) MB used, \(preMem.available >> 20) MB free / \(preMem.limit >> 20) MB limit)")
-                guardCopy.beginLoad()
-                var finishedOK = false
-                defer { guardCopy.finishLoad(succeeded: finishedOK) }
-
-                let neuralBefore = preMem.neural
-                var runtime: CohereNanoRuntime? = try CohereNanoRuntime(installed: installed)
-                let after = CohereNanoModelStore.KeyboardMemorySnapshot.current()
-
-                let onEngine: Bool
-                if after.neural >= neuralBefore,
-                   after.neural - neuralBefore >= CohereNanoModelStore.minimumNeuralEngineLedgerDelta {
-                    CohereNanoModelStore.markANEPlanVerified()
-                    onEngine = true
-                } else if after.neural == 0 {
-                    if CohereNanoModelStore.isANEPlanVerified() {
-                        // Already verified on Neural Engine in the companion app; avoid unloading and double-loading in keyboard.
-                        onEngine = !Task.isCancelled
-                    } else {
-                        // Release before inspecting MLComputePlan so encoder weights are never resident twice.
-                        runtime = nil
-                        if await Self.plansNeuralEngine(installed.encoder), !Task.isCancelled {
-                            CohereNanoModelStore.markANEPlanVerified()
-                            runtime = try CohereNanoRuntime(installed: installed)
-                            onEngine = !Task.isCancelled
-                        } else {
-                            onEngine = false
-                        }
-                    }
-                } else {
-                    onEngine = false
-                }
-
-                guard onEngine, let readyRuntime = runtime else {
-                    runtime = nil
-                    guardCopy.recordDiagnostic("Did not land on Neural Engine (neural=\(after.neural >> 20) MB)")
-                    return .notOnNeuralEngine
-                }
-                finishedOK = true
-                guardCopy.recordDiagnostic("Ready (\(after.footprint >> 20) MB used, \(after.available >> 20) MB free, \(after.neural >> 20) MB ANE)")
-                return .loaded(readyRuntime)
+            let preMem = CohereNanoModelStore.KeyboardMemorySnapshot.current()
+            guard CohereNanoModelStore.allowsKeyboardModelLoad(snapshot: preMem) else {
+                guardCopy.recordDiagnostic("Low headroom (\(preMem.available >> 20) MB free / \(preMem.limit >> 20) MB limit)")
+                return .lowMemory
             }
 
+            // Atomically verify the keyboard has not dismissed before arming LoadGuard so
+            // `handleDisappear()` cannot interleave `markCleanDismissal()` ahead of `beginLoad()`.
+            let armedLoad = dismissedGenBox.withLock { dismissedGen -> Bool in
+                guard dismissedGen < activeGen else { return false }
+                guardCopy.recordDiagnostic("Loading (\(preMem.footprint >> 20) MB used, \(preMem.available >> 20) MB free / \(preMem.limit >> 20) MB limit)")
+                guardCopy.beginLoad()
+                return true
+            }
+            guard armedLoad else {
+                throw CancellationError()
+            }
+            var finishedOK = false
+            defer { guardCopy.finishLoad(succeeded: finishedOK) }
+
+            let neuralBefore = preMem.neural
+            var runtime: CohereNanoRuntime? = try CohereNanoRuntime(installed: installed)
+            try Task.checkCancellation()
+            let after = CohereNanoModelStore.KeyboardMemorySnapshot.current()
+
+            let onEngine: Bool
+            if after.neural >= neuralBefore,
+               after.neural - neuralBefore >= CohereNanoModelStore.minimumNeuralEngineLedgerDelta {
+                CohereNanoModelStore.markANEPlanVerified()
+                onEngine = true
+            } else if after.neural == 0 {
+                if CohereNanoModelStore.isANEPlanVerified() {
+                    // Already verified on Neural Engine in the companion app; avoid unloading and double-loading in keyboard.
+                    try Task.checkCancellation()
+                    onEngine = true
+                } else {
+                    // Release before inspecting MLComputePlan so encoder weights are never resident twice.
+                    runtime = nil
+                    if await Self.plansNeuralEngine(installed.encoder) {
+                        try Task.checkCancellation()
+                        CohereNanoModelStore.markANEPlanVerified()
+                        runtime = try CohereNanoRuntime(installed: installed)
+                        try Task.checkCancellation()
+                        onEngine = true
+                    } else {
+                        try Task.checkCancellation()
+                        onEngine = false
+                    }
+                }
+            } else {
+                onEngine = false
+            }
+
+            guard onEngine, let readyRuntime = runtime else {
+                runtime = nil
+                guardCopy.recordDiagnostic("Did not land on Neural Engine (neural=\(after.neural >> 20) MB)")
+                return .notOnNeuralEngine
+            }
+            finishedOK = true
+            guardCopy.recordDiagnostic("Ready (\(after.footprint >> 20) MB used, \(after.available >> 20) MB free, \(after.neural >> 20) MB ANE)")
+            return .loaded(readyRuntime)
+        }
+        lastLoadWorkTask = Task { _ = try? await work.value }
+
+        loadTask = Task { [weak self] in
             do {
                 let outcome = try await withTaskCancellationHandler {
                     try await work.value
@@ -186,7 +208,12 @@ final class KeyboardLocalSTTRunner {
     /// after the user dismisses the keyboard is never miscounted as a Jetsam OOM crash.
     func handleDisappear() {
         if loadTask != nil {
-            loadGuard.markCleanDismissal()
+            let gen = loadGeneration
+            let guardCopy = loadGuard
+            dismissedLoadGeneration.withLock { dismissedGen in
+                dismissedGen = max(dismissedGen, gen)
+                guardCopy.markCleanDismissal()
+            }
         }
     }
 
@@ -328,7 +355,10 @@ final class KeyboardLocalSTTRunner {
            !isTranscribing {
             // Fast path A: Live chunk session captured PCM in memory (and may already have
             // finished earlier chunks in the background on long >= 18s recordings!).
-            if var session = activeLiveSession, !session.failed {
+            let expectedTokenID = CohereNanoModelStore.tokenID(for: languageCode)
+            if var session = activeLiveSession,
+               !session.failed,
+               session.languageTokenID == expectedTokenID {
                 let tailSamples = session.chunker.flushTail()
                 let tailSeconds = Double(tailSamples.count) / CohereNanoFrontend.sampleRate
                 let tailAllowed = tailSamples.isEmpty || CohereNanoModelStore.allowsKeyboardTranscription(audioSeconds: tailSeconds)
@@ -505,11 +535,23 @@ final class KeyboardLocalSTTRunner {
         cachedRuntime = nil
     }
 
-    /// Estimates duration of our 16 kHz mono 16-bit PCM WAV (32,000 bytes/sec after 44-byte header)
-    /// with zero heap allocations.
-    private static func estimatedPCM16DurationSeconds(at url: URL) -> Double {
+    /// Estimates duration from the WAV header's actual byte rate (falling back to 16 kHz mono
+    /// 32,000 bytes/sec) so lower-rate Bluetooth HFP (8 kHz) clips aren't underestimated.
+    static func estimatedPCM16DurationSeconds(at url: URL) -> Double {
         guard let bytes = CohereNanoModelStore.fileSize(of: url), bytes > 44 else { return 0 }
-        return Double(bytes - 44) / 32_000.0
+        var bytesPerSecond = 32_000.0
+        if let handle = try? FileHandle(forReadingFrom: url) {
+            defer { try? handle.close() }
+            if let header = try? handle.read(upToCount: 44), header.count >= 32 {
+                let byteRate = header.withUnsafeBytes { raw -> UInt32 in
+                    UInt32(littleEndian: raw.loadUnaligned(fromByteOffset: 28, as: UInt32.self))
+                }
+                if byteRate >= 4_000 && byteRate <= 768_000 {
+                    bytesPerSecond = Double(byteRate)
+                }
+            }
+        }
+        return Double(bytes - 44) / bytesPerSecond
     }
 
     nonisolated private static var hasNeuralEngine: Bool {

@@ -22,15 +22,29 @@ enum DictionarySelection: Hashable {
 @MainActor
 @Observable
 final class AppViewModel {
+    enum RootSheet: Identifiable, Equatable {
+        case onboarding
+        case importTemplate(ClearDictTemplate)
+
+        var id: String {
+            switch self {
+            case .onboarding:
+                "onboarding"
+            case .importTemplate(let template):
+                "import-\(template.id.uuidString)"
+            }
+        }
+    }
+
     private let settingsStore: DictationSettingsStore
     @ObservationIgnored private var configSaveTask: Task<Void, Never>?
     @ObservationIgnored private var toastTask: Task<Void, Never>?
     @ObservationIgnored private var lastPersistedConfig: DictationConfig
+    @ObservationIgnored private var queuedRootSheet: RootSheet?
 
     var navigationPath: [AppRoute] = []
-    var isOnboardingPresented = false
+    var activeRootSheet: RootSheet?
     var selectedDictionarySelection: DictionarySelection = .general
-    var pendingImportTemplate: ClearDictTemplate?
     var config: DictationConfig
     private(set) var history: [DictationHistoryItem]
     private(set) var heldDictation: HeldDictation?
@@ -39,8 +53,47 @@ final class AppViewModel {
     private(set) var appleAvailability: AppleOnDeviceAvailability
     private(set) var pccAvailability: ApplePrivateCloudAvailability
     private(set) var toastMessage: String?
+    private(set) var toastIsError: Bool = false
 
     var playgroundText: String = ""
+
+    var isOnboardingPresented: Bool {
+        get {
+            if case .onboarding = activeRootSheet { return true }
+            return false
+        }
+        set {
+            if newValue {
+                presentRootSheet(.onboarding)
+            } else if case .onboarding = activeRootSheet {
+                activeRootSheet = nil
+            }
+        }
+    }
+
+    var pendingImportTemplate: ClearDictTemplate? {
+        get {
+            if case .importTemplate(let template) = activeRootSheet {
+                return template
+            }
+            if case .importTemplate(let template) = queuedRootSheet {
+                return template
+            }
+            return nil
+        }
+        set {
+            if let template = newValue {
+                presentRootSheet(.importTemplate(template))
+            } else {
+                if case .importTemplate = activeRootSheet {
+                    activeRootSheet = nil
+                }
+                if case .importTemplate = queuedRootSheet {
+                    queuedRootSheet = nil
+                }
+            }
+        }
+    }
 
     init(
         settingsStore: DictationSettingsStore = .shared,
@@ -56,9 +109,27 @@ final class AppViewModel {
         self.history = settingsStore.loadHistory()
         self.heldDictation = settingsStore.loadHeldDictation()
         self.micPermission = micPermission ?? AVAudioApplication.shared.recordPermission
-        self.isKeyboardEnabled = isKeyboardEnabled ?? Self.detectKeyboardEnabled()
+        self.isKeyboardEnabled = isKeyboardEnabled ?? settingsStore.hasVerifiedKeyboardFullAccess()
         self.appleAvailability = appleAvailability ?? AppleOnDeviceCleaner.availability()
         self.pccAvailability = pccAvailability ?? ApplePrivateCloudCleaner.availability()
+    }
+
+    func presentRootSheet(_ sheet: RootSheet) {
+        if activeRootSheet == nil || activeRootSheet == sheet {
+            queuedRootSheet = nil
+            activeRootSheet = sheet
+        } else {
+            // Dismiss the current modal cleanly and present the next one in `onDismiss`
+            // so UIKit never drops a back-to-back modal presentation.
+            queuedRootSheet = sheet
+            activeRootSheet = nil
+        }
+    }
+
+    func presentQueuedRootSheetIfNeeded() {
+        guard activeRootSheet == nil, let next = queuedRootSheet else { return }
+        queuedRootSheet = nil
+        activeRootSheet = next
     }
 
     // MARK: - Derived Status & Stats
@@ -143,12 +214,13 @@ final class AppViewModel {
 
     // MARK: - Toast Feedback
 
-    func showToast(_ message: String) {
+    func showToast(_ message: String, isError: Bool = false) {
         toastTask?.cancel()
+        toastIsError = isError
         toastMessage = message
         AccessibilityNotification.Announcement(message).post()
         toastTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(for: .seconds(2.0))
+            try? await Task.sleep(for: .seconds(isError ? 3.0 : 2.0))
             guard let self, !Task.isCancelled else { return }
             self.toastMessage = nil
         }
@@ -161,7 +233,7 @@ final class AppViewModel {
         if micPermission != latestMic {
             micPermission = latestMic
         }
-        let latestKB = Self.detectKeyboardEnabled()
+        let latestKB = settingsStore.hasVerifiedKeyboardFullAccess()
         if isKeyboardEnabled != latestKB {
             isKeyboardEnabled = latestKB
         }
@@ -195,7 +267,7 @@ final class AppViewModel {
 
     func handleDeepLink(_ url: URL) {
         if url.isFileURL {
-            importTemplate(fromFileURL: url)
+            importTemplate(fromFileURL: url, cleanInboxCopy: true)
             return
         }
         guard url.scheme?.lowercased() == "cleardictation" else { return }
@@ -209,21 +281,26 @@ final class AppViewModel {
         let target = rawTarget.lowercased()
         switch target {
         case "settings", "keys", "cleanup", "style", "prompt", "dictation":
-            isOnboardingPresented = false
+            queuedRootSheet = nil
+            activeRootSheet = nil
             navigationPath = [.settings]
         case "setup", "onboarding":
-            isOnboardingPresented = true
+            presentRootSheet(.onboarding)
         case "dictionary", "vocab", "vocabulary":
-            isOnboardingPresented = false
+            queuedRootSheet = nil
+            activeRootSheet = nil
             navigationPath = [.dictionary]
         case "history", "privacy":
-            isOnboardingPresented = false
+            queuedRootSheet = nil
+            activeRootSheet = nil
             navigationPath = [.history]
         case "scratchpad", "playground":
-            isOnboardingPresented = false
+            queuedRootSheet = nil
+            activeRootSheet = nil
             navigationPath = [.scratchpad]
         default:
-            isOnboardingPresented = false
+            queuedRootSheet = nil
+            activeRootSheet = nil
             navigationPath = []
         }
     }
@@ -241,8 +318,21 @@ final class AppViewModel {
         configSaveTask?.cancel()
         configSaveTask = nil
         guard config != lastPersistedConfig else { return }
-        lastPersistedConfig = config
-        settingsStore.saveConfig(config)
+        // 3-way merge keyboard-mutable preferences (style & language) against disk so editing
+        // Dictionary/History/Settings in-app never clobbers changes made in the keyboard extension.
+        var merged = config
+        let diskConfig = settingsStore.loadConfig()
+        if merged.style == lastPersistedConfig.style && diskConfig.style != lastPersistedConfig.style {
+            merged.style = diskConfig.style
+        }
+        if merged.language == lastPersistedConfig.language && diskConfig.language != lastPersistedConfig.language {
+            merged.language = diskConfig.language
+        }
+        lastPersistedConfig = merged
+        if config != merged {
+            config = merged
+        }
+        settingsStore.saveConfig(merged)
     }
 
     func scheduleSaveConfig() {
@@ -308,18 +398,25 @@ final class AppViewModel {
         let cleanedTerm = trimmed(term)
         guard !cleanedTerm.isEmpty else { return }
         let cleanedRule = trimmed(rule)
+        let normalizedTarget = normalizedLookupKey(cleanedTerm)
 
         switch selection {
         case .general:
             if let originalTerm, originalTerm != cleanedTerm {
                 config.vocabulary.removeValue(forKey: originalTerm)
             }
+            removeCaseCollidingKeys(matching: normalizedTarget, except: cleanedTerm, from: &config.vocabulary)
             config.vocabulary[cleanedTerm] = cleanedRule
         case .custom(let id):
             guard let index = config.customDictionaries.firstIndex(where: { $0.id == id }) else { return }
             if let originalTerm, originalTerm != cleanedTerm {
                 config.customDictionaries[index].entries.removeValue(forKey: originalTerm)
             }
+            removeCaseCollidingKeys(
+                matching: normalizedTarget,
+                except: cleanedTerm,
+                from: &config.customDictionaries[index].entries
+            )
             config.customDictionaries[index].entries[cleanedTerm] = cleanedRule
         case .snippets:
             return
@@ -375,9 +472,16 @@ final class AppViewModel {
             return
         }
 
+        let normalizedTerm = normalizedLookupKey(term)
         if let destIdx = destinationIndex {
+            removeCaseCollidingKeys(
+                matching: normalizedTerm,
+                except: term,
+                from: &config.customDictionaries[destIdx].entries
+            )
             config.customDictionaries[destIdx].entries[term] = rule
         } else {
+            removeCaseCollidingKeys(matching: normalizedTerm, except: term, from: &config.vocabulary)
             config.vocabulary[term] = rule
         }
 
@@ -408,17 +512,26 @@ final class AppViewModel {
         let cleanedTrigger = trimmed(trigger)
         let cleanedExpansion = trimmed(expansion)
         guard !cleanedTrigger.isEmpty, !cleanedExpansion.isEmpty else { return }
+        let normalizedTrigger = normalizedLookupKey(cleanedTrigger)
 
         if let id, let index = config.snippets.firstIndex(where: { $0.id == id }) {
             config.snippets[index].trigger = cleanedTrigger
             config.snippets[index].expansion = cleanedExpansion
+            // Remove any other snippet with a case-colliding trigger so edits never create duplicates.
+            config.snippets.removeAll { other in
+                other.id != id && normalizedLookupKey(other.trigger) == normalizedTrigger
+            }
             saveConfig()
             showToast("Updated snippet")
         } else if let existingIndex = config.snippets.firstIndex(where: {
-            $0.trigger.localizedCaseInsensitiveCompare(cleanedTrigger) == .orderedSame
+            normalizedLookupKey($0.trigger) == normalizedTrigger
         }) {
+            let keptID = config.snippets[existingIndex].id
             config.snippets[existingIndex].trigger = cleanedTrigger
             config.snippets[existingIndex].expansion = cleanedExpansion
+            config.snippets.removeAll { other in
+                other.id != keptID && normalizedLookupKey(other.trigger) == normalizedTrigger
+            }
             saveConfig()
             showToast("Updated snippet")
         } else {
@@ -487,8 +600,8 @@ final class AppViewModel {
         }
     }
 
-    func importTemplate(fromFileURL url: URL) {
-        let shouldCleanInboxCopy = url.pathComponents.contains("Inbox")
+    func importTemplate(fromFileURL url: URL, cleanInboxCopy: Bool = false) {
+        let shouldCleanInboxCopy = cleanInboxCopy && Self.isInsideAppDocumentsInbox(url)
         defer {
             if shouldCleanInboxCopy {
                 try? FileManager.default.removeItem(at: url)
@@ -496,10 +609,9 @@ final class AppViewModel {
         }
         do {
             let template = try ClearDictTemplate.decode(fromFileURL: url)
-            isOnboardingPresented = false
-            pendingImportTemplate = template
+            presentRootSheet(.importTemplate(template))
         } catch {
-            showToast(error.localizedDescription)
+            showToast(error.localizedDescription, isError: true)
         }
     }
 
@@ -656,10 +768,35 @@ final class AppViewModel {
         string.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    private static func detectKeyboardEnabled() -> Bool {
-        guard let keyboards = UserDefaults.standard.array(forKey: "AppleKeyboards") as? [String] else {
+    private func normalizedLookupKey(_ string: String) -> String {
+        string.trimmingCharacters(in: .whitespacesAndNewlines)
+            .precomposedStringWithCanonicalMapping
+            .lowercased()
+    }
+
+    private func removeCaseCollidingKeys(
+        matching normalizedKey: String,
+        except keptKey: String,
+        from dictionary: inout [String: String]
+    ) {
+        let colliding = dictionary.keys.filter {
+            $0 != keptKey && normalizedLookupKey($0) == normalizedKey
+        }
+        for key in colliding {
+            dictionary.removeValue(forKey: key)
+        }
+    }
+
+    static func isInsideAppDocumentsInbox(_ url: URL) -> Bool {
+        guard let documentsURL = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first else {
             return false
         }
-        return keyboards.contains { $0.hasPrefix("wehbellc.ClearDictation.Keyboard") }
+        let inboxPath = documentsURL
+            .appendingPathComponent("Inbox", isDirectory: true)
+            .resolvingSymlinksInPath()
+            .standardizedFileURL
+            .path
+        let filePath = url.resolvingSymlinksInPath().standardizedFileURL.path
+        return filePath.hasPrefix(inboxPath + "/")
     }
 }

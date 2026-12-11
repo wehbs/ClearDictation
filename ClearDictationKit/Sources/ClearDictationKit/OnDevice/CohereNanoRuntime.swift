@@ -427,7 +427,14 @@ public final class CohereNanoRuntime: @unchecked Sendable {
         while nextToken != Self.eosTokenID {
             if nextToken == prevToken {
                 repeatCount += 1
-                if repeatCount > Self.maxConsecutiveRepeat { break }
+                if repeatCount > Self.maxConsecutiveRepeat {
+                    // Trim the runaway duplicate hallucination tail before stopping.
+                    let excess = min(generated.count, Self.maxConsecutiveRepeat - 1)
+                    if excess > 0 {
+                        generated.removeLast(excess)
+                    }
+                    break
+                }
             } else {
                 prevToken = nextToken
                 repeatCount = 1
