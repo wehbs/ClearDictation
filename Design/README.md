@@ -26,6 +26,8 @@ The clip shows the SwiftUI keyboard running in the simulator with synthetic audi
 
 At the default text size, all four links fit on the iPhone Duo and iPhone 17 Pro after setup. On the Duo, both the back arrow and a swipe from the left edge returned home. We checked search, clearing a query, closing a form with unsaved changes and the setup sheet.
 
+To check the waveform after a background transition, open Scratchpad with the keyboard visible. Go to the Home Screen, return to Scratchpad and start hands-free dictation. Pause for two seconds, speak, then cancel. Repeat several times without terminating the app. The trace should stay visible through silence, respond to speech and return to the idle wave. On the Duo simulator, a SwiftUI Canvas could go blank after several returns while its drawing code kept running. The waveform now uses gradient strokes on SwiftUI paths.
+
 Violet and coral strands cross a bright central line on a near-black indigo background. The keyboard follows its host and uses deeper colors on light backgrounds. The calculated contrast of the label on the lavender primary action is 14.6 to 1. Secondary text at 60% white over the base surface is approximately 7.0 to 1.
 
 The globe measured 60 × 60 pixels on both keyboards at 3× in closed portrait and open landscape on the Duo simulator. Layout tests cover the centers in all four Duo poses. The other two poses still need a visual comparison. Check live microphone response on hardware and the full Dynamic Type range after choosing the design.

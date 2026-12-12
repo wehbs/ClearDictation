@@ -1,6 +1,7 @@
 import AVFAudio
 import ClearDictationKit
 import Foundation
+import SwiftUI
 import Testing
 import UIKit
 @testable import ClearDictation
@@ -529,6 +530,30 @@ struct KeyboardViewModelTests {
         #expect(crest == VoiceTrace.energy(next, age: 0, fraction: 0))
         #expect(crest == VoiceTrace.energy(next, age: 1, fraction: 1))
         #expect(VoiceTrace.energy(next, age: 0, fraction: 1) == 0)
+    }
+
+    @Test("The recording bar draws a visible trace even before the first microphone sample",
+          arguments: [ColorScheme.dark, .light])
+    func recordingTraceIsVisibleInSilence(scheme: ColorScheme) throws {
+        let trace = VoiceTrace(phase: .listening, levels: [])
+            .frame(width: 332, height: 39)
+            .environment(\.colorScheme, scheme)
+        let image = try #require(ImageRenderer(content: trace).cgImage)
+        let stride = image.width * 4
+        var pixels = [UInt8](repeating: 0, count: stride * image.height)
+        try pixels.withUnsafeMutableBytes { bytes in
+            let context = try #require(CGContext(
+                data: bytes.baseAddress, width: image.width, height: image.height, bitsPerComponent: 8,
+                bytesPerRow: stride, space: CGColorSpaceCreateDeviceRGB(),
+                bitmapInfo: CGBitmapInfo.byteOrder32Big.rawValue | CGImageAlphaInfo.premultipliedLast.rawValue
+            ))
+            context.draw(image, in: CGRect(x: 0, y: 0, width: image.width, height: image.height))
+        }
+        // The center half should have an unbroken stroke, even at the quietest level.
+        let center = image.width / 4 ..< image.width * 3 / 4
+        #expect(center.allSatisfy { x in
+            (0..<image.height).contains { y in pixels[y * stride + 4 * x + 3] > 64 }
+        })
     }
 
     @Test("KeyboardUtilityLayout aligns Globe center to Apple keyboard across all four iPhone Duo poses")

@@ -32,51 +32,64 @@ struct VoiceTrace: View {
     }
 
     private func trace(time: Double, fraction: Double) -> some View {
-        let dark = colorScheme == .dark
-        return Canvas { context, size in
-            guard size.width > 8, size.height > 4 else { return }
-            let large = size.height > 64
-            let depth = large ? 7 : 4
-            let count = large ? 100 : 68
-            let samples = (0...count).map { column in
-                contours(at: Double(column) / Double(count), time: time, fraction: fraction)
-            }
-
-            // Compute the three contours once per column, independent of strand count.
-            let strands = (-depth...depth).map { index in
-                let offset = Double(index) / Double(depth)
-                let path = Self.strand(samples, offset: offset, size: size)
-                let gradient = Spectrum.gradient(offset: offset, dark: dark)
-                let ink = GraphicsContext.Shading.linearGradient(
-                    gradient, startPoint: .zero, endPoint: CGPoint(x: size.width, y: 0)
-                )
-                let alpha = index == 0 ? 1 : (index < 0 ? 0.52 : 0.31)
-                let width = index == 0 ? (large ? 1.85 : 1.25) : (large ? 1.05 : 0.68)
-                return (path, ink, alpha, width)
-            }
-
-            if dark {
-                // Blur one composite, rather than allocating a layer for every strand.
-                var glow = context
-                glow.addFilter(.blur(radius: large ? 6 : 2.3))
-                glow.drawLayer { layer in
-                    for (path, ink, alpha, _) in strands {
-                        layer.opacity = alpha
-                        layer.stroke(path, with: ink, lineWidth: large ? 6 : 2.7)
+        // A keyboard extension can resume with Canvas still blank even as its draw
+        // closure runs. Keep the strokes as ordinary SwiftUI paths across host changes.
+        GeometryReader { proxy in
+            let size = proxy.size
+            if size.width > 8, size.height > 4 {
+                let dark = colorScheme == .dark
+                let large = size.height > 64
+                let strands = strands(in: size, time: time, fraction: fraction, dark: dark)
+                ZStack {
+                    if dark {
+                        ZStack {
+                            ForEach(strands) { strand in
+                                strand.path.stroke(strand.ink, lineWidth: large ? 6 : 2.7)
+                                    .opacity(strand.alpha)
+                            }
+                        }
+                        .blur(radius: large ? 6 : 2.3)
+                    }
+                    ForEach(strands) { strand in
+                        strand.path.stroke(strand.ink, lineWidth: strand.width)
+                            .opacity(strand.alpha)
+                            .blendMode(dark ? .plusLighter : .normal)
                     }
                 }
-                context.blendMode = .plusLighter
-            }
-
-            for (path, ink, alpha, width) in strands {
-                context.opacity = alpha
-                context.stroke(path, with: ink, lineWidth: width)
             }
         }
         .mask(LinearGradient(stops: [
             .init(color: .clear, location: 0), .init(color: .white, location: 0.14),
             .init(color: .white, location: 0.86), .init(color: .clear, location: 1)
         ], startPoint: .leading, endPoint: .trailing))
+    }
+
+    private struct Strand: Identifiable {
+        let id: Int
+        let path: Path
+        let ink: LinearGradient
+        let alpha: Double
+        let width: CGFloat
+    }
+
+    private func strands(in size: CGSize, time: Double, fraction: Double, dark: Bool) -> [Strand] {
+        let large = size.height > 64
+        let depth = large ? 7 : 4
+        let count = large ? 100 : 68
+        let samples = (0...count).map { column in
+            contours(at: Double(column) / Double(count), time: time, fraction: fraction)
+        }
+        return (-depth...depth).map { index in
+            let offset = Double(index) / Double(depth)
+            let gradient = Spectrum.gradient(offset: offset, dark: dark)
+            return Strand(
+                id: index,
+                path: Self.strand(samples, offset: offset, size: size),
+                ink: LinearGradient(gradient: gradient, startPoint: .leading, endPoint: .trailing),
+                alpha: index == 0 ? 1 : (index < 0 ? 0.52 : 0.31),
+                width: index == 0 ? (large ? 1.85 : 1.25) : (large ? 1.05 : 0.68)
+            )
+        }
     }
 
     private enum Spectrum {
