@@ -18,7 +18,8 @@ The clip shows the SwiftUI keyboard running in the simulator with synthetic audi
 | High | History deletion | The trash icon beside search affected every saved dictation, even when only one result was visible. | Place “Delete All History…” below the full list. Hide it during search and show the number of dictations in the confirmation. |
 | Medium | Setup | Completed steps kept showing instructions, status labels and actions. | Collapse completed steps to checkmarks. Keep the microphone explanation, Full Access instructions and a way to try the keyboard. |
 | Medium | Settings | Every model and style had a description, status or recommendation. | Show current choices in menus. Keep storage, privacy, fallback and availability information close to the affected choice. |
-| Medium | Dictionary and snippets | Empty lists repeated toolbar actions. Bulk deletion sat beside everyday edits. | Offer one add action. Keep transfer and bulk actions in the menu. Use Say and Insert in snippet editing. |
+| Medium | Dictionary | The picker hid other dictionaries and their sizes. | Show a scrolling row of dictionary pills with term counts and a “+ New” action. Keep the actions menu fixed on the right. |
+| Medium | Snippets | Empty lists repeated toolbar actions. Bulk deletion sat beside everyday edits. | Offer one add action. Keep transfer and bulk actions in the menu. Use Say and Insert in snippet editing. |
 | Medium | History | Model identifiers and timings competed with the dictated words. “Recordings” suggested stored audio. | Show text and date. Keep the original transcript and timing details available on demand. |
 | Medium | Globe | The custom symbol measured 16 points across on the closed Duo. Apple's measured 20. | Draw the globe at 20 points. Keep the button frame, center, long press and utility row unchanged. |
 

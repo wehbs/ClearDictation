@@ -107,6 +107,74 @@ struct DictionaryView: View {
         return destinations
     }
 
+    private var dictionaryPills: some View {
+        ScrollViewReader { proxy in
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    dictionaryPill("General", count: viewModel.config.vocabulary.count, target: .general)
+                    ForEach(viewModel.config.customDictionaries) { dictionary in
+                        dictionaryPill(dictionary.name, count: dictionary.entries.count, target: .custom(dictionary.id))
+                    }
+                    Button {
+                        activeSheet = .createDictionary
+                    } label: {
+                        HStack(spacing: 5) {
+                            Image(systemName: "plus").font(.footnote.weight(.semibold))
+                            Text("New").font(.subheadline.weight(.medium))
+                        }
+                        .foregroundStyle(AppTheme.accent)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 8)
+                        .overlay(Capsule().strokeBorder(AppTheme.borderStrong))
+                        .frame(minHeight: 44)
+                        .contentShape(Rectangle())
+                    }
+                    .accessibilityLabel("New Dictionary")
+                }
+                .buttonStyle(PlainActionButtonStyle())
+            }
+            .scrollBounceBehavior(.basedOnSize, axes: .horizontal)
+            .scrollEdgeEffectHidden(true, for: .all)
+            .onChange(of: effectiveSelection, initial: true) { _, selected in
+                proxy.scrollTo(selected)
+            }
+        }
+    }
+
+    private func dictionaryPill(_ title: String, count: Int, target: DictionarySelection) -> some View {
+        let active = effectiveSelection == target
+        return Button {
+            selection = target
+        } label: {
+            HStack(spacing: 6) {
+                Text(title)
+                    .font(.subheadline.weight(.semibold))
+                    .lineLimit(1)
+                    .frame(maxWidth: 160)
+                    .truncationMode(.middle)
+                if count > 0 {
+                    Text("\(count)")
+                        .font(.caption.monospacedDigit().weight(.medium))
+                        .foregroundStyle(active ? AppTheme.textContrast.opacity(0.75) : AppTheme.textMuted)
+                        .accessibilityHidden(true)
+                }
+            }
+            .foregroundStyle(active ? AppTheme.textContrast : AppTheme.textBase)
+            .padding(.horizontal, 14)
+            .padding(.vertical, 8)
+            .background(active ? AppTheme.accent : AppTheme.layer01, in: Capsule())
+            .frame(minHeight: 44)
+            .contentShape(Rectangle())
+        }
+        .accessibilityLabel(title)
+        .accessibilityValue(count == 1 ? "1 term" : "\(count) terms")
+        .accessibilityAddTraits(active ? .isSelected : [])
+        .scrollTransition(.interactive, axis: .horizontal) { content, phase in
+            content.opacity(phase.isIdentity ? 1 : 0.25)
+        }
+        .id(target)
+    }
+
     private var actions: some View {
         Menu {
             if let exportTemplate = viewModel.makeTemplate(for: effectiveSelection) {
@@ -150,29 +218,10 @@ struct DictionaryView: View {
     var body: some View {
         LibraryPage(title: "Dictionary") {
             Section {
-                HStack {
-                    Menu {
-                        Picker("Dictionary", selection: $viewModel.selectedDictionarySelection) {
-                            Text("General").tag(DictionarySelection.general)
-                            ForEach(viewModel.config.customDictionaries) { dictionary in
-                                Text(dictionary.name).tag(DictionarySelection.custom(dictionary.id))
-                            }
-                        }
-                        Divider()
-                        Button("New Dictionary", systemImage: "plus") { activeSheet = .createDictionary }
-                    } label: {
-                        HStack {
-                            Text(activeDictionaryName)
-                                .font(.title3.weight(.semibold))
-                            Image(systemName: "chevron.up.chevron.down")
-                                .font(.footnote.weight(.semibold))
-                        }
-                        .frame(minHeight: 44)
-                    }
-                    Spacer()
-                    actions
+                HStack(spacing: 4) {
+                    dictionaryPills
+                    actions.buttonStyle(.borderless)
                 }
-                .buttonStyle(.borderless)
                 .listRowBackground(Color.clear)
                 .listRowInsets(EdgeInsets())
                 .listRowSeparator(.hidden)
@@ -199,7 +248,7 @@ struct DictionaryView: View {
             }
 
             if !allEntriesInSelection.isEmpty || !searchText.isEmpty {
-                LibrarySearch(text: $searchText, prompt: "Search \(activeDictionaryName) terms") {
+                LibrarySearch(text: $searchText, prompt: "Search terms") {
                     Button {
                         activeSheet = .addWord
                     } label: {
