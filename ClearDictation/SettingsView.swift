@@ -637,17 +637,7 @@ struct HistoryPage: View {
             .listRowBackground(AppTheme.bgBase)
 
             if !viewModel.history.isEmpty || !searchText.isEmpty {
-                LibrarySearch(text: $searchText, prompt: "Search dictations") {
-                    if !viewModel.history.isEmpty {
-                        Button(role: .destructive) {
-                            showClearConfirmation = true
-                        } label: {
-                            Image(systemName: "trash").frame(width: 44, height: 44)
-                        }
-                        .accessibilityLabel("Clear All")
-                        .tint(AppTheme.danger)
-                    }
-                }
+                LibrarySearch(text: $searchText, prompt: "Search dictations") {}
             }
 
             Section {
@@ -700,6 +690,16 @@ struct HistoryPage: View {
             }
             .listRowBackground(AppTheme.bgBase)
             .listRowSeparatorTint(AppTheme.borderWeak)
+
+            if searchText.isEmpty && !viewModel.history.isEmpty {
+                Section {
+                    Button("Delete All History…", role: .destructive) {
+                        showClearConfirmation = true
+                    }
+                    .tint(AppTheme.danger)
+                }
+                .listRowBackground(AppTheme.bgBase)
+            }
         }
         .onAppear {
             viewModel.refreshLiveState()
@@ -707,13 +707,17 @@ struct HistoryPage: View {
         .onChange(of: viewModel.config) { _, _ in
             viewModel.saveConfig()
         }
-        .alert("Clear History?", isPresented: $showClearConfirmation) {
-            Button("Clear All", role: .destructive) {
+        .alert("Delete All History?", isPresented: $showClearConfirmation) {
+            Button("Delete All History", role: .destructive) {
                 viewModel.clearHistory()
             }
             Button("Cancel", role: .cancel) {}
         } message: {
-            Text("This permanently deletes your saved dictations on this iPhone.")
+            if viewModel.history.count == 1 {
+                Text("This permanently deletes 1 saved dictation from this iPhone.")
+            } else {
+                Text("This permanently deletes all \(viewModel.history.count) saved dictations from this iPhone.")
+            }
         }
     }
 
