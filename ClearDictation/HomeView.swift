@@ -179,7 +179,7 @@ private struct WritingOptions: View {
                     }
                 }
             } label: {
-                optionLabel(viewModel.config.style.displayName, icon: "textformat")
+                optionLabel(viewModel.config.style.displayName, icon: "pencil.and.scribble")
             }
             .accessibilityLabel("Writing style")
             .accessibilityValue(viewModel.config.style.displayName)

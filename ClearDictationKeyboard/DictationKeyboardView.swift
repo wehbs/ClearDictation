@@ -310,7 +310,7 @@ struct DictationKeyboardView: View {
                         showStyleTray = true
                     } label: {
                         HStack(spacing: 6) {
-                            Image(systemName: "textformat")
+                            Image(systemName: "pencil.and.scribble")
                             if !compactStyleControl {
                                 Text(viewModel.config.style.displayName)
                                     .lineLimit(1)
