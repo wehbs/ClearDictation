@@ -432,12 +432,12 @@ struct DictationKeyboardView: View {
             // Keep the touch target mounted until the drag ends, even when
             // recording controls replace the idle label beneath the finger.
             HStack(spacing: 14) {
+                VoiceTrace()
+                    .frame(height: 30)
                 Label(setup ? "Set Up" : "Dictate", systemImage: setup ? "gearshape" : "mic.fill")
                     .font(.body.weight(.semibold))
                     .foregroundStyle(p.textBase)
                     .fixedSize()
-                VoiceTrace()
-                    .frame(height: 30)
             }
             .padding(.horizontal, 16)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
