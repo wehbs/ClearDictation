@@ -2,96 +2,67 @@ import SwiftUI
 
 struct ScratchpadView: View {
     @Bindable var viewModel: AppViewModel
-    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @FocusState private var isFocused: Bool
-
-    private var wordCount: Int {
-        viewModel.playgroundText.split(whereSeparator: \.isWhitespace).count
-    }
+    @Environment(\.dynamicTypeSize) private var typeSize
 
     var body: some View {
-        PlainPageScaffold(title: "Voice Scratchpad") {
-            PlainCard {
-                ZStack(alignment: .topLeading) {
+        VStack(alignment: .leading, spacing: 8) {
+            TextEditor(text: $viewModel.playgroundText)
+                .font(.title3)
+                .lineSpacing(5)
+                .foregroundStyle(AppTheme.textBase)
+                .scrollContentBackground(.hidden)
+                .focused($isFocused)
+                .accessibilityLabel("Scratchpad")
+                .overlay(alignment: .topLeading) {
                     if viewModel.playgroundText.isEmpty {
-                        Text("Tap here, switch to Clear Dictation with the Globe key, and test dictating…")
-                            .font(.body)
+                        Text(viewModel.isKeyboardEnabled ? "Start writing…" : "Hold \(Image(systemName: "globe")) and choose Clear Dictation.")
+                            .font(.title3)
                             .foregroundStyle(AppTheme.textFaint)
+                            .padding(.leading, 5)
                             .padding(.top, 8)
-                            .padding(.leading, 4)
                             .allowsHitTesting(false)
                     }
-
-                    TextEditor(text: $viewModel.playgroundText)
-                        .font(.body)
-                        .foregroundStyle(AppTheme.textBase)
-                        .scrollContentBackground(.hidden)
-                        .frame(minHeight: 240)
-                        .focused($isFocused)
-                        .accessibilityLabel("Voice scratchpad")
-                }
-                .padding(14)
-            }
-
-            if viewModel.playgroundText.isEmpty {
-                PlainSectionFooter(text: "Hold Dictate to speak, or tap once for hands-free recording.")
-            }
-
-            let metaAndActions = Group {
-                Text(wordCount == 1 ? "1 word" : "\(wordCount) words")
-                    .font(.footnote)
-                    .foregroundStyle(AppTheme.textFaint)
-
-                if !dynamicTypeSize.isAccessibilitySize {
-                    Spacer()
                 }
 
+            HStack(spacing: 16) {
+                if !typeSize.isAccessibilitySize && !viewModel.playgroundText.isEmpty {
+                    let count = viewModel.playgroundText.split(whereSeparator: \.isWhitespace).count
+                    Text(count == 1 ? "1 word" : "\(count) words")
+                        .font(.footnote)
+                        .foregroundStyle(AppTheme.textMuted)
+                }
+                Spacer()
                 if !viewModel.playgroundText.isEmpty {
-                    HStack(spacing: 12) {
-                        Button {
-                            viewModel.playgroundText = ""
-                        } label: {
-                            Text("Clear")
-                                .font(.subheadline.weight(.medium))
-                                .foregroundStyle(AppTheme.textMuted)
-                                .padding(.horizontal, 8)
-                                .frame(minWidth: 44, minHeight: 44)
-                                .contentShape(Rectangle())
+                    Button("Clear") {
+                        let previous = viewModel.playgroundText
+                        viewModel.playgroundText = ""
+                        viewModel.showToast("Cleared", actionTitle: "Undo") {
+                            viewModel.playgroundText = previous + viewModel.playgroundText
                         }
-                        .buttonStyle(PlainActionButtonStyle())
-
-                        Button {
-                            viewModel.copyToClipboard(viewModel.playgroundText, toast: "Copied")
-                        } label: {
-                            Text("Copy")
-                                .font(.subheadline.weight(.semibold))
-                                .foregroundStyle(AppTheme.textContrast)
-                                .padding(.horizontal, 14)
-                                .padding(.vertical, 8)
-                                .background(AppTheme.bgContrast, in: Capsule())
-                                .frame(minHeight: 44)
-                                .contentShape(Rectangle())
-                        }
-                        .buttonStyle(PlainActionButtonStyle())
+                    }
+                    .foregroundStyle(AppTheme.textMuted)
+                    Button {
+                        viewModel.copyToClipboard(viewModel.playgroundText, toast: "Copied")
+                    } label: {
+                        Label("Copy", systemImage: "doc.on.doc")
+                            .labelStyle(.iconOnly)
+                            .frame(minWidth: 44, minHeight: 44)
                     }
                 }
+                Button("Done") { viewModel.isEditingScratchpad = false }
+                    .frame(minWidth: 44, minHeight: 44)
             }
-
-            Group {
-                if dynamicTypeSize.isAccessibilitySize {
-                    VStack(alignment: .leading, spacing: 8) { metaAndActions }
-                } else {
-                    HStack { metaAndActions }
-                }
-            }
-            .padding(.horizontal, 4)
+            .buttonStyle(.borderless)
+            .font(.subheadline.weight(.semibold))
         }
-        .toolbar {
-            ToolbarItem(placement: .topBarTrailing) {
-                if isFocused {
-                    Button("Done") { isFocused = false }
-                }
-            }
+        .padding(.horizontal, AppTheme.pageMargin)
+        .padding(.bottom, 8)
+        .frame(maxWidth: 620)
+        .frame(maxWidth: .infinity)
+        .safeAreaInset(edge: .top, spacing: 0) {
+            PageHeading(title: "Scratchpad", navigation: .none)
         }
+        .onAppear { isFocused = true }
     }
 }

@@ -15,12 +15,7 @@ struct DictationKeyboardView: View {
 
     private static let standardTopBarHeight: CGFloat = 40
     private static let accessibilityTopBarHeight: CGFloat = 56
-    private static let wellHeight: CGFloat = 44
-    private static let controlHeight: CGFloat = 34
-    private static let dictateHeight: CGFloat = 36
-    private static let wellInset: CGFloat = 5
-    private static let cancelWidth: CGFloat = 34
-    private static let doneWidth: CGFloat = 66
+    private static let stageHeight: CGFloat = 44
 
     private var isAccessibilityText: Bool {
         dynamicTypeSize.isAccessibilitySize
@@ -118,25 +113,6 @@ struct DictationKeyboardView: View {
 
     private func defaultTopBar(palette p: KeyboardChromePalette, horizontalInset: CGFloat) -> some View {
         HStack(spacing: 4) {
-            if !isErrorState(viewModel.state) {
-                Button {
-                    if viewModel.setupIssue != nil {
-                        viewModel.openCompanionSettings()
-                    } else if !isStageActive {
-                        viewModel.toggleHandsFreeLock()
-                    }
-                } label: {
-                    Image(systemName: "waveform")
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(p.textBase)
-                        .frame(width: 34, height: topBarHeight, alignment: .leading)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(KeyboardPillButtonStyle())
-                .disabled(isStageActive && viewModel.setupIssue == nil)
-                .accessibilityLabel(viewModel.setupIssue != nil ? "Set up Clear Dictation" : "Dictate")
-            }
-
             leadingStatus(palette: p)
 
             Spacer(minLength: 4)
@@ -171,10 +147,7 @@ struct DictationKeyboardView: View {
                 }
                 .buttonStyle(KeyboardPillButtonStyle())
             } else {
-                Text("Ready")
-                    .font(.footnote.weight(.medium))
-                    .foregroundStyle(p.textMuted)
-                    .lineLimit(1)
+                languageSegmentedSwitch(palette: p, closesStyleTray: false)
             }
 
         case .connecting:
@@ -183,13 +156,13 @@ struct DictationKeyboardView: View {
                 .foregroundStyle(p.textMuted)
                 .lineLimit(1)
 
-        case .recording(let startedAt, _):
+        case .recording(let startedAt, let locked):
             TimelineView(.periodic(from: startedAt, by: 1.0)) { context in
                 let elapsed = max(0, Int(context.date.timeIntervalSince(startedAt)))
                 HStack(spacing: 6) {
-                    Circle()
-                        .fill(p.danger)
-                        .frame(width: 6, height: 6)
+                    Image(systemName: locked ? "lock.fill" : "mic.fill")
+                        .font(.footnote)
+                        .foregroundStyle(p.danger)
                         .accessibilityHidden(true)
                     Text(String(format: "%d:%02d", elapsed / 60, elapsed % 60))
                         .font(.footnote.weight(.medium))
@@ -240,9 +213,8 @@ struct DictationKeyboardView: View {
 
     @ViewBuilder
     private func trailingActions(palette p: KeyboardChromePalette) -> some View {
-        let canAdjustStyleOrLanguage = !isStageActive && viewModel.setupIssue == nil
         let compactStyleControl = isAccessibilityText
-            && (viewModel.heldDictation != nil || viewModel.canUndoLastDictation || isStageActive)
+            && (viewModel.heldDictation != nil || viewModel.canUndoLastDictation)
         if case .error = viewModel.state {
             HStack(spacing: 4) {
                 if viewModel.canRetryLastCapture {
@@ -277,6 +249,10 @@ struct DictationKeyboardView: View {
                 .buttonStyle(KeyboardPillButtonStyle())
                 .accessibilityLabel("Dismiss error")
             }
+        } else if isStageActive {
+            Text(viewModel.activeLanguage.displayName)
+                .font(.footnote)
+                .foregroundStyle(p.textMuted)
         } else {
             HStack(spacing: 4) {
                 if viewModel.heldDictation != nil && !isStageActive {
@@ -329,59 +305,27 @@ struct DictationKeyboardView: View {
                     .buttonStyle(KeyboardPillButtonStyle())
                 }
 
-                if viewModel.config.provider == .off {
-                    languageSegmentedSwitch(palette: p, closesStyleTray: false)
-                        .disabled(!canAdjustStyleOrLanguage)
-                        .opacity(canAdjustStyleOrLanguage ? 1 : 0.45)
-                } else if compactStyleControl {
+                if viewModel.config.provider != .off && viewModel.setupIssue == nil {
                     Button {
                         showStyleTray = true
                     } label: {
-                        Image(systemName: "slider.horizontal.3")
-                            .font(.footnote.weight(.semibold))
-                            .foregroundStyle(p.textMuted)
-                            .frame(width: 34, height: 34)
-                            .background(p.chipIdleFill, in: Circle())
-                            .frame(width: 44, height: topBarHeight)
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(KeyboardPillButtonStyle())
-                    .disabled(!canAdjustStyleOrLanguage)
-                    .opacity(canAdjustStyleOrLanguage ? 1 : 0.45)
-                    .accessibilityLabel("Style: \(viewModel.config.style.displayName), Language: \(viewModel.activeLanguage.displayName)")
-                } else {
-                    Button {
-                        showStyleTray = true
-                    } label: {
-                        HStack(spacing: 4) {
-                            if viewModel.activeLanguage != .english {
-                                Text(viewModel.activeLanguage.rawValue.uppercased())
-                                    .font(.caption2.weight(.semibold))
+                        HStack(spacing: 6) {
+                            Image(systemName: "pencil.and.scribble")
+                            if !compactStyleControl {
+                                Text(viewModel.config.style.displayName)
                                     .lineLimit(1)
-                                    .fixedSize()
-                                    .foregroundStyle(p.textBase)
-                                    .padding(.horizontal, 5)
-                                    .padding(.vertical, 2)
-                                    .background(p.chipActiveFill, in: Capsule())
+                                Image(systemName: "chevron.down").font(.caption2.weight(.semibold))
                             }
-                            Text(viewModel.config.style.displayName)
-                                .font(.footnote.weight(.medium))
-                                .lineLimit(1)
-                                .fixedSize(horizontal: !isAccessibilityText, vertical: false)
-                            Image(systemName: "chevron.down")
-                                .font(.caption2.weight(.semibold))
-                                .foregroundStyle(p.textMuted)
-                                .accessibilityHidden(true)
                         }
-                        .foregroundStyle(p.textMuted)
-                        .padding(.horizontal, 8)
-                        .frame(minHeight: topBarHeight)
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(p.textBase)
+                        .frame(minWidth: 44, minHeight: topBarHeight)
+                        .padding(.horizontal, 4)
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(KeyboardPillButtonStyle())
-                    .disabled(!canAdjustStyleOrLanguage)
-                    .opacity(canAdjustStyleOrLanguage ? 1 : 0.45)
-                    .accessibilityLabel("Style: \(viewModel.config.style.displayName), Language: \(viewModel.activeLanguage.displayName)")
+                    .accessibilityLabel("Writing style")
+                    .accessibilityValue(viewModel.config.style.displayName)
                 }
             }
         }
@@ -476,167 +420,98 @@ struct DictationKeyboardView: View {
         .frame(height: topBarHeight)
     }
 
-    // MARK: - Primary 44 pt Recessed Stage Well
+    // MARK: - Dictation key
 
     private var primaryStage: some View {
         let p = palette
-        let showConnecting = viewModel.state.isConnecting
-        let showRecording = viewModel.state.isRecording
-        let showProcessing = viewModel.state.isProcessing
-        let showCancel = showConnecting || showRecording || showProcessing
-        let showIdle = !showCancel
-        let hasSetupIssue = viewModel.setupIssue != nil
-
-        let triggerTitle = hasSetupIssue ? "Set Up" : "Dictate"
-        let triggerWidth: CGFloat = hasSetupIssue ? 88 : 104
-        let leadInset: CGFloat = showCancel ? (Self.wellInset + Self.cancelWidth + 6) : 0
-        let trailInset: CGFloat = {
-            if showConnecting || showRecording { return Self.wellInset + Self.doneWidth + 6 }
-            if showIdle { return Self.wellInset + triggerWidth + 6 }
-            return 0
-        }()
-
+        let setup = viewModel.setupIssue != nil
+        let shape = RoundedRectangle(cornerRadius: 13, style: .continuous)
         return ZStack {
-            // Soft recessed capsule well
-            Capsule()
-                .fill(p.wellFill)
-                .overlay(
-                    Capsule()
-                        .strokeBorder(p.wellBorder, lineWidth: p.isHighContrast ? 1.5 : 1)
-                )
+            shape.fill(p.stageFill)
 
-            // Calm dot-matrix waveform (isolated leaf view so 10Hz audio updates don't re-render primaryStage)
-            WaveformStageView(
-                viewModel: viewModel,
-                isDark: p.isDark,
-                reduceMotion: reduceMotion,
-                isRecording: showRecording,
-                isProcessing: showProcessing || showConnecting,
-                leadingInset: leadInset,
-                trailingInset: trailInset
+            // Keep the touch target mounted until the drag ends, even when
+            // recording controls replace the idle label beneath the finger.
+            HStack(spacing: 14) {
+                VoiceTrace()
+                    .frame(height: 30)
+                Label(setup ? "Set Up" : "Dictate", systemImage: setup ? "gearshape" : "mic.fill")
+                    .font(.body.weight(.semibold))
+                    .foregroundStyle(p.textBase)
+                    .fixedSize()
+            }
+            .padding(.horizontal, 16)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .contentShape(Rectangle())
+            .gesture(
+                DragGesture(minimumDistance: 0)
+                    .updating($isPressingDictate) { _, pressing, _ in pressing = true }
             )
-            .clipShape(Capsule())
-            .allowsHitTesting(false)
-
-            // Idle trigger: kept mounted while hidden so an in-flight Hold-to-Talk DragGesture
-            // still receives `.onEnded` cleanly when state transitions to `.connecting`/`.recording`.
-            Group {
-                if hasSetupIssue {
-                    HStack(spacing: 0) {
-                        Spacer(minLength: 0)
-                        Button {
-                            viewModel.openCompanionSettings()
-                        } label: {
-                            HStack(spacing: 6) {
-                                Image(systemName: "arrow.up.forward.app.fill")
-                                    .font(.footnote.weight(.medium))
-                                    .foregroundStyle(p.textMuted)
-                                Text(triggerTitle)
-                                    .font(.subheadline.weight(.semibold))
-                                    .foregroundStyle(p.textBase)
-                            }
-                            .frame(width: triggerWidth, height: Self.dictateHeight)
-                            .background(p.idleTriggerFill, in: Capsule())
-                            .frame(minHeight: Self.wellHeight)
-                            .contentShape(Rectangle())
-                        }
-                        .buttonStyle(KeyboardPillButtonStyle())
-                        .accessibilityLabel(triggerTitle)
-                    }
-                    .padding(.horizontal, Self.wellInset)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .onChange(of: isPressingDictate) { _, pressed in
+                if setup {
+                    if !pressed { viewModel.openCompanionSettings() }
+                } else if pressed {
+                    viewModel.beginHoldToTalk()
                 } else {
-                    HStack(spacing: 0) {
-                        Spacer(minLength: 0)
-                        HStack(spacing: 6) {
-                            Image(systemName: "mic.fill")
-                                .font(.footnote.weight(.medium))
-                                .foregroundStyle(p.textMuted)
-                            Text(triggerTitle)
-                                .font(.subheadline.weight(.semibold))
-                                .foregroundStyle(p.textBase)
-                        }
-                        .frame(width: triggerWidth, height: Self.dictateHeight)
-                        .background(isPressingDictate ? p.controlProminentFill : p.idleTriggerFill, in: Capsule())
-                    }
-                    .padding(.horizontal, Self.wellInset)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .contentShape(Capsule())
-                    .gesture(
-                        DragGesture(minimumDistance: 0)
-                            .updating($isPressingDictate) { _, pressing, _ in
-                                if !pressing {
-                                    pressing = true
-                                }
-                            }
-                    )
-                    .onChange(of: isPressingDictate) { wasPressing, nowPressing in
-                        if !wasPressing && nowPressing {
-                            viewModel.beginHoldToTalk()
-                        } else if wasPressing && !nowPressing {
-                            viewModel.endHoldToTalk()
-                        }
-                    }
-                    .accessibilityElement(children: .ignore)
-                    .accessibilityAddTraits(.isButton)
-                    .accessibilityLabel(triggerTitle)
-                    .accessibilityAction {
-                        viewModel.toggleHandsFreeLock()
-                    }
+                    viewModel.endHoldToTalk()
                 }
             }
-            .opacity(showIdle ? 1 : 0)
-            // Keep hit testing active while a Hold-to-Talk finger is still down so SwiftUI
-            // does not cancel the DragGesture the moment `state` enters `.connecting`.
-            .allowsHitTesting(showIdle || isPressingDictate)
-            .accessibilityHidden(!showIdle)
+            .accessibilityElement(children: .ignore)
+            .accessibilityAddTraits(.isButton)
+            .accessibilityLabel(setup ? "Set up Clear Dictation" : "Dictate")
+            .accessibilityAction {
+                if setup { viewModel.openCompanionSettings() }
+                else { viewModel.toggleHandsFreeLock() }
+            }
+            .opacity(isStageActive ? 0 : 1)
+            .allowsHitTesting(!isStageActive || isPressingDictate)
+            .accessibilityHidden(isStageActive)
 
-            // Active controls: Cancel (left) and Spinner / Done (right)
-            if showCancel {
-                HStack(spacing: 0) {
+            if isStageActive {
+                HStack(spacing: 4) {
                     Button {
                         viewModel.cancelActiveOperation()
                     } label: {
                         Image(systemName: "xmark")
-                            .font(.footnote.weight(.semibold))
-                            .foregroundStyle(p.textMuted)
-                            .frame(width: Self.cancelWidth, height: Self.controlHeight)
-                            .background(p.controlSubtleFill, in: Circle())
-                            .frame(width: 44, height: Self.wellHeight)
+                            .font(.body.weight(.medium))
+                            .foregroundStyle(p.textBase)
+                            .frame(width: 44, height: 44)
                             .contentShape(Rectangle())
                     }
-                    .buttonStyle(KeyboardPillButtonStyle())
-                    .padding(.leading, -5)
                     .accessibilityLabel("Cancel")
 
-                    Spacer(minLength: 0)
+                    LiveTrace(viewModel: viewModel)
+                        .frame(height: 39)
 
-                    if showConnecting {
-                        ProgressView()
-                            .controlSize(.small)
-                            .tint(p.textBase)
-                            .frame(width: Self.doneWidth, height: Self.controlHeight)
-                    } else if showRecording {
+                    if viewModel.state.isRecording {
                         Button {
                             viewModel.finishRecording()
                         } label: {
-                            Text("Done")
-                                .font(.subheadline.weight(.semibold))
-                                .foregroundStyle(p.textBase)
-                                .frame(width: Self.doneWidth, height: Self.controlHeight)
-                                .background(p.controlProminentFill, in: Capsule())
-                                .frame(minWidth: Self.doneWidth, minHeight: Self.wellHeight)
+                            Image(systemName: "checkmark")
+                                .font(.body.weight(.bold))
+                                .foregroundStyle(p.stageFill)
+                                .frame(width: 44, height: 36)
+                                .background(p.accent, in: RoundedRectangle(cornerRadius: 10))
+                                .frame(width: 52, height: 44)
                                 .contentShape(Rectangle())
                         }
-                        .buttonStyle(KeyboardPillButtonStyle())
                         .accessibilityLabel("Done")
+                    } else {
+                        ProgressView()
+                            .controlSize(.small)
+                            .tint(p.textBase)
+                            .frame(width: 44, height: 44)
                     }
                 }
-                .padding(.horizontal, Self.wellInset)
+                .buttonStyle(KeyboardPillButtonStyle())
             }
         }
-        .frame(height: Self.wellHeight)
-        .clipShape(Capsule())
+        .frame(height: Self.stageHeight)
+        .overlay {
+            if p.isHighContrast || isPressingDictate {
+                shape.strokeBorder(p.accent, lineWidth: 1)
+                    .allowsHitTesting(false)
+            }
+        }
     }
 
     // MARK: - Bottom Utility Row (pose-aligned native-style keycaps)
@@ -661,7 +536,7 @@ struct DictationKeyboardView: View {
 
                 InputModeSwitchKey(
                     isDark: p.isDark,
-                    glyphPointSize: layout.glyphPointSize,
+                    glyphPointSize: layout.globePointSize,
                     cornerRadius: layout.cornerRadius,
                     onTouchEvent: { fromView, event in
                         viewModel.handleInputModeList(from: fromView, with: event)
@@ -771,8 +646,12 @@ private struct KeyboardChromePalette {
         return isDark ? Color.white.opacity(0.16) : Color.black.opacity(0.12)
     }
 
-    var wellFill: Color {
-        isDark ? Color.black.opacity(0.24) : Color.black.opacity(0.05)
+    var stageFill: Color {
+        isDark ? Color(token: ClearDictationPalette.bgDeep) : Color.white
+    }
+
+    var accent: Color {
+        Color(token: isDark ? ClearDictationPalette.accentDark : ClearDictationPalette.accentLight)
     }
 
     var wellBorder: Color {
@@ -780,18 +659,6 @@ private struct KeyboardChromePalette {
             return isDark ? Color.white.opacity(0.24) : Color.black.opacity(0.22)
         }
         return isDark ? Color.white.opacity(0.08) : Color.black.opacity(0.07)
-    }
-
-    var controlSubtleFill: Color {
-        isDark ? Color.white.opacity(0.09) : Color.black.opacity(0.07)
-    }
-
-    var controlProminentFill: Color {
-        isDark ? Color.white.opacity(0.16) : Color.black.opacity(0.12)
-    }
-
-    var idleTriggerFill: Color {
-        isDark ? Color.white.opacity(0.095) : Color.black.opacity(0.075)
     }
 
     var keyFill: Color {
@@ -900,7 +767,7 @@ private final class GlobeKeycapButton: UIButton {
         isDarkAppearance = isDark
         if currentGlyphPointSize != glyphPointSize {
             currentGlyphPointSize = glyphPointSize
-            let config = UIImage.SymbolConfiguration(pointSize: glyphPointSize, weight: .medium)
+            let config = UIImage.SymbolConfiguration(pointSize: glyphPointSize, weight: .regular)
             setImage(UIImage(systemName: "globe", withConfiguration: config), for: .normal)
         }
         layer.cornerRadius = cornerRadius
@@ -1017,124 +884,14 @@ private struct RepeatingBackspaceKey: View {
     }
 }
 
-private struct WaveformStageView: View {
+/// Only this view observes the incoming 100 ms audio chunks.
+private struct LiveTrace: View {
     let viewModel: KeyboardViewModel
-    let isDark: Bool
-    let reduceMotion: Bool
-    let isRecording: Bool
-    let isProcessing: Bool
-    let leadingInset: CGFloat
-    let trailingInset: CGFloat
 
     var body: some View {
-        DotMatrixBarCanvas(
-            levels: viewModel.recentAudioLevels,
-            isDark: isDark,
-            reduceMotion: reduceMotion,
-            isRecording: isRecording,
-            isProcessing: isProcessing,
-            leadingInset: leadingInset,
-            trailingInset: trailingInset
+        VoiceTrace(
+            phase: viewModel.state.isRecording ? .listening : .processing,
+            levels: viewModel.recentAudioLevels
         )
-    }
-}
-
-/// Subtle braided dot-matrix bar for resting & reactive audio levels
-/// using pure SwiftUI Canvas (zero Metal / GPU overhead inside the keyboard extension).
-private struct DotMatrixBarCanvas: View {
-    let levels: [Float]
-    let isDark: Bool
-    let reduceMotion: Bool
-    let isRecording: Bool
-    let isProcessing: Bool
-    let leadingInset: CGFloat
-    let trailingInset: CGFloat
-
-    private static let pitch: Double = 3.8
-    private static let rows = 9
-    private static let alphaBuckets = 6
-
-    var body: some View {
-        if (isRecording || isProcessing) && !reduceMotion {
-            TimelineView(.animation(minimumInterval: 1.0 / 24.0)) { context in
-                drawCanvas(phase: context.date.timeIntervalSinceReferenceDate)
-            }
-        } else {
-            drawCanvas(phase: 0)
-        }
-    }
-
-    private func drawCanvas(phase: Double) -> some View {
-        let lead = Double(max(0, leadingInset))
-        let trail = Double(max(0, trailingInset))
-        let token = isDark ? ClearDictationPalette.waveformDotDark : ClearDictationPalette.waveformDotLight
-        let tint: (r: Double, g: Double, b: Double) = (token.r, token.g, token.b)
-
-        return Canvas { context, size in
-            let firstX = lead + 6
-            let lastX = Double(size.width) - trail - 6
-            let span = lastX - firstX
-            guard span > Self.pitch * 3, size.height > 8 else { return }
-
-            let columns = max(4, Int((span / Self.pitch).rounded(.down)) + 1)
-            let midY = Double(size.height) * 0.5
-            let halfRows = Double(Self.rows - 1) * 0.5
-            let levelAvg = Double(levels.suffix(6).reduce(0, +)) / Double(max(1, min(6, levels.count)))
-            let baseAlpha = isRecording ? 0.86 : (isProcessing ? 0.62 : 0.34)
-            let maxAlpha = 0.04 + baseAlpha
-
-            // Batch ~500+ dot ellipses into 6 quantized opacity Paths to slash per-frame CG fill calls.
-            var buckets = Array(repeating: Path(), count: Self.alphaBuckets)
-
-            for col in 0..<columns {
-                let x = firstX + Double(col) * Self.pitch
-                let u = Double(col) / Double(max(1, columns - 1))
-                let edgeFade = min(1.0, min((x - firstX) / 22.0, (lastX - x) / 22.0))
-                let envelope = sin(.pi * u)
-
-                let amp: Double
-                let speed: Double
-                if isRecording {
-                    let levelIdx = min(levels.count - 1, Int(u * Double(max(1, levels.count - 1))))
-                    let localLvl = levels.isEmpty ? 0.15 : Double(levels[levelIdx])
-                    amp = (0.28 + 0.72 * min(1.0, max(localLvl, levelAvg) * 2.2)) * halfRows * 0.88 * envelope
-                    speed = 3.6
-                } else if isProcessing {
-                    amp = (0.35 + 0.25 * sin(phase * 2.4 + u * 5.0)) * halfRows * 0.65 * envelope
-                    speed = 2.6
-                } else {
-                    amp = 0.26 * halfRows * envelope
-                    speed = 0
-                }
-
-                let yA = halfRows + amp * sin(2.0 * .pi * 1.9 * u - phase * speed)
-                let yB = halfRows - amp * sin(2.0 * .pi * 1.9 * u - phase * speed + 0.7)
-
-                for row in 0..<Self.rows {
-                    let dA = abs(Double(row) - yA)
-                    let dB = abs(Double(row) - yB)
-                    let litA = exp(-(dA * dA) / 0.55)
-                    let litB = exp(-(dB * dB) / 0.55)
-                    let lit = min(1.0, max(litA, litB))
-                    let alpha = (0.04 + baseAlpha * lit) * edgeFade
-                    guard alpha > 0.025 else { continue }
-                    let radius = 0.75 + 0.55 * lit
-                    let cy = midY + (Double(row) - halfRows) * Self.pitch
-                    let rect = CGRect(x: x - radius, y: cy - radius, width: radius * 2, height: radius * 2)
-                    let normalized = min(1.0, max(0.0, alpha / maxAlpha))
-                    let bucketIdx = min(Self.alphaBuckets - 1, Int(normalized * Double(Self.alphaBuckets)))
-                    buckets[bucketIdx].addEllipse(in: rect)
-                }
-            }
-
-            for idx in 0..<Self.alphaBuckets {
-                guard !buckets[idx].isEmpty else { continue }
-                let bucketAlpha = ((Double(idx) + 0.5) / Double(Self.alphaBuckets)) * maxAlpha
-                context.fill(
-                    buckets[idx],
-                    with: .color(Color(red: tint.r, green: tint.g, blue: tint.b, opacity: bucketAlpha))
-                )
-            }
-        }
     }
 }

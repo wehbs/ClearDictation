@@ -1,6 +1,7 @@
 import AVFAudio
 import ClearDictationKit
 import Foundation
+import SwiftUI
 import Testing
 import UIKit
 @testable import ClearDictation
@@ -516,6 +517,45 @@ struct KeyboardViewModelTests {
         #expect(saved[0].model == "Apple Private Cloud")
     }
 
+    @Test("Voice trace follows a new peak from the center out, with no jump at a sample boundary")
+    func voiceTracePropagation() {
+        let peak: [Float] = [0.08, 0.08, 0.48]
+        let next: [Float] = [0.08, 0.48, 0.08]
+        #expect(VoiceTrace.energy([], age: 0, fraction: 1) == 0)
+        #expect(VoiceTrace.energy([0.08], age: 0, fraction: 1) == 0)
+        #expect(VoiceTrace.energy([1], age: 0, fraction: 1) == 1)
+        let rising = VoiceTrace.energy(peak, age: 0, fraction: 0.5)
+        let crest = VoiceTrace.energy(peak, age: 0, fraction: 1)
+        #expect(rising > 0 && rising < crest)
+        #expect(crest == VoiceTrace.energy(next, age: 0, fraction: 0))
+        #expect(crest == VoiceTrace.energy(next, age: 1, fraction: 1))
+        #expect(VoiceTrace.energy(next, age: 0, fraction: 1) == 0)
+    }
+
+    @Test("The recording bar draws a visible trace even before the first microphone sample",
+          arguments: [ColorScheme.dark, .light])
+    func recordingTraceIsVisibleInSilence(scheme: ColorScheme) throws {
+        let trace = VoiceTrace(phase: .listening, levels: [])
+            .frame(width: 332, height: 39)
+            .environment(\.colorScheme, scheme)
+        let image = try #require(ImageRenderer(content: trace).cgImage)
+        let stride = image.width * 4
+        var pixels = [UInt8](repeating: 0, count: stride * image.height)
+        try pixels.withUnsafeMutableBytes { bytes in
+            let context = try #require(CGContext(
+                data: bytes.baseAddress, width: image.width, height: image.height, bitsPerComponent: 8,
+                bytesPerRow: stride, space: CGColorSpaceCreateDeviceRGB(),
+                bitmapInfo: CGBitmapInfo.byteOrder32Big.rawValue | CGImageAlphaInfo.premultipliedLast.rawValue
+            ))
+            context.draw(image, in: CGRect(x: 0, y: 0, width: image.width, height: image.height))
+        }
+        // The center half should have an unbroken stroke, even at the quietest level.
+        let center = image.width / 4 ..< image.width * 3 / 4
+        #expect(center.allSatisfy { x in
+            (0..<image.height).contains { y in pixels[y * stride + 4 * x + 3] > 64 }
+        })
+    }
+
     @Test("KeyboardUtilityLayout aligns Globe center to Apple keyboard across all four iPhone Duo poses")
     func keyboardUtilityLayoutMatchesDuoPoses() {
         // 1. iPhone Duo Closed Portrait (466x678 screen; view origin x=7, y=491, w=452, h=154)
@@ -569,6 +609,7 @@ struct KeyboardViewModelTests {
             (CGFloat(655), openPortrait),
             (CGFloat(801), openLandscape),
         ] {
+            #expect(layout.globePointSize == 20)
             let fixedWidth =
                 (layout.outerHorizontalInset * 2) +
                 layout.undoWidth +
@@ -1238,8 +1279,19 @@ struct AppViewModelCompatibilityTests {
         vm.handleDeepLink(URL(string: "cleardictation://history")!)
         #expect(vm.navigationPath == [.history])
 
+        vm.navigationPath.append(.historyDetail(UUID()))
         vm.handleDeepLink(URL(string: "cleardictation://privacy")!)
         #expect(vm.navigationPath == [.history])
+
+        vm.handleDeepLink(URL(string: "cleardictation://playground")!)
+        #expect(vm.isEditingScratchpad)
+        #expect(vm.navigationPath.isEmpty)
+
+        vm.playgroundText = "Keep this draft"
+        vm.handleDeepLink(URL(string: "cleardictation://snippets")!)
+        #expect(vm.navigationPath == [.snippets])
+        #expect(!vm.isEditingScratchpad)
+        #expect(vm.playgroundText == "Keep this draft")
 
         vm.handleDeepLink(URL(string: "cleardictation://setup")!)
         #expect(vm.isOnboardingPresented)
@@ -1285,6 +1337,7 @@ struct AppViewModelCompatibilityTests {
         #expect(staged.entries.count == 2)
 
         // Import as new dictionary navigates to Dictionary and selects it.
+        vm.showScratchpad()
         let importedDict = vm.importDictionaryAsNew(
             from: staged,
             name: "Litigation Team",
@@ -1293,6 +1346,7 @@ struct AppViewModelCompatibilityTests {
         #expect(importedDict.name == "Litigation Team")
         #expect(importedDict.entries.count == 2)
         #expect(vm.navigationPath == [.dictionary])
+        #expect(!vm.isEditingScratchpad)
         #expect(vm.selectedDictionarySelection == .custom(importedDict.id))
 
         // Merge into General preserves existing custom rule when overwriteExisting is false.
@@ -1312,11 +1366,6 @@ struct AppViewModelCompatibilityTests {
         #expect(snippetSummary.addedCount == 1)
         #expect(vm.navigationPath == [.snippets])
         #expect(vm.makeSnippetsTemplate()?.snippets.count == 1)
-
-        // Deep link cleardictation://snippets navigates directly to Snippets.
-        vm.navigationPath = []
-        vm.handleDeepLink(try #require(URL(string: "cleardictation://snippets")))
-        #expect(vm.navigationPath == [.snippets])
     }
 
     @Test("AppViewModel preserves user files in non-app Inbox folders, merges keyboard style/language safely, deduplicates edits, and queues root sheets")

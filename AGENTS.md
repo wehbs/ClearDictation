@@ -192,6 +192,10 @@ On-device modules in `ClearDictationKit/Sources/ClearDictationKit/OnDevice/`:
 - `AppleOnDeviceCleaner` (`SystemLanguageModel`)
 - `CohereNanoModelStore`, `CohereNanoInstaller`, `CohereNanoRuntime`, `CohereNanoFrontend`, `CohereNanoArchive`, `CohereNanoLoadGuard`, `CohereNanoLiveChunker`
 
+## UI Design Iteration
+- Review early UI concepts on the simulator at the default text size. Once Shamir approves a direction, check the full Dynamic Type range, including accessibility sizes. Test other sizes earlier only when requested or when fixing a text-scaling issue.
+- Keep the keyboard globe key in its native position across iPhone Duo poses. Size the symbol independently of the key frame, spacing, and touch target.
+
 ## Build & Verify
 ```sh
 xcodegen generate

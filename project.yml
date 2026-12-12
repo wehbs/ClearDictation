@@ -15,6 +15,7 @@ targets:
     platform: iOS
     sources:
       - path: ClearDictation
+      - path: SharedUI
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: wehbellc.ClearDictation
@@ -40,6 +41,7 @@ targets:
     platform: iOS
     sources:
       - path: ClearDictationKeyboard
+      - path: SharedUI
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: wehbellc.ClearDictation.Keyboard
