@@ -24,6 +24,102 @@ struct ShareableClearDictTemplate: Transferable {
     }
 }
 
+extension View {
+    func templateImporter(isPresented: Binding<Bool>, viewModel: AppViewModel) -> some View {
+        fileImporter(isPresented: isPresented, allowedContentTypes: [.clearDictTemplate, .json]) { result in
+            switch result {
+            case .success(let url):
+                // Let the document picker dismiss before presenting the import preview.
+                Task { @MainActor in
+                    try? await Task.sleep(for: .milliseconds(150))
+                    viewModel.importTemplate(fromFileURL: url, cleanInboxCopy: false)
+                }
+            case .failure(let error):
+                viewModel.showToast(error.localizedDescription, isError: true)
+            }
+        }
+    }
+}
+
+struct DictionaryPills: View {
+    let dictionaries: [CustomDictionary]
+    @Binding var selection: DictionarySelection
+    var generalCount: Int?
+    var onCreate: (() -> Void)?
+
+    var body: some View {
+        ScrollViewReader { proxy in
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    dictionaryPill("General", count: generalCount, target: .general)
+                    ForEach(dictionaries) { dictionary in
+                        dictionaryPill(
+                            dictionary.name,
+                            count: generalCount == nil ? nil : dictionary.entries.count,
+                            target: .custom(dictionary.id)
+                        )
+                    }
+                    if let onCreate {
+                        Button(action: onCreate) {
+                            HStack(spacing: 5) {
+                                Image(systemName: "plus").font(.footnote.weight(.semibold))
+                                Text("New").font(.subheadline.weight(.medium))
+                            }
+                            .foregroundStyle(AppTheme.accent)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 8)
+                            .overlay(Capsule().strokeBorder(AppTheme.borderStrong))
+                            .frame(minHeight: 44)
+                            .contentShape(Rectangle())
+                        }
+                        .accessibilityLabel("New Dictionary")
+                    }
+                }
+                .buttonStyle(PlainActionButtonStyle())
+            }
+            .scrollBounceBehavior(.basedOnSize, axes: .horizontal)
+            .scrollEdgeEffectHidden(true, for: .all)
+            .onChange(of: selection, initial: true) { _, selected in
+                proxy.scrollTo(selected)
+            }
+        }
+    }
+
+    private func dictionaryPill(_ title: String, count: Int?, target: DictionarySelection) -> some View {
+        let active = selection == target
+        return Button {
+            selection = target
+        } label: {
+            HStack(spacing: 6) {
+                Text(title)
+                    .font(.subheadline.weight(.semibold))
+                    .lineLimit(1)
+                    .frame(maxWidth: 160)
+                    .truncationMode(.middle)
+                if let count, count > 0 {
+                    Text("\(count)")
+                        .font(.caption.monospacedDigit().weight(.medium))
+                        .foregroundStyle(active ? AppTheme.textContrast.opacity(0.75) : AppTheme.textMuted)
+                        .accessibilityHidden(true)
+                }
+            }
+            .foregroundStyle(active ? AppTheme.textContrast : AppTheme.textBase)
+            .padding(.horizontal, 14)
+            .padding(.vertical, 8)
+            .background(active ? AppTheme.accent : AppTheme.layer01, in: Capsule())
+            .frame(minHeight: 44)
+            .contentShape(Rectangle())
+        }
+        .accessibilityLabel(title)
+        .accessibilityValue(count.map { $0 == 1 ? "1 term" : "\($0) terms" } ?? "")
+        .accessibilityAddTraits(active ? .isSelected : [])
+        .scrollTransition(.interactive, axis: .horizontal) { content, phase in
+            content.opacity(phase.isIdentity ? 1 : 0.25)
+        }
+        .id(target)
+    }
+}
+
 struct DictionaryView: View {
     private enum ActiveSheet: Identifiable {
         case addWord
@@ -56,7 +152,6 @@ struct DictionaryView: View {
     @State private var searchText = ""
     @State private var activeSheet: ActiveSheet?
     @State private var isImportingTemplate = false
-    @State private var showClearConfirmation = false
 
     private var selection: DictionarySelection {
         get { viewModel.selectedDictionarySelection }
@@ -107,120 +202,16 @@ struct DictionaryView: View {
         return destinations
     }
 
-    private var dictionaryPills: some View {
-        ScrollViewReader { proxy in
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 8) {
-                    dictionaryPill("General", count: viewModel.config.vocabulary.count, target: .general)
-                    ForEach(viewModel.config.customDictionaries) { dictionary in
-                        dictionaryPill(dictionary.name, count: dictionary.entries.count, target: .custom(dictionary.id))
-                    }
-                    Button {
-                        activeSheet = .createDictionary
-                    } label: {
-                        HStack(spacing: 5) {
-                            Image(systemName: "plus").font(.footnote.weight(.semibold))
-                            Text("New").font(.subheadline.weight(.medium))
-                        }
-                        .foregroundStyle(AppTheme.accent)
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 8)
-                        .overlay(Capsule().strokeBorder(AppTheme.borderStrong))
-                        .frame(minHeight: 44)
-                        .contentShape(Rectangle())
-                    }
-                    .accessibilityLabel("New Dictionary")
-                }
-                .buttonStyle(PlainActionButtonStyle())
-            }
-            .scrollBounceBehavior(.basedOnSize, axes: .horizontal)
-            .scrollEdgeEffectHidden(true, for: .all)
-            .onChange(of: effectiveSelection, initial: true) { _, selected in
-                proxy.scrollTo(selected)
-            }
-        }
-    }
-
-    private func dictionaryPill(_ title: String, count: Int, target: DictionarySelection) -> some View {
-        let active = effectiveSelection == target
-        return Button {
-            selection = target
-        } label: {
-            HStack(spacing: 6) {
-                Text(title)
-                    .font(.subheadline.weight(.semibold))
-                    .lineLimit(1)
-                    .frame(maxWidth: 160)
-                    .truncationMode(.middle)
-                if count > 0 {
-                    Text("\(count)")
-                        .font(.caption.monospacedDigit().weight(.medium))
-                        .foregroundStyle(active ? AppTheme.textContrast.opacity(0.75) : AppTheme.textMuted)
-                        .accessibilityHidden(true)
-                }
-            }
-            .foregroundStyle(active ? AppTheme.textContrast : AppTheme.textBase)
-            .padding(.horizontal, 14)
-            .padding(.vertical, 8)
-            .background(active ? AppTheme.accent : AppTheme.layer01, in: Capsule())
-            .frame(minHeight: 44)
-            .contentShape(Rectangle())
-        }
-        .accessibilityLabel(title)
-        .accessibilityValue(count == 1 ? "1 term" : "\(count) terms")
-        .accessibilityAddTraits(active ? .isSelected : [])
-        .scrollTransition(.interactive, axis: .horizontal) { content, phase in
-            content.opacity(phase.isIdentity ? 1 : 0.25)
-        }
-        .id(target)
-    }
-
-    private var actions: some View {
-        Menu {
-            if let exportTemplate = viewModel.makeTemplate(for: effectiveSelection) {
-                ShareLink(
-                    item: ShareableClearDictTemplate(template: exportTemplate),
-                    preview: SharePreview(
-                        exportTemplate.suggestedFileName,
-                        image: Image(systemName: "text.book.closed")
-                    )
-                ) {
-                    Label("Share \(activeDictionaryName)…", systemImage: "square.and.arrow.up")
-                }
-            }
-
-            Button {
-                isImportingTemplate = true
-            } label: {
-                Label("Import Template…", systemImage: "square.and.arrow.down")
-            }
-
-            if let custom = selectedCustomDictionary {
-                Divider()
-                Button {
-                    activeSheet = .editDictionary(custom)
-                } label: {
-                    Label("Edit \(custom.name)…", systemImage: "slider.horizontal.3")
-                }
-            }
-            if !allEntriesInSelection.isEmpty {
-                Divider()
-                Button("Clear Terms", systemImage: "trash", role: .destructive) {
-                    showClearConfirmation = true
-                }
-            }
-        } label: {
-            Image(systemName: "ellipsis").frame(width: 44, height: 44)
-        }
-        .accessibilityLabel("Dictionary Actions")
-    }
-
     var body: some View {
+        let allEntries = allEntriesInSelection
         LibraryPage(title: "Dictionary") {
             Section {
-                HStack(spacing: 4) {
-                    dictionaryPills
-                    actions.buttonStyle(.borderless)
+                DictionaryPills(
+                    dictionaries: viewModel.config.customDictionaries,
+                    selection: Binding(get: { effectiveSelection }, set: { selection = $0 }),
+                    generalCount: viewModel.config.vocabulary.count
+                ) {
+                    activeSheet = .createDictionary
                 }
                 .listRowBackground(Color.clear)
                 .listRowInsets(EdgeInsets())
@@ -231,33 +222,55 @@ struct DictionaryView: View {
                         activeSheet = .editDictionary(custom)
                     } label: {
                         HStack {
-                            Text(custom.linkedStyles.isEmpty ? "Link Writing Styles" : custom.linkedStylesSummary)
-                                .foregroundStyle(AppTheme.textMuted)
+                            HStack(spacing: 7) {
+                                Image(systemName: "pencil.and.scribble")
+                                Text(custom.linkedStyles.isEmpty ? "No linked styles" : custom.linkedStylesSummary)
+                                    .multilineTextAlignment(.leading)
+                            }
+                            .foregroundStyle(AppTheme.textMuted)
                             Spacer()
-                            Text("Edit")
+                            Text("Edit Dictionary")
+                                .foregroundStyle(AppTheme.accent)
+                                .layoutPriority(1)
                         }
                         .font(.subheadline)
                         .frame(minHeight: 44)
                         .contentShape(Rectangle())
                     }
+                    .buttonStyle(PlainActionButtonStyle())
                     .listRowBackground(Color.clear)
                     .listRowInsets(EdgeInsets())
-                    .accessibilityLabel("Edit linked styles")
+                    .accessibilityLabel("Edit \(custom.name) Dictionary")
                     .accessibilityValue(custom.linkedStylesSummary)
                 }
             }
 
-            if !allEntriesInSelection.isEmpty || !searchText.isEmpty {
-                LibrarySearch(text: $searchText, prompt: "Search terms") {
-                    Button {
-                        activeSheet = .addWord
-                    } label: {
-                        Image(systemName: "plus").frame(width: 44, height: 44)
-                    }
-                    .accessibilityLabel("Add Term")
+            if !allEntries.isEmpty || !searchText.isEmpty {
+                LibrarySearch(text: $searchText, prompt: "Search terms")
+                if searchText.isEmpty, let template = viewModel.makeTemplate(for: effectiveSelection) {
+                    LibraryTemplateActions(template: template) { isImportingTemplate = true }
                 }
             }
-            vocabularyListSections
+
+            vocabularyListSections(allEntries: allEntries)
+
+            if searchText.isEmpty && !allEntries.isEmpty {
+                LibraryDeleteAll(
+                    title: "Delete All Terms",
+                    message: allEntries.count == 1
+                        ? Text("This permanently deletes 1 term from \(activeDictionaryName).")
+                        : Text("This permanently deletes all \(allEntries.count) terms from \(activeDictionaryName).")
+                ) {
+                    viewModel.clearVocabulary(in: effectiveSelection)
+                }
+            }
+        }
+        .toolbar {
+            if !allEntries.isEmpty {
+                ToolbarItem(placement: .primaryAction) {
+                    Button("Add Term", systemImage: "plus") { activeSheet = .addWord }
+                }
+            }
         }
         .onAppear {
             viewModel.refreshLiveState()
@@ -265,21 +278,7 @@ struct DictionaryView: View {
         .onChange(of: viewModel.selectedDictionarySelection) { _, _ in
             searchText = ""
         }
-        .fileImporter(
-            isPresented: $isImportingTemplate,
-            allowedContentTypes: [.clearDictTemplate, .json]
-        ) { result in
-            switch result {
-            case .success(let url):
-                // Yield briefly so UIDocumentPickerViewController finishes dismissing before presenting TemplateImportSheet.
-                Task { @MainActor in
-                    try? await Task.sleep(for: .milliseconds(150))
-                    viewModel.importTemplate(fromFileURL: url, cleanInboxCopy: false)
-                }
-            case .failure(let error):
-                viewModel.showToast(error.localizedDescription, isError: true)
-            }
-        }
+        .templateImporter(isPresented: $isImportingTemplate, viewModel: viewModel)
         .sheet(item: $activeSheet) { sheet in
             Group {
                 switch sheet {
@@ -302,7 +301,7 @@ struct DictionaryView: View {
 
                 case .editWord(let item):
                     DictionaryEditorSheet(
-                        title: "Edit Word",
+                        title: "Edit Term",
                         termPlaceholder: "Target spelling",
                         initialTerm: item.term,
                         initialRule: item.rule,
@@ -350,33 +349,23 @@ struct DictionaryView: View {
             .presentationDetents(sheet.isTermEditor ? AppTheme.editorDetents : [.large])
             .presentationDragIndicator(sheet.isTermEditor ? .visible : .automatic)
         }
-        .alert(
-            "Clear \(activeDictionaryName) Terms?",
-            isPresented: $showClearConfirmation
-        ) {
-            Button("Clear Terms", role: .destructive) {
-                viewModel.clearVocabulary(in: effectiveSelection)
-            }
-            Button("Cancel", role: .cancel) {}
-        }
     }
 
     // MARK: - List Content Sections
 
     @ViewBuilder
-    private var vocabularyListSections: some View {
-        let allEntries = allEntriesInSelection
+    private func vocabularyListSections(allEntries: [DictionaryEntryItem]) -> some View {
         let entries = filteredEntries(from: allEntries)
         let destinations = moveDestinations
 
         Section {
             if entries.isEmpty {
                 if allEntries.isEmpty {
-                    LibraryStart(action: "Add Term") {
+                    LibraryStart(action: "Add Term", onImport: { isImportingTemplate = true }) {
                         activeSheet = .addWord
                     }
                 } else {
-                    Text("No matching terms").foregroundStyle(AppTheme.textMuted)
+                    LibraryMessage(text: "No matching terms")
                 }
             } else {
                 ForEach(entries) { entry in
@@ -536,7 +525,7 @@ private struct DictionaryEditorSheet: View {
                     onDelete()
                     dismiss()
                 } label: {
-                    Text("Delete Word")
+                    Text("Delete Term")
                         .font(.subheadline.weight(.medium))
                         .foregroundStyle(AppTheme.danger)
                         .padding(.vertical, 12)
@@ -872,16 +861,7 @@ struct TemplateImportSheet: View {
             }
         } else {
             PlainSectionHeader(title: "Merge Into")
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 8) {
-                    mergeDestinationPill(title: "General", target: .general)
-                    ForEach(viewModel.config.customDictionaries) { dict in
-                        mergeDestinationPill(title: dict.name, target: .custom(dict.id))
-                    }
-                }
-                .padding(.vertical, 2)
-            }
-            .scrollEdgeEffectHidden(true, for: .all)
+            DictionaryPills(dictionaries: viewModel.config.customDictionaries, selection: $mergeDestination)
 
             mergeStatusCard(
                 summary: dictionaryMergeSummary,
@@ -898,25 +878,6 @@ struct TemplateImportSheet: View {
             conflictCount: snippetsConflictCount,
             noun: "snippet"
         )
-    }
-
-    private func mergeDestinationPill(title: String, target: DictionarySelection) -> some View {
-        let active = mergeDestination == target
-        return Button {
-            mergeDestination = target
-        } label: {
-            Text(title)
-                .font(.subheadline.weight(active ? .semibold : .medium))
-                .lineLimit(1)
-                .foregroundStyle(active ? AppTheme.textContrast : AppTheme.textBase)
-                .padding(.horizontal, 14)
-                .padding(.vertical, 8)
-                .background(active ? AppTheme.bgContrast : AppTheme.layer01, in: Capsule())
-                .frame(minHeight: 44)
-                .contentShape(Rectangle())
-        }
-        .buttonStyle(PlainActionButtonStyle())
-        .accessibilityAddTraits(active ? .isSelected : [])
     }
 
     private func mergeStatusCard(

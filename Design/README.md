@@ -23,11 +23,11 @@ Export [AppIcon.svg](AppIcon.svg) at 1024 × 1024 with square corners and no alp
 | High | Keyboard | A separate waveform button and a recessed dotted strip both started dictation. The animation kept moving through quiet speech. | One 44-point key accepts a tap or hold. Speech fans the strands apart and sends peaks out from the center. The strands converge during pauses. A smaller traveling pulse marks processing. |
 | High | Home | A test box, an expand icon and a second scratchpad repeated the same job. | Home, Keyboard Setup and empty History use “Open Scratchpad”. Done keeps the draft in memory and changes the action to “Continue Writing”. |
 | High | Navigation | The custom page title could overlap Back on a standard iPhone. | Use SwiftUI navigation titles, Back buttons, sheet controls and push transitions. Keep the wordmark on the home screen and the animated waveform on Home and the keyboard. |
-| High | History deletion | The trash icon beside search affected every saved dictation, even when only one result was visible. | Place “Delete All History…” below the full list. Hide it during search and show the number of dictations in the confirmation. |
+| High | Bulk deletion | The trash icon beside History search affected every saved dictation, even when only one result was visible. | Place “Delete All…” below the full list in Snippets, Dictionary and History. Hide it during search. Confirm the count and name the selected dictionary when deleting terms. |
 | Medium | Setup | Completed steps kept showing instructions, status labels and actions. | Collapse completed steps to checkmarks. Keep the microphone explanation, Full Access instructions and a way to try the keyboard. |
 | Medium | Settings | Every model and style had a description, status or recommendation. | Show current choices in menus. Keep storage, privacy, fallback and availability information close to the affected choice. |
-| Medium | Dictionary | The picker hid other dictionaries and their sizes. The empty state repeated the add action in helper text. | Show a scrolling row of dictionary pills with term counts and a “+ New” action. Keep the actions menu fixed on the right. Show one “Add Term” button in an empty dictionary. |
-| Medium | Snippets | Empty lists repeated toolbar actions. Bulk deletion sat beside everyday edits. | Offer one add action. Keep transfer and bulk actions in the menu. Use Say and Insert in snippet editing. |
+| Medium | Dictionary | The picker hid other dictionaries and their sizes. The empty state repeated the add action in helper text. | Keep dictionary pills, term counts and “+ New” together. Show linked styles beside “Edit Dictionary”. Use the same placement for Add, Import and Share as Snippets. |
+| Medium | Snippets | Add crowded the search field. Import disappeared into a menu after the first snippet. | Start with Add Snippet and Import. Once there are entries, move Add into native navigation and put Import and Share below full-width search. Hide both during search because they apply to the collection. Keep Say and Insert in the editor. |
 | Medium | History | Model identifiers and timings competed with the dictated words. “Recordings” suggested stored audio. | Show text and date. Keep the original transcript and timing details available on demand. |
 | Medium | Globe | The custom symbol measured 16 points across on the closed Duo. Apple's measured 20. | Draw the globe at 20 points. Keep the button frame, center, long press and utility row unchanged. |
 
@@ -36,6 +36,10 @@ Export [AppIcon.svg](AppIcon.svg) at 1024 × 1024 with square corners and no alp
 At the default text size, all four links fit on the iPhone Duo and iPhone 17 Pro after setup. Back appears in the right rail on the Duo’s outer display and at the top left on the 17 Pro. On the 17 Pro, the Settings title stayed clear of Back as it collapsed during scrolling. Back from Third-Party Licenses restored the scroll position in Settings. A left-edge swipe returned home on both simulators.
 
 <img src="DuoSettings.png" width="360" alt="Settings with the native Back button below the status indicators on the iPhone Duo">
+
+<img src="Snippets.png" width="31%" alt="Snippets on iPhone 17 Pro with Add in the navigation bar"> <img src="DuoDictionary.png" width="43%" alt="Dictionary on iPhone Duo with Add below Back in the right rail">
+
+Snippets and Dictionary show Import and Share beneath search. The examples use sample data. We checked the empty lists, search results and delete confirmations, then opened the file picker and share sheet without transferring any data. The term editor keeps Delete above Save on the Duo. Adding a term from History opens a full-height sheet so you can see the destination.
 
 Opening Scratchpad from Keyboard Setup now waits for the sheet to close. On both simulators, Done stayed above the keyboard and returned home. We also checked search, clearing a query and closing a form with unsaved changes.
 

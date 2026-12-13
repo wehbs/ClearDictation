@@ -123,7 +123,7 @@ enum AppTheme {
     static let controlRadius: CGFloat = 14
     static let pageMargin: CGFloat = 20
     static let maxColumnWidth: CGFloat = 500
-    static let editorDetents: Set<PresentationDetent> = [.height(440), .large]
+    static let editorDetents: Set<PresentationDetent> = [.height(490), .large]
 }
 
 enum AppMotion {
@@ -451,13 +451,24 @@ struct LibraryStart: View {
             }
             .buttonStyle(PlainActionButtonStyle())
             if let onImport {
-                Button("Import Template…", action: onImport)
-                    .buttonStyle(.borderless)
-                    .frame(minHeight: 44)
+                LibraryImportButton(action: onImport)
             }
         }
         .frame(maxWidth: .infinity)
         .padding(.vertical, 60)
+    }
+}
+
+struct LibraryMessage: View {
+    let text: LocalizedStringKey
+
+    var body: some View {
+        Text(text)
+            .font(.body)
+            .foregroundStyle(AppTheme.textMuted)
+            .multilineTextAlignment(.center)
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 30)
     }
 }
 
@@ -482,44 +493,108 @@ struct LibraryPage<Rows: View>: View {
     }
 }
 
-struct LibrarySearch<Actions: View>: View {
+struct LibrarySearch: View {
     @Binding var text: String
     let prompt: String
-    @ViewBuilder var actions: Actions
     @FocusState private var focused: Bool
 
     var body: some View {
-        HStack(spacing: 4) {
-            HStack(spacing: 8) {
-                Image(systemName: "magnifyingglass")
-                    .foregroundStyle(AppTheme.textMuted)
-                    .accessibilityHidden(true)
-                TextField("", text: $text, prompt: Text(prompt).foregroundStyle(AppTheme.textFaint))
-                    .focused($focused)
-                    .textInputAutocapitalization(.never)
-                    .autocorrectionDisabled()
-                    .submitLabel(.search)
-                    .onSubmit { focused = false }
-                    .accessibilityLabel(prompt)
-                if !text.isEmpty {
-                    Button {
-                        text = ""
-                    } label: {
-                        Image(systemName: "xmark.circle.fill")
-                            .foregroundStyle(AppTheme.textMuted)
-                            .frame(width: 44, height: 44)
-                    }
-                    .accessibilityLabel("Clear search")
+        HStack(spacing: 8) {
+            Image(systemName: "magnifyingglass")
+                .foregroundStyle(AppTheme.textMuted)
+                .accessibilityHidden(true)
+            TextField("", text: $text, prompt: Text(prompt).foregroundStyle(AppTheme.textFaint))
+                .focused($focused)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+                .submitLabel(.search)
+                .onSubmit { focused = false }
+                .accessibilityLabel(prompt)
+            if !text.isEmpty {
+                Button {
+                    text = ""
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .foregroundStyle(AppTheme.textMuted)
+                        .frame(width: 44, height: 44)
                 }
+                .accessibilityLabel("Clear search")
             }
-            .padding(.leading, 14)
-            .frame(minHeight: 44)
-            .background(AppTheme.bgBase, in: RoundedRectangle(cornerRadius: AppTheme.controlRadius))
-            actions
         }
+        .padding(.leading, 14)
+        .frame(minHeight: 44)
+        .background(AppTheme.bgBase, in: RoundedRectangle(cornerRadius: AppTheme.controlRadius))
         .buttonStyle(.borderless)
         .listRowInsets(EdgeInsets())
         .listRowBackground(Color.clear)
         .listRowSeparator(.hidden)
+    }
+}
+
+private struct LibraryImportButton: View {
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            Label("Import", systemImage: "square.and.arrow.down")
+                .frame(maxWidth: .infinity, minHeight: 44)
+                .contentShape(Rectangle())
+        }
+        .accessibilityLabel("Import Template")
+        .buttonStyle(PlainActionButtonStyle())
+        .foregroundStyle(AppTheme.accent)
+    }
+}
+
+struct LibraryTemplateActions: View {
+    let template: ClearDictTemplate
+    let onImport: () -> Void
+
+    var body: some View {
+        HStack(spacing: 0) {
+            LibraryImportButton(action: onImport)
+            Divider().frame(height: 18)
+            ShareLink(
+                item: ShareableClearDictTemplate(template: template),
+                preview: SharePreview(
+                    template.suggestedFileName,
+                    image: Image(systemName: template.kind == .snippets ? "text.quote" : "text.book.closed")
+                )
+            ) {
+                Label("Share", systemImage: "square.and.arrow.up")
+                    .frame(maxWidth: .infinity, minHeight: 44)
+                    .contentShape(Rectangle())
+            }
+            .accessibilityLabel(template.kind == .snippets ? "Share All Snippets" : "Share \(template.name) Dictionary")
+            .buttonStyle(PlainActionButtonStyle())
+            .foregroundStyle(AppTheme.accent)
+        }
+        .font(.subheadline.weight(.medium))
+        .listRowInsets(EdgeInsets())
+        .listRowBackground(Color.clear)
+        .listRowSeparator(.hidden)
+    }
+}
+
+struct LibraryDeleteAll: View {
+    let title: String
+    let message: Text
+    let onDelete: () -> Void
+    @State private var showConfirmation = false
+
+    var body: some View {
+        Section {
+            Button("\(title)…", role: .destructive) {
+                showConfirmation = true
+            }
+            .tint(AppTheme.danger)
+            .alert("\(title)?", isPresented: $showConfirmation) {
+                Button(title, role: .destructive, action: onDelete)
+                Button("Cancel", role: .cancel) {}
+            } message: {
+                message
+            }
+        }
+        .listRowBackground(AppTheme.bgBase)
     }
 }

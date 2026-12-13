@@ -1,6 +1,5 @@
 import ClearDictationKit
 import SwiftUI
-import UniformTypeIdentifiers
 
 struct SnippetsView: View {
     private enum ActiveSheet: Identifiable {
@@ -21,10 +20,8 @@ struct SnippetsView: View {
     @State private var searchText = ""
     @State private var activeSheet: ActiveSheet?
     @State private var isImportingTemplate = false
-    @State private var showClearConfirmation = false
 
-    private var filteredSnippets: [DictationSnippet] {
-        let all = viewModel.sortedSnippets
+    private func filteredSnippets(from all: [DictationSnippet]) -> [DictationSnippet] {
         let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !query.isEmpty else { return all }
         return all.filter {
@@ -33,51 +30,15 @@ struct SnippetsView: View {
         }
     }
 
-    private var actions: some View {
-        Menu {
-            if let exportTemplate = viewModel.makeSnippetsTemplate() {
-                ShareLink(
-                    item: ShareableClearDictTemplate(template: exportTemplate),
-                    preview: SharePreview(
-                        exportTemplate.suggestedFileName,
-                        image: Image(systemName: "text.quote")
-                    )
-                ) {
-                    Label("Share Snippets…", systemImage: "square.and.arrow.up")
-                }
-            }
-
-            Button {
-                isImportingTemplate = true
-            } label: {
-                Label("Import Template…", systemImage: "square.and.arrow.down")
-            }
-            if !viewModel.config.snippets.isEmpty {
-                Divider()
-                Button("Clear Snippets", systemImage: "trash", role: .destructive) {
-                    showClearConfirmation = true
-                }
-            }
-        } label: {
-            Image(systemName: "ellipsis").frame(width: 44, height: 44)
-        }
-        .accessibilityLabel("Snippet Actions")
-    }
-
     var body: some View {
         let allSnippets = viewModel.sortedSnippets
-        let snippets = filteredSnippets
+        let snippets = filteredSnippets(from: allSnippets)
 
         LibraryPage(title: "Snippets") {
             if !allSnippets.isEmpty || !searchText.isEmpty {
-                LibrarySearch(text: $searchText, prompt: "Search snippets") {
-                    Button {
-                        activeSheet = .addSnippet
-                    } label: {
-                        Image(systemName: "plus").frame(width: 44, height: 44)
-                    }
-                    .accessibilityLabel("Add Snippet")
-                    actions
+                LibrarySearch(text: $searchText, prompt: "Search snippets")
+                if searchText.isEmpty, let template = viewModel.makeSnippetsTemplate() {
+                    LibraryTemplateActions(template: template) { isImportingTemplate = true }
                 }
             }
             Section {
@@ -91,7 +52,7 @@ struct SnippetsView: View {
                             activeSheet = .addSnippet
                         }
                     } else {
-                        Text("No matching snippets").foregroundStyle(AppTheme.textMuted)
+                        LibraryMessage(text: "No matching snippets")
                     }
                 } else {
                     ForEach(snippets) { snippet in
@@ -154,25 +115,28 @@ struct SnippetsView: View {
             }
             .listRowBackground(snippets.isEmpty ? Color.clear : AppTheme.bgBase)
             .listRowSeparatorTint(AppTheme.borderWeak)
+
+            if searchText.isEmpty && !allSnippets.isEmpty {
+                LibraryDeleteAll(
+                    title: "Delete All Snippets",
+                    message: allSnippets.count == 1
+                        ? Text("This permanently deletes 1 saved snippet.")
+                        : Text("This permanently deletes all \(allSnippets.count) saved snippets."),
+                    onDelete: viewModel.clearSnippets
+                )
+            }
+        }
+        .toolbar {
+            if !allSnippets.isEmpty {
+                ToolbarItem(placement: .primaryAction) {
+                    Button("Add Snippet", systemImage: "plus") { activeSheet = .addSnippet }
+                }
+            }
         }
         .onAppear {
             viewModel.refreshLiveState()
         }
-        .fileImporter(
-            isPresented: $isImportingTemplate,
-            allowedContentTypes: [.clearDictTemplate, .json]
-        ) { result in
-            switch result {
-            case .success(let url):
-                // Yield briefly so UIDocumentPickerViewController finishes dismissing before presenting TemplateImportSheet.
-                Task { @MainActor in
-                    try? await Task.sleep(for: .milliseconds(150))
-                    viewModel.importTemplate(fromFileURL: url, cleanInboxCopy: false)
-                }
-            case .failure(let error):
-                viewModel.showToast(error.localizedDescription, isError: true)
-            }
-        }
+        .templateImporter(isPresented: $isImportingTemplate, viewModel: viewModel)
         .sheet(item: $activeSheet) { sheet in
             Group {
                 switch sheet {
@@ -204,12 +168,6 @@ struct SnippetsView: View {
             .tint(AppTheme.accent)
             .presentationDetents(AppTheme.editorDetents)
             .presentationDragIndicator(.visible)
-        }
-        .alert("Clear All Snippets?", isPresented: $showClearConfirmation) {
-            Button("Clear Snippets", role: .destructive) {
-                viewModel.clearSnippets()
-            }
-            Button("Cancel", role: .cancel) {}
         }
     }
 }

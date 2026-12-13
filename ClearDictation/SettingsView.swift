@@ -609,7 +609,6 @@ struct SettingsPage: View {
 struct HistoryPage: View {
     @Bindable var viewModel: AppViewModel
     @State private var searchText = ""
-    @State private var showClearConfirmation = false
 
     private var filteredHistory: [DictationHistoryItem] {
         let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -634,7 +633,7 @@ struct HistoryPage: View {
             .listRowBackground(AppTheme.bgBase)
 
             if !viewModel.history.isEmpty || !searchText.isEmpty {
-                LibrarySearch(text: $searchText, prompt: "Search dictations") {}
+                LibrarySearch(text: $searchText, prompt: "Search dictations")
             }
 
             Section {
@@ -689,13 +688,13 @@ struct HistoryPage: View {
             .listRowSeparatorTint(AppTheme.borderWeak)
 
             if searchText.isEmpty && !viewModel.history.isEmpty {
-                Section {
-                    Button("Delete All History…", role: .destructive) {
-                        showClearConfirmation = true
-                    }
-                    .tint(AppTheme.danger)
-                }
-                .listRowBackground(AppTheme.bgBase)
+                LibraryDeleteAll(
+                    title: "Delete All History",
+                    message: viewModel.history.count == 1
+                        ? Text("This permanently deletes 1 saved dictation from this iPhone.")
+                        : Text("This permanently deletes all \(viewModel.history.count) saved dictations from this iPhone."),
+                    onDelete: viewModel.clearHistory
+                )
             }
         }
         .onAppear {
@@ -703,18 +702,6 @@ struct HistoryPage: View {
         }
         .onChange(of: viewModel.config) { _, _ in
             viewModel.saveConfig()
-        }
-        .alert("Delete All History?", isPresented: $showClearConfirmation) {
-            Button("Delete All History", role: .destructive) {
-                viewModel.clearHistory()
-            }
-            Button("Cancel", role: .cancel) {}
-        } message: {
-            if viewModel.history.count == 1 {
-                Text("This permanently deletes 1 saved dictation from this iPhone.")
-            } else {
-                Text("This permanently deletes all \(viewModel.history.count) saved dictations from this iPhone.")
-            }
         }
     }
 
@@ -724,11 +711,7 @@ struct HistoryPage: View {
                 viewModel.showScratchpad()
             }
         } else {
-            Text(viewModel.history.isEmpty ? "History is off" : "No matching dictations")
-                .font(.body)
-                .foregroundStyle(AppTheme.textMuted)
-                .frame(maxWidth: .infinity)
-                .padding(.vertical, 30)
+            LibraryMessage(text: viewModel.history.isEmpty ? "History is off" : "No matching dictations")
         }
     }
 }
@@ -920,8 +903,6 @@ private struct HistoryDetailView: View {
                 }
             )
             .tint(AppTheme.accent)
-            .presentationDetents(AppTheme.editorDetents)
-            .presentationDragIndicator(.visible)
         }
         .onDisappear {
             resetTask?.cancel()
@@ -1048,38 +1029,9 @@ private struct HistoryQuickAddDictionarySheet: View {
 
             if !customDictionaries.isEmpty {
                 PlainSectionHeader(title: "Save To")
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 8) {
-                        destinationPill(title: "General", isSelected: destination == .general) {
-                            destination = .general
-                        }
-                        ForEach(customDictionaries) { dictionary in
-                            let target = DictionarySelection.custom(dictionary.id)
-                            destinationPill(title: dictionary.name, isSelected: destination == target) {
-                                destination = target
-                            }
-                        }
-                    }
-                    .padding(.vertical, 2)
-                }
-                .scrollEdgeEffectHidden(true, for: .all)
+                DictionaryPills(dictionaries: customDictionaries, selection: $destination)
             }
         }
-    }
-
-    private func destinationPill(title: String, isSelected: Bool, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            Text(title)
-                .font(.subheadline.weight(isSelected ? .semibold : .medium))
-                .foregroundStyle(isSelected ? AppTheme.textContrast : AppTheme.textBase)
-                .padding(.horizontal, 14)
-                .padding(.vertical, 8)
-                .background(isSelected ? AppTheme.bgContrast : AppTheme.layer01, in: Capsule())
-                .frame(minHeight: 44)
-                .contentShape(Rectangle())
-        }
-        .buttonStyle(PlainActionButtonStyle())
-        .accessibilityAddTraits(isSelected ? AccessibilityTraits.isSelected : [])
     }
 }
 
