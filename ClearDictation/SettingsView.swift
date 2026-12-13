@@ -643,6 +643,7 @@ struct HistoryPage: View {
             Section {
                 if recordings.isEmpty {
                     emptyStateRow
+                        .listRowBackground(Color.clear)
                 } else {
                     ForEach(recordings) { item in
                         NavigationLink(value: AppRoute.historyDetail(item.id)) {
@@ -721,24 +722,18 @@ struct HistoryPage: View {
         }
     }
 
-    private var emptyStateRow: some View {
-        VStack(spacing: 12) {
-            if !viewModel.history.isEmpty {
-                Text("No matching dictations")
-            } else if !viewModel.config.saveHistory {
-                Text("History is off")
-            } else {
-                Text("No dictations yet")
-                Button("Open Scratchpad") { viewModel.showScratchpad() }
-                    .buttonStyle(.borderless)
-                    .frame(minHeight: 44)
+    @ViewBuilder private var emptyStateRow: some View {
+        if viewModel.history.isEmpty && viewModel.config.saveHistory {
+            LibraryStart(title: "No dictations yet", action: viewModel.scratchpadActionTitle, icon: "keyboard") {
+                viewModel.showScratchpad()
             }
+        } else {
+            Text(viewModel.history.isEmpty ? "History is off" : "No matching dictations")
+                .font(.body)
+                .foregroundStyle(AppTheme.textMuted)
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 30)
         }
-        .font(.body)
-        .foregroundStyle(AppTheme.textMuted)
-        .frame(maxWidth: .infinity)
-        .padding(.vertical, 30)
-        .listRowBackground(Color.clear)
     }
 }
 

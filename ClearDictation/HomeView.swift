@@ -89,11 +89,6 @@ private struct ScratchpadStart: View {
     let compact: Bool
     @Environment(\.dynamicTypeSize) private var typeSize
 
-    private var actionTitle: LocalizedStringKey {
-        if !viewModel.isSetupComplete { return "Set Up Keyboard" }
-        return viewModel.playgroundText.isEmpty ? "Open Keyboard" : "Continue Writing"
-    }
-
     var body: some View {
         let needsSetup = !viewModel.isSetupComplete
         VStack(spacing: 8) {
@@ -109,7 +104,7 @@ private struct ScratchpadStart: View {
                         if !typeSize.isAccessibilitySize {
                             Image(systemName: "keyboard").accessibilityHidden(true)
                         }
-                        Text(actionTitle)
+                        Text(needsSetup ? "Set Up Keyboard" : viewModel.scratchpadActionTitle)
                             .multilineTextAlignment(.center)
                             .fixedSize(horizontal: false, vertical: true)
                     }
@@ -125,10 +120,10 @@ private struct ScratchpadStart: View {
             .buttonStyle(PlainActionButtonStyle())
 
             if needsSetup {
-                Button(viewModel.playgroundText.isEmpty ? "Try Scratchpad" : "Continue Writing") { viewModel.showScratchpad() }
+                Button(viewModel.scratchpadActionTitle) { viewModel.showScratchpad() }
                     .fixedSize(horizontal: false, vertical: true)
                     .font(.subheadline.weight(.medium))
-                    .foregroundStyle(AppTheme.textMuted)
+                    .foregroundStyle(AppTheme.accent)
                     .frame(minHeight: 44)
             }
         }

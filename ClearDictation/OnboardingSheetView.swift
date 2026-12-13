@@ -37,7 +37,7 @@ struct OnboardingSheetView: View {
                     dismiss()
                     viewModel.showScratchpad()
                 } label: {
-                    PlainPrimaryButtonLabel(title: "Try Scratchpad", icon: "keyboard")
+                    PlainPrimaryButtonLabel(title: viewModel.scratchpadActionTitle, icon: "keyboard")
                 }
                 .buttonStyle(PlainActionButtonStyle())
                 Text("Hold Dictate while speaking or tap once for hands-free.")

@@ -372,7 +372,7 @@ struct DictionaryView: View {
         Section {
             if entries.isEmpty {
                 if allEntries.isEmpty {
-                    LibraryStart(title: "Add a name or phrase", action: "Add Term") {
+                    LibraryStart(action: "Add Term") {
                         activeSheet = .addWord
                     }
                 } else {

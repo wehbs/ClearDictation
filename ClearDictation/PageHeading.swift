@@ -26,9 +26,11 @@ struct PageHeading: View {
             ViewThatFits(in: .horizontal) {
                 HStack(spacing: 14) {
                     heading.fixedSize()
-                    HeadingWave()
-                        .frame(minWidth: 64, maxWidth: .infinity)
-                        .frame(height: 34)
+                    if !isSheet {
+                        HeadingWave()
+                            .frame(minWidth: 64, maxWidth: .infinity)
+                            .frame(height: 34)
+                    }
                 }
                 heading.fixedSize(horizontal: false, vertical: true)
             }
@@ -41,14 +43,14 @@ struct PageHeading: View {
         .frame(maxWidth: .infinity)
     }
 
-    private var titleStyle: Font.TextStyle {
-        if case .close = navigation { return .title }
-        return .largeTitle
+    private var isSheet: Bool {
+        if case .close = navigation { return true }
+        return false
     }
 
     private var heading: some View {
         Text(title)
-            .font(.system(titleStyle, design: .serif, weight: .semibold))
+            .font(.system(isSheet ? .title : .largeTitle, design: .serif, weight: .semibold))
             .tracking(-1)
             .foregroundStyle(AppTheme.textBase)
             .accessibilityAddTraits(.isHeader)

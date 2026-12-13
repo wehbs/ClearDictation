@@ -278,7 +278,7 @@ struct PlainPageScaffold<Content: View>: View {
 
 struct EditorPage<Content: View>: View {
     let title: String
-    var actionTitle = "Save"
+    var actionTitle: LocalizedStringKey = "Save"
     let canSave: Bool
     var hasUnsavedChanges = false
     let onSave: () -> Void
@@ -320,7 +320,7 @@ struct EditorPage<Content: View>: View {
 }
 
 struct PlainPrimaryButtonLabel: View {
-    let title: String
+    let title: LocalizedStringKey
     var icon: String? = nil
 
     var body: some View {
@@ -415,18 +415,21 @@ struct PlainToastBanner: View {
 }
 
 struct LibraryStart: View {
-    let title: LocalizedStringKey
+    var title: LocalizedStringKey?
     let action: LocalizedStringKey
+    var icon = "plus"
     var onImport: (() -> Void)?
-    let onAdd: () -> Void
+    let onAction: () -> Void
 
     var body: some View {
         VStack(spacing: 18) {
-            Text(title)
-                .multilineTextAlignment(.center)
-                .foregroundStyle(AppTheme.textMuted)
-            Button(action: onAdd) {
-                Label(action, systemImage: "plus")
+            if let title {
+                Text(title)
+                    .multilineTextAlignment(.center)
+                    .foregroundStyle(AppTheme.textMuted)
+            }
+            Button(action: onAction) {
+                Label(action, systemImage: icon)
                     .font(.headline)
                     .foregroundStyle(AppTheme.textContrast)
                     .padding(.horizontal, 20)

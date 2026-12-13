@@ -58,6 +58,10 @@ final class AppViewModel {
 
     var playgroundText: String = ""
 
+    var scratchpadActionTitle: LocalizedStringKey {
+        playgroundText.isEmpty ? "Open Scratchpad" : "Continue Writing"
+    }
+
     var isOnboardingPresented: Bool {
         get {
             if case .onboarding = activeRootSheet { return true }
