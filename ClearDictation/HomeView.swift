@@ -49,6 +49,7 @@ struct HomeView: View {
             }
         }
         .background(AppTheme.bgDeep.ignoresSafeArea())
+        .navigationTitle("Clear Dictation")
         .toolbar(.hidden, for: .navigationBar)
         .onAppear {
             viewModel.refreshLiveState()

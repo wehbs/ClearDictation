@@ -9,7 +9,7 @@ struct OnboardingSheetView: View {
     @Environment(\.openURL) private var openURL
 
     var body: some View {
-        PlainPageScaffold(title: "Set Up Keyboard", navigation: .close { dismiss() }) {
+        PlainPageScaffold(title: "Set Up Keyboard", onClose: { dismiss() }) {
             SetupStep(title: "Microphone", complete: viewModel.isMicGranted) {
                 Text("Audio is transcribed on your iPhone.")
                 Button(viewModel.isMicDenied ? "Open iOS Settings" : "Allow Microphone") {

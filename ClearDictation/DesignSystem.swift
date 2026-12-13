@@ -252,12 +252,12 @@ struct PlainLinkRow: View {
 
 struct PlainPageScaffold<Content: View>: View {
     let title: String
-    var navigation: PageHeading.Navigation = .back
+    var onClose: (() -> Void)?
     @ViewBuilder var content: Content
 
     var body: some View {
         VStack(spacing: 0) {
-            PageHeading(title: title, navigation: navigation)
+            PageHeading(title: title, onClose: onClose)
             ScrollView {
                 VStack(alignment: .leading, spacing: 12) {
                     content
@@ -272,7 +272,7 @@ struct PlainPageScaffold<Content: View>: View {
             .scrollDismissesKeyboard(.interactively)
         }
         .background(AppTheme.bgDeep.ignoresSafeArea())
-        .toolbar(.hidden, for: .navigationBar)
+        .navigationTitle(title)
     }
 }
 
@@ -287,7 +287,7 @@ struct EditorPage<Content: View>: View {
     @State private var confirmDiscard = false
 
     var body: some View {
-        PlainPageScaffold(title: title, navigation: .close(close)) {
+        PlainPageScaffold(title: title, onClose: close) {
             content
         }
         .safeAreaInset(edge: .bottom, spacing: 0) {
@@ -468,7 +468,7 @@ struct LibraryPage<Rows: View>: View {
                 .padding(.horizontal, AppTheme.pageMargin - listInset)
         }
         .background(AppTheme.bgDeep.ignoresSafeArea())
-        .toolbar(.hidden, for: .navigationBar)
+        .navigationTitle(title)
     }
 }
 

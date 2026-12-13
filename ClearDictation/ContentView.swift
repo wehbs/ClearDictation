@@ -26,6 +26,9 @@ struct ContentView: View {
                             HistoryDetailDestination(viewModel: viewModel, itemID: id)
                         }
                     }
+                    // Keep the system Back button in the Duo rail. PageHeading draws the title.
+                    .navigationBarTitleDisplayMode(.inline)
+                    .toolbar(removing: .title)
                     .navigationTransition(.zoom(sourceID: route, in: pages))
                 }
         }

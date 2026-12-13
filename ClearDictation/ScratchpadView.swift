@@ -61,7 +61,8 @@ struct ScratchpadView: View {
         .frame(maxWidth: 620)
         .frame(maxWidth: .infinity)
         .safeAreaInset(edge: .top, spacing: 0) {
-            PageHeading(title: "Scratchpad", navigation: .none)
+            PageHeading(title: "Scratchpad")
+                .padding(.top, 16)
         }
         .onAppear { isFocused = true }
     }

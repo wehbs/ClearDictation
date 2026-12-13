@@ -2,31 +2,28 @@ import SwiftUI
 
 /// Page titles share a small, still version of the stroke in the home waveform.
 struct PageHeading: View {
-    enum Navigation {
-        case back
-        case close(() -> Void)
-        case none
-    }
-
     let title: String
-    var navigation: Navigation = .back
-    @Environment(\.dismiss) private var dismiss
+    var onClose: (() -> Void)?
 
     var body: some View {
         HStack(spacing: 4) {
-            switch navigation {
-            case .back:
-                navigationButton("Back", symbol: "arrow.backward") { dismiss() }
-            case .close(let close):
-                navigationButton("Close", symbol: "xmark", action: close)
-            case .none:
-                EmptyView()
+            if let onClose {
+                Button(action: onClose) {
+                    Image(systemName: "xmark")
+                        .font(.title3.weight(.medium))
+                        .foregroundStyle(AppTheme.accent)
+                        .frame(width: 44, height: 44)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(PlainActionButtonStyle())
+                .accessibilityLabel("Close")
+                .padding(.leading, -10)
             }
 
             ViewThatFits(in: .horizontal) {
                 HStack(spacing: 14) {
                     heading.fixedSize()
-                    if !isSheet {
+                    if onClose == nil {
                         HeadingWave()
                             .frame(minWidth: 64, maxWidth: .infinity)
                             .frame(height: 34)
@@ -36,37 +33,19 @@ struct PageHeading: View {
             }
             .frame(maxWidth: .infinity, alignment: .leading)
         }
-        .padding(.top, 16)
+        .padding(.top, onClose == nil ? 0 : 16)
         .padding(.bottom, 8)
         .frame(maxWidth: AppTheme.maxColumnWidth)
         .padding(.horizontal, AppTheme.pageMargin)
         .frame(maxWidth: .infinity)
     }
 
-    private var isSheet: Bool {
-        if case .close = navigation { return true }
-        return false
-    }
-
     private var heading: some View {
         Text(title)
-            .font(.system(isSheet ? .title : .largeTitle, design: .serif, weight: .semibold))
+            .font(.system(onClose == nil ? .largeTitle : .title, design: .serif, weight: .semibold))
             .tracking(-1)
             .foregroundStyle(AppTheme.textBase)
             .accessibilityAddTraits(.isHeader)
-    }
-
-    private func navigationButton(_ label: LocalizedStringKey, symbol: String, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            Image(systemName: symbol)
-                .font(.title3.weight(.medium))
-                .foregroundStyle(AppTheme.accent)
-                .frame(width: 44, height: 44)
-                .contentShape(Rectangle())
-        }
-        .buttonStyle(PlainActionButtonStyle())
-        .accessibilityLabel(label)
-        .padding(.leading, -10)
     }
 }
 
