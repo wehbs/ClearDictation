@@ -8,6 +8,14 @@ The clip shows the SwiftUI keyboard running in the simulator with synthetic audi
 
 <img src="Home.png" width="31%" alt="Scratchpad home"> <img src="Scratchpad.png" width="31%" alt="Draft with the keyboard open"> <img src="Settings.png" width="31%" alt="Speech, cleanup and writing preferences">
 
+## App icon
+
+<img src="../ClearDictation/Assets.xcassets/AppIcon.appiconset/AppIcon.png" width="112" alt="Three colored strands on midnight indigo"> <img src="../ClearDictation/Assets.xcassets/AppIcon.appiconset/AppIcon-Tinted.png" width="112" alt="Grayscale artwork for tinted icons">
+
+The icon reduces the keyboard waveform to three strands. The wider front strand stays bright where the curves cross. Light and dark appearances share the same color artwork.
+
+Export [AppIcon.svg](AppIcon.svg) at 1024 × 1024 with square corners and no alpha channel. Use the root class `color` for the RGB icon and `tinted` for the grayscale icon. iOS applies the user's tint.
+
 ## Findings and changes
 
 | Priority | Surface | What got in the way | Proposed change |
