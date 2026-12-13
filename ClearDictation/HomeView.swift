@@ -3,7 +3,6 @@ import SwiftUI
 
 struct HomeView: View {
     @Bindable var viewModel: AppViewModel
-    let pages: Namespace.ID
     @State private var localModels = CohereNanoDownloadManager.shared
 
     var body: some View {
@@ -46,11 +45,11 @@ struct HomeView: View {
                     }
                     .scrollBounceBehavior(.basedOnSize)
                 }
+                .navigationTitle("Clear Dictation")
+                .toolbar(.hidden, for: .navigationBar)
             }
         }
         .background(AppTheme.bgDeep.ignoresSafeArea())
-        .navigationTitle("Clear Dictation")
-        .toolbar(.hidden, for: .navigationBar)
         .onAppear {
             viewModel.refreshLiveState()
             localModels.refreshStatus()
@@ -62,22 +61,18 @@ struct HomeView: View {
             NavigationLink(value: AppRoute.dictionary) {
                 PlainLinkRow(title: "Dictionary", icon: "text.book.closed")
             }
-            .matchedTransitionSource(id: AppRoute.dictionary, in: pages)
             PlainDivider(leading: 52)
             NavigationLink(value: AppRoute.snippets) {
                 PlainLinkRow(title: "Snippets", icon: "text.quote")
             }
-            .matchedTransitionSource(id: AppRoute.snippets, in: pages)
             PlainDivider(leading: 52)
             NavigationLink(value: AppRoute.history) {
                 PlainLinkRow(title: "History", icon: "clock")
             }
-            .matchedTransitionSource(id: AppRoute.history, in: pages)
             PlainDivider(leading: 52)
             NavigationLink(value: AppRoute.settings) {
                 PlainLinkRow(title: "Settings", icon: "gearshape")
             }
-            .matchedTransitionSource(id: AppRoute.settings, in: pages)
         }
         .buttonStyle(PlainRowButtonStyle())
         .frame(maxWidth: AppTheme.maxColumnWidth)

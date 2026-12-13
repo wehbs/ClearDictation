@@ -2,34 +2,28 @@ import SwiftUI
 
 struct ContentView: View {
     @Bindable var viewModel: AppViewModel
-    @Namespace private var pages
+    @State private var openScratchpadAfterSetup = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.undoManager) private var undoManager
 
     var body: some View {
         NavigationStack(path: $viewModel.navigationPath) {
-            HomeView(viewModel: viewModel, pages: pages)
+            HomeView(viewModel: viewModel)
                 .navigationDestination(for: AppRoute.self) { route in
-                    Group {
-                        switch route {
-                        case .settings:
-                            SettingsPage(viewModel: viewModel, pages: pages)
-                        case .licenses:
-                            ThirdPartyLicensesPage()
-                        case .dictionary:
-                            DictionaryView(viewModel: viewModel)
-                        case .snippets:
-                            SnippetsView(viewModel: viewModel)
-                        case .history:
-                            HistoryPage(viewModel: viewModel, pages: pages)
-                        case .historyDetail(let id):
-                            HistoryDetailDestination(viewModel: viewModel, itemID: id)
-                        }
+                    switch route {
+                    case .settings:
+                        SettingsPage(viewModel: viewModel)
+                    case .licenses:
+                        ThirdPartyLicensesPage()
+                    case .dictionary:
+                        DictionaryView(viewModel: viewModel)
+                    case .snippets:
+                        SnippetsView(viewModel: viewModel)
+                    case .history:
+                        HistoryPage(viewModel: viewModel)
+                    case .historyDetail(let id):
+                        HistoryDetailDestination(viewModel: viewModel, itemID: id)
                     }
-                    // Keep the system Back button in the Duo rail. PageHeading draws the title.
-                    .navigationBarTitleDisplayMode(.inline)
-                    .toolbar(removing: .title)
-                    .navigationTransition(.zoom(sourceID: route, in: pages))
                 }
         }
         .preferredColorScheme(.dark)
@@ -38,6 +32,12 @@ struct ContentView: View {
             item: $viewModel.activeRootSheet,
             onDismiss: {
                 viewModel.presentQueuedRootSheetIfNeeded()
+                if openScratchpadAfterSetup {
+                    openScratchpadAfterSetup = false
+                    if viewModel.activeRootSheet == nil {
+                        viewModel.showScratchpad()
+                    }
+                }
             }
         ) { sheet in
             switch sheet {
@@ -47,6 +47,11 @@ struct ContentView: View {
                     onOpenSettings: {
                         viewModel.isOnboardingPresented = false
                         viewModel.show(.settings)
+                    },
+                    onOpenScratchpad: {
+                        // Focus the editor after the sheet releases the keyboard safe area.
+                        openScratchpadAfterSetup = true
+                        viewModel.isOnboardingPresented = false
                     }
                 )
                 .tint(AppTheme.accent)

@@ -5,7 +5,6 @@ import SwiftUI
 
 struct SettingsPage: View {
     @Bindable var viewModel: AppViewModel
-    let pages: Namespace.ID
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @State private var localModels = CohereNanoDownloadManager.shared
     @Environment(\.openURL) private var openURL
@@ -210,7 +209,6 @@ struct SettingsPage: View {
                         icon: "doc.text"
                     )
                 }
-                .matchedTransitionSource(id: AppRoute.licenses, in: pages)
                 .buttonStyle(PlainRowButtonStyle())
             }
         }
@@ -610,7 +608,6 @@ struct SettingsPage: View {
 
 struct HistoryPage: View {
     @Bindable var viewModel: AppViewModel
-    let pages: Namespace.ID
     @State private var searchText = ""
     @State private var showClearConfirmation = false
 
@@ -660,7 +657,6 @@ struct HistoryPage: View {
                             }
                             .padding(.vertical, 4)
                         }
-                        .matchedTransitionSource(id: AppRoute.historyDetail(item.id), in: pages)
                         .swipeActions(edge: .trailing, allowsFullSwipe: true) {
                             Button(role: .destructive) {
                                 viewModel.deleteHistoryItem(item)

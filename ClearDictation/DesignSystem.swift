@@ -256,21 +256,34 @@ struct PlainPageScaffold<Content: View>: View {
     @ViewBuilder var content: Content
 
     var body: some View {
-        VStack(spacing: 0) {
-            PageHeading(title: title, onClose: onClose)
-            ScrollView {
-                VStack(alignment: .leading, spacing: 12) {
-                    content
-                }
-                .frame(maxWidth: AppTheme.maxColumnWidth, alignment: .leading)
-                .padding(.horizontal, AppTheme.pageMargin)
-                .padding(.top, 8)
-                .padding(.bottom, 24)
-                .frame(maxWidth: .infinity)
+        if let onClose {
+            NavigationStack {
+                page
+                    .navigationBarTitleDisplayMode(.inline)
+                    .toolbar {
+                        ToolbarItem(placement: .cancellationAction) {
+                            Button(role: .close, action: onClose)
+                        }
+                    }
             }
-            .scrollBounceBehavior(.basedOnSize)
-            .scrollDismissesKeyboard(.interactively)
+        } else {
+            page
         }
+    }
+
+    private var page: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 12) {
+                content
+            }
+            .frame(maxWidth: AppTheme.maxColumnWidth, alignment: .leading)
+            .padding(.horizontal, AppTheme.pageMargin)
+            .padding(.top, 8)
+            .padding(.bottom, 24)
+            .frame(maxWidth: .infinity)
+        }
+        .scrollBounceBehavior(.basedOnSize)
+        .scrollDismissesKeyboard(.interactively)
         .background(AppTheme.bgDeep.ignoresSafeArea())
         .navigationTitle(title)
     }
@@ -455,20 +468,17 @@ struct LibraryPage<Rows: View>: View {
     private let listInset: CGFloat = 16
 
     var body: some View {
-        VStack(spacing: 0) {
-            PageHeading(title: title)
-            List { rows }
-                .listStyle(.insetGrouped)
-                .listSectionSpacing(16)
-                .scrollContentBackground(.hidden)
-                .scrollDismissesKeyboard(.interactively)
-                .contentMargins(.top, 12, for: .scrollContent)
-                .contentMargins(.horizontal, listInset, for: .scrollContent)
-                .frame(maxWidth: AppTheme.maxColumnWidth + 2 * listInset)
-                .padding(.horizontal, AppTheme.pageMargin - listInset)
-        }
-        .background(AppTheme.bgDeep.ignoresSafeArea())
-        .navigationTitle(title)
+        List { rows }
+            .listStyle(.insetGrouped)
+            .listSectionSpacing(16)
+            .scrollContentBackground(.hidden)
+            .scrollDismissesKeyboard(.interactively)
+            .contentMargins(.top, 12, for: .scrollContent)
+            .contentMargins(.horizontal, listInset, for: .scrollContent)
+            .frame(maxWidth: AppTheme.maxColumnWidth + 2 * listInset)
+            .padding(.horizontal, AppTheme.pageMargin - listInset)
+            .background(AppTheme.bgDeep.ignoresSafeArea())
+            .navigationTitle(title)
     }
 }
 

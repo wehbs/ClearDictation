@@ -4,6 +4,7 @@ import SwiftUI
 struct OnboardingSheetView: View {
     let viewModel: AppViewModel
     let onOpenSettings: () -> Void
+    let onOpenScratchpad: () -> Void
 
     @Environment(\.dismiss) private var dismiss
     @Environment(\.openURL) private var openURL
@@ -33,10 +34,7 @@ struct OnboardingSheetView: View {
             }
 
             VStack(spacing: 12) {
-                Button {
-                    dismiss()
-                    viewModel.showScratchpad()
-                } label: {
+                Button(action: onOpenScratchpad) {
                     PlainPrimaryButtonLabel(title: viewModel.scratchpadActionTitle, icon: "keyboard")
                 }
                 .buttonStyle(PlainActionButtonStyle())

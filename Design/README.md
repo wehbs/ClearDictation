@@ -14,7 +14,7 @@ The clip shows the SwiftUI keyboard running in the simulator with synthetic audi
 | --- | --- | --- | --- |
 | High | Keyboard | A separate waveform button and a recessed dotted strip both started dictation. The animation kept moving through quiet speech. | One 44-point key accepts a tap or hold. Speech fans the strands apart and sends peaks out from the center. The strands converge during pauses. A smaller traveling pulse marks processing. |
 | High | Home | A test box, an expand icon and a second scratchpad repeated the same job. | Home, Keyboard Setup and empty History use “Open Scratchpad”. Done keeps the draft in memory and changes the action to “Continue Writing”. |
-| High | Navigation | A custom back arrow beside the title bypassed the Duo’s side rail. | Let iOS place Back. Keep the serif title and wave on the page. Sheets keep their own Close button and omit the wave. |
+| High | Navigation | The custom page title could overlap Back on a standard iPhone. | Use SwiftUI navigation titles, Back buttons, sheet controls and push transitions. Keep the wordmark on the home screen and the animated waveform on Home and the keyboard. |
 | High | History deletion | The trash icon beside search affected every saved dictation, even when only one result was visible. | Place “Delete All History…” below the full list. Hide it during search and show the number of dictations in the confirmation. |
 | Medium | Setup | Completed steps kept showing instructions, status labels and actions. | Collapse completed steps to checkmarks. Keep the microphone explanation, Full Access instructions and a way to try the keyboard. |
 | Medium | Settings | Every model and style had a description, status or recommendation. | Show current choices in menus. Keep storage, privacy, fallback and availability information close to the affected choice. |
@@ -25,11 +25,11 @@ The clip shows the SwiftUI keyboard running in the simulator with synthetic audi
 
 ## Visual checks
 
-At the default text size, all four links fit on the iPhone Duo and iPhone 17 Pro after setup. Back appears in the right rail on the Duo’s outer display and at the top left on the 17 Pro. On the Duo, Back returned home from all four pages. A left-edge swipe also returned home from Dictionary. Back from Third-Party Licenses restored the scroll position in Settings.
+At the default text size, all four links fit on the iPhone Duo and iPhone 17 Pro after setup. Back appears in the right rail on the Duo’s outer display and at the top left on the 17 Pro. On the 17 Pro, the Settings title stayed clear of Back as it collapsed during scrolling. Back from Third-Party Licenses restored the scroll position in Settings. A left-edge swipe returned home on both simulators.
 
 <img src="DuoSettings.png" width="360" alt="Settings with the native Back button below the status indicators on the iPhone Duo">
 
-We also checked search, clearing a query, closing a form with unsaved changes and the setup sheet.
+Opening Scratchpad from Keyboard Setup now waits for the sheet to close. On both simulators, Done stayed above the keyboard and returned home. We also checked search, clearing a query and closing a form with unsaved changes.
 
 To check the waveform after a background transition, open Scratchpad with the keyboard visible. Go to the Home Screen, return to Scratchpad and start hands-free dictation. Pause for two seconds, speak, then cancel. Repeat several times without terminating the app. The trace should stay visible through silence, respond to speech and return to the idle wave. On the Duo simulator, a SwiftUI Canvas could go blank after several returns while its drawing code kept running. The waveform now uses gradient strokes on SwiftUI paths.
 

@@ -60,10 +60,8 @@ struct ScratchpadView: View {
         .padding(.bottom, 8)
         .frame(maxWidth: 620)
         .frame(maxWidth: .infinity)
-        .safeAreaInset(edge: .top, spacing: 0) {
-            PageHeading(title: "Scratchpad")
-                .padding(.top, 16)
-        }
+        .navigationTitle("Scratchpad")
+        .navigationBarTitleDisplayMode(.inline)
         .onAppear { isFocused = true }
     }
 }
