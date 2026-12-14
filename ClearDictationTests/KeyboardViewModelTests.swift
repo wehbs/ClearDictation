@@ -1232,8 +1232,8 @@ struct AppViewModelCompatibilityTests {
         #expect(eligibleReady.isSetupComplete)
     }
 
-    @Test("AppViewModel creates, updates, deduplicates, deletes, and clears voice snippets")
-    func snippetsCRUDPersistsCleanly() {
+    @Test("AppViewModel creates, updates, deduplicates, and deletes individual voice snippets")
+    func snippetsCRUDPersistsCleanly() throws {
         let suite = "test.cleardictation.snippets.\(UUID().uuidString)"
         let store = DictationSettingsStore(suiteName: suite)
         defer { UserDefaults.standard.removePersistentDomain(forName: suite) }
@@ -1256,12 +1256,13 @@ struct AppViewModelCompatibilityTests {
         #expect(vm.config.snippets.count == 2)
         #expect(vm.config.effectiveSnippets["MY EMAIL"] == "new@example.com")
 
-        if let id = vm.sortedSnippets.first?.id {
-            vm.deleteSnippet(id: id)
-        }
-        #expect(vm.config.snippets.count == 1)
+        let calendar = try #require(vm.config.snippets.first { $0.trigger == "calendar link" })
+        let email = try #require(vm.config.snippets.first { $0.trigger == "MY EMAIL" })
+        vm.deleteSnippet(id: calendar.id)
+        #expect(vm.config.snippets == [email])
+        #expect(store.loadConfig().snippets == [email])
 
-        vm.clearSnippets()
+        vm.deleteSnippet(id: email.id)
         #expect(vm.config.snippets.isEmpty)
         #expect(store.loadConfig().snippets.isEmpty)
     }

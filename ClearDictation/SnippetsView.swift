@@ -116,16 +116,6 @@ struct SnippetsView: View {
             }
             .listRowBackground(snippets.isEmpty ? Color.clear : AppTheme.bgBase)
             .listRowSeparatorTint(AppTheme.borderWeak)
-
-            if searchText.isEmpty && !allSnippets.isEmpty {
-                LibraryDeleteAll(
-                    title: "Delete All Snippets",
-                    message: allSnippets.count == 1
-                        ? Text("This permanently deletes 1 saved snippet.")
-                        : Text("This permanently deletes all \(allSnippets.count) saved snippets."),
-                    onDelete: viewModel.clearSnippets
-                )
-            }
         }
         .toolbar {
             if !allSnippets.isEmpty {

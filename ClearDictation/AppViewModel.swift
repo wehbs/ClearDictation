@@ -548,21 +548,6 @@ final class AppViewModel {
         showToast("Moved to \(destinationName)")
     }
 
-    func clearVocabulary(in selection: DictionarySelection = .general) {
-        switch selection {
-        case .general:
-            config.vocabulary = [:]
-            saveConfig()
-            showToast("General dictionary cleared")
-        case .custom(let id):
-            guard let index = config.customDictionaries.firstIndex(where: { $0.id == id }) else { return }
-            let name = config.customDictionaries[index].name
-            config.customDictionaries[index].entries = [:]
-            saveConfig()
-            showToast("Cleared \(name) terms")
-        }
-    }
-
     // MARK: - Voice Snippets
 
     func upsertSnippet(id: UUID? = nil, trigger: String, expansion: String) {
@@ -611,12 +596,6 @@ final class AppViewModel {
             }
         }
         showToast("Deleted snippet", actionTitle: "Undo", action: undoAction)
-    }
-
-    func clearSnippets() {
-        config.snippets = []
-        saveConfig()
-        showToast("Snippets cleared")
     }
 
     @discardableResult

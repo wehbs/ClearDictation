@@ -253,17 +253,6 @@ struct DictionaryView: View {
             }
 
             vocabularyListSections(allEntries: allEntries)
-
-            if searchText.isEmpty && !allEntries.isEmpty {
-                LibraryDeleteAll(
-                    title: "Delete All Terms",
-                    message: allEntries.count == 1
-                        ? Text("This permanently deletes 1 term from \(activeDictionaryName).")
-                        : Text("This permanently deletes all \(allEntries.count) terms from \(activeDictionaryName).")
-                ) {
-                    viewModel.clearVocabulary(in: effectiveSelection)
-                }
-            }
         }
         .toolbar {
             if !allEntries.isEmpty {
