@@ -902,6 +902,12 @@ struct KeyboardViewModelTests {
         #expect(vm.state == .idle)
         #expect(capture.startCalls == 0)
 
+        // Switching to Auto persists "auto".
+        vm.selectLanguage(.auto)
+        #expect(vm.activeLanguage == .auto)
+        #expect(vm.config.language == "auto")
+        #expect(store.loadConfig().language == "auto")
+
         // Switching back to English persists "en".
         vm.selectLanguage(.english)
         #expect(vm.activeLanguage == .english)

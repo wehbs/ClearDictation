@@ -21,11 +21,12 @@ public enum CohereNanoFrontend {
     public static let logGuard: Float = pow(2.0, -24.0)
     public static let normEps: Float = 1e-5
 
-    /// 35.0 s at 16 kHz (`3500` mel frames, safely within `t_mel = 3504`).
-    public static let maxChunkSamples = 560_000
-    /// Lowest-RMS split search window: `[28.0 s, 34.5 s]` inside each oversized chunk.
-    public static let splitSearchStart = 448_000
-    public static let splitSearchEnd = 552_000
+    /// 30.0 s at 16 kHz: stays well below the encoder's 35 s cap so dense fast speech fits inside
+    /// the 256-token decoder budget without triggering midpoint retries.
+    public static let maxChunkSamples = 30 * 16_000
+    /// Lowest-RMS split search window: last 6 seconds (`[24.0 s, 29.9 s]`) inside each oversized chunk.
+    public static let splitSearchStart = 24 * 16_000
+    public static let splitSearchEnd = maxChunkSamples - splitWindowSamples
     public static let splitWindowSamples = 1_600
     public static let splitStrideSamples = 400
     /// Minimum RMS energy (−80 dBFS) below which audio is treated as silence.
@@ -46,8 +47,9 @@ public enum CohereNanoFrontend {
         FFTRadix(kFFTRadix2)
     )
 
-    /// Fast-path loader for standard 16 kHz mono 16-bit little-endian PCM WAV files produced by
-    /// `AudioWAVWriter`: avoids `AVAudioFile` + `AVAudioConverter` overhead via Accelerate `vDSP_vflt16`.
+    /// Fast-path loader for standard 16 kHz (or 8 kHz Bluetooth HFP) mono 16-bit little-endian PCM WAV
+    /// files produced by `AudioWAVWriter`: avoids `AVAudioFile` + `AVAudioConverter` overhead via
+    /// Accelerate `vDSP_vflt16` (with smooth Catmull-Rom 2x upsampling for 8 kHz HFP).
     private static func loadPCM16WAV16kMonoFastPath(from url: URL) -> [Float]? {
         guard let data = try? Data(contentsOf: url, options: [.mappedIfSafe]),
               data.count >= 44 else {
@@ -76,6 +78,7 @@ public enum CohereNanoFrontend {
 
             var offset = 12
             var formatValid = false
+            var fileRate: UInt32 = 0
             var dataRange: Range<Int>?
 
             while offset + 8 <= total {
@@ -85,13 +88,15 @@ public enum CohereNanoFrontend {
                 guard chunkSize >= 0, chunkEnd <= total else { return nil }
 
                 if tagMatches(offset, 0x66, 0x6D, 0x74, 0x20), chunkSize >= 16 {
-                    // "fmt ": PCM (1), mono (1), 16000 Hz, 16-bit
+                    // "fmt ": PCM (1), mono (1), 16000 Hz or 8000 Hz (Bluetooth HFP), 16-bit
                     let audioFormat = readU16(chunkStart)
                     let channels = readU16(chunkStart + 2)
                     let rate = readU32(chunkStart + 4)
                     let bitsPerSample = readU16(chunkStart + 14)
-                    formatValid = (audioFormat == 1 && channels == 1 && rate == UInt32(sampleRate) && bitsPerSample == 16)
+                    let supportedRate = (rate == UInt32(sampleRate) || rate == 8_000)
+                    formatValid = (audioFormat == 1 && channels == 1 && supportedRate && bitsPerSample == 16)
                     if !formatValid { return nil }
+                    fileRate = rate
                 } else if tagMatches(offset, 0x64, 0x61, 0x74, 0x61) {
                     // "data"
                     dataRange = chunkStart..<chunkEnd
@@ -123,8 +128,78 @@ public enum CohereNanoFrontend {
                 vDSP_vflt16(int16Ptr, 1, dstBase, 1, vDSP_Length(sampleCount))
                 vDSP_vsmul(dstBase, 1, &scale, dstBase, 1, vDSP_Length(sampleCount))
             }
+            if fileRate == 8_000 {
+                return upsample2xCubic(samples)
+            }
             return samples
         }
+    }
+
+    /// Smooth 4-tap Catmull-Rom cubic 2x upsampler (e.g. 8 kHz Bluetooth HFP -> 16 kHz).
+    static func upsample2xCubic(_ input: [Float]) -> [Float] {
+        let n = input.count
+        guard n > 0 else { return [] }
+        if n == 1 { return [input[0], input[0]] }
+        var out = [Float](repeating: 0, count: n * 2)
+        for i in 0..<n {
+            let s0 = input[max(0, i - 1)]
+            let s1 = input[i]
+            let s2 = input[min(n - 1, i + 1)]
+            let s3 = input[min(n - 1, i + 2)]
+            out[i * 2] = s1
+            // Catmull-Rom at t = 0.5: (-s0 + 9*s1 + 9*s2 - s3) / 16
+            let mid = (-s0 + 9.0 * s1 + 9.0 * s2 - s3) * 0.0625
+            out[i * 2 + 1] = max(-1.0, min(1.0, mid))
+        }
+        return out
+    }
+
+    /// Resamples raw little-endian mono Int16 PCM data (e.g. 8 kHz Bluetooth HFP) to 16 kHz Int16 PCM
+    /// so live streaming chunkers can keep running Cohere Nano without dropping to batch fallback.
+    public static func resamplePCM16To16k(_ pcm16Data: Data, fromSampleRate: Double) -> Data? {
+        guard fromSampleRate.isFinite, fromSampleRate >= 1_000, fromSampleRate <= 192_000 else {
+            return nil
+        }
+        let sampleCount = pcm16Data.count / 2
+        guard sampleCount > 0 else { return Data() }
+        if abs(fromSampleRate - sampleRate) < 1.0 {
+            return pcm16Data
+        }
+
+        var src = [Float](repeating: 0, count: sampleCount)
+        pcm16Data.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress else { return }
+            for i in 0..<sampleCount {
+                let s = Int16(littleEndian: base.loadUnaligned(fromByteOffset: i * 2, as: Int16.self))
+                src[i] = Float(s) / 32768.0
+            }
+        }
+
+        let resampled: [Float]
+        if abs(fromSampleRate - 8_000) < 1.0 {
+            resampled = upsample2xCubic(src)
+        } else {
+            let ratio = sampleRate / fromSampleRate
+            let outCount = max(1, Int((Double(sampleCount) * ratio).rounded()))
+            var out = [Float](repeating: 0, count: outCount)
+            let invRatio = fromSampleRate / sampleRate
+            for i in 0..<outCount {
+                let pos = Double(i) * invRatio
+                let idx = min(sampleCount - 1, Int(pos))
+                let nextIdx = min(sampleCount - 1, idx + 1)
+                let frac = Float(pos - Double(idx))
+                out[i] = src[idx] + (src[nextIdx] - src[idx]) * frac
+            }
+            resampled = out
+        }
+
+        var outInts = [Int16](repeating: 0, count: resampled.count)
+        for i in 0..<resampled.count {
+            let clamped = max(-1.0, min(1.0, resampled[i]))
+            let scaled = clamped < 0 ? (clamped * 32768.0) : (clamped * 32767.0)
+            outInts[i] = Int16(max(-32768, min(32767, Int(scaled.rounded())))).littleEndian
+        }
+        return outInts.withUnsafeBytes { Data($0) }
     }
 
     /// Loads any `AVAudioFile`-readable recording into 16 kHz mono float32 PCM samples.
@@ -150,13 +225,16 @@ public enum CohereNanoFrontend {
             if totalSourceFrames > 0, totalSourceFrames < 32_000_000 {
                 samples.reserveCapacity(Int(totalSourceFrames))
             }
-            while true {
+            while file.framePosition < totalSourceFrames {
+                let remaining = totalSourceFrames - file.framePosition
+                let toRead = AVAudioFrameCount(min(Int64(inputChunkFrames), remaining))
+                guard toRead > 0 else { break }
                 buffer.frameLength = 0
-                try file.read(into: buffer, frameCount: inputChunkFrames)
+                try file.read(into: buffer, frameCount: toRead)
                 let readCount = Int(buffer.frameLength)
                 guard readCount > 0, let channel = buffer.floatChannelData?[0] else { break }
                 samples.append(contentsOf: UnsafeBufferPointer(start: channel, count: readCount))
-                if readCount < Int(inputChunkFrames) { break }
+                if readCount < Int(toRead) { break }
             }
             return samples
         }
@@ -193,9 +271,16 @@ public enum CohereNanoFrontend {
                     outStatus.pointee = .endOfStream
                     return nil
                 }
+                let remaining = totalSourceFrames - file.framePosition
+                if remaining <= 0 {
+                    reachedEOF = true
+                    outStatus.pointee = .endOfStream
+                    return nil
+                }
+                let toRead = AVAudioFrameCount(min(Int64(inputChunkFrames), remaining))
                 do {
                     inputBuffer.frameLength = 0
-                    try file.read(into: inputBuffer, frameCount: inputChunkFrames)
+                    try file.read(into: inputBuffer, frameCount: toRead)
                     if inputBuffer.frameLength == 0 {
                         reachedEOF = true
                         outStatus.pointee = .endOfStream
@@ -204,6 +289,13 @@ public enum CohereNanoFrontend {
                     outStatus.pointee = .haveData
                     return inputBuffer
                 } catch {
+                    let nsError = error as NSError
+                    // CoreAudio throws OSStatus -39 (kAudioFileEndOfFileError) if a codec hits EOF early.
+                    if nsError.code == -39 {
+                        reachedEOF = true
+                        outStatus.pointee = .endOfStream
+                        return nil
+                    }
                     readError = error
                     reachedEOF = true
                     outStatus.pointee = .endOfStream
@@ -478,13 +570,17 @@ public enum CohereNanoFrontend {
         return (mel, validFrames)
     }
 
-    /// Joins non-empty chunk transcripts with a space, omitting spaces between CJK characters.
+    /// Joins non-empty chunk transcripts with a space, omitting spaces between CJK characters
+    /// and cleaning up accidental single-word or suffix duplicates across chunk boundaries
+    /// (e.g. `"multilaterales."` + `"Laterales."`).
     public static func joinTranscripts(_ parts: [String]) -> String {
         let nonEmpty = parts
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }
         guard var joined = nonEmpty.first else { return "" }
-        for part in nonEmpty.dropFirst() {
+        for rawPart in nonEmpty.dropFirst() {
+            let part = deduplicateBoundary(previous: joined, next: rawPart)
+            guard !part.isEmpty else { continue }
             if let last = joined.unicodeScalars.last,
                let first = part.unicodeScalars.first,
                isCJKNoSpace(last) && isCJKNoSpace(first) {
@@ -495,6 +591,35 @@ public enum CohereNanoFrontend {
             }
         }
         return joined
+    }
+
+    private static func deduplicateBoundary(previous: String, next: String) -> String {
+        let prevTokens = previous.split(whereSeparator: \.isWhitespace)
+        let nextTokens = next.split(whereSeparator: \.isWhitespace)
+        guard let lastPrevRaw = prevTokens.last, let firstNextRaw = nextTokens.first else {
+            return next
+        }
+        let stripPunct: (Substring) -> String = { token in
+            token.trimmingCharacters(in: .punctuationCharacters)
+                .folding(options: [.caseInsensitive, .diacriticInsensitive], locale: nil)
+        }
+        let prevWord = stripPunct(lastPrevRaw)
+        let nextWord = stripPunct(firstNextRaw)
+        guard !prevWord.isEmpty, !nextWord.isEmpty else { return next }
+
+        // Drop a single-word tail that is an exact suffix (>= 4 chars) of the previous chunk's
+        // final word (classic split across a long word like "multilaterales." + "Laterales.").
+        if nextTokens.count == 1,
+           nextWord.count >= 4,
+           prevWord.count > nextWord.count,
+           prevWord.hasSuffix(nextWord) {
+            return ""
+        }
+        // Drop a single-word tail that duplicates the exact previous word (>= 3 chars) at the cut.
+        if nextTokens.count == 1, prevWord.count >= 3, prevWord == nextWord {
+            return ""
+        }
+        return next
     }
 
     private static func isCJKNoSpace(_ scalar: UnicodeScalar) -> Bool {

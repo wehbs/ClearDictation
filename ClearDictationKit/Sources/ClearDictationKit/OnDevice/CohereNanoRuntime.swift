@@ -7,6 +7,11 @@ import CoreML
 import Foundation
 
 public enum CohereNanoRuntimeError: Error, LocalizedError, Equatable {
+    case modelNotInstalled
+    case hardwareUnsupported
+    case keyboardLoadPaused
+    case lowMemoryHeadroom
+    case neuralEngineUnavailable
     case invalidResourceSize(String)
     case invalidTokenizer
     case invalidModelShape
@@ -16,6 +21,16 @@ public enum CohereNanoRuntimeError: Error, LocalizedError, Equatable {
 
     public var errorDescription: String? {
         switch self {
+        case .modelNotInstalled:
+            "Download Cohere Nano in Clear Dictation Settings."
+        case .hardwareUnsupported:
+            "Cohere Nano requires an 8 GB+ iPhone. Switch Model to Apple Speech in Settings."
+        case .keyboardLoadPaused:
+            "Cohere Nano paused after a memory limit — tap Retry in Settings."
+        case .lowMemoryHeadroom:
+            "Keyboard memory is tight — tap Retry or try again."
+        case .neuralEngineUnavailable:
+            "Cohere Nano requires the Neural Engine. Switch Model to Apple Speech in Settings."
         case .invalidResourceSize:
             "The Cohere Nano speech model files are damaged."
         case .invalidTokenizer:
@@ -107,9 +122,15 @@ public final class CohereNanoRuntime: @unchecked Sendable {
     static let eosTokenID = 3
     /// `[▁, <|startofcontext|>, <|startoftranscript|>, <|pnc|>]`
     static let basePromptPrefix: [Int32] = [13764, 7, 4, 5]
-    /// Stops a chunk cleanly if greedy decoding emits the exact same token more than 16 times in a row.
+    /// Stops a chunk cleanly if greedy decoding emits the exact same token more than 16 times in a row,
+    /// or repeats a 2–4 token n-gram cycle 6 consecutive times.
     static let maxConsecutiveRepeat = 16
+    static let maxNGramRepeatCount = 6
     private static let maskNegInf = Float16(-10_000.0)
+
+    private enum DecodeError: Error {
+        case tokenLimit
+    }
 
     private let encoder: MLModel
     private let decoder: MLModel
@@ -200,15 +221,39 @@ public final class CohereNanoRuntime: @unchecked Sendable {
         for chunk in chunks {
             try Task.checkCancellation()
             guard !CohereNanoFrontend.isSilent(chunk) else { continue }
-            let text = try autoreleasepool {
-                try transcribeChunk(
-                    chunk,
-                    languageTokenID: languageTokenID,
-                    transcriptMode: transcriptMode
-                )
+            func decode(_ window: ArraySlice<Float>) throws -> String {
+                try Task.checkCancellation()
+                return try autoreleasepool {
+                    try transcribeChunk(
+                        window,
+                        languageTokenID: languageTokenID,
+                        transcriptMode: transcriptMode
+                    )
+                }
             }
-            if !text.isEmpty {
-                parts.append(text)
+            do {
+                let text = try decode(chunk)
+                if !text.isEmpty {
+                    parts.append(text)
+                }
+            } catch DecodeError.tokenLimit {
+                // First window's KV caches have been released by autoreleasepool. Retry once by
+                // splitting at the quietest valley in the middle 40–60% so dense speech recovers
+                // cleanly instead of returning a silently truncated fragment.
+                try Task.checkCancellation()
+                guard chunk.count >= 16_000 else { throw DecodeError.tokenLimit }
+                let windows = CohereNanoFrontend.splitChunks(
+                    Array(chunk),
+                    maxSamples: chunk.count * 3 / 4,
+                    searchStart: chunk.count * 2 / 5,
+                    searchEnd: chunk.count * 3 / 5
+                )
+                for window in windows where !CohereNanoFrontend.isSilent(window) {
+                    let subText = try decode(window)
+                    if !subText.isEmpty {
+                        parts.append(subText)
+                    }
+                }
             }
         }
         return CohereNanoFrontend.joinTranscripts(parts)
@@ -424,6 +469,7 @@ public final class CohereNanoRuntime: @unchecked Sendable {
         var prevToken = -1
         var repeatCount = 0
 
+        var hitTokenLimit = false
         while nextToken != Self.eosTokenID {
             if nextToken == prevToken {
                 repeatCount += 1
@@ -440,12 +486,45 @@ public final class CohereNanoRuntime: @unchecked Sendable {
                 repeatCount = 1
             }
             generated.append(nextToken)
-            guard step < Self.maxDecodeTokens else { break }
+            if let trimCount = Self.detectNGramLoopTail(in: generated) {
+                generated.removeLast(trimCount)
+                break
+            }
+            guard step < Self.maxDecodeTokens else {
+                hitTokenLimit = true
+                break
+            }
             guard let candidate = try runStep(tokenID: nextToken, step: step, computeNextToken: true) else { break }
             nextToken = candidate
             step += 1
         }
+        // Exhausting all 256 decoder positions without reaching EOS means the utterance was truncated.
+        guard !hitTokenLimit else { throw DecodeError.tokenLimit }
         return tokenizer.decode(generated)
+    }
+
+    /// Detects runaway periodic 2–4 token loops repeating `maxNGramRepeatCount` consecutive times
+    /// at the tail of `tokens`, returning how many duplicate tail tokens to trim (preserving 1 copy).
+    static func detectNGramLoopTail(in tokens: [Int]) -> Int? {
+        let count = tokens.count
+        for period in 2...4 {
+            let required = period * maxNGramRepeatCount
+            guard count >= required else { continue }
+            let start = count - required
+            var allMatch = true
+            for rep in 1..<maxNGramRepeatCount {
+                let repStart = start + rep * period
+                for i in 0..<period where tokens[start + i] != tokens[repStart + i] {
+                    allMatch = false
+                    break
+                }
+                if !allMatch { break }
+            }
+            if allMatch {
+                return period * (maxNGramRepeatCount - 1)
+            }
+        }
+        return nil
     }
 
     /// Reads one 1,024-byte row from the mmap'd `int8` table and dequantizes it with its `fp16` scale.

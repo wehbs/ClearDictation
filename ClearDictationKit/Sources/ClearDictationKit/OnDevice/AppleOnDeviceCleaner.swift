@@ -216,7 +216,9 @@ public enum AppleOnDeviceCleaner {
                         )
                         let cleaned = ClearDictationConstants.normalizeAppleCleanupOutput(
                             response.content.cleanedText,
-                            rawTranscript: trimmed
+                            rawTranscript: trimmed,
+                            cursorContext: cursorContext,
+                            style: config.style
                         )
                         guard !cleaned.isEmpty else {
                             throw AppleOnDeviceCleanupError.recoverableFallback("On-device model returned empty text.")

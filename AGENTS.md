@@ -9,11 +9,11 @@ Voice-first iOS custom keyboard (`ClearDictationKeyboard`) + SwiftUI companion a
 - **Project Generator:** `xcodegen generate` from `project.yml` (includes `ClearDictation.xctestplan` running `ClearDictationKitTests` + `ClearDictationTests` on iOS Simulator)
 - **In-Keyboard Mic Capture:** Invisible `2×2 px` `WKWebView` (`WKUIDelegate` granting `.microphone`) using `getUserMedia` + `AudioWorkletNode` with anti-aliased boxcar 16 kHz mono PCM downsampling streamed via `WKScriptMessageHandler` to Swift WAV writer — avoids app-switching on iOS 27+.
 - **Pipeline:**
-  1. **On-Device Speech-to-Text:** Cohere Transcribe 2.0 Nano (418 MB Core ML Neural Engine model stored in the App Group container) or built-in Apple Speech (`SpeechAnalyzer` + `SpeechTranscriber`), with local silence-energy gating (`AudioWAVWriter.analyzeEnergy`).
+  1. **On-Device Speech-to-Text:** Cohere Transcribe 2.0 Nano (418 MB Core ML Neural Engine model stored in the App Group container) or built-in Apple Speech (`SpeechAnalyzer` + `SpeechTranscriber`), with local silence-energy gating (`AudioWAVWriter.analyzeEnergy`). Strict engine fidelity: Apple Speech runs only when explicitly selected in Settings, never as an automatic fallback for Cohere Nano.
   2. **Cleanup LLM (100% Apple-native, zero API keys):**
      - **Apple Private Cloud** (default, iOS 27+, `PrivateCloudComputeLanguageModel`, `com.apple.developer.private-cloud-compute` entitlement, plain-text output + single-use `LanguageModelSession.prewarm(promptPrefix:)` triggered on active recording start, captures cached input token telemetry)
      - **Apple On-Device** (`SystemLanguageModel`, 100% offline, ~3B)
-     - Offline/transient Private Cloud failures fall back cleanly to the raw local transcript (or optionally Apple On-Device cleanup when `fallbackToAppleOnDeviceCleanup` is enabled).
+     - Offline/transient Private Cloud failures fall back cleanly to the raw local transcript (or Apple On-Device cleanup when `fallbackToAppleOnDeviceCleanup` is enabled); PCC safety guardrail refusals automatically retry with Apple On-Device's `.permissiveContentTransformations` mode when available.
   3. **Extraction & Insertion:** Plain-text normalization (Apple Private Cloud) or structured `@Generable` output normalization (Apple On-Device) + direct `textDocumentProxy.insertText(...)` (or `HeldDictation` fallback if the host field lost focus).
 
 ## Shared Public API Contract (`ClearDictationKit`)
@@ -44,9 +44,10 @@ public enum TranscriptionEngine: String, Codable, CaseIterable, Sendable, Identi
 }
 
 public enum DictationLanguage: String, Codable, CaseIterable, Sendable, Identifiable {
-    case english = "en", spanish = "es"
+    case auto = "auto", english = "en", spanish = "es"
     public var id: String { rawValue }
     public var displayName: String { ... }
+    public var shortLabel: String { ... }
     public static func resolved(from code: String) -> DictationLanguage
 }
 
@@ -122,6 +123,14 @@ public enum PipelineStage: Sendable, Equatable {
     case cleaningUp
 }
 
+public enum CleanupOutcome: String, Codable, Equatable, Sendable {
+    case cleaned, off, onDeviceFallback, rawFallback
+}
+
+public enum CleanupFallbackReason: String, Codable, Equatable, Sendable {
+    case offline, quotaLimitReached, unavailable, guardrailRefusal, timeout, emptyResponse, error
+}
+
 public struct DictationResult: Sendable, Equatable {
     public let rawTranscript: String
     public let cleanedText: String
@@ -130,6 +139,9 @@ public struct DictationResult: Sendable, Equatable {
     public let cleanupMs: Int
     public let cachedInputTokens: Int?
     public let usedOfflineFallback: Bool
+    public let cleanupOutcome: CleanupOutcome
+    public let fallbackReason: CleanupFallbackReason?
+    public let attemptedCloudMs: Int?
 }
 
 public final class DictationSettingsStore: Sendable {

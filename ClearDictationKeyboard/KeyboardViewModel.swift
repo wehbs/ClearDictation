@@ -94,11 +94,10 @@ final class KeyboardViewModel {
         result: DictationResult
     ) -> Bool {
         guard result.usedOfflineFallback,
-              config.provider == .applePrivateCloud,
-              config.fallbackToAppleOnDeviceCleanup else {
+              config.provider == .applePrivateCloud else {
             return false
         }
-        return result.cleanupMs > 0 || result.cleanedText != result.rawTranscript
+        return result.cleanupOutcome == .onDeviceFallback
     }
 
     private static func modelLabel(for config: DictationConfig, result: DictationResult) -> String {
@@ -357,7 +356,6 @@ final class KeyboardViewModel {
     @ObservationIgnored private var activeStreamingSession: StreamingInsertionSession?
     @ObservationIgnored private var autoStartTask: Task<Void, Never>?
     @ObservationIgnored private var startTask: Task<Void, Never>?
-    @ObservationIgnored private var cohereLiveWarmupTask: Task<Void, Never>?
     @ObservationIgnored private var pipelineTask: Task<Void, Never>?
     @ObservationIgnored private var statusResetTask: Task<Void, Never>?
     @ObservationIgnored private var retryableAudioExpiryTask: Task<Void, Never>?
@@ -434,7 +432,13 @@ final class KeyboardViewModel {
             ApplePrivateCloudCleaner.startNetworkMonitoring()
         }
         webCapture.attach(to: hostView)
-        webCapture.prewarmIfPermitted(hasFullAccess: hasFullAccess, onReady: nil)
+        let engine = config.transcriptionEngine
+        webCapture.prewarmIfPermitted(hasFullAccess: hasFullAccess) { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self, self.hasFullAccess else { return }
+                KeyboardLocalSTTRunner.shared.warmUpIfNeeded(for: engine)
+            }
+        }
     }
 
     func handleAppear(
@@ -458,19 +462,15 @@ final class KeyboardViewModel {
         }
         refreshEnvironment()
         webCapture.attach(to: hostView)
-        // Sequence warmups so WKWebView settles before Cohere Nano measures memory headroom.
-        // Skip loading during active capture/processing (e.g. auto-start) so Core ML doesn't
-        // spike RAM concurrently with getUserMedia + AudioWorklet + PCC; it warms once idle.
+        // Sequence warmups so WKWebView settles before Cohere Nano measures memory headroom,
+        // without skipping warm-up when Auto-Start begins recording immediately.
         let engine = config.transcriptionEngine
         webCapture.prewarmIfPermitted(hasFullAccess: hasFullAccess) { [weak self] in
             Task { @MainActor [weak self] in
-                try? await Task.sleep(for: .milliseconds(250))
                 guard let self,
                       !Task.isCancelled,
                       self.isKeyboardVisible,
-                      self.hasFullAccess,
-                      !self.state.isActiveCapture,
-                      !self.state.isProcessing else { return }
+                      self.hasFullAccess else { return }
                 KeyboardLocalSTTRunner.shared.warmUpIfNeeded(for: engine)
             }
         }
@@ -497,7 +497,13 @@ final class KeyboardViewModel {
         }
         refreshEnvironment()
         webCapture.attach(to: hostView)
-        webCapture.prewarmIfPermitted(hasFullAccess: hasFullAccess, onReady: nil)
+        let engine = config.transcriptionEngine
+        webCapture.prewarmIfPermitted(hasFullAccess: hasFullAccess) { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self, self.isKeyboardVisible, self.hasFullAccess else { return }
+                KeyboardLocalSTTRunner.shared.warmUpIfNeeded(for: engine)
+            }
+        }
     }
 
     func handleKeyboardAppearanceChanged(_ appearance: UIKeyboardAppearance) {
@@ -579,8 +585,6 @@ final class KeyboardViewModel {
         hasAutoStartedThisAppearance = false
         autoStartTask?.cancel()
         autoStartTask = nil
-        cohereLiveWarmupTask?.cancel()
-        cohereLiveWarmupTask = nil
         // Do not cancel an in-flight Core ML warm-up on normal dismiss:
         // MLModel loading is non-interruptible and letting it finish prevents redundant cold loads.
         // Mark the dismissal cleanly so routine OS background termination isn't miscounted as OOM.
@@ -608,8 +612,7 @@ final class KeyboardViewModel {
 
     func handleMemoryWarning() {
         KeyboardLocalSTTRunner.shared.handleMemoryWarning()
-        cohereLiveWarmupTask?.cancel()
-        cohereLiveWarmupTask = nil
+        DictationPipeline.releaseCachedBatchRuntime()
         privateCloudCacheClearer()
         if !state.isActiveCapture && !webCapture.isBusy {
             webCapture.teardown()
@@ -623,8 +626,6 @@ final class KeyboardViewModel {
         autoStartTask = nil
         startTask?.cancel()
         startTask = nil
-        cohereLiveWarmupTask?.cancel()
-        cohereLiveWarmupTask = nil
         activeStreamingSession?.rollback(on: nil)
         activeStreamingSession = nil
         pipelineTask?.cancel()
@@ -1081,8 +1082,6 @@ final class KeyboardViewModel {
             // extension is foregrounded & active, avoiding premature viewWillAppear misses).
             privateCloudPrewarmer(activeConfig)
         }
-        cohereLiveWarmupTask?.cancel()
-        cohereLiveWarmupTask = nil
         let useLiveTranscription = usesDefaultLocalSTTRunner
         if useLiveTranscription {
             KeyboardLocalSTTRunner.shared.beginLiveTranscription(config: activeConfig)
@@ -1108,21 +1107,8 @@ final class KeyboardViewModel {
                         // Crisp tactile "Go!" cue the instant CoreAudio begins delivering real frames.
                         self.triggerImpact(.rigid)
                         UIAccessibility.post(notification: .announcement, argument: "Recording")
-                        // Once mic spin-up has completely settled, warm Cohere Nano in the background
-                        // (if selected and not yet loaded) so even the very first Auto-Start clip can
-                        // use Cohere Nano when it finishes loading before Done.
                         if self.usesDefaultLocalSTTRunner, activeConfig.transcriptionEngine == .cohereNano {
-                            self.cohereLiveWarmupTask?.cancel()
-                            self.cohereLiveWarmupTask = Task { @MainActor [weak self] in
-                                try? await Task.sleep(for: .milliseconds(600))
-                                guard let self,
-                                      !Task.isCancelled,
-                                      self.sessionID == currentSession,
-                                      self.state.isRecording,
-                                      self.isKeyboardVisible,
-                                      self.hasFullAccess else { return }
-                                KeyboardLocalSTTRunner.shared.warmUpIfNeeded(for: .cohereNano)
-                            }
+                            KeyboardLocalSTTRunner.shared.warmUpIfNeeded(for: .cohereNano)
                         }
                     },
                     onLevel: { [weak self] peak in
@@ -1180,8 +1166,6 @@ final class KeyboardViewModel {
         sessionID &+= 1
         startTask?.cancel()
         startTask = nil
-        cohereLiveWarmupTask?.cancel()
-        cohereLiveWarmupTask = nil
         isStartingCapture = false
         pendingReleaseWhileStarting = false
         activeRecordingStartedAt = nil
@@ -1196,8 +1180,6 @@ final class KeyboardViewModel {
         guard state.isRecording else { return }
 
         let currentSession = sessionID
-        cohereLiveWarmupTask?.cancel()
-        cohereLiveWarmupTask = nil
         activeRecordingStartedAt = nil
         isStartingCapture = false
         pendingReleaseWhileStarting = false
@@ -1490,6 +1472,14 @@ final class KeyboardViewModel {
     }
 
     private static func isRetryableError(_ error: Error) -> Bool {
+        if let cohereError = error as? CohereNanoRuntimeError {
+            switch cohereError {
+            case .modelNotInstalled, .hardwareUnsupported, .keyboardLoadPaused, .neuralEngineUnavailable:
+                return false
+            case .lowMemoryHeadroom, .invalidResourceSize, .invalidTokenizer, .invalidModelShape, .invalidAudio, .nonFiniteLogits, .missingOutput:
+                return true
+            }
+        }
         if let sttError = error as? AppleOnDeviceTranscriberError {
             switch sttError {
             case .unavailableOnPlatform, .unsupportedLanguage:

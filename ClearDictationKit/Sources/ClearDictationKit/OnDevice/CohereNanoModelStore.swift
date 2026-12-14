@@ -262,7 +262,7 @@ public enum CohereNanoModelStore {
     public static let minimumKeyboardLoadHeadroom: UInt64 = 58 << 20
     public static let minimumKeyboardTranscribeHeadroom: UInt64 = 24 << 20
     public static let keyboardAudioCostPerSecondBytes: UInt64 = (1 << 20) / 8
-    /// Single-window limit for Cohere Nano in the keyboard; longer clips stream on Apple Speech.
+    /// Single encoder/decoder window ceiling for Cohere Nano (`CohereNanoRuntime` chunks longer audio into `<= 30 s` windows).
     public static let maxKeyboardAudioDuration: TimeInterval = 35.0
     /// Minimum Neural Engine ledger delta confirming Core ML loaded onto ANE rather than CPU.
     public static let minimumNeuralEngineLedgerDelta: UInt64 = 20 << 20
@@ -351,12 +351,22 @@ public enum CohereNanoModelStore {
         return mem.limit >= minimumKeyboardProcessLimit && mem.available >= minimumKeyboardLoadHeadroom
     }
 
-    /// True when a recording of `audioSeconds` can safely run through Cohere Nano inside the keyboard.
+    /// True when a single-window recording (`<= 35 s`) can safely run through Cohere Nano inside the keyboard.
     public static func allowsKeyboardTranscription(
         audioSeconds: Double,
         snapshot: KeyboardMemorySnapshot? = nil
     ) -> Bool {
         guard audioSeconds >= 0, audioSeconds <= maxKeyboardAudioDuration else { return false }
+        return allowsKeyboardChunkedTranscription(audioSeconds: audioSeconds, snapshot: snapshot)
+    }
+
+    /// True when a chunked recording of `audioSeconds` (split into `<= 30 s` Core ML windows with
+    /// per-chunk KV release) fits safely within the keyboard's live Jetsam headroom.
+    public static func allowsKeyboardChunkedTranscription(
+        audioSeconds: Double,
+        snapshot: KeyboardMemorySnapshot? = nil
+    ) -> Bool {
+        guard audioSeconds >= 0 else { return false }
         let mem: KeyboardMemorySnapshot
         if let snapshot {
             mem = snapshot
@@ -368,6 +378,7 @@ public enum CohereNanoModelStore {
             #endif
         }
         guard !(mem.footprint == 0 && mem.available == 0) else { return true }
+        // Each 30 s Core ML window reuses ~16 MB working memory; total PCM stays ~64 KB/s (budgeted at 128 KB/s).
         let audioHeadroom = UInt64(max(0, audioSeconds) * Double(keyboardAudioCostPerSecondBytes))
         let requiredAvailable = minimumKeyboardTranscribeHeadroom &+ audioHeadroom
         return mem.limit >= minimumKeyboardProcessLimit && mem.available >= requiredAvailable

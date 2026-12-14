@@ -61,6 +61,7 @@ public enum TranscriptionEngine: String, Codable, CaseIterable, Sendable, Identi
 }
 
 public enum DictationLanguage: String, Codable, CaseIterable, Sendable, Identifiable {
+    case auto = "auto"
     case english = "en"
     case spanish = "es"
 
@@ -68,13 +69,25 @@ public enum DictationLanguage: String, Codable, CaseIterable, Sendable, Identifi
 
     public var displayName: String {
         switch self {
+        case .auto: "Auto"
         case .english: "English"
         case .spanish: "Spanish"
         }
     }
 
+    public var shortLabel: String {
+        switch self {
+        case .auto: "Auto"
+        case .english: "EN"
+        case .spanish: "ES"
+        }
+    }
+
     public static func resolved(from code: String) -> DictationLanguage {
         let normalized = code.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if normalized == "auto" {
+            return .auto
+        }
         if normalized == "es" || normalized.hasPrefix("es-") || normalized.hasPrefix("es_") {
             return .spanish
         }
@@ -127,7 +140,7 @@ public enum DictationStyle: String, Codable, CaseIterable, Sendable, Identifiabl
         case .naturalClean:
             nil
         case .conciseChat:
-            "Rewrite the message in fewer words. Shorten wordy phrases and remove repetition. Keep all questions and details, using only the final corrected values. Preserve the original language and tone."
+            "Tighten the message into noticeably fewer words: cut wordy phrases, redundant qualifiers, and repetition while keeping sentences crisp and direct. Keep all questions, facts, and final corrected values. Preserve the original language and tone."
         case .polishedEmail:
             "Edit in the original language. Improve grammar, punctuation, and paragraph structure for a professional tone. Keep the speaker's voice, details, and acronyms intact."
         case .veryCasual:
@@ -502,6 +515,23 @@ public enum PipelineStage: Sendable, Equatable {
     case cleaningUp
 }
 
+public enum CleanupOutcome: String, Codable, Equatable, Sendable {
+    case cleaned
+    case off
+    case onDeviceFallback
+    case rawFallback
+}
+
+public enum CleanupFallbackReason: String, Codable, Equatable, Sendable {
+    case offline
+    case quotaLimitReached
+    case unavailable
+    case guardrailRefusal
+    case timeout
+    case emptyResponse
+    case error
+}
+
 public struct DictationResult: Sendable, Equatable {
     public let rawTranscript: String
     public let cleanedText: String
@@ -510,6 +540,9 @@ public struct DictationResult: Sendable, Equatable {
     public let cleanupMs: Int
     public let cachedInputTokens: Int?
     public let usedOfflineFallback: Bool
+    public let cleanupOutcome: CleanupOutcome
+    public let fallbackReason: CleanupFallbackReason?
+    public let attemptedCloudMs: Int?
 
     public init(
         rawTranscript: String,
@@ -518,7 +551,10 @@ public struct DictationResult: Sendable, Equatable {
         transcriptionMs: Int,
         cleanupMs: Int,
         cachedInputTokens: Int? = nil,
-        usedOfflineFallback: Bool = false
+        usedOfflineFallback: Bool = false,
+        cleanupOutcome: CleanupOutcome? = nil,
+        fallbackReason: CleanupFallbackReason? = nil,
+        attemptedCloudMs: Int? = nil
     ) {
         self.rawTranscript = rawTranscript
         self.cleanedText = cleanedText
@@ -527,5 +563,14 @@ public struct DictationResult: Sendable, Equatable {
         self.cleanupMs = cleanupMs
         self.cachedInputTokens = cachedInputTokens
         self.usedOfflineFallback = usedOfflineFallback
+        if let cleanupOutcome {
+            self.cleanupOutcome = cleanupOutcome
+        } else if usedOfflineFallback {
+            self.cleanupOutcome = (cleanupMs > 0 || cleanedText != rawTranscript) ? .onDeviceFallback : .rawFallback
+        } else {
+            self.cleanupOutcome = .cleaned
+        }
+        self.fallbackReason = fallbackReason
+        self.attemptedCloudMs = attemptedCloudMs
     }
 }
