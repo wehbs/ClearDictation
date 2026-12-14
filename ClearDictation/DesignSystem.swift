@@ -452,16 +452,31 @@ struct LibraryRowLabel: View {
         Text(text.split(whereSeparator: \.isNewline).joined(separator: " "))
     }
 
+    private var titleLabel: some View {
+        preview(title)
+            .font(.body.weight(.medium))
+            .foregroundStyle(AppTheme.textBase)
+    }
+
+    private func twoLines(_ subtitle: String) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            titleLabel
+            preview(subtitle)
+                .font(.footnote)
+                .foregroundStyle(AppTheme.textMuted)
+        }
+    }
+
     var body: some View {
         HStack(spacing: 12) {
-            VStack(alignment: .leading, spacing: 3) {
-                preview(title)
-                    .font(.body.weight(.medium))
-                    .foregroundStyle(AppTheme.textBase)
-                if !detail.isEmpty {
-                    preview(detail)
-                        .font(.footnote)
-                        .foregroundStyle(AppTheme.textMuted)
+            Group {
+                if detail.isEmpty {
+                    // Reserve the real two-line height even when it exceeds the scaled minimum.
+                    twoLines(" ")
+                        .hidden()
+                        .overlay(alignment: .leading) { titleLabel }
+                } else {
+                    twoLines(detail)
                 }
             }
             .lineLimit(1)
