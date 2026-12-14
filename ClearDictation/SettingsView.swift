@@ -612,6 +612,8 @@ struct SettingsPage: View {
 struct HistoryPage: View {
     @Bindable var viewModel: AppViewModel
     @State private var searchText = ""
+    @State private var confirmDeleteHistory = false
+    @FocusState private var searchFocused: Bool
 
     private var filteredHistory: [DictationHistoryItem] {
         let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -628,15 +630,8 @@ struct HistoryPage: View {
         let recordings = filteredHistory
 
         LibraryPage(title: "History") {
-            Section {
-                Toggle("Save on This iPhone", isOn: $viewModel.config.saveHistory)
-                    .foregroundStyle(AppTheme.textBase)
-                    .tint(nil)
-            }
-            .listRowBackground(AppTheme.bgBase)
-
             if !viewModel.history.isEmpty || !searchText.isEmpty {
-                LibrarySearch(text: $searchText, prompt: "Search dictations")
+                LibrarySearch(text: $searchText, prompt: "Search dictations", focused: $searchFocused)
             }
 
             Section {
@@ -690,15 +685,28 @@ struct HistoryPage: View {
             }
             .listRowBackground(AppTheme.bgBase)
             .listRowSeparatorTint(AppTheme.borderWeak)
-
-            if searchText.isEmpty && !viewModel.history.isEmpty {
-                LibraryDeleteAll(
-                    title: "Delete All History",
-                    message: viewModel.history.count == 1
-                        ? Text("This permanently deletes 1 saved dictation from this iPhone.")
-                        : Text("This permanently deletes all \(viewModel.history.count) saved dictations from this iPhone."),
-                    onDelete: viewModel.clearHistory
-                )
+        }
+        .toolbar {
+            ToolbarItem(placement: .primaryAction) {
+                Menu("History Options", systemImage: "ellipsis") {
+                    Toggle("Save on This iPhone", isOn: $viewModel.config.saveHistory)
+                    if searchText.isEmpty && !viewModel.history.isEmpty {
+                        Divider()
+                        Button("Delete All History…", role: .destructive) {
+                            confirmDeleteHistory = true
+                        }
+                    }
+                }
+            }
+        }
+        .alert("Delete All History?", isPresented: $confirmDeleteHistory) {
+            Button("Delete All History", role: .destructive, action: viewModel.clearHistory)
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            if viewModel.history.count == 1 {
+                Text("This permanently deletes 1 saved dictation from this iPhone.")
+            } else {
+                Text("This permanently deletes all \(viewModel.history.count) saved dictations from this iPhone.")
             }
         }
         .onAppear {

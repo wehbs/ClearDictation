@@ -417,7 +417,6 @@ struct LibraryStart: View {
     var title: LocalizedStringKey?
     let action: LocalizedStringKey
     var icon = "plus"
-    var onImport: (() -> Void)?
     let onAction: () -> Void
 
     var body: some View {
@@ -436,9 +435,6 @@ struct LibraryStart: View {
                     .background(AppTheme.accent, in: Capsule())
             }
             .buttonStyle(PlainActionButtonStyle())
-            if let onImport {
-                LibraryImportButton(action: onImport)
-            }
         }
         .frame(maxWidth: .infinity)
         .padding(.vertical, 60)
@@ -483,7 +479,7 @@ struct LibraryPage<Rows: View>: View {
 struct LibrarySearch: View {
     @Binding var text: String
     let prompt: String
-    @FocusState private var focused: Bool
+    @FocusState.Binding var focused: Bool
 
     var body: some View {
         HStack(spacing: 8) {
@@ -518,73 +514,56 @@ struct LibrarySearch: View {
     }
 }
 
-private struct LibraryImportButton: View {
-    let action: () -> Void
+// Keep the app-wide Undo banner above the footer's hit targets.
+struct LibraryFooterHeight: PreferenceKey {
+    static let defaultValue: CGFloat = 0
 
-    var body: some View {
-        Button(action: action) {
-            Label("Import", systemImage: "square.and.arrow.down")
-                .frame(maxWidth: .infinity, minHeight: 44)
-                .contentShape(Rectangle())
-        }
-        .accessibilityLabel("Import Template")
-        .buttonStyle(PlainActionButtonStyle())
-        .foregroundStyle(AppTheme.accent)
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
+        value = max(value, nextValue())
     }
 }
 
-struct LibraryTemplateActions: View {
-    let template: ClearDictTemplate
+struct LibraryTemplateFooter: View {
+    let template: ClearDictTemplate?
     let onImport: () -> Void
 
     var body: some View {
         HStack(spacing: 0) {
-            LibraryImportButton(action: onImport)
-            Divider().frame(height: 18)
-            ShareLink(
-                item: ShareableClearDictTemplate(template: template),
-                preview: SharePreview(
-                    template.suggestedFileName,
-                    image: Image(systemName: template.kind == .snippets ? "text.quote" : "text.book.closed")
-                )
-            ) {
-                Label("Share", systemImage: "square.and.arrow.up")
+            Button(action: onImport) {
+                Label("Import", systemImage: "square.and.arrow.down")
                     .frame(maxWidth: .infinity, minHeight: 44)
                     .contentShape(Rectangle())
             }
-            .accessibilityLabel(template.kind == .snippets ? "Share All Snippets" : "Share \(template.name) Dictionary")
-            .buttonStyle(PlainActionButtonStyle())
-            .foregroundStyle(AppTheme.accent)
+            .accessibilityLabel("Import Template")
+            if let template {
+                Divider().frame(height: 18)
+                ShareLink(
+                    item: ShareableClearDictTemplate(template: template),
+                    preview: SharePreview(
+                        template.suggestedFileName,
+                        image: Image(systemName: template.kind == .snippets ? "text.quote" : "text.book.closed")
+                    )
+                ) {
+                    Label("Share", systemImage: "square.and.arrow.up")
+                        .frame(maxWidth: .infinity, minHeight: 44)
+                        .contentShape(Rectangle())
+                }
+                .accessibilityLabel(template.kind == .snippets ? "Share All Snippets" : "Share \(template.name) Dictionary")
+            }
         }
+        .buttonStyle(PlainActionButtonStyle())
         .font(.subheadline.weight(.medium))
-        .listRowInsets(EdgeInsets())
-        .listRowBackground(Color.clear)
-        .listRowSeparator(.hidden)
-    }
-}
-
-struct LibraryDeleteAll: View {
-    let title: String
-    let message: Text
-    let onDelete: () -> Void
-    @State private var showConfirmation = false
-
-    var body: some View {
-        Section {
-            Button(role: .destructive) {
-                showConfirmation = true
-            } label: {
-                Label("\(title)…", systemImage: "trash")
-                    .foregroundStyle(AppTheme.danger)
-            }
-            .tint(AppTheme.danger)
-            .alert("\(title)?", isPresented: $showConfirmation) {
-                Button(title, role: .destructive, action: onDelete)
-                Button("Cancel", role: .cancel) {}
-            } message: {
-                message
+        .foregroundStyle(AppTheme.textMuted)
+        .padding(.vertical, 6)
+        .overlay(alignment: .top) { Divider() }
+        .frame(maxWidth: AppTheme.maxColumnWidth)
+        .padding(.horizontal, AppTheme.pageMargin)
+        .frame(maxWidth: .infinity)
+        .background(AppTheme.bgDeep)
+        .background {
+            GeometryReader { proxy in
+                Color.clear.preference(key: LibraryFooterHeight.self, value: proxy.size.height)
             }
         }
-        .listRowBackground(AppTheme.bgBase)
     }
 }

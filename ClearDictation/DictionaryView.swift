@@ -150,6 +150,7 @@ struct DictionaryView: View {
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
     @State private var searchText = ""
+    @FocusState private var searchFocused: Bool
     @State private var activeSheet: ActiveSheet?
     @State private var isImportingTemplate = false
 
@@ -246,13 +247,17 @@ struct DictionaryView: View {
             }
 
             if !allEntries.isEmpty || !searchText.isEmpty {
-                LibrarySearch(text: $searchText, prompt: "Search terms")
-                if searchText.isEmpty, let template = viewModel.makeTemplate(for: effectiveSelection) {
-                    LibraryTemplateActions(template: template) { isImportingTemplate = true }
-                }
+                LibrarySearch(text: $searchText, prompt: "Search terms", focused: $searchFocused)
             }
 
             vocabularyListSections(allEntries: allEntries)
+        }
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+            if !searchFocused && searchText.isEmpty {
+                LibraryTemplateFooter(template: viewModel.makeTemplate(for: effectiveSelection)) {
+                    isImportingTemplate = true
+                }
+            }
         }
         .toolbar {
             if !allEntries.isEmpty {
@@ -350,7 +355,7 @@ struct DictionaryView: View {
         Section {
             if entries.isEmpty {
                 if allEntries.isEmpty {
-                    LibraryStart(action: "Add Term", onImport: { isImportingTemplate = true }) {
+                    LibraryStart(action: "Add Term") {
                         activeSheet = .addWord
                     }
                 } else {

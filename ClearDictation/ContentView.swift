@@ -3,6 +3,7 @@ import SwiftUI
 struct ContentView: View {
     @Bindable var viewModel: AppViewModel
     @State private var openScratchpadAfterSetup = false
+    @State private var footerHeight: CGFloat = 0
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.undoManager) private var undoManager
 
@@ -61,6 +62,7 @@ struct ContentView: View {
                     .tint(AppTheme.accent)
             }
         }
+        .onPreferenceChange(LibraryFooterHeight.self) { footerHeight = $0 }
         .overlay(alignment: .bottom) {
             if let toast = viewModel.toastMessage {
                 PlainToastBanner(
@@ -70,7 +72,7 @@ struct ContentView: View {
                     onAction: viewModel.toastActionTitle != nil ? { viewModel.performToastAction() } : nil
                 )
                 .padding(.horizontal, 16)
-                .padding(.bottom, 20)
+                .padding(.bottom, footerHeight + 20)
                 .allowsHitTesting(viewModel.toastActionTitle != nil)
                 .transition(
                     reduceMotion

@@ -18,6 +18,7 @@ struct SnippetsView: View {
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
     @State private var searchText = ""
+    @FocusState private var searchFocused: Bool
     @State private var activeSheet: ActiveSheet?
     @State private var isImportingTemplate = false
 
@@ -36,19 +37,12 @@ struct SnippetsView: View {
 
         LibraryPage(title: "Snippets") {
             if !allSnippets.isEmpty || !searchText.isEmpty {
-                LibrarySearch(text: $searchText, prompt: "Search snippets")
-                if searchText.isEmpty, let template = viewModel.makeSnippetsTemplate() {
-                    LibraryTemplateActions(template: template) { isImportingTemplate = true }
-                }
+                LibrarySearch(text: $searchText, prompt: "Search snippets", focused: $searchFocused)
             }
             Section {
                 if snippets.isEmpty {
                     if allSnippets.isEmpty {
-                        LibraryStart(
-                            title: "Turn a phrase into longer text",
-                            action: "Add Snippet",
-                            onImport: { isImportingTemplate = true }
-                        ) {
+                        LibraryStart(title: "Turn a phrase into longer text", action: "Add Snippet") {
                             activeSheet = .addSnippet
                         }
                     } else {
@@ -116,6 +110,13 @@ struct SnippetsView: View {
             }
             .listRowBackground(snippets.isEmpty ? Color.clear : AppTheme.bgBase)
             .listRowSeparatorTint(AppTheme.borderWeak)
+        }
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+            if !searchFocused && searchText.isEmpty {
+                LibraryTemplateFooter(template: viewModel.makeSnippetsTemplate()) {
+                    isImportingTemplate = true
+                }
+            }
         }
         .toolbar {
             if !allSnippets.isEmpty {
