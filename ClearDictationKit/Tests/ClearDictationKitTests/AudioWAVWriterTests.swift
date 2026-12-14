@@ -241,4 +241,133 @@ struct AudioWAVWriterTests {
             _ = try CohereNanoRuntime.argmaxFinite(arr, scratch: &scratch)
         }
     }
+
+    @Test("RIFF chunk parser ignores LIST/INFO metadata before data and admits quiet speech with clear crest factor")
+    func riffMetadataAndQuietSpeechGate() throws {
+        // 1. WAV with a LIST/INFO chunk ("Lavf61.7.100") before silent PCM data must NOT spoof audible peak.
+        var wavWithList = Data()
+        let infoPayload = Data("INFOISFT\u{000C}\u{0000}\u{0000}\u{0000}Lavf61.7.100".utf8)
+        let silentPCM = Data(repeating: 0, count: 3_200 * 2) // 200 ms of zeros at 16 kHz
+        func appendU16(_ v: UInt16) {
+            var le = v.littleEndian
+            withUnsafeBytes(of: &le) { wavWithList.append(contentsOf: $0) }
+        }
+        func appendU32(_ v: UInt32) {
+            var le = v.littleEndian
+            withUnsafeBytes(of: &le) { wavWithList.append(contentsOf: $0) }
+        }
+        let bodySize = 4 + (8 + 16) + (8 + infoPayload.count) + (8 + silentPCM.count)
+        wavWithList.append(contentsOf: "RIFF".utf8)
+        appendU32(UInt32(bodySize))
+        wavWithList.append(contentsOf: "WAVE".utf8)
+        wavWithList.append(contentsOf: "fmt ".utf8)
+        appendU32(16)
+        appendU16(1)      // PCM
+        appendU16(1)      // mono
+        appendU32(16_000) // sample rate
+        appendU32(32_000) // byte rate
+        appendU16(2)      // block align
+        appendU16(16)     // bits per sample
+        wavWithList.append(contentsOf: "LIST".utf8)
+        appendU32(UInt32(infoPayload.count))
+        wavWithList.append(infoPayload)
+        wavWithList.append(contentsOf: "data".utf8)
+        appendU32(UInt32(silentPCM.count))
+        wavWithList.append(silentPCM)
+
+        let listMetrics = AudioWAVWriter.analyzeEnergy(wavData: wavWithList)
+        #expect(listMetrics.sampleCount == 3_200)
+        #expect(listMetrics.peak == 0)
+        #expect(listMetrics.hasAudibleAudio == false)
+
+        // 2. Quiet speech-like pulses (peak ~0.006, window RMS ~0.0018 across >=2 windows, crest >= 2)
+        //    must pass the quiet speech gate, while constant low-level DC/floor (crest == 1) must fail.
+        let quietURL = temporaryWAVURL()
+        defer { try? FileManager.default.removeItem(at: quietURL.deletingLastPathComponent()) }
+        let quietWriter = try AudioWAVWriter(url: quietURL, sampleRate: 16_000)
+        var quietPCM = Data(capacity: 6_400 * 2) // 400 ms = 4 windows
+        for frame in 0..<6_400 {
+            // Short vocal bursts with ~3.3x crest factor: peak 200 (~0.0061), RMS ~0.0018
+            let inBurst = (frame % 160) < 28
+            let value: Int16 = inBurst ? ((frame % 2 == 0) ? 200 : -200) : 0
+            var le = value.littleEndian
+            withUnsafeBytes(of: &le) { quietPCM.append(contentsOf: $0) }
+        }
+        quietWriter.append(pcm16Data: quietPCM)
+        _ = quietWriter.finish()
+
+        let quietMetrics = try AudioWAVWriter.analyzeEnergy(at: quietURL)
+        #expect(quietMetrics.peak < 0.012)
+        #expect(quietMetrics.maxWindowRMS < 0.003)
+        #expect(quietMetrics.maxWindowRMS >= 0.0015)
+        #expect(quietMetrics.hasAudibleAudio == true)
+
+        // Constant low floor (RMS == peak == 0.0018, crest == 1.0) must be rejected.
+        let floorURL = temporaryWAVURL()
+        defer { try? FileManager.default.removeItem(at: floorURL.deletingLastPathComponent()) }
+        let floorWriter = try AudioWAVWriter(url: floorURL, sampleRate: 16_000)
+        var floorPCM = Data(capacity: 6_400 * 2)
+        for frame in 0..<6_400 {
+            let value: Int16 = (frame % 2 == 0) ? 60 : -60 // ~0.00183 constant amplitude
+            var le = value.littleEndian
+            withUnsafeBytes(of: &le) { floorPCM.append(contentsOf: $0) }
+        }
+        floorWriter.append(pcm16Data: floorPCM)
+        _ = floorWriter.finish()
+
+        let floorMetrics = try AudioWAVWriter.analyzeEnergy(at: floorURL)
+        #expect(floorMetrics.hasAudibleAudio == false)
+    }
+
+    @Test("8 kHz Bluetooth HFP WAV loads and resamples smoothly to 16 kHz without EOF errors")
+    func bluetooth8kHFPLoadsAndResamples() throws {
+        let url = temporaryWAVURL()
+        defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+
+        let writer = try AudioWAVWriter(url: url, sampleRate: 8_000)
+        let frames8k = 8_000 // 1.0 s at 8 kHz
+        var pcm8k = Data(capacity: frames8k * 2)
+        for i in 0..<frames8k {
+            let sample = Int16((sin(2.0 * .pi * 440.0 * Double(i) / 8_000.0) * 12_000.0).rounded())
+            var le = sample.littleEndian
+            withUnsafeBytes(of: &le) { pcm8k.append(contentsOf: $0) }
+        }
+        writer.append(pcm16Data: pcm8k)
+        _ = writer.finish()
+
+        let loaded = try CohereNanoFrontend.loadAudio16kMono(from: url)
+        #expect(loaded.count == frames8k * 2)
+        #expect(!CohereNanoFrontend.isSilent(loaded[...]))
+
+        // Live PCM16 resampler must also upsample 8 kHz -> 16 kHz cleanly.
+        let resampled = CohereNanoFrontend.resamplePCM16To16k(pcm8k, fromSampleRate: 8_000)
+        #expect(resampled?.count == pcm8k.count * 2)
+    }
+
+    @Test("joinTranscripts deduplicates boundary suffix echoes and runtime detects 2-4 token n-gram loops")
+    func boundaryDedupAndNGramLoopDetection() {
+        #expect(
+            CohereNanoFrontend.joinTranscripts([
+                "acuerdos internacionales bilaterales y multilaterales.",
+                "Laterales.",
+            ]) == "acuerdos internacionales bilaterales y multilaterales."
+        )
+        #expect(
+            CohereNanoFrontend.joinTranscripts(["check this", "this"]) == "check this"
+        )
+        #expect(
+            CohereNanoFrontend.joinTranscripts(["very good", "very good indeed"]) == "very good very good indeed"
+        )
+
+        // 3-token cycle repeated 6 times at tail trims 5 duplicates (15 tokens), keeping 1 copy.
+        let prefix = [10, 20, 30]
+        let cycle = [101, 202, 303]
+        let looped = prefix + Array(repeating: cycle, count: 6).flatMap { $0 }
+        let trim = CohereNanoRuntime.detectNGramLoopTail(in: looped)
+        #expect(trim == 15)
+
+        // 5 repetitions (< 6 threshold) must not trigger false loop cutoff.
+        let shortRep = prefix + Array(repeating: cycle, count: 5).flatMap { $0 }
+        #expect(CohereNanoRuntime.detectNGramLoopTail(in: shortRep) == nil)
+    }
 }

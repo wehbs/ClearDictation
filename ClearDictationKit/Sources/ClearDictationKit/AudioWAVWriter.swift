@@ -19,11 +19,31 @@ public struct AudioEnergyMetrics: Equatable, Sendable {
     public let peak: Float
     public let maxWindowRMS: Float
     public let sampleCount: Int
+    fileprivate let quietWindows: Int
+
+    public init(peak: Float, maxWindowRMS: Float, sampleCount: Int) {
+        self.peak = peak
+        self.maxWindowRMS = maxWindowRMS
+        self.sampleCount = sampleCount
+        self.quietWindows = 0
+    }
+
+    fileprivate init(peak: Float, maxWindowRMS: Float, sampleCount: Int, quietWindows: Int) {
+        self.peak = peak
+        self.maxWindowRMS = maxWindowRMS
+        self.sampleCount = sampleCount
+        self.quietWindows = quietWindows
+    }
 
     public var hasAudibleAudio: Bool {
-        // Pure digital silence or noise-suppressed room floor sits well below these thresholds,
-        // while even quiet whispered speech on an iPhone mic exceeds them comfortably.
-        sampleCount > 0 && (peak >= 0.012 || maxWindowRMS >= 0.003)
+        guard sampleCount > 0 else { return false }
+        if peak >= 0.012 || maxWindowRMS >= 0.003 {
+            return true
+        }
+        // Low-gain real speech (e.g. autoGainControl: false / quiet mic / whispers) can sit below
+        // the absolute threshold while showing recurring speech-energy windows with clear vocal peaks
+        // above steady room noise.
+        return quietWindows >= 2 && peak >= 0.003 && peak >= 2 * maxWindowRMS
     }
 }
 
@@ -148,35 +168,94 @@ public final class AudioWAVWriter: @unchecked Sendable {
         return analyzeEnergy(wavData: mapped)
     }
 
-    /// Analyzes 16-bit mono PCM WAV bytes (after the 44-byte RIFF/WAVE header) to detect pure silence.
+    /// Analyzes 16-bit mono PCM WAV bytes (locating the RIFF `"data"` chunk so metadata chunks like
+    /// `LIST`/`INFO` are never misread as audio samples, falling back to 44-byte offset if truncated).
     public static func analyzeEnergy(wavData: Data) -> AudioEnergyMetrics {
         guard wavData.count > headerSize else {
             return AudioEnergyMetrics(peak: 0, maxWindowRMS: 0, sampleCount: 0)
         }
 
-        let pcmByteCount = wavData.count - headerSize
+        let (pcmOffset, pcmByteCount, headerRate): (Int, Int, Int) = wavData.withUnsafeBytes { rawBuffer in
+            let total = rawBuffer.count
+            let bytes = rawBuffer.bindMemory(to: UInt8.self)
+            func tagMatches(_ offset: Int, _ a: UInt8, _ b: UInt8, _ c: UInt8, _ d: UInt8) -> Bool {
+                offset + 4 <= total
+                    && bytes[offset] == a
+                    && bytes[offset + 1] == b
+                    && bytes[offset + 2] == c
+                    && bytes[offset + 3] == d
+            }
+            func readU32(_ offset: Int) -> UInt32 {
+                UInt32(bytes[offset])
+                    | (UInt32(bytes[offset + 1]) << 8)
+                    | (UInt32(bytes[offset + 2]) << 16)
+                    | (UInt32(bytes[offset + 3]) << 24)
+            }
+
+            var resolvedRate = 16_000
+            if tagMatches(0, 0x52, 0x49, 0x46, 0x46), // "RIFF"
+               tagMatches(8, 0x57, 0x41, 0x56, 0x45) // "WAVE"
+            {
+                var offset = 12
+                var dataStart: Int?
+                var dataLength: Int?
+                while offset + 8 <= total {
+                    let chunkSize = Int(readU32(offset + 4))
+                    let chunkStart = offset + 8
+                    guard chunkSize >= 0, chunkStart <= total else { break }
+                    let clampedEnd = min(total, chunkStart + chunkSize)
+
+                    if tagMatches(offset, 0x66, 0x6D, 0x74, 0x20), chunkStart + 8 <= total {
+                        let rate = readU32(chunkStart + 4)
+                        if (1_000...192_000).contains(rate) {
+                            resolvedRate = Int(rate)
+                        }
+                    } else if tagMatches(offset, 0x64, 0x61, 0x74, 0x61) {
+                        dataStart = chunkStart
+                        // Use actual available bytes if a streaming header wasn't finalized yet.
+                        dataLength = chunkSize > 0 ? (clampedEnd - chunkStart) : (total - chunkStart)
+                        break
+                    }
+
+                    let nextOffset = chunkStart + chunkSize + (chunkSize & 1)
+                    if nextOffset <= offset { break }
+                    offset = nextOffset
+                }
+                if let start = dataStart, let length = dataLength {
+                    return (start, length, resolvedRate)
+                }
+            }
+
+            let legacyRate = readU32(24)
+            if (1_000...192_000).contains(legacyRate) {
+                resolvedRate = Int(legacyRate)
+            }
+            return (headerSize, total - headerSize, resolvedRate)
+        }
+
         let sampleCount = pcmByteCount / 2
         guard sampleCount > 0 else {
             return AudioEnergyMetrics(peak: 0, maxWindowRMS: 0, sampleCount: 0)
         }
 
-        // Read SampleRate from standard WAV header (bytes 24..<28) when plausible, else assume 16 kHz.
-        let headerRate: Int = wavData.withUnsafeBytes { rawBuffer in
-            let bytes = rawBuffer.bindMemory(to: UInt8.self)
-            let rate = UInt32(bytes[24])
-                | (UInt32(bytes[25]) << 8)
-                | (UInt32(bytes[26]) << 16)
-                | (UInt32(bytes[27]) << 24)
-            return (1_000...192_000).contains(rate) ? Int(rate) : 16_000
-        }
         let targetWindow = max(1, headerRate / 10) // 100ms window
         let windowSize = min(sampleCount, targetWindow)
         var peak: Float = 0
         var maxWindowRMS: Float = 0
+        var quietWindows = 0
+
+        func recordWindow(_ rms: Float) {
+            if rms > maxWindowRMS {
+                maxWindowRMS = rms
+            }
+            if rms >= 0.001 {
+                quietWindows += 1
+            }
+        }
 
         let usedVectorized: Bool = wavData.withUnsafeBytes { rawBuffer -> Bool in
             guard let base = rawBuffer.baseAddress else { return false }
-            let pcmAddress = base.advanced(by: headerSize)
+            let pcmAddress = base.advanced(by: pcmOffset)
             guard Int(bitPattern: pcmAddress) % MemoryLayout<Int16>.alignment == 0 else {
                 return false
             }
@@ -206,9 +285,7 @@ public final class AudioWAVWriter: @unchecked Sendable {
                         ? Float(windowSize)
                         : Float(count)
                     let rms = sqrt(sumSq / denominator)
-                    if rms > maxWindowRMS {
-                        maxWindowRMS = rms
-                    }
+                    recordWindow(rms)
                     offset += count
                 }
             }
@@ -220,7 +297,7 @@ public final class AudioWAVWriter: @unchecked Sendable {
             var windowFrames = 0
             wavData.withUnsafeBytes { rawBuffer in
                 let bytes = rawBuffer.bindMemory(to: UInt8.self)
-                var offset = headerSize
+                var offset = pcmOffset
                 for _ in 0..<sampleCount {
                     let lo = UInt16(bytes[offset])
                     let hi = UInt16(bytes[offset + 1])
@@ -233,9 +310,7 @@ public final class AudioWAVWriter: @unchecked Sendable {
                     windowFrames += 1
                     if windowFrames >= windowSize {
                         let rms = Float(sqrt(windowSumSquares / Double(windowFrames)))
-                        if rms > maxWindowRMS {
-                            maxWindowRMS = rms
-                        }
+                        recordWindow(rms)
                         windowSumSquares = 0
                         windowFrames = 0
                     }
@@ -245,13 +320,16 @@ public final class AudioWAVWriter: @unchecked Sendable {
             if windowFrames > 0 {
                 let denominator = sampleCount >= targetWindow ? Double(windowSize) : Double(windowFrames)
                 let rms = Float(sqrt(windowSumSquares / denominator))
-                if rms > maxWindowRMS {
-                    maxWindowRMS = rms
-                }
+                recordWindow(rms)
             }
         }
 
-        return AudioEnergyMetrics(peak: peak, maxWindowRMS: maxWindowRMS, sampleCount: sampleCount)
+        return AudioEnergyMetrics(
+            peak: peak,
+            maxWindowRMS: maxWindowRMS,
+            sampleCount: sampleCount,
+            quietWindows: quietWindows
+        )
     }
 
     // MARK: - RIFF/WAVE Header

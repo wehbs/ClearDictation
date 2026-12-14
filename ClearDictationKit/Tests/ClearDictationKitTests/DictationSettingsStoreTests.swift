@@ -21,10 +21,16 @@ struct DictationSettingsStoreTests {
         #expect(store.loadConfig() == .default)
         #expect(DictationConfig.default.transcriptionEngine == .cohereNano)
         #expect(DictationConfig.default.provider == .applePrivateCloud)
+        #expect(DictationLanguage.resolved(from: "auto") == .auto)
+        #expect(DictationLanguage.resolved(from: "AUTO") == .auto)
         #expect(DictationLanguage.resolved(from: "en") == .english)
         #expect(DictationLanguage.resolved(from: "es") == .spanish)
         #expect(DictationLanguage.resolved(from: "es-MX") == .spanish)
         #expect(DictationLanguage.resolved(from: "fr") == .english)
+        #expect(DictationLanguage.auto.shortLabel == "Auto")
+        #expect(DictationLanguage.english.shortLabel == "EN")
+        #expect(DictationLanguage.spanish.shortLabel == "ES")
+        #expect(CohereNanoModelStore.tokenID(for: DictationLanguage.auto.rawValue) == CohereNanoModelStore.autoLanguageTokenID)
 
         let workDict = CustomDictionary(
             name: "Work",

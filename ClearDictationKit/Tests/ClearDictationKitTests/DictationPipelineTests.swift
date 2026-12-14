@@ -1302,4 +1302,171 @@ struct DictationPipelineTests {
         #expect(!chunks.isEmpty)
         #expect(chunks.allSatisfy { $0.count <= 16_000 })
     }
+
+    @Test("P0/P1 regression: prewarm minAge & generation guard, empty vocab omission, cursor echo strip, veryCasual period, guardrail auto-rescue & telemetry")
+    func p0P1PipelineAndPCCRegressions() async throws {
+        // 1. SingleUsePrewarmCache enforces minAge (prevents sub-second prewarm stall) and generation fencing on clear().
+        var cache = SingleUsePrewarmCache<String>()
+        let t0 = ContinuousClock.now
+        let gen1 = cache.beginPrewarm(for: "inst-a", now: t0, reuseWindow: .seconds(20))
+        #expect(gen1 != nil)
+        cache.clear() // Interleaved clear invalidates gen1 before store completes.
+        cache.store(session: "stale-session", instructions: "inst-a", at: t0, expectedGeneration: gen1)
+        #expect(cache.take(matching: "inst-a", now: t0.advanced(by: .seconds(2)), minAge: .milliseconds(750), maxAge: .seconds(180)) == nil)
+
+        let gen2 = cache.beginPrewarm(for: "inst-a", now: t0, reuseWindow: .seconds(20))
+        cache.store(session: "fresh-session", instructions: "inst-a", at: t0, expectedGeneration: gen2)
+        // Taking at 300 ms (< 750 ms minAge) must reject and clear the unready slot.
+        #expect(cache.take(matching: "inst-a", now: t0.advanced(by: .milliseconds(300)), minAge: .milliseconds(750), maxAge: .seconds(180)) == nil)
+
+        let gen3 = cache.beginPrewarm(for: "inst-a", now: t0, reuseWindow: .seconds(20))
+        cache.store(session: "ready-session", instructions: "inst-a", at: t0, expectedGeneration: gen3)
+        #expect(cache.take(matching: "inst-a", now: t0.advanced(by: .milliseconds(900)), minAge: .milliseconds(750), maxAge: .seconds(180)) == "ready-session")
+
+        // 2. Empty vocabulary omits `<vocabulary>{}` block from PCC instructions; non-empty includes it.
+        var emptyVocabCfg = DictationConfig.default
+        emptyVocabCfg.vocabulary = [:]
+        emptyVocabCfg.customDictionaries = []
+        let emptyInst = ApplePrivateCloudCleaner.buildInstructions(config: emptyVocabCfg)
+        #expect(!emptyInst.contains("<vocabulary>\n"))
+        #expect(!emptyInst.contains("</vocabulary>"))
+        emptyVocabCfg.vocabulary = ["Axon": "Company"]
+        let nonEmptyInst = ApplePrivateCloudCleaner.buildInstructions(config: emptyVocabCfg)
+        #expect(nonEmptyInst.contains("<vocabulary>\n"))
+        #expect(nonEmptyInst.contains("</vocabulary>"))
+
+        // 3. CursorContext echo stripping and streaming prefix holdback.
+        let cursor = CursorContext(
+            beforeCursor: "I spoke with Dr. Patel and ",
+            afterCursor: " before Friday."
+        )!
+        let stripped = ClearDictationConstants.normalizeAppleCleanupOutput(
+            "I spoke with Dr. Patel and she confirmed the results will be ready before Friday.",
+            rawTranscript: "She confirmed the results will be ready",
+            cursorContext: cursor,
+            style: .naturalClean
+        )
+        #expect(stripped == "she confirmed the results will be ready")
+        #expect(
+            ApplePrivateCloudCleaner.streamingStablePrefix(
+                from: "I spoke with Dr. Patel",
+                rawTranscript: "She confirmed the results",
+                cursorContext: cursor
+            ) == nil
+        )
+
+        // 4. veryCasual deterministically strips trailing period while preserving abbreviations & ellipses.
+        #expect(
+            ClearDictationConstants.normalizeAppleCleanupOutput(
+                "heading over around 93%.",
+                rawTranscript: "heading over around 93%",
+                style: .veryCasual
+            ) == "heading over around 93%"
+        )
+        #expect(
+            ClearDictationConstants.normalizeAppleCleanupOutput(
+                "see you at 3 p.m.",
+                rawTranscript: "see you at 3 pm",
+                style: .veryCasual
+            ) == "see you at 3 p.m."
+        )
+        #expect(
+            ClearDictationConstants.normalizeAppleCleanupOutput(
+                "wait...",
+                rawTranscript: "wait",
+                style: .veryCasual
+            ) == "wait..."
+        )
+
+        // 5. PCC guardrail refusal auto-rescues via permissive on-device cleaner even when offline fallback is OFF,
+        //    and records typed outcome, fallbackReason, and attemptedCloudMs.
+        let wavURL = try makeAudibleWAV(name: "p0p1-guardrail")
+        defer { try? FileManager.default.removeItem(at: wavURL) }
+        var guardrailCfg = DictationConfig.default
+        guardrailCfg.provider = .applePrivateCloud
+        guardrailCfg.fallbackToAppleOnDeviceCleanup = false
+
+        let pipeline = DictationPipeline()
+        let rescued = try await pipeline.run(
+            wavURL: wavURL,
+            config: guardrailCfg,
+            localTranscriber: { _, _ in "um wounded by the enchanted moor" },
+            localCleaner: { _, _ in "Wounded by the enchanted moor." },
+            privateCloudCleaner: { _, _ in
+                throw ApplePrivateCloudCleanupError.recoverableFallback(
+                    ApplePrivateCloudCleanupError.guardrailFallbackDescription
+                )
+            }
+        )
+        #expect(rescued.cleanedText == "Wounded by the enchanted moor.")
+        #expect(rescued.usedOfflineFallback == true)
+        #expect(rescued.cleanupOutcome == .onDeviceFallback)
+        #expect(rescued.fallbackReason == .guardrailRefusal)
+        #expect(rescued.attemptedCloudMs != nil)
+
+        // Non-guardrail PCC error with offline fallback OFF returns raw transcript with cleanupMs == 0
+        // while preserving attemptedCloudMs and typed fallbackReason.
+        let rawFallback = try await pipeline.run(
+            wavURL: wavURL,
+            config: guardrailCfg,
+            localTranscriber: { _, _ in "raw speech preserved" },
+            localCleaner: { _, _ in "Should not run" },
+            privateCloudCleaner: { _, _ in
+                throw ApplePrivateCloudCleanupError.recoverableFallback("Private Cloud timed out waiting for first token.")
+            }
+        )
+        #expect(rawFallback.cleanedText == "raw speech preserved")
+        #expect(rawFallback.cleanupMs == 0)
+        #expect(rawFallback.usedOfflineFallback == true)
+        #expect(rawFallback.cleanupOutcome == .rawFallback)
+        #expect(rawFallback.fallbackReason == .timeout)
+        #expect(rawFallback.attemptedCloudMs != nil)
+
+        // 6. CohereNanoLiveChunker adaptive quiet threshold & flushTranscriptionTail vs lossless flushTail.
+        #expect(CohereNanoFrontend.maxChunkSamples == 30 * 16_000)
+        #expect(CohereNanoLiveChunker.keyboardMinChunkSamples == 20 * 16_000)
+        #expect(CohereNanoLiveChunker.defaultForceSplitSamples == 30 * 16_000)
+
+        var quietChunker = CohereNanoLiveChunker(
+            minChunkSamples: 4 * 16_000,
+            forceSplitSamples: 10 * 16_000,
+            forceSearchStart: 8 * 16_000
+        )
+        // 5 s of steady quiet speech (~0.002 RMS, below the 0.006 absolute ceiling) must NOT falsely pause-split.
+        var quietBlock = Data(capacity: 1_600 * 2)
+        for i in 0..<1_600 {
+            let s: Int16 = (i % 2 == 0) ? 70 : -70 // ~0.0021 RMS
+            var le = s.littleEndian
+            withUnsafeBytes(of: &le) { quietBlock.append(contentsOf: $0) }
+        }
+        var emittedQuiet = 0
+        for _ in 0..<50 {
+            emittedQuiet += quietChunker.append(pcm16Data: quietBlock).count
+        }
+        #expect(emittedQuiet == 0)
+        #expect(quietChunker.flushTail().count == 50 * 1_600)
+
+        // Loud speech followed by natural pause split + 250 ms quiet breath tail:
+        // flushTranscriptionTail() suppresses the breath tail while flushTail() remains lossless.
+        var tailChunkerA = CohereNanoLiveChunker(minChunkSamples: 2 * 16_000, forceSplitSamples: 10 * 16_000)
+        var tailChunkerB = CohereNanoLiveChunker(minChunkSamples: 2 * 16_000, forceSplitSamples: 10 * 16_000)
+        var loudBlock = Data(capacity: 1_600 * 2)
+        for i in 0..<1_600 {
+            let s: Int16 = (i % 2 == 0) ? 4_000 : -4_000
+            var le = s.littleEndian
+            withUnsafeBytes(of: &le) { loudBlock.append(contentsOf: $0) }
+        }
+        let silentBlock = Data(repeating: 0, count: 1_600 * 2)
+        for _ in 0..<22 {
+            _ = tailChunkerA.append(pcm16Data: loudBlock)
+            _ = tailChunkerB.append(pcm16Data: loudBlock)
+        }
+        for _ in 0..<4 {
+            _ = tailChunkerA.append(pcm16Data: silentBlock)
+            _ = tailChunkerB.append(pcm16Data: silentBlock)
+        }
+        #expect(tailChunkerA.emittedChunkCount == 1)
+        #expect(tailChunkerA.flushTranscriptionTail().isEmpty)
+        #expect(!tailChunkerB.flushTail().isEmpty)
+    }
 }

@@ -3,19 +3,24 @@ import Foundation
 
 /// Pure, bounded-memory live audio chunker for overlapped on-device Cohere Nano transcription.
 ///
-/// Short and medium dictations (`< minChunkSamples`, default `18 s`) never emit a mid-recording
-/// chunk so single-window accuracy is 100% unchanged. For long dictations (`>= 18 s`), once the
-/// speaker hits a genuine natural silence pause (`>= 300 ms` below quiet speech RMS), or at the
-/// lowest-RMS 100 ms valley before the 35 s encoder limit (`32 s`), completed audio is emitted so
+/// Short and medium dictations (`< minChunkSamples`, keyboard default `20 s`) never emit a mid-recording
+/// chunk so single-window accuracy is 100% unchanged. For long dictations (`>= minChunkSamples`), once
+/// the speaker hits a genuine natural silence pause (`>= 400 ms` below an adaptive speech-relative floor),
+/// or at the lowest-RMS 100 ms valley before the `30 s` preventive limit, completed audio is emitted so
 /// Cohere Nano can transcribe earlier chunks while the user keeps speaking — cutting post-Done
 /// wait to just the final tail and allowing recordings longer than 35 s to stay on Cohere Nano.
 public struct CohereNanoLiveChunker: Sendable {
-    public static let defaultMinChunkSamples = 12 * 16_000      // 12.0 s
-    public static let defaultForceSplitSamples = 32 * 16_000    // 32.0 s (< 35 s hard encoder cap)
-    public static let defaultForceSearchStart = 26 * 16_000     // 26.0 s
-    public static let defaultPauseRMSThreshold: Float = 0.006   // Quiet pause floor (well below normal speech)
+    public static let defaultMinChunkSamples = 12 * 16_000      // 12.0 s (library default)
+    /// Accuracy-first keyboard live-chunking minimum duration (20.0 s): keeps single-pass accuracy
+    /// intact on typical 12–20 s dictations while overlapping longer speech.
+    public static let keyboardMinChunkSamples = 20 * 16_000     // 20.0 s
+    public static let defaultForceSplitSamples = CohereNanoFrontend.maxChunkSamples // 30.0 s
+    public static let defaultForceSearchStart = 24 * 16_000     // 24.0 s
+    public static let defaultPauseRMSThreshold: Float = 0.006   // Quiet pause ceiling
     public static let defaultPauseConsecutiveBlocks = 4         // 4 × 100 ms = 400 ms natural sentence pause
     public static let defaultBlockSamples = 1_600               // 100 ms at 16 kHz
+    /// Max length (0.50 s at 16 kHz) of a residual post-pause breath tail suppressed during transcription flush.
+    public static let maxDiscardableTailSamples = 8_000
 
     public let minChunkSamples: Int
     public let forceSplitSamples: Int
@@ -28,6 +33,15 @@ public struct CohereNanoLiveChunker: Sendable {
     private var quietSampleRun: Int = 0
     private var quietRunStartSample: Int = 0
     private var totalEmittedChunks: Int = 0
+    private var speechEnvelopeRMS: Float = 0
+    private var inTrailingPause = false
+
+    /// Adaptive pause floor scaled to the speaker's smoothed speech level so quiet speakers
+    /// (RMS ~0.001–0.004) are never treated as continuous silence and split mid-word.
+    private var effectivePauseThreshold: Float {
+        guard speechEnvelopeRMS > 0 else { return pauseRMSThreshold }
+        return min(pauseRMSThreshold, max(0.0002, speechEnvelopeRMS * 0.14))
+    }
 
     public init(
         minChunkSamples: Int = defaultMinChunkSamples,
@@ -74,11 +88,21 @@ public struct CohereNanoLiveChunker: Sendable {
             }
         }
 
-        // Update natural-pause tracker using exact quiet samples so small sub-block chunks
-        // (e.g. 20 ms buffers) never over-count as full 100 ms silence blocks.
+        // Update natural-pause tracker using an adaptive speech-relative threshold so quiet speakers
+        // (RMS ~0.001–0.004) are never falsely treated as continuous silence and mid-word split at
+        // minChunkSamples, while a brief transient click cannot permanently bias the threshold.
         let newSliceRMS = Self.computeRMS(pendingPCM16[prevCount..<pendingPCM16.count])
+        if newSliceRMS >= 0.0004 {
+            if speechEnvelopeRMS == 0 {
+                speechEnvelopeRMS = newSliceRMS
+            } else if newSliceRMS > speechEnvelopeRMS {
+                speechEnvelopeRMS = speechEnvelopeRMS * 0.75 + newSliceRMS * 0.25
+            } else if newSliceRMS > speechEnvelopeRMS * 0.45 {
+                speechEnvelopeRMS = speechEnvelopeRMS * 0.97 + newSliceRMS * 0.03
+            }
+        }
         let requiredQuietSamples = pauseConsecutiveBlocks * blockSamples
-        if newSliceRMS < pauseRMSThreshold {
+        if newSliceRMS < effectivePauseThreshold {
             if quietSampleRun == 0 {
                 quietRunStartSample = prevCount
             }
@@ -86,12 +110,13 @@ public struct CohereNanoLiveChunker: Sendable {
         } else {
             quietSampleRun = 0
             quietRunStartSample = pendingPCM16.count
+            inTrailingPause = false
         }
 
         var emitted: [[Float]] = []
 
         // 1. Natural speech pause after minimum duration: split cleanly in the middle of the silence,
-        //    clamped below `forceSplitSamples` so oversized single appends never exceed the 35 s window.
+        //    clamped below `forceSplitSamples` so oversized single appends never exceed the window cap.
         if pendingPCM16.count >= minChunkSamples, quietSampleRun >= requiredQuietSamples {
             let maxSplit = min(pendingPCM16.count, forceSplitSamples)
             let splitPoint = min(
@@ -100,6 +125,7 @@ public struct CohereNanoLiveChunker: Sendable {
             )
             if let chunk = popChunk(upTo: splitPoint) {
                 emitted.append(chunk)
+                inTrailingPause = splitPoint >= quietRunStartSample
             }
             quietSampleRun = 0
             quietRunStartSample = 0
@@ -110,6 +136,7 @@ public struct CohereNanoLiveChunker: Sendable {
             let splitPoint = findLowestRMSPoint(in: forceSearchStart..<forceSplitSamples)
             if let chunk = popChunk(upTo: splitPoint) {
                 emitted.append(chunk)
+                inTrailingPause = false
             } else {
                 break
             }
@@ -120,8 +147,29 @@ public struct CohereNanoLiveChunker: Sendable {
         return emitted
     }
 
+    /// Flushes remaining buffered audio for transcription, suppressing only a brief (`<= 500 ms`)
+    /// low-energy residual breath tail left over right after a natural-pause chunk split so Cohere
+    /// Nano never hallucinates phantom trailing words (e.g. `"Thank you."`, `"Yeah."`, `"MM"`).
+    /// Keeps `flushTail()` lossless for callers that need all buffered samples.
+    public mutating func flushTranscriptionTail() -> [Float] {
+        guard !pendingPCM16.isEmpty else { return [] }
+        let tailCount = pendingPCM16.count
+        let suppressibleTail: Bool
+        if inTrailingPause, totalEmittedChunks > 0, tailCount <= Self.maxDiscardableTailSamples {
+            let tailRMS = Self.computeRMS(pendingPCM16[...])
+            let tailCeiling = min(Float(0.003), max(Float(0.0008), speechEnvelopeRMS * 0.15))
+            suppressibleTail = tailRMS < tailCeiling
+        } else {
+            suppressibleTail = false
+        }
+        let tail = flushTail()
+        return suppressibleTail ? [] : tail
+    }
+
     /// Flushes any remaining buffered audio as the final tail chunk and resets internal state.
     public mutating func flushTail() -> [Float] {
+        inTrailingPause = false
+        speechEnvelopeRMS = 0
         guard !pendingPCM16.isEmpty else { return [] }
         let floats = Self.convertToFloat32(pendingPCM16[...])
         pendingPCM16.removeAll(keepingCapacity: false)
@@ -135,6 +183,8 @@ public struct CohereNanoLiveChunker: Sendable {
         quietSampleRun = 0
         quietRunStartSample = 0
         totalEmittedChunks = 0
+        speechEnvelopeRMS = 0
+        inTrailingPause = false
     }
 
     private mutating func popChunk(upTo splitPoint: Int) -> [Float]? {

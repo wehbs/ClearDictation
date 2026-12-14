@@ -63,8 +63,54 @@ public enum ApplePrivateCloudAvailability: Equatable, Sendable {
 }
 
 public enum ApplePrivateCloudCleanupError: LocalizedError, Equatable, Sendable {
+    public static let guardrailFallbackDescription = "Private Cloud safety filter refused this transcript."
+
     case unavailable(ApplePrivateCloudAvailability)
     case recoverableFallback(String)
+
+    /// True when this fallback was caused by Apple's server-side PCC safety guardrail or refusal
+    /// (allowing `DictationPipeline` to retry on-device with `.permissiveContentTransformations`).
+    public var isGuardrailRefusal: Bool {
+        guard case .recoverableFallback(let reason) = self else { return false }
+        return reason == Self.guardrailFallbackDescription
+            || reason.localizedCaseInsensitiveContains("guardrail")
+            || reason.localizedCaseInsensitiveContains("refus")
+    }
+
+    public var fallbackReason: CleanupFallbackReason {
+        switch self {
+        case .unavailable(let status):
+            switch status {
+            case .quotaLimitReached:
+                return .quotaLimitReached
+            case .available, .deviceNotEligible, .systemNotReady, .requiresIOS27:
+                return .unavailable
+            }
+        case .recoverableFallback(let reason):
+            if isGuardrailRefusal {
+                return .guardrailRefusal
+            }
+            if reason.localizedCaseInsensitiveContains("internet") || reason.localizedCaseInsensitiveContains("offline") {
+                return .offline
+            }
+            if reason.localizedCaseInsensitiveContains("daily limit") || reason.localizedCaseInsensitiveContains("quota") {
+                return .quotaLimitReached
+            }
+            if reason.localizedCaseInsensitiveContains("timed out")
+                || reason.localizedCaseInsensitiveContains("stalled")
+                || reason.localizedCaseInsensitiveContains("time limit")
+            {
+                return .timeout
+            }
+            if reason.localizedCaseInsensitiveContains("empty") {
+                return .emptyResponse
+            }
+            if reason.localizedCaseInsensitiveContains("unavailable") {
+                return .unavailable
+            }
+            return .error
+        }
+    }
 
     public var errorDescription: String? {
         switch self {
@@ -86,8 +132,24 @@ struct SingleUsePrewarmCache<Session: Sendable>: Sendable {
     }
 
     private var slot: Slot?
+    private var generation: UInt64 = 0
 
     init() {}
+
+    /// Reserves a prewarm generation when a fresh prewarm should be initiated for `instructions`,
+    /// or returns `nil` if an unexpired unconsumed session with identical instructions is already
+    /// cached within `reuseWindow`.
+    mutating func beginPrewarm(
+        for instructions: String,
+        now: ContinuousClock.Instant,
+        reuseWindow: Duration
+    ) -> UInt64? {
+        guard shouldPrewarm(for: instructions, now: now, reuseWindow: reuseWindow) else {
+            return nil
+        }
+        generation &+= 1
+        return generation
+    }
 
     /// Returns `true` if a fresh prewarm should be initiated for `instructions`, or `false` if an
     /// unexpired unconsumed session with identical instructions is already cached within `reuseWindow`.
@@ -104,27 +166,37 @@ struct SingleUsePrewarmCache<Session: Sendable>: Sendable {
     mutating func store(
         session: Session,
         instructions: String,
-        at now: ContinuousClock.Instant
+        at now: ContinuousClock.Instant,
+        expectedGeneration: UInt64? = nil
     ) {
+        if let expectedGeneration, expectedGeneration != generation {
+            return
+        }
         slot = Slot(instructions: instructions, session: session, createdAt: now)
     }
 
-    /// Consumes and returns the cached session if it matches `instructions` and is younger than `maxAge`.
-    /// Always clears mismatched or expired slots so dictations never reuse a spent session or hold stale state.
+    /// Consumes and returns the cached session if it matches `instructions`, has had at least `minAge`
+    /// to complete server KV-cache prefill, and is younger than `maxAge`.
+    /// Always clears mismatched, unready, or expired slots so dictations never stall behind an
+    /// in-flight prewarm or reuse a spent session.
     mutating func take(
         matching instructions: String,
         now: ContinuousClock.Instant,
+        minAge: Duration = .zero,
         maxAge: Duration
     ) -> Session? {
         guard let existing = slot else { return nil }
         slot = nil
+        generation &+= 1
         guard existing.instructions == instructions else { return nil }
-        guard existing.createdAt.duration(to: now) < maxAge else { return nil }
+        let age = existing.createdAt.duration(to: now)
+        guard age >= minAge, age < maxAge else { return nil }
         return existing.session
     }
 
     mutating func clear() {
         slot = nil
+        generation &+= 1
     }
 }
 
@@ -135,6 +207,10 @@ private final class PrewarmedPCCSessionStore: Sendable {
 
     /// Avoids duplicate burst prewarm calls when the user cancels and immediately restarts recording.
     static let prewarmReuseWindow: Duration = .seconds(20)
+    /// Minimum age before consuming a prewarmed session: empirical PCC benchmarks show consuming a
+    /// session < ~0.75 s after prewarm() blocks behind the in-flight prewarm round-trip (+480 ms slower
+    /// than cold with 0 cache hit), whereas >= 0.8–1.0 s hits ~100% KV cache (-45% TTFT).
+    static let prewarmMinReadyAge: Duration = .milliseconds(750)
     /// Maximum age for consuming an unused prewarmed session (covers long 2-3 minute dictations).
     static let prewarmMaxAge: Duration = .seconds(180)
 
@@ -144,10 +220,9 @@ private final class PrewarmedPCCSessionStore: Sendable {
 
     func prewarm(instructions: String) {
         let now = ContinuousClock.now
-        let needsPrewarm = cache.withLock {
-            $0.shouldPrewarm(for: instructions, now: now, reuseWindow: Self.prewarmReuseWindow)
-        }
-        guard needsPrewarm else {
+        guard let gen = cache.withLock({
+            $0.beginPrewarm(for: instructions, now: now, reuseWindow: Self.prewarmReuseWindow)
+        }) else {
             Self.logger.debug("prewarm skipped (cached within reuse window)")
             return
         }
@@ -158,7 +233,7 @@ private final class PrewarmedPCCSessionStore: Sendable {
         )
         session.prewarm(promptPrefix: Prompt("<transcript>\n"))
         cache.withLock {
-            $0.store(session: session, instructions: instructions, at: ContinuousClock.now)
+            $0.store(session: session, instructions: instructions, at: ContinuousClock.now, expectedGeneration: gen)
         }
         Self.logger.notice("prewarm issued (promptPrefix=<transcript>, instChars=\(instructions.count, privacy: .public))")
     }
@@ -166,7 +241,7 @@ private final class PrewarmedPCCSessionStore: Sendable {
     func takeSession(matching instructions: String) -> LanguageModelSession? {
         let now = ContinuousClock.now
         let session = cache.withLock {
-            $0.take(matching: instructions, now: now, maxAge: Self.prewarmMaxAge)
+            $0.take(matching: instructions, now: now, minAge: Self.prewarmMinReadyAge, maxAge: Self.prewarmMaxAge)
         }
         Self.logger.notice("takeSession matched=\(session != nil, privacy: .public)")
         return session
@@ -289,8 +364,11 @@ public enum ApplePrivateCloudCleaner {
             )
         }
 
-        let vocabJSON = ClearDictationConstants.encodeVocabularyJSON(config.effectiveVocabulary)
-        sections.append("<vocabulary>\n\(vocabJSON)\n</vocabulary>")
+        let effectiveVocab = config.effectiveVocabulary
+        if !effectiveVocab.isEmpty {
+            let vocabJSON = ClearDictationConstants.encodeVocabularyJSON(effectiveVocab)
+            sections.append("<vocabulary>\n\(vocabJSON)\n</vocabulary>")
+        }
 
         let snippetsJSON = ClearDictationConstants.encodeSnippetsJSON(config.effectiveSnippets)
         if !snippetsJSON.isEmpty {
@@ -309,15 +387,36 @@ public enum ApplePrivateCloudCleaner {
     }
 
     /// Extracts a safe monotonic prefix from a cumulative `streamResponse` snapshot for live text insertion.
-    /// Returns `nil` when the snapshot starts with a quote or XML wrapper that final normalization may strip,
-    /// allowing the caller to buffer until completion instead of flickering wrapper characters into the host field.
-    static func streamingStablePrefix(from rawSnapshot: String, rawTranscript: String) -> String? {
+    /// Returns `nil` when the snapshot starts with a quote, XML wrapper, or echoed `before_cursor` context
+    /// that final normalization may strip, allowing the caller to buffer until completion instead of
+    /// flickering wrapper or duplicated text into the host field.
+    static func streamingStablePrefix(
+        from rawSnapshot: String,
+        rawTranscript: String,
+        cursorContext: CursorContext? = nil
+    ) -> String? {
         let leadingTrimmed = rawSnapshot.drop(while: { $0.isWhitespace || $0.isNewline })
         guard let firstChar = leadingTrimmed.first else { return nil }
         let rawFirst = rawTranscript.drop(while: { $0.isWhitespace || $0.isNewline }).first
         let potentialWrapperChars: Set<Character> = ["\"", "“", "'", "‘", "<"]
         if potentialWrapperChars.contains(firstChar) && rawFirst != firstChar {
             return nil
+        }
+        if let beforeTrimmed = cursorContext?.beforeCursor.trimmingCharacters(in: .whitespacesAndNewlines),
+           !beforeTrimmed.isEmpty
+        {
+            let trimmedRaw = rawTranscript.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmedRaw.range(of: beforeTrimmed, options: [.caseInsensitive, .anchored]) == nil {
+                let candidateStr = String(leadingTrimmed)
+                let probeLen = min(candidateStr.count, beforeTrimmed.count)
+                if probeLen >= 4 {
+                    let candPrefix = String(candidateStr.prefix(probeLen))
+                    let beforePrefix = String(beforeTrimmed.prefix(probeLen))
+                    if candPrefix.caseInsensitiveCompare(beforePrefix) == .orderedSame {
+                        return nil
+                    }
+                }
+            }
         }
 
         // Hold back trailing whitespace/newlines until the next chunk confirms they are interior.
@@ -457,7 +556,11 @@ public enum ApplePrivateCloudCleaner {
                             let hasNonWhitespace = content.contains { !$0.isWhitespace && !$0.isNewline }
                             guard hasNonWhitespace else { continue }
 
-                            if let stable = streamingStablePrefix(from: content, rawTranscript: trimmed) {
+                            if let stable = streamingStablePrefix(
+                                from: content,
+                                rawTranscript: trimmed,
+                                cursorContext: cursorContext
+                            ) {
                                 sawFirstNonEmpty = true
                                 if stable.utf8.count > lastEmitted.utf8.count && stable.hasPrefix(lastEmitted) {
                                     lastEmitted = stable
@@ -477,7 +580,9 @@ public enum ApplePrivateCloudCleaner {
 
                 let cleaned = ClearDictationConstants.normalizeAppleCleanupOutput(
                     rawContent,
-                    rawTranscript: trimmed
+                    rawTranscript: trimmed,
+                    cursorContext: cursorContext,
+                    style: config.style
                 )
                 guard !cleaned.isEmpty else {
                     throw ApplePrivateCloudCleanupError.recoverableFallback("Private Cloud returned empty text.")
@@ -488,7 +593,12 @@ public enum ApplePrivateCloudCleaner {
             } catch let error as ApplePrivateCloudCleanupError {
                 throw error
             } catch {
-                // Network issues, daily quota limit, transient PCC unavailability, or guardrail hits
+                if isGuardrailOrRefusal(error) {
+                    throw ApplePrivateCloudCleanupError.recoverableFallback(
+                        ApplePrivateCloudCleanupError.guardrailFallbackDescription
+                    )
+                }
+                // Network issues, daily quota limit, or transient PCC unavailability
                 // gracefully fall back to the raw local transcript (or Apple On-Device if enabled).
                 throw ApplePrivateCloudCleanupError.recoverableFallback(error.localizedDescription)
             }
@@ -497,4 +607,31 @@ public enum ApplePrivateCloudCleaner {
 
         throw ApplePrivateCloudCleanupError.unavailable(.requiresIOS27)
     }
+
+    #if canImport(FoundationModels)
+    @available(iOS 27.0, macOS 27.0, *)
+    private static func isGuardrailOrRefusal(_ error: Error) -> Bool {
+        if let lmError = error as? LanguageModelError {
+            switch lmError {
+            case .guardrailViolation, .refusal:
+                return true
+            default:
+                break
+            }
+        }
+        #if os(macOS)
+        if let genError = error as? LanguageModelSession.GenerationError {
+            switch genError {
+            case .guardrailViolation, .refusal:
+                return true
+            default:
+                break
+            }
+        }
+        #endif
+        let desc = error.localizedDescription
+        return desc.localizedCaseInsensitiveContains("guardrail")
+            || desc.localizedCaseInsensitiveContains("safety")
+    }
+    #endif
 }

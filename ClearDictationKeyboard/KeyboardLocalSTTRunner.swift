@@ -3,27 +3,29 @@ import CoreML
 import Foundation
 import os
 
-/// Non-blocking on-device transcription coordinator inside `ClearDictationKeyboard`.
+/// On-device transcription coordinator inside `ClearDictationKeyboard`.
 ///
 /// Key invariants:
-/// - Cold Core ML / Neural Engine loading NEVER blocks `transcribe(...)`.
+/// - Strict engine fidelity: Apple Speech ONLY runs when explicitly selected in Settings, never
+///   as an automatic fallback when Cohere Nano is selected.
 /// - Loading is gated to `limit >= 131 MB` and `available >= 58 MB` + Neural Engine verification
 ///   so Cohere Nano never triggers Jetsam OOM kills inside constrained host keyboards.
 /// - `loadGuard.beginLoad()` is always paired with `defer { loadGuard.finishLoad(...) }` inside
 ///   the load task so cancellation or early exit never leaks a false-positive crash flag.
-/// - Clips longer than 35 s or running under tight memory route smoothly to streaming Apple Speech.
+/// - Short cold-open dictations await an in-flight Cohere Nano warm-up instead of bailing out,
+///   and `> 30 s` clips chunk sequentially in `<= 30 s` Core ML windows with per-chunk KV release.
 @MainActor
 final class KeyboardLocalSTTRunner {
     static let shared = KeyboardLocalSTTRunner()
 
     private static let logger = Logger(subsystem: "wehbellc.ClearDictation", category: "LocalSTT")
-    private static let reloadCooldownAfterMemoryWarning: TimeInterval = 300
+    private static let reloadCooldownAfterMemoryWarning: TimeInterval = 20
 
     private struct LiveChunkSession {
         let generation: UInt64
         let config: DictationConfig
         let languageTokenID: Int32
-        var chunker = CohereNanoLiveChunker()
+        var chunker = CohereNanoLiveChunker(minChunkSamples: CohereNanoLiveChunker.keyboardMinChunkSamples)
         var inFlightTask: Task<[String], Error>?
         var emittedAnyChunk = false
         var failed = false
@@ -35,7 +37,9 @@ final class KeyboardLocalSTTRunner {
     private var liveSessionGeneration: UInt64 = 0
     private var cachedRuntime: CohereNanoRuntime?
     private var setAsideInProcess = false
+    private var lastLoadError: CohereNanoRuntimeError?
     private var loadTask: Task<Void, Never>?
+    private var loadWaiters: [UUID: CheckedContinuation<Void, Never>] = [:]
     private var lastLoadWorkTask: Task<Void, Never>?
     private let dismissedLoadGeneration = OSAllocatedUnfairLock<UInt64>(initialState: 0)
     private var liveSession: LiveChunkSession?
@@ -45,6 +49,7 @@ final class KeyboardLocalSTTRunner {
     private var isTranscribing = false
     private var releaseAfterTranscription = false
     private var lastMemoryWarningAt: Date?
+    private var usedAppleSpeechInProcess = false
 
     func warmUpIfNeeded(for engine: TranscriptionEngine) {
         noteLaunchOnce()
@@ -52,15 +57,37 @@ final class KeyboardLocalSTTRunner {
             cancelLoadAndRelease()
             return
         }
-        guard cachedRuntime == nil, loadTask == nil, !setAsideInProcess else { return }
+        if usedAppleSpeechInProcess {
+            usedAppleSpeechInProcess = false
+            Task {
+                await AppleOnDeviceTranscriber.releaseRetainedModels()
+            }
+        }
+        guard cachedRuntime == nil, loadTask == nil else { return }
 
-        guard CohereNanoModelStore.isKeyboardEligible(),
-              !loadGuard.lastLoadWasInterrupted else {
+        if setAsideInProcess {
+            lastLoadError = lastLoadError ?? .neuralEngineUnavailable
+            return
+        }
+
+        guard CohereNanoModelStore.isKeyboardEligible() else {
+            lastLoadError = .hardwareUnsupported
+            return
+        }
+
+        guard !loadGuard.lastLoadWasInterrupted else {
+            lastLoadError = .keyboardLoadPaused
+            return
+        }
+
+        guard CohereNanoModelStore.installed() != nil else {
+            lastLoadError = .modelNotInstalled
             return
         }
 
         if let warnedAt = lastMemoryWarningAt,
            Date().timeIntervalSince(warnedAt) < Self.reloadCooldownAfterMemoryWarning {
+            lastLoadError = .lowMemoryHeadroom
             return
         }
 
@@ -68,16 +95,19 @@ final class KeyboardLocalSTTRunner {
         guard CohereNanoModelStore.allowsKeyboardModelLoad(snapshot: memory) else {
             let msg = "Low headroom (\(memory.available >> 20) MB free / \(memory.limit >> 20) MB limit)"
             loadGuard.recordDiagnostic(msg)
+            lastLoadError = .lowMemoryHeadroom
             Self.logger.notice("cohere-nano: skipping load (short of memory: avail=\(memory.available >> 20, privacy: .public)MB limit=\(memory.limit >> 20, privacy: .public)MB)")
             return
         }
 
         guard Self.hasNeuralEngine else {
             setAsideInProcess = true
-            Self.logger.notice("cohere-nano: no Neural Engine available; using Apple Speech")
+            lastLoadError = .neuralEngineUnavailable
+            Self.logger.notice("cohere-nano: no Neural Engine available")
             return
         }
 
+        lastLoadError = nil
         loadGeneration &+= 1
         let activeGen = loadGeneration
         let startedAt = Date()
@@ -93,7 +123,7 @@ final class KeyboardLocalSTTRunner {
             case loaded(CohereNanoRuntime)
         }
 
-        let work = Task.detached(priority: .utility) { () async throws -> LoadOutcome in
+        let work = Task.detached(priority: .userInitiated) { () async throws -> LoadOutcome in
             // Serialize Core ML loads so a cancelled prior load exits before another 418 MB load starts.
             await priorLoadWork?.value
             try Task.checkCancellation()
@@ -164,6 +194,12 @@ final class KeyboardLocalSTTRunner {
         lastLoadWorkTask = Task { _ = try? await work.value }
 
         loadTask = Task { [weak self] in
+            defer {
+                if let self, self.loadGeneration == activeGen {
+                    self.loadTask = nil
+                    self.resumeAllLoadWaiters()
+                }
+            }
             do {
                 let outcome = try await withTaskCancellationHandler {
                     try await work.value
@@ -171,20 +207,26 @@ final class KeyboardLocalSTTRunner {
                     work.cancel()
                 }
                 guard let self, self.loadGeneration == activeGen else { return }
-                self.loadTask = nil
 
                 switch outcome {
-                case .notInstalled, .lowMemory:
+                case .notInstalled:
+                    self.lastLoadError = .modelNotInstalled
+                    return
+                case .lowMemory:
+                    self.lastLoadError = .lowMemoryHeadroom
                     return
                 case .notOnNeuralEngine:
                     self.setAsideInProcess = true
-                    Self.logger.notice("cohere-nano: model did not land on Neural Engine; falling back to Apple Speech")
+                    self.lastLoadError = .neuralEngineUnavailable
+                    Self.logger.notice("cohere-nano: model did not land on Neural Engine")
                     return
                 case .loaded(let readyRuntime):
                     guard !Task.isCancelled else { return }
                     if let warnedAt = self.lastMemoryWarningAt, warnedAt >= startedAt {
+                        self.lastLoadError = .lowMemoryHeadroom
                         return
                     }
+                    self.lastLoadError = nil
                     self.cachedRuntime = readyRuntime
                     let elapsed = Date().timeIntervalSince(startedAt)
                     let finalMem = CohereNanoModelStore.KeyboardMemorySnapshot.current()
@@ -193,12 +235,11 @@ final class KeyboardLocalSTTRunner {
                     )
                 }
             } catch is CancellationError {
-                guard let self, self.loadGeneration == activeGen else { return }
-                self.loadTask = nil
+                return
             } catch {
                 guard let self, self.loadGeneration == activeGen else { return }
-                self.loadTask = nil
                 self.setAsideInProcess = true
+                self.lastLoadError = (error as? CohereNanoRuntimeError) ?? .invalidModelShape
                 Self.logger.error("cohere-nano: load failed: \(error.localizedDescription, privacy: .public)")
             }
         }
@@ -222,6 +263,7 @@ final class KeyboardLocalSTTRunner {
         loadGeneration &+= 1
         loadTask?.cancel()
         loadTask = nil
+        resumeAllLoadWaiters()
         cancelLiveTranscription()
         if isTranscribing {
             releaseAfterTranscription = true
@@ -234,35 +276,42 @@ final class KeyboardLocalSTTRunner {
     }
 
     /// Starts live background transcription while the user is speaking:
-    /// - When Cohere Nano is active and loaded, observes 16 kHz PCM for overlapped `>= 18 s` chunking
-    ///   (keeping `< 18 s` clips 100% single-pass in memory).
-    /// - When Apple Speech is active (or Cohere Nano is not yet loaded in memory), streams PCM directly
-    ///   into `SpeechAnalyzer` in real time so post-Done wait only finalizes the trailing audio window.
+    /// - When Cohere Nano is selected and already loaded, observes 16 kHz PCM for overlapped `>= 20 s`
+    ///   chunking (keeping `< 20 s` clips 100% single-pass in memory, force-splitting before `30 s`).
+    ///   If Cohere Nano is still warming up, starts/continues warming it without booting Apple Speech.
+    /// - When Apple Speech is explicitly selected in Settings, streams PCM directly into `SpeechAnalyzer`.
     func beginLiveTranscription(config: DictationConfig) {
         cancelLiveTranscription()
         let languageCode = DictationLanguage.resolved(from: config.language).rawValue
 
-        if config.transcriptionEngine == .cohereNano,
-           cachedRuntime != nil,
-           !isTranscribing,
-           CohereNanoModelStore.allowsKeyboardTranscription(audioSeconds: 32) {
-            let tokenID = CohereNanoModelStore.tokenID(for: languageCode)
-            liveSessionGeneration &+= 1
-            liveSession = LiveChunkSession(
-                generation: liveSessionGeneration,
-                config: config,
-                languageTokenID: tokenID
-            )
-            return
-        }
+        switch config.transcriptionEngine {
+        case .cohereNano:
+            if cachedRuntime != nil,
+               !isTranscribing,
+               CohereNanoModelStore.allowsKeyboardTranscription(
+                   audioSeconds: Double(CohereNanoLiveChunker.defaultForceSplitSamples) / CohereNanoFrontend.sampleRate
+               ) {
+                let tokenID = CohereNanoModelStore.tokenID(for: languageCode)
+                liveSessionGeneration &+= 1
+                liveSession = LiveChunkSession(
+                    generation: liveSessionGeneration,
+                    config: config,
+                    languageTokenID: tokenID
+                )
+            } else {
+                warmUpIfNeeded(for: .cohereNano)
+            }
 
-        let vocabTerms = config.effectiveVocabulary.keys.sorted()
-        if let appleSession = AppleOnDeviceTranscriber.makeLiveSession(
-            languageCode: languageCode,
-            vocabularyTerms: vocabTerms
-        ) {
-            liveAppleSpeechSession = appleSession
-            liveAppleSpeechLanguage = languageCode
+        case .appleSpeech:
+            usedAppleSpeechInProcess = true
+            let vocabTerms = config.effectiveVocabulary.keys.sorted()
+            if let appleSession = AppleOnDeviceTranscriber.makeLiveSession(
+                languageCode: languageCode,
+                vocabularyTerms: vocabTerms
+            ) {
+                liveAppleSpeechSession = appleSession
+                liveAppleSpeechLanguage = languageCode
+            }
         }
     }
 
@@ -273,8 +322,13 @@ final class KeyboardLocalSTTRunner {
             appleSession.append(pcm16Data: pcm16Data, sampleRate: sampleRate)
             return
         }
-        guard var session = liveSession, !session.failed else { return }
-        guard abs(sampleRate - CohereNanoFrontend.sampleRate) < 1.0 else {
+        guard liveSession?.failed == false else { return }
+        let normalizedPCM16: Data
+        if abs(sampleRate - CohereNanoFrontend.sampleRate) < 1.0 {
+            normalizedPCM16 = pcm16Data
+        } else if let resampled = CohereNanoFrontend.resamplePCM16To16k(pcm16Data, fromSampleRate: sampleRate) {
+            normalizedPCM16 = resampled
+        } else {
             cancelLiveTranscription()
             return
         }
@@ -283,9 +337,11 @@ final class KeyboardLocalSTTRunner {
             return
         }
 
-        let readyChunks = session.chunker.append(pcm16Data: pcm16Data)
-        guard !readyChunks.isEmpty else {
-            liveSession = session
+        // Mutate the stored chunker in place so every 100 ms append avoids copy-on-write duplication
+        // of the accumulated PCM buffer.
+        guard let readyChunks = liveSession?.chunker.append(pcm16Data: normalizedPCM16),
+              !readyChunks.isEmpty,
+              var session = liveSession else {
             return
         }
 
@@ -350,16 +406,17 @@ final class KeyboardLocalSTTRunner {
         liveAppleSpeechSession = nil
         liveAppleSpeechLanguage = nil
 
-        if config.transcriptionEngine == .cohereNano,
-           let runtime = cachedRuntime,
-           !isTranscribing {
+        switch config.transcriptionEngine {
+        case .cohereNano:
+            activeAppleSession?.cancel()
             // Fast path A: Live chunk session captured PCM in memory (and may already have
-            // finished earlier chunks in the background on long >= 18s recordings!).
-            let expectedTokenID = CohereNanoModelStore.tokenID(for: languageCode)
-            if var session = activeLiveSession,
+            // finished earlier chunks in the background on long >= 20 s recordings!).
+            if let runtime = cachedRuntime,
+               !isTranscribing,
+               var session = activeLiveSession,
                !session.failed,
-               session.languageTokenID == expectedTokenID {
-                let tailSamples = session.chunker.flushTail()
+               session.languageTokenID == CohereNanoModelStore.tokenID(for: languageCode) {
+                let tailSamples = session.chunker.flushTranscriptionTail()
                 let tailSeconds = Double(tailSamples.count) / CohereNanoFrontend.sampleRate
                 let tailAllowed = tailSamples.isEmpty || CohereNanoModelStore.allowsKeyboardTranscription(audioSeconds: tailSeconds)
                 let canUseLivePath = tailAllowed && (session.emittedAnyChunk || !tailSamples.isEmpty)
@@ -403,7 +460,6 @@ final class KeyboardLocalSTTRunner {
                             priorTask?.cancel()
                             work.cancel()
                         }
-                        activeAppleSession?.cancel()
                         return LocalTranscriptionOutput(
                             text: text.trimmingCharacters(in: .whitespacesAndNewlines),
                             engine: .cohereNano
@@ -414,8 +470,9 @@ final class KeyboardLocalSTTRunner {
                         if Task.isCancelled {
                             throw CancellationError()
                         }
-                        Self.logger.error("cohere-nano: live chunk transcribe failed, falling back: \(error.localizedDescription, privacy: .public)")
+                        Self.logger.error("cohere-nano: live chunk transcribe failed: \(error.localizedDescription, privacy: .public)")
                         releaseCachedRuntime()
+                        throw error
                     }
                 } else {
                     session.inFlightTask?.cancel()
@@ -424,94 +481,149 @@ final class KeyboardLocalSTTRunner {
                 activeLiveSession?.inFlightTask?.cancel()
             }
 
-            // Fast path B: Disk WAV transcription (used on retryLastDictation or if live chunking didn't run).
+            // Fast path B: Disk WAV transcription (used when Cohere finished warming during recording,
+            // on short cold-open dictations awaiting in-flight warm-up, or on Retry).
+            let runtime = try await ensureCohereRuntimeLoaded()
+            if isTranscribing {
+                await lastRuntimeWorkTask?.value
+                try Task.checkCancellation()
+            }
             let estimatedSeconds = Self.estimatedPCM16DurationSeconds(at: wavURL)
-            if let runtime = cachedRuntime,
-               !isTranscribing,
-               CohereNanoModelStore.allowsKeyboardTranscription(audioSeconds: estimatedSeconds) {
-                isTranscribing = true
-                defer {
-                    isTranscribing = false
-                    if releaseAfterTranscription {
-                        releaseAfterTranscription = false
-                        releaseCachedRuntime()
-                    }
-                }
-                let tokenID = CohereNanoModelStore.tokenID(for: languageCode)
-                let transcriptMode = CohereNanoTranscriptMode.recommended(for: config)
-                let priorRuntimeWork = lastRuntimeWorkTask
-                let work = Task.detached(priority: .userInitiated) {
-                    await priorRuntimeWork?.value
-                    try Task.checkCancellation()
-                    return try runtime.transcribe(
-                        audioURL: wavURL,
-                        languageTokenID: tokenID,
-                        transcriptMode: transcriptMode
-                    )
-                }
-                lastRuntimeWorkTask = Task { _ = try? await work.value }
-                do {
-                    let text = try await withTaskCancellationHandler {
-                        try await work.value
-                    } onCancel: {
-                        work.cancel()
-                    }
-                    // Cohere Nano succeeded cleanly; do not double-run Apple Speech on silence/empty output.
-                    activeAppleSession?.cancel()
-                    return LocalTranscriptionOutput(
-                        text: text.trimmingCharacters(in: .whitespacesAndNewlines),
-                        engine: .cohereNano
-                    )
-                } catch is CancellationError {
-                    throw CancellationError()
-                } catch {
-                    if Task.isCancelled {
-                        throw CancellationError()
-                    }
-                    Self.logger.error("cohere-nano: transcribe failed, falling back to Apple Speech: \(error.localizedDescription, privacy: .public)")
+            guard CohereNanoModelStore.allowsKeyboardChunkedTranscription(audioSeconds: estimatedSeconds) else {
+                let mem = CohereNanoModelStore.KeyboardMemorySnapshot.current()
+                loadGuard.recordDiagnostic("Low transcribe headroom (\(mem.available >> 20) MB free / \(mem.limit >> 20) MB limit)")
+                throw CohereNanoRuntimeError.lowMemoryHeadroom
+            }
+
+            isTranscribing = true
+            defer {
+                isTranscribing = false
+                if releaseAfterTranscription {
+                    releaseAfterTranscription = false
                     releaseCachedRuntime()
                 }
             }
-        } else {
-            activeLiveSession?.inFlightTask?.cancel()
-        }
-
-        try Task.checkCancellation()
-
-        // Fast path C: Live-streaming Apple SpeechAnalyzer already processed audio during recording.
-        if let appleSession = activeAppleSession {
-            if activeAppleLanguage == languageCode {
-                do {
-                    let streamedText = try await appleSession.finish()
-                    let trimmed = streamedText.trimmingCharacters(in: .whitespacesAndNewlines)
-                    if !trimmed.isEmpty {
-                        return LocalTranscriptionOutput(text: trimmed, engine: .appleSpeech)
-                    }
-                    Self.logger.notice("apple-speech: live stream returned empty text; retrying batch file transcription")
-                } catch is CancellationError {
-                    throw CancellationError()
-                } catch {
-                    if Task.isCancelled {
-                        throw CancellationError()
-                    }
-                    Self.logger.error("apple-speech: live stream failed, falling back to batch WAV: \(error.localizedDescription, privacy: .public)")
-                }
-            } else {
-                appleSession.cancel()
+            let tokenID = CohereNanoModelStore.tokenID(for: languageCode)
+            let transcriptMode = CohereNanoTranscriptMode.recommended(for: config)
+            let priorRuntimeWork = lastRuntimeWorkTask
+            let work = Task.detached(priority: .userInitiated) {
+                await priorRuntimeWork?.value
+                try Task.checkCancellation()
+                return try runtime.transcribe(
+                    audioURL: wavURL,
+                    languageTokenID: tokenID,
+                    transcriptMode: transcriptMode
+                )
             }
-        }
+            lastRuntimeWorkTask = Task { _ = try? await work.value }
+            do {
+                let text = try await withTaskCancellationHandler {
+                    try await work.value
+                } onCancel: {
+                    work.cancel()
+                }
+                return LocalTranscriptionOutput(
+                    text: text.trimmingCharacters(in: .whitespacesAndNewlines),
+                    engine: .cohereNano
+                )
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                if Task.isCancelled {
+                    throw CancellationError()
+                }
+                Self.logger.error("cohere-nano: transcribe failed: \(error.localizedDescription, privacy: .public)")
+                releaseCachedRuntime()
+                throw error
+            }
 
-        try Task.checkCancellation()
-        let vocabTerms = config.effectiveVocabulary.keys.sorted()
-        let text = try await AppleOnDeviceTranscriber.transcribe(
-            wavURL: wavURL,
-            languageCode: languageCode,
-            vocabularyTerms: vocabTerms
-        )
-        return LocalTranscriptionOutput(text: text, engine: .appleSpeech)
+        case .appleSpeech:
+            usedAppleSpeechInProcess = true
+            activeLiveSession?.inFlightTask?.cancel()
+            try Task.checkCancellation()
+
+            // Fast path C: Live-streaming Apple SpeechAnalyzer already processed audio during recording.
+            if let appleSession = activeAppleSession {
+                if activeAppleLanguage == languageCode {
+                    do {
+                        let streamedText = try await appleSession.finish()
+                        let trimmed = streamedText.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !trimmed.isEmpty {
+                            return LocalTranscriptionOutput(text: trimmed, engine: .appleSpeech)
+                        }
+                        Self.logger.notice("apple-speech: live stream returned empty text; retrying batch file transcription")
+                    } catch is CancellationError {
+                        throw CancellationError()
+                    } catch {
+                        if Task.isCancelled {
+                            throw CancellationError()
+                        }
+                        Self.logger.error("apple-speech: live stream failed, falling back to batch WAV: \(error.localizedDescription, privacy: .public)")
+                    }
+                } else {
+                    appleSession.cancel()
+                }
+            }
+
+            try Task.checkCancellation()
+            let vocabTerms = config.effectiveVocabulary.keys.sorted()
+            let text = try await AppleOnDeviceTranscriber.transcribe(
+                wavURL: wavURL,
+                languageCode: languageCode,
+                vocabularyTerms: vocabTerms
+            )
+            return LocalTranscriptionOutput(text: text, engine: .appleSpeech)
+        }
     }
 
     // MARK: - Private
+
+    private func ensureCohereRuntimeLoaded() async throws -> CohereNanoRuntime {
+        if let runtime = cachedRuntime {
+            return runtime
+        }
+        if loadTask == nil {
+            warmUpIfNeeded(for: .cohereNano)
+        }
+        if loadTask != nil {
+            try await awaitActiveLoad()
+        }
+        if let runtime = cachedRuntime {
+            return runtime
+        }
+        throw lastLoadError ?? .lowMemoryHeadroom
+    }
+
+    private func awaitActiveLoad() async throws {
+        guard loadTask != nil else { return }
+        let waiterID = UUID()
+        await withTaskCancellationHandler {
+            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                if loadTask == nil || Task.isCancelled {
+                    continuation.resume()
+                } else {
+                    loadWaiters[waiterID] = continuation
+                }
+            }
+        } onCancel: {
+            Task { @MainActor [weak self] in
+                self?.resumeLoadWaiter(id: waiterID)
+            }
+        }
+        try Task.checkCancellation()
+    }
+
+    private func resumeLoadWaiter(id: UUID) {
+        loadWaiters.removeValue(forKey: id)?.resume()
+    }
+
+    private func resumeAllLoadWaiters() {
+        let waiters = loadWaiters
+        loadWaiters.removeAll()
+        for continuation in waiters.values {
+            continuation.resume()
+        }
+    }
 
     private func noteLaunchOnce() {
         guard !notedLaunch else { return }
@@ -523,7 +635,9 @@ final class KeyboardLocalSTTRunner {
         loadGeneration &+= 1
         loadTask?.cancel()
         loadTask = nil
+        resumeAllLoadWaiters()
         setAsideInProcess = false
+        lastLoadError = nil
         if isTranscribing {
             releaseAfterTranscription = true
         } else {

@@ -331,6 +331,24 @@ struct DictationKeyboardView: View {
         }
     }
 
+    private func languagePillLabel(
+        _ language: DictationLanguage,
+        active: Bool,
+        palette p: KeyboardChromePalette
+    ) -> some View {
+        Text(language.shortLabel)
+            .font(.caption.weight(.semibold))
+            .lineLimit(1)
+            .fixedSize()
+            .foregroundStyle(active ? p.textBase : p.textMuted)
+            .padding(.horizontal, 8)
+            .frame(minWidth: 32)
+            .frame(height: 24)
+            .background(active ? p.chipActiveFill : Color.clear, in: Capsule())
+            .frame(minWidth: 34, minHeight: topBarHeight)
+            .contentShape(Rectangle())
+    }
+
     private func languageSegmentedSwitch(
         palette p: KeyboardChromePalette,
         closesStyleTray: Bool
@@ -344,13 +362,7 @@ struct DictationKeyboardView: View {
                         showStyleTray = false
                     }
                 } label: {
-                    Text(language.rawValue.uppercased())
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(active ? p.textBase : p.textMuted)
-                        .frame(width: 32, height: 24)
-                        .background(active ? p.chipActiveFill : Color.clear, in: Capsule())
-                        .frame(minWidth: 34, minHeight: topBarHeight)
-                        .contentShape(Rectangle())
+                    languagePillLabel(language, active: active, palette: p)
                 }
                 .buttonStyle(KeyboardPillButtonStyle())
                 .accessibilityLabel(language.displayName)

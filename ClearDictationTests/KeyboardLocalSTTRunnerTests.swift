@@ -135,7 +135,55 @@ struct KeyboardLocalSTTRunnerTests {
         _ = writer8.finish()
         let dur8 = KeyboardLocalSTTRunner.estimatedPCM16DurationSeconds(at: wav8k)
         #expect(abs(dur8 - 40.0) < 0.05)
-        // Ensures 40 s Bluetooth HFP clip is NOT underestimated as 20 s and properly fails the 35 s gate.
+        // Ensures 40 s Bluetooth HFP clip is NOT underestimated as 20 s for single-window cap,
+        // while chunked transcription safely allows > 35 s clips when memory headroom is healthy.
         #expect(CohereNanoModelStore.allowsKeyboardTranscription(audioSeconds: dur8) == false)
+        let mb: UInt64 = 1 << 20
+        let healthy = CohereNanoModelStore.KeyboardMemorySnapshot(footprint: 67 * mb, available: 110 * mb, neural: 0)
+        let tight = CohereNanoModelStore.KeyboardMemorySnapshot(footprint: 145 * mb, available: 20 * mb, neural: 0)
+        #expect(CohereNanoModelStore.allowsKeyboardChunkedTranscription(audioSeconds: 60, snapshot: healthy) == true)
+        #expect(CohereNanoModelStore.allowsKeyboardChunkedTranscription(audioSeconds: 60, snapshot: tight) == false)
+    }
+
+    @Test("Cohere Nano never falls back to Apple Speech when model is not installed")
+    @MainActor
+    func cohereNanoNeverFallsBackToAppleSpeechWhenMissing() async throws {
+        // Skip only if a real Cohere Nano bundle happens to be installed in this test container.
+        guard CohereNanoModelStore.installed() == nil else { return }
+
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("cleardictation-nofallback-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let wav = dir.appendingPathComponent("speech.wav")
+        let writer = try AudioWAVWriter(url: wav, sampleRate: 16_000)
+        var samples = Data(count: 16_000 * 2)
+        samples.withUnsafeMutableBytes { raw in
+            let ptr = raw.bindMemory(to: Int16.self)
+            for i in 0..<16_000 {
+                ptr[i] = Int16(sin(Double(i) * 0.15) * 12_000)
+            }
+        }
+        writer.append(pcm16Data: samples)
+        _ = writer.finish()
+
+        var cfg = DictationConfig.default
+        cfg.transcriptionEngine = .cohereNano
+        cfg.provider = .off
+
+        do {
+            _ = try await KeyboardLocalSTTRunner.shared.transcribeWithEngine(wavURL: wav, config: cfg)
+            Issue.record("Expected CohereNanoRuntimeError.modelNotInstalled, not an Apple Speech fallback")
+        } catch let error as CohereNanoRuntimeError {
+            #expect(error == .modelNotInstalled)
+        }
+
+        do {
+            _ = try await DictationPipeline().run(wavURL: wav, config: cfg)
+            Issue.record("Expected DictationPipeline to throw CohereNanoRuntimeError.modelNotInstalled, not fall back to Apple Speech")
+        } catch let error as CohereNanoRuntimeError {
+            #expect(error == .modelNotInstalled)
+        }
     }
 }

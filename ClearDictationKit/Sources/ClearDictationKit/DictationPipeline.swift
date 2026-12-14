@@ -96,11 +96,13 @@ public struct DictationPipeline: Sendable {
                         transcriptionEngine: actualEngine,
                         transcriptionMs: transcriptionMs,
                         onStage: onStage,
-                        localCleaner: localCleaner
+                        localCleaner: localCleaner,
+                        fallbackReason: .offline,
+                        attemptedCloudMs: nil
                     )
                 }
                 switch ApplePrivateCloudCleaner.availability() {
-                case .deviceNotEligible, .requiresIOS27, .quotaLimitReached:
+                case .quotaLimitReached:
                     return try await offlineCleanupFallback(
                         rawTranscript: trimmedRaw,
                         config: config,
@@ -108,7 +110,21 @@ public struct DictationPipeline: Sendable {
                         transcriptionEngine: actualEngine,
                         transcriptionMs: transcriptionMs,
                         onStage: onStage,
-                        localCleaner: localCleaner
+                        localCleaner: localCleaner,
+                        fallbackReason: .quotaLimitReached,
+                        attemptedCloudMs: nil
+                    )
+                case .deviceNotEligible, .requiresIOS27:
+                    return try await offlineCleanupFallback(
+                        rawTranscript: trimmedRaw,
+                        config: config,
+                        cursorContext: cursorContext,
+                        transcriptionEngine: actualEngine,
+                        transcriptionMs: transcriptionMs,
+                        onStage: onStage,
+                        localCleaner: localCleaner,
+                        fallbackReason: .unavailable,
+                        attemptedCloudMs: nil
                     )
                 case .systemNotReady:
                     if AppleOnDeviceCleaner.availability() == .appleIntelligenceNotEnabled {
@@ -119,7 +135,9 @@ public struct DictationPipeline: Sendable {
                             transcriptionEngine: actualEngine,
                             transcriptionMs: transcriptionMs,
                             onStage: onStage,
-                            localCleaner: localCleaner
+                            localCleaner: localCleaner,
+                            fallbackReason: .unavailable,
+                            attemptedCloudMs: nil
                         )
                     }
                 case .available:
@@ -167,6 +185,7 @@ public struct DictationPipeline: Sendable {
                     cachedTokens = pccResult.cachedTokens
                 }
                 let finalCleaned = cleanedText.trimmingCharacters(in: .whitespacesAndNewlines)
+                let cloudElapsedMs = millisecondsElapsed(since: cleanupStart)
                 guard !finalCleaned.isEmpty else {
                     let shouldReset = partialGate.withLock { state -> Bool in
                         state.closed = true
@@ -182,23 +201,30 @@ public struct DictationPipeline: Sendable {
                         transcriptionEngine: actualEngine,
                         transcriptionMs: transcriptionMs,
                         onStage: onStage,
-                        localCleaner: localCleaner
+                        localCleaner: localCleaner,
+                        fallbackReason: .emptyResponse,
+                        attemptedCloudMs: cloudElapsedMs
                     )
                 }
-                let cleanupMs = millisecondsElapsed(since: cleanupStart)
                 return DictationResult(
                     rawTranscript: trimmedRaw,
                     cleanedText: finalCleaned,
                     transcriptionEngine: actualEngine,
                     transcriptionMs: transcriptionMs,
-                    cleanupMs: cleanupMs,
+                    cleanupMs: cloudElapsedMs,
                     cachedInputTokens: cachedTokens,
-                    usedOfflineFallback: false
+                    usedOfflineFallback: false,
+                    cleanupOutcome: .cleaned,
+                    fallbackReason: nil,
+                    attemptedCloudMs: cloudElapsedMs
                 )
-            } catch is ApplePrivateCloudCleanupError {
+            } catch let error as ApplePrivateCloudCleanupError {
                 // Any Private Cloud unavailability (ineligible device, Apple Intelligence off,
-                // quota reached, offline, or transient error) falls back cleanly instead of
-                // discarding the user's dictated speech.
+                // quota reached, offline, guardrail refusal, or transient error) falls back cleanly
+                // instead of discarding the user's dictated speech. When PCC's stricter server-side
+                // guardrail refuses benign dictation, automatically retry with Apple On-Device
+                // (`.permissiveContentTransformations`) when available even if offline fallback is off.
+                let cloudElapsedMs = millisecondsElapsed(since: cleanupStart)
                 let shouldReset = partialGate.withLock { state -> Bool in
                     state.closed = true
                     return state.emitted || onPartialCleanup != nil
@@ -213,7 +239,10 @@ public struct DictationPipeline: Sendable {
                     transcriptionEngine: actualEngine,
                     transcriptionMs: transcriptionMs,
                     onStage: onStage,
-                    localCleaner: localCleaner
+                    localCleaner: localCleaner,
+                    allowOnDeviceForGuardrail: error.isGuardrailRefusal,
+                    fallbackReason: error.fallbackReason,
+                    attemptedCloudMs: cloudElapsedMs
                 )
             }
 
@@ -226,7 +255,10 @@ public struct DictationPipeline: Sendable {
                     transcriptionMs: transcriptionMs,
                     cleanupMs: 0,
                     cachedInputTokens: nil,
-                    usedOfflineFallback: true
+                    usedOfflineFallback: true,
+                    cleanupOutcome: .rawFallback,
+                    fallbackReason: .unavailable,
+                    attemptedCloudMs: nil
                 )
             }
             onStage?(.cleaningUp)
@@ -244,14 +276,18 @@ public struct DictationPipeline: Sendable {
                 }
                 let finalCleaned = cleanedText.trimmingCharacters(in: .whitespacesAndNewlines)
                 let cleanupMs = millisecondsElapsed(since: cleanupStart)
+                let isEmpty = finalCleaned.isEmpty
                 return DictationResult(
                     rawTranscript: trimmedRaw,
-                    cleanedText: finalCleaned.isEmpty ? trimmedRaw : finalCleaned,
+                    cleanedText: isEmpty ? trimmedRaw : finalCleaned,
                     transcriptionEngine: actualEngine,
                     transcriptionMs: transcriptionMs,
                     cleanupMs: cleanupMs,
                     cachedInputTokens: nil,
-                    usedOfflineFallback: finalCleaned.isEmpty
+                    usedOfflineFallback: isEmpty,
+                    cleanupOutcome: isEmpty ? .rawFallback : .cleaned,
+                    fallbackReason: isEmpty ? .emptyResponse : nil,
+                    attemptedCloudMs: nil
                 )
             } catch let error as AppleOnDeviceCleanupError {
                 switch error {
@@ -264,7 +300,10 @@ public struct DictationPipeline: Sendable {
                         transcriptionMs: transcriptionMs,
                         cleanupMs: millisecondsElapsed(since: cleanupStart),
                         cachedInputTokens: nil,
-                        usedOfflineFallback: true
+                        usedOfflineFallback: true,
+                        cleanupOutcome: .rawFallback,
+                        fallbackReason: .error,
+                        attemptedCloudMs: nil
                     )
                 case .unavailable:
                     // Non-Apple-Intelligence hardware, Apple Intelligence off, or model downloading:
@@ -276,7 +315,10 @@ public struct DictationPipeline: Sendable {
                         transcriptionMs: transcriptionMs,
                         cleanupMs: 0,
                         cachedInputTokens: nil,
-                        usedOfflineFallback: true
+                        usedOfflineFallback: true,
+                        cleanupOutcome: .rawFallback,
+                        fallbackReason: .unavailable,
+                        attemptedCloudMs: nil
                     )
                 }
             }
@@ -289,7 +331,10 @@ public struct DictationPipeline: Sendable {
                 transcriptionMs: transcriptionMs,
                 cleanupMs: 0,
                 cachedInputTokens: nil,
-                usedOfflineFallback: false
+                usedOfflineFallback: false,
+                cleanupOutcome: .off,
+                fallbackReason: nil,
+                attemptedCloudMs: nil
             )
         }
     }
@@ -301,11 +346,14 @@ public struct DictationPipeline: Sendable {
         transcriptionEngine: TranscriptionEngine,
         transcriptionMs: Int,
         onStage: (@Sendable (PipelineStage) -> Void)?,
-        localCleaner: LocalCleaner?
+        localCleaner: LocalCleaner?,
+        allowOnDeviceForGuardrail: Bool = false,
+        fallbackReason: CleanupFallbackReason,
+        attemptedCloudMs: Int?
     ) async throws -> DictationResult {
         try Task.checkCancellation()
 
-        if config.fallbackToAppleOnDeviceCleanup {
+        if config.fallbackToAppleOnDeviceCleanup || allowOnDeviceForGuardrail {
             let cleanerClosure: LocalCleaner?
             if let localCleaner {
                 cleanerClosure = localCleaner
@@ -331,7 +379,10 @@ public struct DictationPipeline: Sendable {
                             transcriptionMs: transcriptionMs,
                             cleanupMs: millisecondsElapsed(since: cleanupStart),
                             cachedInputTokens: nil,
-                            usedOfflineFallback: true
+                            usedOfflineFallback: true,
+                            cleanupOutcome: .onDeviceFallback,
+                            fallbackReason: fallbackReason,
+                            attemptedCloudMs: attemptedCloudMs
                         )
                     }
                 } catch is CancellationError {
@@ -350,49 +401,123 @@ public struct DictationPipeline: Sendable {
             transcriptionMs: transcriptionMs,
             cleanupMs: 0,
             cachedInputTokens: nil,
-            usedOfflineFallback: true
+            usedOfflineFallback: true,
+            cleanupOutcome: .rawFallback,
+            fallbackReason: fallbackReason,
+            attemptedCloudMs: attemptedCloudMs
         )
+    }
+
+    /// Releases any cached batch `CohereNanoRuntime` held by `DictationPipeline.defaultLocalTranscribe`
+    /// (e.g. on memory warnings).
+    public static func releaseCachedBatchRuntime() {
+        Task {
+            await CohereNanoBatchRuntimeCache.shared.evictNow()
+        }
+    }
+
+    private actor CohereNanoBatchRuntimeCache {
+        static let shared = CohereNanoBatchRuntimeCache()
+        private static let idleTTL: Duration = .seconds(60)
+
+        private var cachedInstalled: CohereNanoModelStore.Installed?
+        private var cachedRuntime: CohereNanoRuntime?
+        private var evictionTask: Task<Void, Never>?
+        private var generation: UInt64 = 0
+
+        func transcribe(
+            installed: CohereNanoModelStore.Installed,
+            audioURL: URL,
+            languageTokenID: Int32,
+            transcriptMode: CohereNanoTranscriptMode
+        ) async throws -> String {
+            evictionTask?.cancel()
+            evictionTask = nil
+            try Task.checkCancellation()
+
+            let runtime: CohereNanoRuntime
+            if let existing = cachedRuntime, cachedInstalled == installed {
+                runtime = existing
+            } else {
+                let loaded = try CohereNanoRuntime(installed: installed)
+                cachedInstalled = installed
+                cachedRuntime = loaded
+                runtime = loaded
+            }
+
+            let text = try runtime.transcribe(
+                audioURL: audioURL,
+                languageTokenID: languageTokenID,
+                transcriptMode: transcriptMode
+            )
+            scheduleEviction()
+            return text
+        }
+
+        func evictNow() {
+            generation &+= 1
+            evictionTask?.cancel()
+            evictionTask = nil
+            cachedRuntime = nil
+            cachedInstalled = nil
+        }
+
+        private func scheduleEviction() {
+            generation &+= 1
+            let expectedGen = generation
+            evictionTask?.cancel()
+            evictionTask = Task { [weak self] in
+                try? await Task.sleep(for: Self.idleTTL)
+                guard !Task.isCancelled, let self else { return }
+                await self.evictIfIdle(expectedGeneration: expectedGen)
+            }
+        }
+
+        private func evictIfIdle(expectedGeneration: UInt64) {
+            guard generation == expectedGeneration else { return }
+            cachedRuntime = nil
+            cachedInstalled = nil
+            evictionTask = nil
+        }
     }
 
     private static func defaultLocalTranscribe(wavURL: URL, config: DictationConfig) async throws -> LocalTranscriptionOutput {
         let languageCode = DictationLanguage.resolved(from: config.language).rawValue
-        if config.transcriptionEngine == .cohereNano,
-           let installed = CohereNanoModelStore.installed() {
+        switch config.transcriptionEngine {
+        case .cohereNano:
+            guard let installed = CohereNanoModelStore.installed() else {
+                throw CohereNanoRuntimeError.modelNotInstalled
+            }
             let tokenID = CohereNanoModelStore.tokenID(for: languageCode)
             let transcriptMode = CohereNanoTranscriptMode.recommended(for: config)
             let work = Task.detached(priority: .userInitiated) {
-                let runtime = try CohereNanoRuntime(installed: installed)
-                return try runtime.transcribe(
+                try await CohereNanoBatchRuntimeCache.shared.transcribe(
+                    installed: installed,
                     audioURL: wavURL,
                     languageTokenID: tokenID,
                     transcriptMode: transcriptMode
                 )
             }
-            do {
-                let text = try await withTaskCancellationHandler {
-                    try await work.value
-                } onCancel: {
-                    work.cancel()
-                }
-                let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-                if !trimmed.isEmpty {
-                    return LocalTranscriptionOutput(text: trimmed, engine: .cohereNano)
-                }
-            } catch is CancellationError {
-                throw CancellationError()
-            } catch {
-                // Fall back to Apple Speech if Cohere Nano fails outside the keyboard runner.
+            let text = try await withTaskCancellationHandler {
+                try await work.value
+            } onCancel: {
+                work.cancel()
             }
-        }
+            return LocalTranscriptionOutput(
+                text: text.trimmingCharacters(in: .whitespacesAndNewlines),
+                engine: .cohereNano
+            )
 
-        try Task.checkCancellation()
-        let vocabTerms = config.effectiveVocabulary.keys.sorted()
-        let text = try await AppleOnDeviceTranscriber.transcribe(
-            wavURL: wavURL,
-            languageCode: languageCode,
-            vocabularyTerms: vocabTerms
-        )
-        return LocalTranscriptionOutput(text: text, engine: .appleSpeech)
+        case .appleSpeech:
+            try Task.checkCancellation()
+            let vocabTerms = config.effectiveVocabulary.keys.sorted()
+            let text = try await AppleOnDeviceTranscriber.transcribe(
+                wavURL: wavURL,
+                languageCode: languageCode,
+                vocabularyTerms: vocabTerms
+            )
+            return LocalTranscriptionOutput(text: text, engine: .appleSpeech)
+        }
     }
 
     private func validateAudibleWAV(at wavURL: URL) throws {

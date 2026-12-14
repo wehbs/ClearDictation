@@ -243,7 +243,7 @@ struct SettingsPage: View {
             }
             Button("Cancel", role: .cancel) {}
         } message: {
-            Text("Frees ~440 MB of storage. The keyboard will use Apple Speech until you download it again.")
+            Text("Frees ~440 MB of storage. Switch Model to Apple Speech or download Cohere Nano again to dictate.")
         }
     }
 
@@ -336,7 +336,7 @@ struct SettingsPage: View {
 
             if localModels.isInstalled && localModels.wasKeyboardLoadInterrupted {
                 let interruptedInfo = VStack(alignment: .leading, spacing: 2) {
-                    Text("Paused in keyboard after a recent memory limit. Using Apple Speech for now.")
+                    Text("Paused in keyboard after a recent memory limit. Tap Retry or switch to Apple Speech.")
                         .font(.footnote)
                         .foregroundStyle(AppTheme.warning)
                     if let detail = localModels.keyboardLoadDiagnostic, !detail.isEmpty {
@@ -374,7 +374,7 @@ struct SettingsPage: View {
             }
 
             if !localModels.isKeyboardHardwareEligible {
-                Text("This iPhone uses Apple Speech in the keyboard. Cohere Nano requires 8 GB of memory.")
+                Text("Cohere Nano requires an 8 GB+ iPhone. Switch Model to Apple Speech to dictate on this device.")
                     .font(.footnote)
                     .foregroundStyle(AppTheme.warning)
             }
@@ -470,7 +470,7 @@ struct SettingsPage: View {
         case .ready(let bytesOnDisk, let aneWarmed):
             let size = ByteCountFormatter.string(fromByteCount: max(bytesOnDisk, CohereNanoModelStore.release.bytes), countStyle: .file)
             if !localModels.isKeyboardHardwareEligible {
-                return "Installed (\(size) · uses Apple Speech in keyboard)"
+                return "Installed (\(size) · requires 8 GB+ iPhone)"
             }
             return aneWarmed
                 ? "Ready on device (\(size))"
@@ -484,6 +484,8 @@ struct SettingsPage: View {
         let selectedLanguage = DictationLanguage.resolved(from: viewModel.config.language)
         let activeLanguageCode = selectedLanguage.rawValue
         let speechStatus = localModels.appleSpeechStatus(for: activeLanguageCode)
+        let voicePackTitle = selectedLanguage == .auto ? "Default" : selectedLanguage.displayName
+        let voicePackInline = selectedLanguage == .auto ? "default" : selectedLanguage.displayName
 
         let info = VStack(alignment: .leading, spacing: 3) {
             switch speechStatus {
@@ -492,15 +494,15 @@ struct SettingsPage: View {
                     .font(.footnote)
                     .foregroundStyle(AppTheme.textMuted)
             case .ready:
-                Text("\(selectedLanguage.displayName) voice pack installed")
+                Text("\(voicePackTitle) voice pack installed")
                     .font(.footnote)
                     .foregroundStyle(AppTheme.textMuted)
             case .downloading:
-                Text("Downloading \(selectedLanguage.displayName) voice pack…")
+                Text("Downloading \(voicePackInline) voice pack…")
                     .font(.footnote)
                     .foregroundStyle(AppTheme.textMuted)
             case .unsupported:
-                Text("\(selectedLanguage.displayName) isn't supported on this iPhone")
+                Text("\(voicePackTitle) isn't supported on this iPhone")
                     .font(.footnote)
                     .foregroundStyle(AppTheme.warning)
             case .failed(_, let message):
@@ -508,7 +510,7 @@ struct SettingsPage: View {
                     .font(.footnote)
                     .foregroundStyle(AppTheme.danger)
             case .needsDownload:
-                Text("Download \(selectedLanguage.displayName) voice pack")
+                Text("Download \(voicePackInline) voice pack")
                     .font(.footnote)
                     .foregroundStyle(AppTheme.textMuted)
             }
