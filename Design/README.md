@@ -24,7 +24,7 @@ Export [AppIcon.svg](AppIcon.svg) at 1024 × 1024 in grayscale with square corne
 | --- | --- | --- | --- |
 | High | Keyboard | A separate waveform button and a recessed dotted strip both started dictation. The animation kept moving through quiet speech. | One 44-point key accepts a tap or hold. Speech fans the strands apart and sends peaks out from the center. The strands converge during pauses. A smaller traveling pulse marks processing. |
 | High | Home | A test box, an expand icon and a second scratchpad repeated the same job. | Home, Keyboard Setup and empty History use “Open Scratchpad”. Done keeps the draft in memory and changes the action to “Continue Writing”. |
-| High | Navigation | The custom page title could overlap Back on a standard iPhone. | Use SwiftUI navigation titles, Back buttons, sheet controls and push transitions. Keep the wordmark on the home screen and the animated waveform on Home and the keyboard. |
+| High | Navigation | The custom page title could overlap Back on a standard iPhone. | Match Scratchpad’s compact inline title on every submenu. Let SwiftUI place Back and Add. Keep the wordmark on the home screen and the animated waveform on Home and the keyboard. |
 | High | Bulk deletion | The trash icon beside History search affected every saved dictation, even when only one result was visible. | Place “Delete All…” below the full list in Snippets, Dictionary and History. Hide it during search. Confirm the count and name the selected dictionary when deleting terms. |
 | Medium | Setup | Completed steps kept showing instructions, status labels and actions. | Collapse completed steps to checkmarks. Keep the microphone explanation, Full Access instructions and a way to try the keyboard. |
 | Medium | Settings | Every model and style had a description, status or recommendation. | Show current choices in menus. Keep storage, privacy, fallback and availability information close to the affected choice. |
@@ -35,7 +35,7 @@ Export [AppIcon.svg](AppIcon.svg) at 1024 × 1024 in grayscale with square corne
 
 ## Visual checks
 
-At the default text size, all four links fit on the iPhone Duo and iPhone 17 Pro after setup. Back appears in the right rail on the Duo’s outer display and at the top left on the 17 Pro. On the 17 Pro, the Settings title stayed clear of Back as it collapsed during scrolling. Back from Third-Party Licenses restored the scroll position in Settings. A left-edge swipe returned home on both simulators.
+At the default text size, all four links fit on the iPhone Duo and iPhone 17 Pro after setup. The Duo’s outer display puts submenu titles at the top left and Back and Add in the right rail. The 17 Pro centers the title between the controls. Even Third-Party Licenses fits on one line on both phones. On the 17 Pro, the Settings title stays the same size as you scroll. Back from Third-Party Licenses restored the scroll position in Settings. A left-edge swipe returned home on both simulators.
 
 <img src="Scratchpad.png" width="42%" alt="Scratchpad with the keyboard open on iPhone Duo"> <img src="DuoSettings.png" width="42%" alt="Duo Settings with Haptics on in green and Record When Keyboard Opens off in gray">
 

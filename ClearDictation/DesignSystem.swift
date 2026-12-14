@@ -243,7 +243,6 @@ struct PlainPageScaffold<Content: View>: View {
         if let onClose {
             NavigationStack {
                 page
-                    .navigationBarTitleDisplayMode(.inline)
                     .toolbar {
                         ToolbarItem(placement: .cancellationAction) {
                             Button(role: .close, action: onClose)
@@ -270,6 +269,7 @@ struct PlainPageScaffold<Content: View>: View {
         .scrollDismissesKeyboard(.interactively)
         .background(AppTheme.bgDeep.ignoresSafeArea())
         .navigationTitle(title)
+        .navigationBarTitleDisplayMode(.inline)
     }
 }
 
@@ -476,6 +476,7 @@ struct LibraryPage<Rows: View>: View {
             .padding(.horizontal, AppTheme.pageMargin - listInset)
             .background(AppTheme.bgDeep.ignoresSafeArea())
             .navigationTitle(title)
+            .navigationBarTitleDisplayMode(.inline)
     }
 }
 
