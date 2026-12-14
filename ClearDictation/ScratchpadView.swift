@@ -34,14 +34,13 @@ struct ScratchpadView: View {
                 }
                 Spacer()
                 if !viewModel.playgroundText.isEmpty {
-                    Button("Clear") {
+                    Button("Clear", role: .destructive) {
                         let previous = viewModel.playgroundText
                         viewModel.playgroundText = ""
                         viewModel.showToast("Cleared", actionTitle: "Undo") {
                             viewModel.playgroundText = previous + viewModel.playgroundText
                         }
                     }
-                    .foregroundStyle(AppTheme.textMuted)
                     Button {
                         viewModel.copyToClipboard(viewModel.playgroundText, toast: "Copied")
                     } label: {

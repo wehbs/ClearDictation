@@ -65,7 +65,7 @@ private struct SetupStep<Actions: View>: View {
             Image(systemName: complete ? "checkmark.circle.fill" : "circle")
                 .font(.title3)
                 .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
-                .foregroundStyle(complete ? AppTheme.accent : AppTheme.textFaint)
+                .foregroundStyle(complete ? AppTheme.success : AppTheme.textFaint)
                 .frame(width: 24)
                 .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 6) {

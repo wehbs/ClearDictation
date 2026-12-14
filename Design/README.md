@@ -49,7 +49,11 @@ Opening Scratchpad from Keyboard Setup now waits for the sheet to close. On both
 
 To check the waveform after a background transition, open Scratchpad with the keyboard visible. Go to the Home Screen, return to Scratchpad and start hands-free dictation. Pause for two seconds, speak, then cancel. Repeat several times without terminating the app. The trace should stay visible through silence, respond to speech and return to the idle wave. On the Duo simulator, a SwiftUI Canvas could go blank after several returns while its drawing code kept running. The waveform now uses gradient strokes on SwiftUI paths.
 
-The companion uses a black background, charcoal surfaces and white primary controls. Switches use the native iOS colors, green when on and gray when off. On the keyboard, the waveform uses a white line on black or a black line on white. The surrounding strands vary in brightness to stay distinct at crossings. Symbols distinguish warnings and confirmations. Native iOS alerts retain the system's red destructive action.
+The companion uses a black background, charcoal surfaces and white primary controls. Switches use iOS green when on and gray when off. Destructive actions use system red. We checked the white trash symbol on a red background in Dictionary, Snippets and History. We also deleted and restored a sample term, snippet and Scratchpad draft.
+
+<img src="HistorySwipe.png" width="26%" alt="Swipe to reveal the red Delete action in History on iPhone 17 Pro"> <img src="DuoDelete.png" width="39%" alt="Red Delete Dictionary action above Save on iPhone Duo">
+
+The waveform uses a white line on black or a black line on white. The surrounding strands vary in brightness to stay distinct at crossings. The keyboard shows a red microphone or lock while recording and a green checkmark after insertion. Warnings use system orange. Symbols and text keep each state recognizable without color.
 
 The globe measured 60 × 60 pixels on both keyboards at 3× in closed portrait and open landscape on the Duo simulator. Layout tests cover the centers in all four Duo poses. The other two poses still need a visual comparison. Check live microphone response on hardware and the full Dynamic Type range after choosing the design.
 

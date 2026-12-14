@@ -155,7 +155,7 @@ struct SettingsPage: View {
                         .padding(.vertical, 10)
                         .accessibilityLabel("Custom instructions")
                         if !viewModel.config.customInstructions.isEmpty {
-                            Button("Clear") { viewModel.clearCustomInstructions() }
+                            Button("Clear", role: .destructive) { viewModel.clearCustomInstructions() }
                                 .frame(maxWidth: .infinity, minHeight: 44, alignment: .trailing)
                         }
                     }
@@ -325,7 +325,7 @@ struct SettingsPage: View {
 
             if case .downloading(let received, let total) = localModels.state, total > 0 {
                 ProgressView(value: min(1.0, Double(received) / Double(total)))
-                    .tint(AppTheme.bgContrast)
+                    .tint(nil)
             }
 
             if case .failed(let message) = localModels.state {
@@ -389,7 +389,7 @@ struct SettingsPage: View {
             if localModels.isKeyboardHardwareEligible {
                 HStack(spacing: 8) {
                     if case .failed = localModels.state, localModels.hasPartialDownload {
-                        Button {
+                        Button(role: .destructive) {
                             localModels.discardPartialDownload()
                         } label: {
                             Text("Discard")
@@ -420,7 +420,7 @@ struct SettingsPage: View {
             }
 
         case .downloading:
-            Button {
+            Button(role: .destructive) {
                 localModels.cancelDownload()
             } label: {
                 Text("Cancel")
@@ -439,7 +439,7 @@ struct SettingsPage: View {
                 .controlSize(.small)
 
         case .ready:
-            Button {
+            Button(role: .destructive) {
                 showRemoveModelConfirmation = true
             } label: {
                 Text("Remove")
@@ -447,7 +447,7 @@ struct SettingsPage: View {
                     .foregroundStyle(AppTheme.danger)
                     .padding(.horizontal, 12)
                     .padding(.vertical, 7)
-                    .background(AppTheme.layer02, in: Capsule())
+                    .background(AppTheme.dangerSurface, in: Capsule())
                     .frame(minHeight: 44)
                     .contentShape(Rectangle())
             }
@@ -521,7 +521,7 @@ struct SettingsPage: View {
                     .controlSize(.small)
 
             case .ready:
-                Image(systemName: "checkmark").foregroundStyle(AppTheme.accent)
+                Image(systemName: "checkmark").foregroundStyle(AppTheme.success)
                     .accessibilityHidden(true)
 
             case .unsupported:
@@ -654,13 +654,8 @@ struct HistoryPage: View {
                             }
                             .padding(.vertical, 4)
                         }
-                        .swipeActions(edge: .trailing, allowsFullSwipe: true) {
-                            Button(role: .destructive) {
-                                viewModel.deleteHistoryItem(item)
-                            } label: {
-                                Label("Delete", systemImage: "trash")
-                            }
-                            .tint(AppTheme.layer02)
+                        .swipeToDelete {
+                            viewModel.deleteHistoryItem(item)
                         }
                         .contextMenu {
                             Button {

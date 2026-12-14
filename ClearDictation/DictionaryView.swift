@@ -387,13 +387,8 @@ struct DictionaryView: View {
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(PlainRowButtonStyle())
-                    .swipeActions(edge: .trailing, allowsFullSwipe: true) {
-                        Button(role: .destructive) {
-                            viewModel.deleteVocabularyTerm(entry.term, in: effectiveSelection)
-                        } label: {
-                            Label("Delete", systemImage: "trash")
-                        }
-                        .tint(AppTheme.layer02)
+                    .swipeToDelete {
+                        viewModel.deleteVocabularyTerm(entry.term, in: effectiveSelection)
                     }
                     .contextMenu {
                         if !destinations.isEmpty {

@@ -98,18 +98,10 @@ enum AppTheme {
         dark: ClearDictationPalette.textContrastDark
     ))
 
-    static let danger = Color(uiColor: .adaptive(
-        light: ClearDictationPalette.dangerLight,
-        dark: ClearDictationPalette.danger
-    ))
-    static let dangerSurface = Color(uiColor: .adaptive(
-        light: ClearDictationPalette.dangerSurfaceLight,
-        dark: ClearDictationPalette.dangerSurface
-    ))
-    static let warning = Color(uiColor: .adaptive(
-        light: ClearDictationPalette.warningLight,
-        dark: ClearDictationPalette.warning
-    ))
+    static let danger = Color(uiColor: .systemRed)
+    static let dangerSurface = danger.opacity(0.10)
+    static let warning = Color(uiColor: .systemOrange)
+    static let success = Color(uiColor: .systemGreen)
 
     static let accent = Color(uiColor: .adaptive(
         light: ClearDictationPalette.accentLight,
@@ -354,7 +346,7 @@ struct PlainToastBanner: View {
         let messageContent = HStack(alignment: dynamicTypeSize.isAccessibilitySize ? .top : .center, spacing: 10) {
             Image(systemName: isError ? "exclamationmark.triangle" : "checkmark")
                 .font(.footnote.weight(.semibold))
-                .foregroundStyle(AppTheme.textBase)
+                .foregroundStyle(isError ? AppTheme.danger : AppTheme.success)
                 .accessibilityHidden(true)
             Text(message)
                 .font(.subheadline.weight(.medium))
@@ -451,6 +443,16 @@ struct LibraryMessage: View {
             .multilineTextAlignment(.center)
             .frame(maxWidth: .infinity)
             .padding(.vertical, 30)
+    }
+}
+
+extension View {
+    func swipeToDelete(perform action: @escaping () -> Void) -> some View {
+        swipeActions(edge: .trailing, allowsFullSwipe: true) {
+            // The navigation stack's white tint otherwise hides the white trash symbol.
+            Button("Delete", systemImage: "trash", role: .destructive, action: action)
+                .tint(AppTheme.danger)
+        }
     }
 }
 

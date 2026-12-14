@@ -209,8 +209,7 @@ private struct HeldTextView: View {
                         viewModel.copyToClipboard(held.text, toast: "Copied")
                         viewModel.clearHeldDictation()
                     }
-                    Button("Dismiss") { viewModel.clearHeldDictation() }
-                        .foregroundStyle(AppTheme.textMuted)
+                    Button("Dismiss", role: .destructive) { viewModel.clearHeldDictation() }
                 }
                 .font(.subheadline.weight(.semibold))
                 .frame(minHeight: 44)
@@ -231,6 +230,7 @@ private struct ModelProgress: View {
                 switch models.state {
                 case .downloading(let received, let total) where total > 0:
                     ProgressView(value: min(1.0, Double(received) / Double(total)))
+                        .tint(nil)
                 case .failed(let message):
                     Text(message).foregroundStyle(AppTheme.danger)
                 default:

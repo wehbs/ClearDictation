@@ -135,7 +135,7 @@ struct DictationKeyboardView: View {
                     HStack(spacing: 5) {
                         Image(systemName: "exclamationmark.triangle")
                             .font(.caption.weight(.semibold))
-                            .foregroundStyle(p.warning)
+                            .foregroundStyle(Color(uiColor: .systemOrange))
                             .accessibilityHidden(true)
                         Text(issue.badgeText)
                             .font(.footnote.weight(.medium))
@@ -162,7 +162,7 @@ struct DictationKeyboardView: View {
                 HStack(spacing: 6) {
                     Image(systemName: locked ? "lock.fill" : "mic.fill")
                         .font(.footnote)
-                        .foregroundStyle(p.danger)
+                        .foregroundStyle(Color(uiColor: .systemRed))
                         .accessibilityHidden(true)
                     Text(String(format: "%d:%02d", elapsed / 60, elapsed % 60))
                         .font(.footnote.weight(.medium))
@@ -192,7 +192,7 @@ struct DictationKeyboardView: View {
             HStack(spacing: 5) {
                 Image(systemName: "checkmark")
                     .font(.caption.weight(.semibold))
-                    .foregroundStyle(p.textBase)
+                    .foregroundStyle(Color(uiColor: .systemGreen))
                     .accessibilityHidden(true)
                 Text(statusLabel)
                     .font(.footnote.weight(.medium))
@@ -203,7 +203,7 @@ struct DictationKeyboardView: View {
         case .error(let message):
             Text(message)
                 .font(.footnote.weight(.medium))
-                .foregroundStyle(p.danger)
+                .foregroundStyle(Color(uiColor: .systemRed))
                 .lineLimit(2)
                 .minimumScaleFactor(isAccessibilityText ? 0.92 : 0.9)
                 .truncationMode(.tail)
@@ -273,12 +273,12 @@ struct DictationKeyboardView: View {
                         }
                         .buttonStyle(KeyboardPillButtonStyle())
 
-                        Button {
+                        Button(role: .destructive) {
                             viewModel.dismissHeldDictation()
                         } label: {
                             Image(systemName: "xmark")
                                 .font(.caption2.weight(.semibold))
-                                .foregroundStyle(p.textMuted)
+                                .foregroundStyle(Color(uiColor: .systemRed))
                                 .frame(width: isAccessibilityText ? 32 : 26, height: isAccessibilityText ? 32 : 26)
                                 .background(p.chipIdleFill, in: Circle())
                                 .frame(width: isAccessibilityText ? 40 : 34, height: topBarHeight)
@@ -498,7 +498,7 @@ struct DictationKeyboardView: View {
                     } else {
                         ProgressView()
                             .controlSize(.small)
-                            .tint(p.textBase)
+                            .tint(nil)
                             .frame(width: 44, height: 44)
                     }
                 }
@@ -618,14 +618,6 @@ private struct KeyboardChromePalette {
                 : ClearDictationPalette.textMutedLightHighContrast)
         }
         return Color(token: isDark ? ClearDictationPalette.textMutedDark : ClearDictationPalette.textMutedLight)
-    }
-
-    var danger: Color {
-        Color(token: isDark ? ClearDictationPalette.danger : ClearDictationPalette.dangerLight)
-    }
-
-    var warning: Color {
-        Color(token: isDark ? ClearDictationPalette.warning : ClearDictationPalette.warningLight)
     }
 
     var chipIdleFill: Color {
