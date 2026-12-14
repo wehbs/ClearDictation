@@ -809,7 +809,7 @@ struct SettingsPage: View {
     }
 
     private var cleanupFooterText: String {
-        let contextNote = "Cleanup uses nearby text for names and punctuation. Passwords, codes and payment fields are skipped."
+        let contextNote = "Cleanup uses text in the current field for names and punctuation. Password, code, and payment fields aren’t read."
         switch viewModel.config.provider {
         case .applePrivateCloud:
             switch viewModel.pccAvailability {
