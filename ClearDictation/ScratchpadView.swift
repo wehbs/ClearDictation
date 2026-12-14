@@ -1,8 +1,16 @@
+import ClearDictationKit
 import SwiftUI
 
 struct ScratchpadView: View {
     @Bindable var viewModel: AppViewModel
     @FocusState private var isFocused: Bool
+    @State private var localModels = CohereNanoDownloadManager.shared
+
+    private var needsKeyboardOptimization: Bool {
+        !viewModel.config.provider.usesDirectAudio
+            && viewModel.config.transcriptionEngine == .cohereNano
+            && localModels.needsKeyboardOptimization
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -15,7 +23,15 @@ struct ScratchpadView: View {
                 .accessibilityLabel("Scratchpad")
                 .overlay(alignment: .topLeading) {
                     if viewModel.playgroundText.isEmpty {
-                        Text(viewModel.isKeyboardEnabled ? "Start writing…" : "Hold \(Image(systemName: "globe")) and choose Clear Dictation.")
+                        Group {
+                            if !viewModel.isKeyboardEnabled {
+                                Text("Hold \(Image(systemName: "globe")) and choose Clear Dictation.")
+                            } else if needsKeyboardOptimization && !localModels.isKeyboardWarmupInProgress {
+                                Text("Switch to Clear Dictation with \(Image(systemName: "globe")) to finish one-time setup.")
+                            } else {
+                                Text("Start writing…")
+                            }
+                        }
                             .font(.title3)
                             .foregroundStyle(AppTheme.textFaint)
                             .padding(.leading, 5)
@@ -32,7 +48,17 @@ struct ScratchpadView: View {
         .frame(maxWidth: .infinity)
         .navigationTitle("Scratchpad")
         .navigationBarTitleDisplayMode(.inline)
-        .onAppear { isFocused = true }
+        .onAppear {
+            localModels.refreshKeyboardWarmupStatus()
+            isFocused = true
+        }
+        .task(id: needsKeyboardOptimization) {
+            guard needsKeyboardOptimization else { return }
+            while !Task.isCancelled && needsKeyboardOptimization {
+                localModels.refreshKeyboardWarmupStatus()
+                try? await Task.sleep(for: .milliseconds(750))
+            }
+        }
     }
 }
 

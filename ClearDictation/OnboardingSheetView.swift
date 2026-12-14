@@ -8,6 +8,16 @@ struct OnboardingSheetView: View {
 
     @Environment(\.dismiss) private var dismiss
     @Environment(\.openURL) private var openURL
+    @State private var localModels = CohereNanoDownloadManager.shared
+
+    private var showsCohereSpeechStep: Bool {
+        !viewModel.config.provider.usesDirectAudio
+            && viewModel.config.transcriptionEngine == .cohereNano
+    }
+
+    private var needsKeyboardOptimization: Bool {
+        showsCohereSpeechStep && localModels.needsKeyboardOptimization
+    }
 
     var body: some View {
         PlainPageScaffold(title: "Set Up Keyboard", onClose: { dismiss() }) {
@@ -20,6 +30,55 @@ struct OnboardingSheetView: View {
                 Button(viewModel.isMicDenied ? "Open iOS Settings" : "Allow Microphone") {
                     if viewModel.isMicDenied { openAppSettings() }
                     else { Task { await viewModel.requestMicrophonePermission() } }
+                }
+            }
+
+            if showsCohereSpeechStep && localModels.hasResolvedStatus {
+                PlainDivider(leading: 36)
+                SetupStep(title: "Speech Model", complete: localModels.isInstalled) {
+                    if !localModels.isKeyboardHardwareEligible {
+                        Text("Cohere Nano requires an 8 GB+ iPhone. Use built-in Apple Speech instead.")
+                        Button("Switch to Apple Speech") {
+                            viewModel.selectTranscriptionEngine(.appleSpeech)
+                        }
+                    } else {
+                        switch localModels.state {
+                        case .notInstalled:
+                            Text("Download Cohere Nano (\(localModels.downloadSizeFormatted)) for private on-device dictation.")
+                            Button("Download") {
+                                localModels.startDownload()
+                            }
+
+                        case .downloading(let received, let total):
+                            let got = ByteCountFormatter.string(fromByteCount: received, countStyle: .file)
+                            let exp = ByteCountFormatter.string(fromByteCount: total, countStyle: .file)
+                            Text("Downloading \(got) of \(exp)…")
+                            if total > 0 {
+                                ProgressView(value: min(1.0, Double(received) / Double(total)))
+                                    .tint(nil)
+                            }
+                            Button("Cancel", role: .destructive) {
+                                localModels.cancelDownload()
+                            }
+
+                        case .preparing, .warmingNeuralEngine:
+                            HStack(spacing: 8) {
+                                ProgressView()
+                                    .controlSize(.small)
+                                Text("Preparing speech model…")
+                            }
+
+                        case .failed(let message):
+                            Text(message)
+                                .foregroundStyle(AppTheme.danger)
+                            Button("Retry") {
+                                localModels.startDownload()
+                            }
+
+                        case .ready:
+                            EmptyView()
+                        }
+                    }
                 }
             }
 
@@ -46,14 +105,21 @@ struct OnboardingSheetView: View {
                     PlainPrimaryButtonLabel(title: viewModel.scratchpadActionTitle, icon: "keyboard")
                 }
                 .buttonStyle(PlainActionButtonStyle())
-                Text("Hold Dictate while speaking or tap once for hands-free.")
+                Text(
+                    needsKeyboardOptimization
+                        ? "Open Scratchpad and switch to Clear Dictation to finish one-time ~20s model setup."
+                        : "Hold Dictate while speaking or tap once for hands-free."
+                )
                     .font(.footnote)
                     .foregroundStyle(AppTheme.textMuted)
                     .multilineTextAlignment(.center)
             }
             .padding(.top, 16)
         }
-        .onAppear { viewModel.refreshLiveState() }
+        .onAppear {
+            viewModel.refreshLiveState()
+            localModels.refreshStatus()
+        }
     }
 
     private func openAppSettings() {
@@ -96,7 +162,7 @@ private struct SetupLinkStyle: ButtonStyle {
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
             .font(.body.weight(.medium))
-            .foregroundStyle(AppTheme.accent)
+            .foregroundStyle(configuration.role == .destructive ? AppTheme.danger : AppTheme.accent)
             .frame(minHeight: 44)
             .opacity(configuration.isPressed ? 0.65 : 1)
     }

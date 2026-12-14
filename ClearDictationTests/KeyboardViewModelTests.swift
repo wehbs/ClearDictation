@@ -280,7 +280,11 @@ struct KeyboardViewModelTests {
         let capture = MockAudioCapture()
         capture.startError = KeyboardWebCapture.CaptureError.cancelled
 
-        let vm = KeyboardViewModel(settingsStore: store, webCapture: capture)
+        let vm = KeyboardViewModel(
+            settingsStore: store,
+            webCapture: capture,
+            localTranscriber: { _, _ in "" }
+        )
         vm.bind(proxyProvider: { nil }, advanceInputMode: {}, handleInputModeList: { _, _ in }, openURL: { _ in })
         vm.handleAppear(hostView: UIView(), hasFullAccess: true, needsInputModeSwitchKey: true)
 
@@ -296,7 +300,11 @@ struct KeyboardViewModelTests {
         let capture = MockAudioCapture()
         capture.startError = KeyboardWebCapture.CaptureError.startTimedOut
 
-        let vm = KeyboardViewModel(settingsStore: store, webCapture: capture)
+        let vm = KeyboardViewModel(
+            settingsStore: store,
+            webCapture: capture,
+            localTranscriber: { _, _ in "" }
+        )
         vm.bind(proxyProvider: { nil }, advanceInputMode: {}, handleInputModeList: { _, _ in }, openURL: { _ in })
         vm.handleAppear(hostView: UIView(), hasFullAccess: true, needsInputModeSwitchKey: true)
 
@@ -322,6 +330,7 @@ struct KeyboardViewModelTests {
         let vm = KeyboardViewModel(
             settingsStore: store,
             webCapture: capture,
+            localTranscriber: { _, _ in "" },
             autoStartDelay: .milliseconds(20)
         )
         vm.bind(proxyProvider: { nil }, advanceInputMode: {}, handleInputModeList: { _, _ in }, openURL: { _ in })
@@ -386,7 +395,11 @@ struct KeyboardViewModelTests {
         defer { UserDefaults.standard.removePersistentDomain(forName: suite) }
 
         let capture = MockAudioCapture()
-        let vm = KeyboardViewModel(settingsStore: store, webCapture: capture)
+        let vm = KeyboardViewModel(
+            settingsStore: store,
+            webCapture: capture,
+            localTranscriber: { _, _ in "" }
+        )
         vm.bind(proxyProvider: { nil }, advanceInputMode: {}, handleInputModeList: { _, _ in }, openURL: { _ in })
         vm.handleAppear(hostView: UIView(), hasFullAccess: true, needsInputModeSwitchKey: true)
 
@@ -421,6 +434,7 @@ struct KeyboardViewModelTests {
         let vm = KeyboardViewModel(
             settingsStore: store,
             webCapture: capture,
+            localTranscriber: { _, _ in "" },
             privateCloudPrewarmer: { counter.prewarmConfigs.append($0) },
             privateCloudCacheClearer: { counter.clearCount += 1 }
         )
@@ -450,6 +464,7 @@ struct KeyboardViewModelTests {
         let vmOnDevice = KeyboardViewModel(
             settingsStore: store,
             webCapture: MockAudioCapture(),
+            localTranscriber: { _, _ in "" },
             privateCloudPrewarmer: { counter.prewarmConfigs.append($0) },
             privateCloudCacheClearer: { counter.clearCount += 1 }
         )
@@ -475,6 +490,7 @@ struct KeyboardViewModelTests {
         let vmAuto = KeyboardViewModel(
             settingsStore: store,
             webCapture: MockAudioCapture(),
+            localTranscriber: { _, _ in "" },
             privateCloudPrewarmer: { autoCounter.prewarmConfigs.append($0) },
             privateCloudCacheClearer: { autoCounter.clearCount += 1 },
             autoStartDelay: .milliseconds(10)
@@ -885,6 +901,7 @@ struct KeyboardViewModelTests {
         let vm = KeyboardViewModel(
             settingsStore: store,
             webCapture: capture,
+            localTranscriber: { _, _ in "" },
             autoStartDelay: .milliseconds(60)
         )
         vm.bind(proxyProvider: { nil }, advanceInputMode: {}, handleInputModeList: { _, _ in }, openURL: { _ in })
@@ -1063,6 +1080,7 @@ struct KeyboardViewModelTests {
         let vm = KeyboardViewModel(
             settingsStore: store,
             webCapture: capture,
+            localTranscriber: { _, _ in "" },
             privateCloudPrewarmer: { _ in },
             privateCloudCacheClearer: {}
         )
@@ -1283,7 +1301,7 @@ struct KeyboardViewModelTests {
         timeoutVM.teardown()
     }
 
-    @Test("KeyboardViewModel delays idle warm-up hint to avoid warm-load flicker and clears immediately when ready")
+    @Test("KeyboardViewModel delays warm-load hint to avoid flicker, promotes slow loads, and clears immediately when ready")
     func keyboardWarmupHintLifecycle() async throws {
         let suite = "test.cleardictation.kb.warmup.\(UUID().uuidString)"
         let store = DictationSettingsStore(suiteName: suite)
@@ -1295,31 +1313,124 @@ struct KeyboardViewModelTests {
             localTranscriber: { _, _ in "ok" },
             idleWarmupHintDelay: .milliseconds(120)
         )
+        vm.handleAppear(hostView: UIView(), hasFullAccess: true, needsInputModeSwitchKey: true)
 
-        // Fast warm load that finishes before the delay never flashes the idle warm-up hint.
+        // Fast warm load that finishes before the delay never flashes or gates.
         let fastStart = Date()
-        vm.updateSpeechModelWarmupState(isLoading: true, startedAt: fastStart)
+        vm.updateSpeechModelWarmupState(isLoading: true, startedAt: fastStart, isColdCompile: false)
         #expect(vm.speechModelWarmupStartedAt == fastStart)
         #expect(vm.showIdleWarmupHint == false)
+        #expect(vm.isBlockingForSpeechModelWarmup == false)
         vm.updateSpeechModelWarmupState(isLoading: false, startedAt: nil)
         try await Task.sleep(for: .milliseconds(180))
         #expect(vm.speechModelWarmupStartedAt == nil)
         #expect(vm.showIdleWarmupHint == false)
 
-        // Slow cold E5RT compile (>= delay) shows the idle hint and clears immediately once ready.
-        let coldStart = Date()
-        vm.updateSpeechModelWarmupState(isLoading: true, startedAt: coldStart)
+        // Unexpectedly slow presumed-warm load (>= delay) promotes to gating and clears immediately once ready.
+        let slowStart = Date()
+        vm.updateSpeechModelWarmupState(isLoading: true, startedAt: slowStart, isColdCompile: false)
         #expect(vm.showIdleWarmupHint == false)
         for _ in 0..<80 {
             if vm.showIdleWarmupHint { break }
             try await Task.sleep(for: .milliseconds(25))
         }
-        #expect(vm.speechModelWarmupStartedAt == coldStart)
+        #expect(vm.speechModelWarmupStartedAt == slowStart)
         #expect(vm.showIdleWarmupHint == true)
+        #expect(vm.isBlockingForSpeechModelWarmup == true)
 
         vm.updateSpeechModelWarmupState(isLoading: false, startedAt: nil)
         #expect(vm.speechModelWarmupStartedAt == nil)
         #expect(vm.showIdleWarmupHint == false)
+        #expect(vm.isBlockingForSpeechModelWarmup == false)
+    }
+
+    @Test("Cold speech model compile gates recording and auto-start immediately, then stays ready at Dictate")
+    func coldWarmupGatesRecordingAndAutoStartThenStaysIdle() async throws {
+        let suite = "test.cleardictation.kb.coldgate.\(UUID().uuidString)"
+        let store = DictationSettingsStore(suiteName: suite)
+        defer { UserDefaults.standard.removePersistentDomain(forName: suite) }
+
+        var cfg = DictationConfig.default
+        cfg.transcriptionEngine = .cohereNano
+        cfg.provider = .applePrivateCloud
+        cfg.autoStartOnOpen = true
+        store.saveConfig(cfg)
+
+        let capture = MockAudioCapture()
+        let proxy = MockTextProxy()
+        let vm = KeyboardViewModel(
+            settingsStore: store,
+            webCapture: capture,
+            localTranscriber: { _, _ in "ok" },
+            privateCloudPrewarmer: { _ in },
+            idleWarmupHintDelay: .seconds(10)
+        )
+        vm.bind(proxyProvider: { proxy }, advanceInputMode: {}, handleInputModeList: { _, _ in })
+        vm.handleAppear(hostView: UIView(), hasFullAccess: true, needsInputModeSwitchKey: true)
+
+        // Cold compile blocks from frame 1 (ignoring the 10 s warm-load delay).
+        let coldStart = Date()
+        vm.updateSpeechModelWarmupState(isLoading: true, startedAt: coldStart, isColdCompile: true)
+        #expect(vm.isBlockingForSpeechModelWarmup == true)
+
+        // Auto-start and manual recording triggers are gated while optimizing.
+        vm.handleDidAppear()
+        try await Task.sleep(for: .milliseconds(60))
+        #expect(vm.state == .idle)
+
+        vm.beginHoldToTalk()
+        #expect(vm.state == .idle)
+        vm.toggleHandsFreeLock()
+        #expect(vm.state == .idle)
+
+        // Finishing cold optimization unlocks the stage and stays ready at Dictate (no surprise recording).
+        vm.updateSpeechModelWarmupState(isLoading: false, startedAt: nil)
+        try await Task.sleep(for: .milliseconds(60))
+        #expect(vm.isBlockingForSpeechModelWarmup == false)
+        #expect(vm.state == .idle)
+
+        // Manual recording works immediately once unlocked.
+        vm.toggleHandsFreeLock()
+        #expect(await waitUntil { vm.state.isRecording })
+        vm.cancelActiveOperation()
+
+        // Routine warm reload never blocks auto-start or active recording.
+        vm.handleDisappear()
+        vm.handleAppear(hostView: UIView(), hasFullAccess: true, needsInputModeSwitchKey: true)
+        vm.updateSpeechModelWarmupState(isLoading: true, startedAt: Date(), isColdCompile: false)
+        #expect(vm.isBlockingForSpeechModelWarmup == false)
+        vm.handleDidAppear()
+        #expect(await waitUntil { vm.state.isRecording })
+        #expect(vm.isBlockingForSpeechModelWarmup == false)
+        vm.cancelActiveOperation()
+        vm.teardown()
+    }
+
+    @Test("Direct audio and Apple Speech modes never gate on Cohere Nano warm-up")
+    func nonCohereModesNeverGateOnWarmup() {
+        let suite = "test.cleardictation.kb.noncohere.\(UUID().uuidString)"
+        let store = DictationSettingsStore(suiteName: suite)
+        defer { UserDefaults.standard.removePersistentDomain(forName: suite) }
+
+        var cfg = DictationConfig.default
+        cfg.provider = .openAIAudio
+        store.saveConfig(cfg)
+
+        let vm = KeyboardViewModel(
+            settingsStore: store,
+            webCapture: MockAudioCapture(),
+            localTranscriber: { _, _ in "ok" }
+        )
+        vm.handleAppear(hostView: UIView(), hasFullAccess: true, needsInputModeSwitchKey: true)
+        vm.updateSpeechModelWarmupState(isLoading: true, startedAt: Date(), isColdCompile: true)
+        #expect(vm.isBlockingForSpeechModelWarmup == false)
+
+        cfg.provider = .applePrivateCloud
+        cfg.transcriptionEngine = .appleSpeech
+        store.saveConfig(cfg)
+        vm.refreshEnvironment()
+        #expect(vm.isBlockingForSpeechModelWarmup == false)
+        vm.teardown()
     }
 }
 

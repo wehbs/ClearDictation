@@ -30,6 +30,9 @@ final class CohereNanoDownloadManager {
     private static let aneWarmedSHAKey = "cleardictation.cohereNano.aneWarmedSHA"
 
     private(set) var state: State = .notInstalled
+    private(set) var hasResolvedStatus = false
+    private(set) var isKeyboardRuntimeWarmed = false
+    private(set) var isKeyboardWarmupInProgress = false
     private(set) var wasKeyboardLoadInterrupted = false
     private(set) var keyboardLoadDiagnostic: String?
     private(set) var hasPartialDownload = false
@@ -57,12 +60,29 @@ final class CohereNanoDownloadManager {
         UserDefaults(suiteName: ClearDictationConstants.appGroupID) ?? .standard
 
     init() {
+        isKeyboardRuntimeWarmed = CohereNanoModelStore.isKeyboardWarmupRecorded()
+        isKeyboardWarmupInProgress = CohereNanoModelStore.isKeyboardWarmupInProgress()
         refreshStatus()
     }
 
     var isInstalled: Bool {
         if case .ready = state { return true }
         return false
+    }
+
+    var needsKeyboardOptimization: Bool {
+        isInstalled && isKeyboardHardwareEligible && !isKeyboardRuntimeWarmed
+    }
+
+    func refreshKeyboardWarmupStatus() {
+        let warmed = CohereNanoModelStore.isKeyboardWarmupRecorded()
+        if isKeyboardRuntimeWarmed != warmed {
+            isKeyboardRuntimeWarmed = warmed
+        }
+        let active = !warmed && CohereNanoModelStore.isKeyboardWarmupInProgress()
+        if isKeyboardWarmupInProgress != active {
+            isKeyboardWarmupInProgress = active
+        }
     }
 
     var isFailed: Bool {
@@ -88,6 +108,7 @@ final class CohereNanoDownloadManager {
     }
 
     func refreshStatus() {
+        refreshKeyboardWarmupStatus()
         let guardStore = CohereNanoLoadGuard()
         wasKeyboardLoadInterrupted = guardStore.lastLoadWasInterrupted
         keyboardLoadDiagnostic = guardStore.lastDiagnostic
@@ -108,6 +129,8 @@ final class CohereNanoDownloadManager {
             await MainActor.run { [weak self] in
                 guard let self, self.generation == activeGen, self.downloadTask == nil else { return }
                 self.statusCheckTask = nil
+                self.hasResolvedStatus = true
+                self.refreshKeyboardWarmupStatus()
                 self.hasPartialDownload = (installed == nil) && partialSize > 0
                 if let installed {
                     let expectedToken = CohereNanoModelStore.aneVerificationToken()
@@ -206,6 +229,8 @@ final class CohereNanoDownloadManager {
                 }
                 self.downloadTask = nil
                 self.endBackgroundWork()
+                self.hasResolvedStatus = true
+                self.refreshKeyboardWarmupStatus()
                 self.state = .ready(bytesOnDisk: bytes, aneWarmed: aneVerified)
             }
         }
@@ -224,6 +249,7 @@ final class CohereNanoDownloadManager {
         generation &+= 1
         let activeGen = generation
         let totalExpected = CohereNanoModelStore.release.bytes
+        hasResolvedStatus = true
         state = .downloading(received: 0, total: totalExpected)
         beginBackgroundWork(name: "ClearDictation.CohereNanoInstall")
 
@@ -306,6 +332,8 @@ final class CohereNanoDownloadManager {
                     self.hasPartialDownload = false
                     self.downloadTask = nil
                     self.endBackgroundWork()
+                    self.hasResolvedStatus = true
+                    self.refreshKeyboardWarmupStatus()
                     self.state = .ready(bytesOnDisk: bytes, aneWarmed: aneVerified)
                 }
             } catch {
@@ -387,6 +415,10 @@ final class CohereNanoDownloadManager {
         endBackgroundWork()
         sharedDefaults.removeObject(forKey: Self.aneWarmedSHAKey)
         CohereNanoModelStore.clearANEPlanVerification()
+        CohereNanoModelStore.clearKeyboardRuntimeWarmup()
+        isKeyboardRuntimeWarmed = false
+        isKeyboardWarmupInProgress = false
+        hasResolvedStatus = true
         aneWarmupFailedToken = nil
         CohereNanoLoadGuard().reset()
         wasKeyboardLoadInterrupted = false

@@ -501,6 +501,9 @@ struct SettingsPage: View {
             if !localModels.isKeyboardHardwareEligible {
                 return "Installed (\(size) · requires 8 GB+ iPhone)"
             }
+            if localModels.needsKeyboardOptimization {
+                return "Installed (\(size)) · open keyboard once to optimize"
+            }
             return aneWarmed
                 ? "Ready on device (\(size))"
                 : "Installed (\(size))"
