@@ -192,12 +192,13 @@ private struct WritingOptions: View {
 
         if viewModel.config.provider != .off {
             Menu {
-                Picker("Writing Style", selection: Binding(
-                    get: { viewModel.config.style },
-                    set: { viewModel.selectStyle($0) }
-                )) {
-                    ForEach(DictationStyle.allCases) { style in
-                        Text(style.displayName).tag(style)
+                ForEach(DictationStyle.allCases) { style in
+                    Toggle(isOn: Binding(
+                        get: { viewModel.config.style == style },
+                        set: { _ in viewModel.selectStyle(style) }
+                    )) {
+                        Text(style.displayName)
+                        Text(style.subtitle)
                     }
                 }
             } label: {
