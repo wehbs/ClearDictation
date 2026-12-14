@@ -110,10 +110,6 @@ enum AppTheme {
         light: ClearDictationPalette.warningLight,
         dark: ClearDictationPalette.warning
     ))
-    static let success = Color(uiColor: .adaptive(
-        light: ClearDictationPalette.successLight,
-        dark: ClearDictationPalette.success
-    ))
 
     static let accent = Color(uiColor: .adaptive(
         light: ClearDictationPalette.accentLight,

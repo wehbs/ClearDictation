@@ -35,7 +35,7 @@ Export [AppIcon.svg](AppIcon.svg) at 1024 × 1024 in grayscale with square corne
 
 At the default text size, all four links fit on the iPhone Duo and iPhone 17 Pro after setup. Back appears in the right rail on the Duo’s outer display and at the top left on the 17 Pro. On the 17 Pro, the Settings title stayed clear of Back as it collapsed during scrolling. Back from Third-Party Licenses restored the scroll position in Settings. A left-edge swipe returned home on both simulators.
 
-<img src="Scratchpad.png" width="42%" alt="Scratchpad with the keyboard open on iPhone Duo"> <img src="DuoSettings.png" width="42%" alt="Settings with the native Back button below the status indicators on the iPhone Duo">
+<img src="Scratchpad.png" width="42%" alt="Scratchpad with the keyboard open on iPhone Duo"> <img src="DuoSettings.png" width="42%" alt="Duo Settings with Haptics on in green and Record When Keyboard Opens off in gray">
 
 <img src="Snippets.png" width="31%" alt="Snippets on iPhone 17 Pro with Add in the navigation bar"> <img src="DuoDictionary.png" width="43%" alt="Dictionary on iPhone Duo with Add below Back in the right rail">
 
@@ -45,7 +45,7 @@ Opening Scratchpad from Keyboard Setup now waits for the sheet to close. On both
 
 To check the waveform after a background transition, open Scratchpad with the keyboard visible. Go to the Home Screen, return to Scratchpad and start hands-free dictation. Pause for two seconds, speak, then cancel. Repeat several times without terminating the app. The trace should stay visible through silence, respond to speech and return to the idle wave. On the Duo simulator, a SwiftUI Canvas could go blank after several returns while its drawing code kept running. The waveform now uses gradient strokes on SwiftUI paths.
 
-The companion uses a black background, charcoal surfaces and white primary controls. On the keyboard, the waveform uses a white line on black or a black line on white. The surrounding strands vary in brightness to stay distinct at crossings. Symbols distinguish warnings and confirmations. Native iOS alerts retain the system's red destructive action.
+The companion uses a black background, charcoal surfaces and white primary controls. Switches use the native iOS colors, green when on and gray when off. On the keyboard, the waveform uses a white line on black or a black line on white. The surrounding strands vary in brightness to stay distinct at crossings. Symbols distinguish warnings and confirmations. Native iOS alerts retain the system's red destructive action.
 
 The globe measured 60 × 60 pixels on both keyboards at 3× in closed portrait and open landscape on the Duo simulator. Layout tests cover the centers in all four Duo poses. The other two poses still need a visual comparison. Check live microphone response on hardware and the full Dynamic Type range after choosing the design.
 

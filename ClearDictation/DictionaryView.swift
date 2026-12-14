@@ -908,7 +908,7 @@ struct TemplateImportSheet: View {
                         isOn: $overwriteExisting
                     )
                     .foregroundStyle(AppTheme.textBase)
-                    .tint(AppTheme.success)
+                    .tint(nil)
                     .padding(.horizontal, 16)
                     .padding(.vertical, 12)
                 }

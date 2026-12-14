@@ -98,7 +98,7 @@ struct SettingsPage: View {
 
                     Toggle("Clean Up Offline on iPhone", isOn: $viewModel.config.fallbackToAppleOnDeviceCleanup)
                         .foregroundStyle(AppTheme.textBase)
-                        .tint(AppTheme.success)
+                        .tint(nil)
                         .padding(.horizontal, 16)
                         .padding(.vertical, 12)
 
@@ -172,7 +172,7 @@ struct SettingsPage: View {
             PlainCard {
                 Toggle("Record When Keyboard Opens", isOn: $viewModel.config.autoStartOnOpen)
                     .foregroundStyle(AppTheme.textBase)
-                    .tint(AppTheme.success)
+                    .tint(nil)
                     .padding(.horizontal, 16)
                     .padding(.vertical, 12)
 
@@ -180,7 +180,7 @@ struct SettingsPage: View {
 
                 Toggle("Haptics", isOn: $viewModel.config.hapticsEnabled)
                     .foregroundStyle(AppTheme.textBase)
-                    .tint(AppTheme.success)
+                    .tint(nil)
                     .padding(.horizontal, 16)
                     .padding(.vertical, 12)
             }
@@ -631,7 +631,7 @@ struct HistoryPage: View {
             Section {
                 Toggle("Save on This iPhone", isOn: $viewModel.config.saveHistory)
                     .foregroundStyle(AppTheme.textBase)
-                    .tint(AppTheme.success)
+                    .tint(nil)
             }
             .listRowBackground(AppTheme.bgBase)
 
