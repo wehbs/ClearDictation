@@ -68,6 +68,7 @@ struct OutputExtractorTests {
         #expect(!pccPrompt.contains("<output>"))
         #expect(pccPrompt.contains("Execute Self-Corrections"))
         #expect(pccPrompt.contains("word or short phrase"))
+        #expect(pccPrompt.contains("code-switches mid-sentence"))
         #expect(pccPrompt.contains("EXAMPLES:"))
 
         let applePrompt = ClearDictationConstants.systemPrompt(for: .appleIntelligence)
@@ -75,7 +76,11 @@ struct OutputExtractorTests {
         #expect(!applePrompt.contains("<output>"))
         #expect(applePrompt.contains("<transcript>"))
         #expect(applePrompt.contains("word or short phrase"))
+        #expect(applePrompt.contains("code-switches mid-sentence"))
         #expect(applePrompt.count < pccPrompt.count / 2)
+
+        let openAIPrompt = ClearDictationConstants.systemPrompt(for: .openAIFast)
+        #expect(openAIPrompt.contains("code-switches mid-sentence"))
     }
 
     @Test("normalizeAppleCleanupOutput strips single outer wrapper without corrupting internal quotes or literal tags")

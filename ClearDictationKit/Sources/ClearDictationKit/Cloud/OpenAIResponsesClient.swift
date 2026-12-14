@@ -211,7 +211,7 @@ public enum OpenAIResponsesClient {
         case .spanish:
             instructionLines.append("Transcribe and clean this Spanish dictation.")
         case .auto:
-            instructionLines.append("Transcribe and clean this dictation in the exact language spoken.")
+            instructionLines.append("Transcribe and clean this dictation, keeping every word and phrase in the exact language(s) spoken (including mixed-language code-switching) without translating.")
         }
         if let cursorContext {
             var contextLines: [String] = []
