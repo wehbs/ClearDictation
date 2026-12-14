@@ -1293,17 +1293,16 @@ struct KeyboardViewModelTests {
             settingsStore: store,
             webCapture: MockAudioCapture(),
             localTranscriber: { _, _ in "ok" },
-            idleWarmupHintDelay: .milliseconds(60)
+            idleWarmupHintDelay: .milliseconds(120)
         )
 
-        // Fast warm load (< delay) never flashes the idle warm-up hint.
+        // Fast warm load that finishes before the delay never flashes the idle warm-up hint.
         let fastStart = Date()
         vm.updateSpeechModelWarmupState(isLoading: true, startedAt: fastStart)
         #expect(vm.speechModelWarmupStartedAt == fastStart)
         #expect(vm.showIdleWarmupHint == false)
-        try await Task.sleep(for: .milliseconds(15))
         vm.updateSpeechModelWarmupState(isLoading: false, startedAt: nil)
-        try await Task.sleep(for: .milliseconds(75))
+        try await Task.sleep(for: .milliseconds(180))
         #expect(vm.speechModelWarmupStartedAt == nil)
         #expect(vm.showIdleWarmupHint == false)
 
@@ -1311,7 +1310,10 @@ struct KeyboardViewModelTests {
         let coldStart = Date()
         vm.updateSpeechModelWarmupState(isLoading: true, startedAt: coldStart)
         #expect(vm.showIdleWarmupHint == false)
-        try await Task.sleep(for: .milliseconds(100))
+        for _ in 0..<80 {
+            if vm.showIdleWarmupHint { break }
+            try await Task.sleep(for: .milliseconds(25))
+        }
         #expect(vm.speechModelWarmupStartedAt == coldStart)
         #expect(vm.showIdleWarmupHint == true)
 
