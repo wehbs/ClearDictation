@@ -225,6 +225,47 @@ struct KeyboardLocalSTTRunnerTests {
         #expect(CohereNanoModelStore.allowsKeyboardChunkedTranscription(audioSeconds: 60, snapshot: tight) == false)
     }
 
+    @Test("Memory warning cooldown gates speculative prewarm only and retains runtime when post-compile headroom recovers")
+    @MainActor
+    func memoryWarningCooldownAndPostCompileRetentionPolicy() {
+        let warnedAt = Date(timeIntervalSince1970: 1_800_000_000)
+        let fiveSecondsLater = warnedAt.addingTimeInterval(5)
+        let afterCooldown = warnedAt.addingTimeInterval(KeyboardLocalSTTRunner.reloadCooldownAfterMemoryWarning + 1)
+
+        // Speculative background warm-up waits out the 20 s cooldown after a memory warning.
+        #expect(KeyboardLocalSTTRunner.shouldSkipForMemoryWarningCooldown(
+            lastMemoryWarningAt: warnedAt,
+            now: fiveSecondsLater,
+            isUserInitiated: false
+        ) == true)
+        #expect(KeyboardLocalSTTRunner.shouldSkipForMemoryWarningCooldown(
+            lastMemoryWarningAt: warnedAt,
+            now: afterCooldown,
+            isUserInitiated: false
+        ) == false)
+
+        // Explicit user dictation / Retry bypasses the static cooldown and trusts live memory checks.
+        #expect(KeyboardLocalSTTRunner.shouldSkipForMemoryWarningCooldown(
+            lastMemoryWarningAt: warnedAt,
+            now: fiveSecondsLater,
+            isUserInitiated: true
+        ) == false)
+        #expect(KeyboardLocalSTTRunner.shouldSkipForMemoryWarningCooldown(
+            lastMemoryWarningAt: nil,
+            now: fiveSecondsLater,
+            isUserInitiated: false
+        ) == false)
+
+        // Post-warning retention requires >= 48 MB free (24 MB WebView + 24 MB transcribe) within >= 131 MB limit.
+        let mb: UInt64 = 1 << 20
+        let recovered = CohereNanoModelStore.KeyboardMemorySnapshot(footprint: 90 * mb, available: 80 * mb, neural: 220 * mb)
+        let stillTight = CohereNanoModelStore.KeyboardMemorySnapshot(footprint: 135 * mb, available: 40 * mb, neural: 220 * mb)
+        let lowLimit = CohereNanoModelStore.KeyboardMemorySnapshot(footprint: 40 * mb, available: 60 * mb, neural: 0)
+        #expect(KeyboardLocalSTTRunner.canRetainRuntimeAfterMemoryWarning(snapshot: recovered) == true)
+        #expect(KeyboardLocalSTTRunner.canRetainRuntimeAfterMemoryWarning(snapshot: stillTight) == false)
+        #expect(KeyboardLocalSTTRunner.canRetainRuntimeAfterMemoryWarning(snapshot: lowLimit) == false)
+    }
+
     @Test("Cohere Nano never falls back to Apple Speech when model is not installed")
     @MainActor
     func cohereNanoNeverFallsBackToAppleSpeechWhenMissing() async throws {

@@ -1383,11 +1383,14 @@ struct KeyboardViewModelTests {
         vm.toggleHandsFreeLock()
         #expect(vm.state == .idle)
 
-        // Finishing cold optimization unlocks the stage and stays ready at Dictate (no surprise recording).
+        // Finishing cold optimization unlocks the stage, stays ready at Dictate (no surprise recording),
+        // and triggers deferred WKWebView capture prewarm now that peak compiler RAM has cleared.
+        let prewarmsBeforeFinish = capture.prewarmCalls
         vm.updateSpeechModelWarmupState(isLoading: false, startedAt: nil)
         try await Task.sleep(for: .milliseconds(60))
         #expect(vm.isBlockingForSpeechModelWarmup == false)
         #expect(vm.state == .idle)
+        #expect(capture.prewarmCalls == prewarmsBeforeFinish + 1)
 
         // Manual recording works immediately once unlocked.
         vm.toggleHandsFreeLock()
