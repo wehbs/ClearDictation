@@ -298,6 +298,10 @@ public enum CohereNanoModelStore {
     }
 
     private static let aneVerifiedSHAKey = "cleardictation.cohereNano.aneVerifiedSHA"
+    private static let keyboardWarmedTokenKey = "cleardictation.cohereNano.keyboardWarmedToken"
+    private static let keyboardWarmupActiveAtKey = "cleardictation.cohereNano.keyboardWarmupActiveAt"
+    private static let keyboardWarmupMarkerFilename = "cleardictation.cohereNano.e5rt-warmed.txt"
+    private static let keyboardWarmupActiveTTL: TimeInterval = 90
 
     /// Combines the model SHA-256 with the host OS build string so iOS updates that invalidate
     /// `aned`'s plan cache trigger a fresh companion-app warm-up.
@@ -306,6 +310,22 @@ public enum CohereNanoModelStore {
         osVersion: String = ProcessInfo.processInfo.operatingSystemVersionString
     ) -> String {
         "\(sha256)|\(osVersion)"
+    }
+
+    /// Combines model SHA-256, host OS version, and app build number so fresh installs, app
+    /// updates, iOS updates, and model changes trigger upfront keyboard E5RT warm-up gating.
+    public static func keyboardWarmupToken(
+        for sha256: String = release.sha256,
+        osVersion: String = ProcessInfo.processInfo.operatingSystemVersionString,
+        build: String = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? ""
+    ) -> String {
+        "\(sha256)|\(osVersion)|\(build)"
+    }
+
+    public static var defaultKeyboardWarmupMarkerURL: URL {
+        let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
+            ?? FileManager.default.temporaryDirectory
+        return caches.appendingPathComponent(keyboardWarmupMarkerFilename, isDirectory: false)
     }
 
     private static var sharedDefaults: UserDefaults {
@@ -331,6 +351,99 @@ public enum CohereNanoModelStore {
     public static func clearANEPlanVerification(defaults: UserDefaults? = nil) {
         let store = defaults ?? sharedDefaults
         store.removeObject(forKey: aneVerifiedSHAKey)
+    }
+
+    /// True when the keyboard extension has already completed E5RT compilation for the current
+    /// model, OS, and build, verified by both its sandbox `Library/Caches` marker (which clears if
+    /// iOS evicts `Caches`) and the shared App Group token (which clears on model removal/reinstall).
+    public static func isKeyboardRuntimeWarmed(
+        for sha256: String = release.sha256,
+        osVersion: String = ProcessInfo.processInfo.operatingSystemVersionString,
+        build: String = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "",
+        markerURL: URL? = nil,
+        defaults: UserDefaults? = nil
+    ) -> Bool {
+        let expected = keyboardWarmupToken(for: sha256, osVersion: osVersion, build: build)
+        let store = defaults ?? sharedDefaults
+        guard store.string(forKey: keyboardWarmedTokenKey) == expected else {
+            return false
+        }
+        let url = markerURL ?? defaultKeyboardWarmupMarkerURL
+        guard let localToken = try? String(contentsOf: url, encoding: .utf8) else {
+            return false
+        }
+        return localToken.trimmingCharacters(in: .whitespacesAndNewlines) == expected
+    }
+
+    /// Shared App Group check used by the companion app to know whether the keyboard extension
+    /// has already finished its one-time E5RT optimization for this model, OS, and build.
+    public static func isKeyboardWarmupRecorded(
+        for sha256: String = release.sha256,
+        osVersion: String = ProcessInfo.processInfo.operatingSystemVersionString,
+        build: String = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "",
+        defaults: UserDefaults? = nil
+    ) -> Bool {
+        let store = defaults ?? sharedDefaults
+        return store.string(forKey: keyboardWarmedTokenKey)
+            == keyboardWarmupToken(for: sha256, osVersion: osVersion, build: build)
+    }
+
+    /// Records that the keyboard extension finished loading Cohere Nano on Neural Engine for the
+    /// current model, OS, and build (both inside the extension's `Library/Caches` and App Group).
+    public static func markKeyboardRuntimeWarmed(
+        for sha256: String = release.sha256,
+        osVersion: String = ProcessInfo.processInfo.operatingSystemVersionString,
+        build: String = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "",
+        markerURL: URL? = nil,
+        defaults: UserDefaults? = nil
+    ) {
+        let token = keyboardWarmupToken(for: sha256, osVersion: osVersion, build: build)
+        let url = markerURL ?? defaultKeyboardWarmupMarkerURL
+        let parent = url.deletingLastPathComponent()
+        try? FileManager.default.createDirectory(at: parent, withIntermediateDirectories: true)
+        try? Data(token.utf8).write(to: url, options: .atomic)
+        let store = defaults ?? sharedDefaults
+        store.set(token, forKey: keyboardWarmedTokenKey)
+        store.removeObject(forKey: keyboardWarmupActiveAtKey)
+    }
+
+    /// Marks whether the keyboard extension is actively displaying its one-time optimization state
+    /// so the companion Scratchpad knows Clear Dictation is already open on screen.
+    public static func setKeyboardWarmupInProgress(
+        _ active: Bool,
+        now: Date = Date(),
+        defaults: UserDefaults? = nil
+    ) {
+        let store = defaults ?? sharedDefaults
+        if active {
+            store.set(now.timeIntervalSince1970, forKey: keyboardWarmupActiveAtKey)
+        } else {
+            store.removeObject(forKey: keyboardWarmupActiveAtKey)
+        }
+    }
+
+    /// True when the keyboard extension recently reported active cold warm-up (auto-expires after 90 s).
+    public static func isKeyboardWarmupInProgress(
+        now: Date = Date(),
+        defaults: UserDefaults? = nil
+    ) -> Bool {
+        let store = defaults ?? sharedDefaults
+        let startedAt = store.double(forKey: keyboardWarmupActiveAtKey)
+        guard startedAt > 0 else { return false }
+        let elapsed = now.timeIntervalSince1970 - startedAt
+        return elapsed >= 0 && elapsed < keyboardWarmupActiveTTL
+    }
+
+    /// Clears recorded keyboard E5RT warm-up state (called when removing or reinstalling the model).
+    public static func clearKeyboardRuntimeWarmup(
+        markerURL: URL? = nil,
+        defaults: UserDefaults? = nil
+    ) {
+        let url = markerURL ?? defaultKeyboardWarmupMarkerURL
+        try? FileManager.default.removeItem(at: url)
+        let store = defaults ?? sharedDefaults
+        store.removeObject(forKey: keyboardWarmedTokenKey)
+        store.removeObject(forKey: keyboardWarmupActiveAtKey)
     }
 
     /// True when the keyboard extension has enough Jetsam budget (`limit >= 131 MB`) and free

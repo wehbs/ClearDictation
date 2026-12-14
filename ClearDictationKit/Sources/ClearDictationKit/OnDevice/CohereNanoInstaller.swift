@@ -143,6 +143,7 @@ public enum CohereNanoInstaller {
                 try fm.moveItem(at: staging, to: target)
             }
             try? fm.removeItem(at: partial)
+            CohereNanoModelStore.clearKeyboardRuntimeWarmup()
             CohereNanoLoadGuard().reset()
             return target
         } catch {
@@ -227,6 +228,7 @@ public enum CohereNanoInstaller {
         for url in [target, staging, partial] {
             try? fm.removeItem(at: url)
         }
+        CohereNanoModelStore.clearKeyboardRuntimeWarmup()
         CohereNanoLoadGuard().reset()
         return freed
     }

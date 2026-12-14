@@ -634,33 +634,37 @@ extension KeyboardWebCapture: WKUIDelegate {
 // MARK: - WKNavigationDelegate
 
 extension KeyboardWebCapture: WKNavigationDelegate {
-    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
-        isLoadingPage = false
-        isPageLoaded = true
-        resumePageReadyWaiters()
+    private func completePrewarmReady() {
         let callback = onPrewarmReady
         onPrewarmReady = nil
         callback?()
     }
 
+    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        isLoadingPage = false
+        isPageLoaded = true
+        resumePageReadyWaiters()
+        completePrewarmReady()
+    }
+
     func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
         isLoadingPage = false
         isPageLoaded = false
-        onPrewarmReady = nil
+        completePrewarmReady()
         failPageReadyWaiters(with: CaptureError.pageLoadFailed(error.localizedDescription))
     }
 
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
         isLoadingPage = false
         isPageLoaded = false
-        onPrewarmReady = nil
+        completePrewarmReady()
         failPageReadyWaiters(with: CaptureError.pageLoadFailed(error.localizedDescription))
     }
 
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
         isPageLoaded = false
         isLoadingPage = false
-        onPrewarmReady = nil
+        completePrewarmReady()
         failPageReadyWaiters(with: CaptureError.webContentTerminated)
 
         if startContinuation != nil {

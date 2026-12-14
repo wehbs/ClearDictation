@@ -125,6 +125,75 @@ struct KeyboardLocalSTTRunnerTests {
         #expect(CohereNanoModelStore.isANEPlanVerified(for: "sha-v1", defaults: defaults) == false)
     }
 
+    @Test("Keyboard E5RT warm-up marker tracks model, OS, build, cache eviction, and model removal")
+    func keyboardWarmupMarkerLifecycle() throws {
+        let suite = "test.cleardictation.kb.e5rt.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { UserDefaults.standard.removePersistentDomain(forName: suite) }
+
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("cleardictation-e5rt-marker-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let markerURL = dir.appendingPathComponent("e5rt-warmed.txt")
+
+        #expect(CohereNanoModelStore.isKeyboardRuntimeWarmed(
+            for: "sha-v1", osVersion: "iOS 27.2", build: "60", markerURL: markerURL, defaults: defaults
+        ) == false)
+        #expect(CohereNanoModelStore.isKeyboardWarmupRecorded(
+            for: "sha-v1", osVersion: "iOS 27.2", build: "60", defaults: defaults
+        ) == false)
+
+        CohereNanoModelStore.markKeyboardRuntimeWarmed(
+            for: "sha-v1", osVersion: "iOS 27.2", build: "60", markerURL: markerURL, defaults: defaults
+        )
+        #expect(CohereNanoModelStore.isKeyboardRuntimeWarmed(
+            for: "sha-v1", osVersion: "iOS 27.2", build: "60", markerURL: markerURL, defaults: defaults
+        ) == true)
+        #expect(CohereNanoModelStore.isKeyboardWarmupRecorded(
+            for: "sha-v1", osVersion: "iOS 27.2", build: "60", defaults: defaults
+        ) == true)
+
+        // App update (new build), iOS update, or model SHA change invalidates warm state.
+        #expect(CohereNanoModelStore.isKeyboardRuntimeWarmed(
+            for: "sha-v1", osVersion: "iOS 27.2", build: "61", markerURL: markerURL, defaults: defaults
+        ) == false)
+        #expect(CohereNanoModelStore.isKeyboardWarmupRecorded(
+            for: "sha-v1", osVersion: "iOS 27.2", build: "61", defaults: defaults
+        ) == false)
+        #expect(CohereNanoModelStore.isKeyboardRuntimeWarmed(
+            for: "sha-v1", osVersion: "iOS 27.3", build: "60", markerURL: markerURL, defaults: defaults
+        ) == false)
+        #expect(CohereNanoModelStore.isKeyboardRuntimeWarmed(
+            for: "sha-v2", osVersion: "iOS 27.2", build: "60", markerURL: markerURL, defaults: defaults
+        ) == false)
+
+        // OS eviction of Library/Caches clears local marker -> keyboard detects cold compile again.
+        try FileManager.default.removeItem(at: markerURL)
+        #expect(CohereNanoModelStore.isKeyboardRuntimeWarmed(
+            for: "sha-v1", osVersion: "iOS 27.2", build: "60", markerURL: markerURL, defaults: defaults
+        ) == false)
+
+        // Active warm-up progress flag sets, expires after 90 s, and clears when marked warmed or cleared.
+        let t0 = Date(timeIntervalSince1970: 1_800_000_000)
+        CohereNanoModelStore.setKeyboardWarmupInProgress(true, now: t0, defaults: defaults)
+        #expect(CohereNanoModelStore.isKeyboardWarmupInProgress(now: t0.addingTimeInterval(15), defaults: defaults) == true)
+        #expect(CohereNanoModelStore.isKeyboardWarmupInProgress(now: t0.addingTimeInterval(95), defaults: defaults) == false)
+
+        // Re-marking and clearing (model removal/reinstall) clears both local and App Group tokens.
+        CohereNanoModelStore.markKeyboardRuntimeWarmed(
+            for: "sha-v1", osVersion: "iOS 27.2", build: "60", markerURL: markerURL, defaults: defaults
+        )
+        #expect(CohereNanoModelStore.isKeyboardWarmupInProgress(now: t0.addingTimeInterval(15), defaults: defaults) == false)
+        CohereNanoModelStore.clearKeyboardRuntimeWarmup(markerURL: markerURL, defaults: defaults)
+        #expect(CohereNanoModelStore.isKeyboardRuntimeWarmed(
+            for: "sha-v1", osVersion: "iOS 27.2", build: "60", markerURL: markerURL, defaults: defaults
+        ) == false)
+        #expect(CohereNanoModelStore.isKeyboardWarmupRecorded(
+            for: "sha-v1", osVersion: "iOS 27.2", build: "60", defaults: defaults
+        ) == false)
+    }
+
     @Test("WAV duration estimator reads actual header byte rate for both 16 kHz and 8 kHz Bluetooth HFP files")
     @MainActor
     func wavDurationEstimatorReadsHeaderByteRate() throws {

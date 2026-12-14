@@ -15,13 +15,11 @@ struct HomeView: View {
                         VStack(spacing: 12) {
                             if let held = viewModel.heldDictation {
                                 HeldTextView(viewModel: viewModel, held: held)
+                                    .frame(maxWidth: AppTheme.maxColumnWidth)
                                     .padding(.horizontal, AppTheme.pageMargin)
                             }
 
-                            if localModels.isBusy || localModels.isFailed {
-                                ModelProgress(models: localModels)
-                                    .padding(.horizontal, AppTheme.pageMargin)
-                            }
+                            speechModelBanner
 
                             Spacer(minLength: 0)
                             VStack(spacing: 8) {
@@ -53,6 +51,39 @@ struct HomeView: View {
         .onAppear {
             viewModel.refreshLiveState()
             localModels.refreshStatus()
+        }
+    }
+
+    private var usesCohereNano: Bool {
+        !viewModel.config.provider.usesDirectAudio
+            && viewModel.config.transcriptionEngine == .cohereNano
+    }
+
+    @ViewBuilder
+    private var speechModelBanner: some View {
+        if usesCohereNano {
+            if localModels.isBusy || localModels.isFailed {
+                ModelProgress(models: localModels)
+                    .frame(maxWidth: AppTheme.maxColumnWidth)
+                    .padding(.horizontal, AppTheme.pageMargin)
+            } else if localModels.hasResolvedStatus,
+                      localModels.state == .notInstalled,
+                      localModels.isKeyboardHardwareEligible {
+                SpeechModelDownloadCard(
+                    sizeLabel: localModels.downloadSizeFormatted
+                ) {
+                    localModels.startDownload()
+                }
+                .frame(maxWidth: AppTheme.maxColumnWidth)
+                .padding(.horizontal, AppTheme.pageMargin)
+            } else if localModels.needsKeyboardOptimization,
+                      viewModel.isKeyboardEnabled {
+                OptimizeKeyboardBanner {
+                    viewModel.showScratchpad()
+                }
+                .frame(maxWidth: AppTheme.maxColumnWidth)
+                .padding(.horizontal, AppTheme.pageMargin)
+            }
         }
     }
 
@@ -223,23 +254,118 @@ private struct ModelProgress: View {
     let models: CohereNanoDownloadManager
 
     var body: some View {
-        NavigationLink(value: AppRoute.settings) {
-            VStack(alignment: .leading, spacing: 8) {
-                Label("Cohere Nano", systemImage: models.isFailed ? "exclamationmark.triangle" : "arrow.down.circle")
+        PlainCard {
+            NavigationLink(value: AppRoute.settings) {
+                VStack(alignment: .leading, spacing: 8) {
+                    Label("Cohere Nano", systemImage: models.isFailed ? "exclamationmark.triangle" : "arrow.down.circle")
+                        .font(.headline)
+                        .foregroundStyle(AppTheme.textBase)
+                    switch models.state {
+                    case .downloading(let received, let total) where total > 0:
+                        let got = ByteCountFormatter.string(fromByteCount: received, countStyle: .file)
+                        let exp = ByteCountFormatter.string(fromByteCount: total, countStyle: .file)
+                        Text("Downloading \(got) of \(exp)…")
+                            .font(.subheadline)
+                            .foregroundStyle(AppTheme.textMuted)
+                        ProgressView(value: min(1.0, Double(received) / Double(total)))
+                            .tint(nil)
+                    case .failed(let message):
+                        Text(message)
+                            .font(.subheadline)
+                            .foregroundStyle(AppTheme.danger)
+                    default:
+                        HStack(spacing: 8) {
+                            ProgressView()
+                                .controlSize(.small)
+                            Text("Preparing speech model…")
+                                .font(.subheadline)
+                                .foregroundStyle(AppTheme.textMuted)
+                        }
+                    }
+                }
+                .padding(16)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .buttonStyle(PlainRowButtonStyle())
+        }
+    }
+}
+
+private struct SpeechModelDownloadCard: View {
+    let sizeLabel: String
+    let action: () -> Void
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+
+    var body: some View {
+        PlainCard {
+            let info = VStack(alignment: .leading, spacing: 4) {
+                Label("Download Speech Model", systemImage: "arrow.down.circle")
                     .font(.headline)
-                switch models.state {
-                case .downloading(let received, let total) where total > 0:
-                    ProgressView(value: min(1.0, Double(received) / Double(total)))
-                        .tint(nil)
-                case .failed(let message):
-                    Text(message).foregroundStyle(AppTheme.danger)
-                default:
-                    ProgressView("Preparing speech model…")
+                    .foregroundStyle(AppTheme.textBase)
+                Text("Cohere Nano (\(sizeLabel)) runs privately on your iPhone.")
+                    .font(.subheadline)
+                    .foregroundStyle(AppTheme.textMuted)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            let button = Button(action: action) {
+                Text("Download")
+                    .font(.footnote.weight(.semibold))
+                    .foregroundStyle(AppTheme.textContrast)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 8)
+                    .background(AppTheme.bgContrast, in: Capsule())
+                    .frame(minHeight: 44)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(PlainActionButtonStyle())
+
+            Group {
+                if dynamicTypeSize.isAccessibilitySize {
+                    VStack(alignment: .leading, spacing: 10) {
+                        info
+                        button
+                    }
+                } else {
+                    HStack(spacing: 12) {
+                        info
+                        Spacer(minLength: 8)
+                        button
+                    }
                 }
             }
-            .font(.footnote)
-            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(16)
         }
-        .buttonStyle(PlainRowButtonStyle())
+    }
+}
+
+private struct OptimizeKeyboardBanner: View {
+    let action: () -> Void
+
+    var body: some View {
+        PlainCard {
+            Button(action: action) {
+                HStack(spacing: 12) {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Label("Optimize Keyboard", systemImage: "keyboard")
+                            .font(.headline)
+                            .foregroundStyle(AppTheme.textBase)
+                        Text("Open Scratchpad for ~20s to finish one-time speech model setup.")
+                            .font(.subheadline)
+                            .foregroundStyle(AppTheme.textMuted)
+                            .multilineTextAlignment(.leading)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    Spacer(minLength: 8)
+                    Image(systemName: "chevron.right")
+                        .font(.footnote.weight(.semibold))
+                        .foregroundStyle(AppTheme.textFaint)
+                        .accessibilityHidden(true)
+                }
+                .padding(16)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(PlainRowButtonStyle())
+        }
     }
 }

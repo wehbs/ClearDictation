@@ -51,17 +51,49 @@ final class KeyboardLocalSTTRunner {
     private var lastMemoryWarningAt: Date?
     private var usedAppleSpeechInProcess = false
 
-    private(set) var isLoadingCohereNano = false
-    private(set) var cohereLoadStartedAt: Date?
-    var onLoadStateChanged: (@MainActor (Bool, Date?) -> Void)?
+    struct LoadState: Equatable, Sendable {
+        let isLoading: Bool
+        let startedAt: Date?
+        /// True when no matching local E5RT cache marker exists for this model, OS, and build,
+        /// meaning Core ML will likely run a cold ~20 s Neural Engine specialization compile.
+        let isColdCompile: Bool
 
-    private func updateLoadState(isLoading: Bool, startedAt: Date?) {
-        let changed = (isLoadingCohereNano != isLoading) || (cohereLoadStartedAt != startedAt)
-        isLoadingCohereNano = isLoading
-        cohereLoadStartedAt = startedAt
-        if changed {
-            onLoadStateChanged?(isLoading, startedAt)
+        static let idle = LoadState(isLoading: false, startedAt: nil, isColdCompile: false)
+    }
+
+    private(set) var loadState: LoadState = .idle
+    var isLoadingCohereNano: Bool { loadState.isLoading }
+    var cohereLoadStartedAt: Date? { loadState.startedAt }
+    var isColdCompilingCohereNano: Bool { loadState.isLoading && loadState.isColdCompile }
+    var onLoadStateChanged: (@MainActor (LoadState) -> Void)?
+
+    private func updateLoadState(_ next: LoadState) {
+        guard loadState != next else { return }
+        loadState = next
+        onLoadStateChanged?(next)
+    }
+
+    /// True when the keyboard is eligible to load Cohere Nano right now and expects a cold E5RT
+    /// specialization compile because no matching cache marker exists in this sandbox.
+    func willPerformColdCohereWarmup() -> Bool {
+        noteLaunchOnce()
+        if loadTask != nil {
+            return loadState.isColdCompile
         }
+        guard cachedRuntime == nil,
+              !setAsideInProcess,
+              CohereNanoModelStore.isKeyboardEligible(),
+              !loadGuard.lastLoadWasInterrupted,
+              CohereNanoModelStore.installed() != nil,
+              Self.hasNeuralEngine,
+              !CohereNanoModelStore.isKeyboardRuntimeWarmed() else {
+            return false
+        }
+        if let warnedAt = lastMemoryWarningAt,
+           Date().timeIntervalSince(warnedAt) < Self.reloadCooldownAfterMemoryWarning {
+            return false
+        }
+        return CohereNanoModelStore.allowsKeyboardModelLoad()
     }
 
     func warmUpIfNeeded(for engine: TranscriptionEngine) {
@@ -124,7 +156,8 @@ final class KeyboardLocalSTTRunner {
         loadGeneration &+= 1
         let activeGen = loadGeneration
         let startedAt = Date()
-        updateLoadState(isLoading: true, startedAt: startedAt)
+        let isColdCompile = !CohereNanoModelStore.isKeyboardRuntimeWarmed()
+        updateLoadState(LoadState(isLoading: true, startedAt: startedAt, isColdCompile: isColdCompile))
         let guardCopy = loadGuard
 
         let priorLoadWork = lastLoadWorkTask
@@ -202,6 +235,7 @@ final class KeyboardLocalSTTRunner {
                 return .notOnNeuralEngine
             }
             finishedOK = true
+            CohereNanoModelStore.markKeyboardRuntimeWarmed()
             guardCopy.recordDiagnostic("Ready (\(after.footprint >> 20) MB used, \(after.available >> 20) MB free, \(after.neural >> 20) MB ANE)")
             return .loaded(readyRuntime)
         }
@@ -211,7 +245,7 @@ final class KeyboardLocalSTTRunner {
             defer {
                 if let self, self.loadGeneration == activeGen {
                     self.loadTask = nil
-                    self.updateLoadState(isLoading: false, startedAt: nil)
+                    self.updateLoadState(.idle)
                     self.resumeAllLoadWaiters()
                 }
             }
@@ -278,7 +312,7 @@ final class KeyboardLocalSTTRunner {
         loadGeneration &+= 1
         loadTask?.cancel()
         loadTask = nil
-        updateLoadState(isLoading: false, startedAt: nil)
+        updateLoadState(.idle)
         resumeAllLoadWaiters()
         cancelLiveTranscription()
         if isTranscribing {
@@ -651,7 +685,7 @@ final class KeyboardLocalSTTRunner {
         loadGeneration &+= 1
         loadTask?.cancel()
         loadTask = nil
-        updateLoadState(isLoading: false, startedAt: nil)
+        updateLoadState(.idle)
         resumeAllLoadWaiters()
         setAsideInProcess = false
         lastLoadError = nil

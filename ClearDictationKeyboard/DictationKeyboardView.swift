@@ -146,6 +146,11 @@ struct DictationKeyboardView: View {
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(KeyboardPillButtonStyle())
+            } else if viewModel.isBlockingForSpeechModelWarmup {
+                Text("One-time setup")
+                    .font(.footnote.weight(.medium))
+                    .foregroundStyle(p.textMuted)
+                    .lineLimit(1)
             } else {
                 languageSegmentedSwitch(palette: p, closesStyleTray: false)
             }
@@ -449,35 +454,21 @@ struct DictationKeyboardView: View {
     private var primaryStage: some View {
         let p = palette
         let setup = viewModel.setupIssue != nil
+        let optimizing = viewModel.isBlockingForSpeechModelWarmup
+        let hideIdleStage = isStageActive || optimizing
         let shape = RoundedRectangle(cornerRadius: 13, style: .continuous)
         return ZStack {
             shape.fill(p.stageFill)
 
             // Keep the touch target mounted until the drag ends, even when
             // recording controls replace the idle label beneath the finger.
-            VStack(spacing: 4) {
-                HStack(spacing: 14) {
-                    VoiceTrace()
-                        .frame(height: 30)
-                    Label(setup ? "Set Up" : "Dictate", systemImage: setup ? "gearshape" : "mic.fill")
-                        .font(.body.weight(.semibold))
-                        .foregroundStyle(p.textBase)
-                        .fixedSize()
-                }
-                if !setup,
-                   viewModel.showIdleWarmupHint,
-                   viewModel.config.transcriptionEngine == .cohereNano,
-                   !viewModel.config.provider.usesDirectAudio {
-                    HStack(spacing: 5) {
-                        ProgressView()
-                            .controlSize(.mini)
-                            .tint(nil)
-                        Text("Preparing speech model…")
-                            .font(.caption)
-                            .foregroundStyle(p.textMuted)
-                            .lineLimit(1)
-                    }
-                }
+            HStack(spacing: 14) {
+                VoiceTrace()
+                    .frame(height: 30)
+                Label(setup ? "Set Up" : "Dictate", systemImage: setup ? "gearshape" : "mic.fill")
+                    .font(.body.weight(.semibold))
+                    .foregroundStyle(p.textBase)
+                    .fixedSize()
             }
             .padding(.horizontal, 16)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -502,9 +493,26 @@ struct DictationKeyboardView: View {
                 if setup { viewModel.openCompanionSettings() }
                 else { viewModel.toggleHandsFreeLock() }
             }
-            .opacity(isStageActive ? 0 : 1)
-            .allowsHitTesting(!isStageActive || isPressingDictate)
-            .accessibilityHidden(isStageActive)
+            .opacity(hideIdleStage ? 0 : 1)
+            .allowsHitTesting(!hideIdleStage || isPressingDictate)
+            .accessibilityHidden(hideIdleStage)
+
+            if optimizing {
+                HStack(spacing: 8) {
+                    ProgressView()
+                        .controlSize(.small)
+                        .tint(nil)
+                    Text("Optimizing speech model…")
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(p.textMuted)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.85)
+                }
+                .padding(.horizontal, 16)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .accessibilityElement(children: .combine)
+                .accessibilityLabel("Optimizing speech model, one-time setup")
+            }
 
             if isStageActive {
                 HStack(spacing: 4) {
@@ -547,7 +555,7 @@ struct DictationKeyboardView: View {
         }
         .frame(height: Self.stageHeight)
         .overlay {
-            if p.isHighContrast || isPressingDictate {
+            if p.isHighContrast || (isPressingDictate && !optimizing) {
                 shape.strokeBorder(p.accent, lineWidth: 1)
                     .allowsHitTesting(false)
             }
