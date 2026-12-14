@@ -7,6 +7,7 @@ struct SettingsPage: View {
     @Bindable var viewModel: AppViewModel
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @State private var localModels = CohereNanoDownloadManager.shared
+    @Environment(\.openURL) private var openURL
     @State private var showRemoveModelConfirmation = false
 
     private var speechEngineBinding: Binding<TranscriptionEngine> {
@@ -25,10 +26,10 @@ struct SettingsPage: View {
 
     var body: some View {
         PlainPageScaffold(title: "Settings") {
-            PlainSectionHeader(title: "On-Device Speech")
+            PlainSectionHeader(title: "Speech")
 
             PlainCard {
-                adaptivePickerRow(title: "Speech Model") {
+                adaptivePickerRow(title: "Model") {
                     Menu {
                         Picker("Speech Model", selection: speechEngineBinding) {
                             ForEach(TranscriptionEngine.allCases) { engine in
@@ -71,50 +72,21 @@ struct SettingsPage: View {
             PlainSectionHeader(title: "Cleanup")
 
             PlainCard {
-                ForEach(CleanupProvider.allCases) { provider in
-                    if provider != CleanupProvider.allCases.first {
-                        PlainDivider()
-                    }
-                    let isSelected = viewModel.config.provider == provider
-                    let status = statusInfo(for: provider)
-                    Button {
-                        viewModel.selectProvider(provider)
-                    } label: {
-                        HStack(spacing: 12) {
-                            VStack(alignment: .leading, spacing: 4) {
-                                providerTitleHeader(provider: provider, isUnsupported: status.isUnsupportedHardware)
-
-                                Text(provider.subtitle)
-                                    .font(.footnote)
-                                    .foregroundStyle(AppTheme.textMuted)
-
-                                HStack(spacing: 6) {
-                                    PlainStatusDot(
-                                        color: status.dotColor,
-                                        size: 6
-                                    )
-                                    Text(status.label)
-                                        .font(.caption)
-                                        .foregroundStyle(status.textColor)
-                                }
-                                .padding(.top, 2)
-                            }
-
-                            Spacer(minLength: 8)
-
-                            if isSelected {
-                                Image(systemName: "checkmark")
-                                    .font(.subheadline.weight(.semibold))
-                                    .foregroundStyle(AppTheme.textBase)
-                                    .accessibilityHidden(true)
+                adaptivePickerRow(title: "Provider") {
+                    Menu {
+                        Picker("Cleanup", selection: Binding(
+                            get: { viewModel.config.provider },
+                            set: { viewModel.selectProvider($0) }
+                        )) {
+                            ForEach(CleanupProvider.allCases) { provider in
+                                Text(provider.displayName).tag(provider)
                             }
                         }
-                        .padding(.horizontal, 16)
-                        .padding(.vertical, 12)
-                        .contentShape(Rectangle())
+                    } label: {
+                        menuPickerLabel(viewModel.config.provider.displayName)
                     }
-                    .buttonStyle(PlainRowButtonStyle())
-                    .accessibilityAddTraits(isSelected ? .isSelected : [])
+                    .accessibilityLabel("Cleanup")
+                    .accessibilityValue(viewModel.config.provider.displayName)
                 }
 
                 if viewModel.config.provider == .applePrivateCloud
@@ -124,16 +96,15 @@ struct SettingsPage: View {
                 {
                     PlainDivider()
 
-                    Toggle("On-Device Offline Fallback", isOn: $viewModel.config.fallbackToAppleOnDeviceCleanup)
-                        .foregroundStyle(AppTheme.textBase)
-                        .tint(AppTheme.success)
-                        .padding(.horizontal, 16)
-                        .padding(.vertical, 12)
+                    settingsToggle("Clean Up Offline on iPhone", isOn: $viewModel.config.fallbackToAppleOnDeviceCleanup)
 
                     if viewModel.config.fallbackToAppleOnDeviceCleanup && !viewModel.appleAvailability.isAvailable {
                         PlainDivider()
                         HStack(spacing: 8) {
-                            PlainStatusDot(color: AppTheme.warning, size: 7)
+                            Image(systemName: "exclamationmark.triangle")
+                                .font(.footnote)
+                                .foregroundStyle(AppTheme.warning)
+                                .accessibilityHidden(true)
                             Text("Apple On-Device unavailable: \(viewModel.appleAvailability.shortStatus)")
                                 .font(.footnote)
                                 .foregroundStyle(AppTheme.warning)
@@ -144,116 +115,75 @@ struct SettingsPage: View {
                 }
             }
 
-            if let footerText = cleanupFooterText {
-                PlainSectionFooter(text: footerText)
-            }
+            PlainSectionFooter(text: cleanupFooterText)
 
             if viewModel.config.provider != .off {
-                PlainSectionHeader(title: "Style")
-
+                PlainSectionHeader(title: "Writing")
                 PlainCard {
-                    ForEach(DictationStyle.allCases) { style in
-                        if style != DictationStyle.allCases.first {
-                            PlainDivider()
-                        }
-                        let isSelected = viewModel.config.style == style
-                        let linkedDictionaries = viewModel.config.linkedDictionaries(for: style)
-                        Button {
-                            viewModel.selectStyle(style)
-                        } label: {
-                            HStack(spacing: 12) {
-                                VStack(alignment: .leading, spacing: 3) {
-                                    styleTitleHeader(style: style, linkedDictionaries: linkedDictionaries)
-                                    Text(style.subtitle)
-                                        .font(.footnote)
-                                        .foregroundStyle(AppTheme.textMuted)
-                                }
-                                Spacer(minLength: 8)
-                                if isSelected {
-                                    Image(systemName: "checkmark")
-                                        .font(.subheadline.weight(.semibold))
-                                        .foregroundStyle(AppTheme.textBase)
-                                        .accessibilityHidden(true)
+                    adaptivePickerRow(title: "Style") {
+                        Menu {
+                            Picker("Writing Style", selection: Binding(
+                                get: { viewModel.config.style },
+                                set: { viewModel.selectStyle($0) }
+                            )) {
+                                ForEach(DictationStyle.allCases) { style in
+                                    Text(style.displayName).tag(style)
                                 }
                             }
-                            .padding(.horizontal, 16)
-                            .padding(.vertical, 12)
-                            .contentShape(Rectangle())
+                        } label: {
+                            menuPickerLabel(viewModel.config.style.displayName)
                         }
-                        .buttonStyle(PlainRowButtonStyle())
-                        .accessibilityAddTraits(isSelected ? .isSelected : [])
+                        .accessibilityLabel("Writing style")
+                        .accessibilityValue(viewModel.config.style.displayName)
                     }
-                }
-
-                PlainSectionHeader(title: "Custom Instructions")
-
-                PlainCard {
-                    VStack(alignment: .leading, spacing: 8) {
+                    let linked = viewModel.config.linkedDictionaries(for: viewModel.config.style)
+                    if !linked.isEmpty {
+                        Label(linked.map(\.name).formatted(.list(type: .and)), systemImage: "text.book.closed")
+                            .font(.footnote)
+                            .foregroundStyle(AppTheme.textMuted)
+                            .padding(.horizontal, 16)
+                            .padding(.bottom, 12)
+                    }
+                    PlainDivider()
+                    DisclosureGroup("Custom Instructions") {
                         TextField(
-                            "",
+                            "Use bullets for lists",
                             text: $viewModel.config.customInstructions,
-                            prompt: Text("Optional extra cleanup rules (e.g. \"use bullet points for lists\")")
-                                .foregroundStyle(AppTheme.textFaint),
                             axis: .vertical
                         )
-                        .font(.subheadline)
-                        .foregroundStyle(AppTheme.textBase)
-                        .lineLimit(3...6)
+                        .lineLimit(2...6)
+                        .padding(.vertical, 10)
                         .accessibilityLabel("Custom instructions")
-
                         if !viewModel.config.customInstructions.isEmpty {
-                            HStack {
-                                Spacer()
-                                Button {
-                                    viewModel.clearCustomInstructions()
-                                } label: {
-                                    Text("Clear")
-                                        .font(.subheadline.weight(.medium))
-                                        .foregroundStyle(AppTheme.textMuted)
-                                        .padding(.horizontal, 8)
-                                        .frame(minWidth: 44, minHeight: 44)
-                                        .contentShape(Rectangle())
-                                }
-                                .buttonStyle(PlainActionButtonStyle())
-                            }
+                            Button("Clear", role: .destructive) { viewModel.clearCustomInstructions() }
+                                .frame(maxWidth: .infinity, minHeight: 44, alignment: .trailing)
                         }
                     }
                     .padding(16)
-                }
-
-                if !viewModel.isAppleCleanupSupported {
-                    PlainSectionFooter(
-                        text: "Style presets and custom instructions apply when AI cleanup is available on an Apple Intelligence–compatible iPhone."
-                    )
                 }
             }
 
             PlainSectionHeader(title: "Keyboard")
 
             PlainCard {
-                Toggle("Auto-Start on Keyboard Open", isOn: $viewModel.config.autoStartOnOpen)
-                    .foregroundStyle(AppTheme.textBase)
-                    .tint(AppTheme.success)
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 12)
+                settingsToggle("Record When Keyboard Opens", isOn: $viewModel.config.autoStartOnOpen)
 
                 PlainDivider()
 
-                Toggle("Haptics", isOn: $viewModel.config.hapticsEnabled)
-                    .foregroundStyle(AppTheme.textBase)
-                    .tint(AppTheme.success)
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 12)
-            }
+                settingsToggle("Save Dictation History", isOn: $viewModel.config.saveHistory)
+                    .id(AppRoute.historySettings)
 
-            PlainSectionHeader(title: "About")
+                PlainDivider()
+
+                settingsToggle("Haptics", isOn: $viewModel.config.hapticsEnabled)
+            }
 
             PlainCard {
                 Button {
                     viewModel.isOnboardingPresented = true
                 } label: {
                     PlainLinkRow(
-                        title: "Setup Checklist",
+                        title: "Keyboard Setup",
                         icon: "checklist"
                     )
                 }
@@ -261,6 +191,14 @@ struct SettingsPage: View {
 
                 PlainDivider(leading: 52)
 
+                Button {
+                    if let url = URL(string: UIApplication.openSettingsURLString) { openURL(url) }
+                } label: {
+                    PlainLinkRow(title: "iOS Settings", icon: "gearshape", trailingIcon: "arrow.up.right")
+                }
+                .buttonStyle(PlainRowButtonStyle())
+
+                PlainDivider(leading: 52)
                 NavigationLink(value: AppRoute.licenses) {
                     PlainLinkRow(
                         title: "Third-Party Licenses",
@@ -311,6 +249,14 @@ struct SettingsPage: View {
 
     // MARK: - Adaptive Row Builders
 
+    private func settingsToggle(_ title: LocalizedStringKey, isOn: Binding<Bool>) -> some View {
+        Toggle(title, isOn: isOn)
+            .foregroundStyle(AppTheme.textBase)
+            .tint(nil)
+            .padding(.horizontal, 16)
+            .padding(.vertical, 12)
+    }
+
     private func menuPickerLabel(_ value: String) -> some View {
         HStack(spacing: 6) {
             Text(value)
@@ -356,82 +302,9 @@ struct SettingsPage: View {
         }
     }
 
-    @ViewBuilder
-    private func providerTitleHeader(provider: CleanupProvider, isUnsupported: Bool) -> some View {
-        let badge = Group {
-            if provider == .applePrivateCloud && !isUnsupported {
-                Text("Recommended")
-                    .font(.caption2.weight(.medium))
-                    .foregroundStyle(AppTheme.textMuted)
-                    .padding(.horizontal, 7)
-                    .padding(.vertical, 2)
-                    .background(AppTheme.layer02, in: Capsule())
-            }
-        }
-
-        if dynamicTypeSize.isAccessibilitySize {
-            VStack(alignment: .leading, spacing: 4) {
-                Text(provider.displayName)
-                    .font(.body)
-                    .foregroundStyle(AppTheme.textBase)
-                badge
-            }
-        } else {
-            HStack(spacing: 6) {
-                Text(provider.displayName)
-                    .font(.body)
-                    .lineLimit(1)
-                    .layoutPriority(1)
-                    .foregroundStyle(AppTheme.textBase)
-                badge
-            }
-        }
-    }
-
-    @ViewBuilder
-    private func styleTitleHeader(style: DictationStyle, linkedDictionaries: [CustomDictionary]) -> some View {
-        let badge = Group {
-            if !linkedDictionaries.isEmpty {
-                HStack(spacing: 4) {
-                    Image(systemName: "text.book.closed")
-                        .font(.caption2.weight(.medium))
-                        .accessibilityHidden(true)
-                    Text(linkedDictionaries.map(\.name).joined(separator: ", "))
-                        .font(.caption2.weight(.medium))
-                        .lineLimit(dynamicTypeSize.isAccessibilitySize ? 2 : 1)
-                }
-                .foregroundStyle(AppTheme.textMuted)
-                .padding(.horizontal, 7)
-                .padding(.vertical, 2)
-                .background(AppTheme.layer02, in: Capsule())
-            }
-        }
-
-        if dynamicTypeSize.isAccessibilitySize {
-            VStack(alignment: .leading, spacing: 4) {
-                Text(style.displayName)
-                    .font(.body)
-                    .foregroundStyle(AppTheme.textBase)
-                badge
-            }
-        } else {
-            HStack(spacing: 6) {
-                Text(style.displayName)
-                    .font(.body)
-                    .lineLimit(1)
-                    .layoutPriority(1)
-                    .foregroundStyle(AppTheme.textBase)
-                badge
-            }
-        }
-    }
-
     private var cohereNanoRow: some View {
         VStack(alignment: .leading, spacing: 10) {
             let info = VStack(alignment: .leading, spacing: 3) {
-                Text("Cohere Transcribe 2.0 Nano")
-                    .font(.subheadline.weight(.medium))
-                    .foregroundStyle(AppTheme.textBase)
                 Text(cohereNanoStatusSubtitle)
                     .font(.footnote)
                     .foregroundStyle(AppTheme.textMuted)
@@ -452,7 +325,7 @@ struct SettingsPage: View {
 
             if case .downloading(let received, let total) = localModels.state, total > 0 {
                 ProgressView(value: min(1.0, Double(received) / Double(total)))
-                    .tint(AppTheme.bgContrast)
+                    .tint(nil)
             }
 
             if case .failed(let message) = localModels.state {
@@ -501,7 +374,7 @@ struct SettingsPage: View {
             }
 
             if !localModels.isKeyboardHardwareEligible {
-                Text("Cohere Nano requires an 8 GB+ iPhone. This iPhone automatically uses Apple Speech in the keyboard.")
+                Text("This iPhone uses Apple Speech in the keyboard. Cohere Nano requires 8 GB of memory.")
                     .font(.footnote)
                     .foregroundStyle(AppTheme.warning)
             }
@@ -516,7 +389,7 @@ struct SettingsPage: View {
             if localModels.isKeyboardHardwareEligible {
                 HStack(spacing: 8) {
                     if case .failed = localModels.state, localModels.hasPartialDownload {
-                        Button {
+                        Button(role: .destructive) {
                             localModels.discardPartialDownload()
                         } label: {
                             Text("Discard")
@@ -547,7 +420,7 @@ struct SettingsPage: View {
             }
 
         case .downloading:
-            Button {
+            Button(role: .destructive) {
                 localModels.cancelDownload()
             } label: {
                 Text("Cancel")
@@ -566,7 +439,7 @@ struct SettingsPage: View {
                 .controlSize(.small)
 
         case .ready:
-            Button {
+            Button(role: .destructive) {
                 showRemoveModelConfirmation = true
             } label: {
                 Text("Remove")
@@ -574,7 +447,7 @@ struct SettingsPage: View {
                     .foregroundStyle(AppTheme.danger)
                     .padding(.horizontal, 12)
                     .padding(.vertical, 7)
-                    .background(AppTheme.layer02, in: Capsule())
+                    .background(AppTheme.dangerSurface, in: Capsule())
                     .frame(minHeight: 44)
                     .contentShape(Rectangle())
             }
@@ -585,7 +458,7 @@ struct SettingsPage: View {
     private var cohereNanoStatusSubtitle: String {
         switch localModels.state {
         case .notInstalled:
-            return "\(localModels.downloadSizeFormatted) download · English & Spanish · On-device"
+            return "\(localModels.downloadSizeFormatted) download"
         case .downloading(let received, let total):
             let got = ByteCountFormatter.string(fromByteCount: received, countStyle: .file)
             let exp = ByteCountFormatter.string(fromByteCount: total, countStyle: .file)
@@ -603,7 +476,7 @@ struct SettingsPage: View {
                 ? "Ready on device (\(size))"
                 : "Installed (\(size))"
         case .failed:
-            return "Install failed · Tap Download to retry"
+            return "Download failed"
         }
     }
 
@@ -613,16 +486,13 @@ struct SettingsPage: View {
         let speechStatus = localModels.appleSpeechStatus(for: activeLanguageCode)
 
         let info = VStack(alignment: .leading, spacing: 3) {
-            Text("Apple Speech")
-                .font(.subheadline.weight(.medium))
-                .foregroundStyle(AppTheme.textBase)
             switch speechStatus {
             case .checking:
                 Text("Checking on-device voice pack…")
                     .font(.footnote)
                     .foregroundStyle(AppTheme.textMuted)
             case .ready:
-                Text("On-device voice pack ready (\(selectedLanguage.displayName))")
+                Text("\(selectedLanguage.displayName) voice pack installed")
                     .font(.footnote)
                     .foregroundStyle(AppTheme.textMuted)
             case .downloading:
@@ -651,15 +521,8 @@ struct SettingsPage: View {
                     .controlSize(.small)
 
             case .ready:
-                HStack(spacing: 5) {
-                    PlainStatusDot(color: AppTheme.success, size: 6)
-                    Text("Ready")
-                }
-                .font(.caption.weight(.medium))
-                .foregroundStyle(AppTheme.success)
-                .padding(.horizontal, 10)
-                .padding(.vertical, 5)
-                .background(AppTheme.layer02, in: Capsule())
+                Image(systemName: "checkmark").foregroundStyle(AppTheme.success)
+                    .accessibilityHidden(true)
 
             case .unsupported:
                 EmptyView()
@@ -668,7 +531,7 @@ struct SettingsPage: View {
                 Button {
                     Task {
                         if await localModels.prepareAppleSpeech(languageCode: activeLanguageCode) {
-                            viewModel.showToast("Apple Speech ready")
+                            viewModel.announce("Apple Speech ready")
                         }
                     }
                 } label: {
@@ -687,7 +550,7 @@ struct SettingsPage: View {
                 Button {
                     Task {
                         if await localModels.prepareAppleSpeech(languageCode: activeLanguageCode) {
-                            viewModel.showToast("Apple Speech ready")
+                            viewModel.announce("Apple Speech ready")
                         }
                     }
                 } label: {
@@ -721,51 +584,8 @@ struct SettingsPage: View {
         .padding(16)
     }
 
-    private struct ProviderStatusDisplay {
-        let isAvailable: Bool
-        let isUnsupportedHardware: Bool
-        let label: String
-
-        var dotColor: Color {
-            if isAvailable { return AppTheme.success }
-            return isUnsupportedHardware ? AppTheme.textFaint : AppTheme.warning
-        }
-
-        var textColor: Color {
-            if isAvailable || isUnsupportedHardware { return AppTheme.textFaint }
-            return AppTheme.warning
-        }
-    }
-
-    private func statusInfo(for provider: CleanupProvider) -> ProviderStatusDisplay {
-        switch provider {
-        case .applePrivateCloud:
-            let unsupported = viewModel.pccAvailability == .deviceNotEligible
-                || viewModel.pccAvailability == .requiresIOS27
-            return ProviderStatusDisplay(
-                isAvailable: viewModel.pccAvailability.isAvailable,
-                isUnsupportedHardware: unsupported,
-                label: viewModel.pccAvailability.shortStatus
-            )
-        case .appleIntelligence:
-            let unsupported = viewModel.appleAvailability == .deviceNotEligible
-                || viewModel.appleAvailability == .unsupportedPlatform
-            return ProviderStatusDisplay(
-                isAvailable: viewModel.appleAvailability.isAvailable,
-                isUnsupportedHardware: unsupported,
-                label: viewModel.appleAvailability.shortStatus
-            )
-        case .off:
-            return ProviderStatusDisplay(
-                isAvailable: true,
-                isUnsupportedHardware: false,
-                label: "Always ready · 100% offline"
-            )
-        }
-    }
-
-    private var cleanupFooterText: String? {
-        let contextNote = "Reads a short snippet around your cursor to match punctuation and names. Skips passwords, codes, and payment fields."
+    private var cleanupFooterText: String {
+        let contextNote = "Cleanup uses nearby text for names and punctuation. Passwords, codes and payment fields are skipped."
         switch viewModel.config.provider {
         case .applePrivateCloud:
             switch viewModel.pccAvailability {
@@ -783,7 +603,7 @@ struct SettingsPage: View {
             }
             return "\(viewModel.appleAvailability.detailMessage) \(contextNote)"
         case .off:
-            return "Style presets, custom instructions, voice snippets, and Cohere Nano dictionary cleanup are skipped while Cleanup is Off."
+            return "Styles, snippets and custom instructions are off. Cohere Nano skips dictionary corrections."
         }
     }
 }
@@ -793,7 +613,7 @@ struct SettingsPage: View {
 struct HistoryPage: View {
     @Bindable var viewModel: AppViewModel
     @State private var searchText = ""
-    @State private var showClearConfirmation = false
+    @State private var confirmDeleteHistory = false
 
     private var filteredHistory: [DictationHistoryItem] {
         let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -809,59 +629,35 @@ struct HistoryPage: View {
     var body: some View {
         let recordings = filteredHistory
 
-        List {
-            Section {
-                Toggle("Save Dictation History", isOn: $viewModel.config.saveHistory)
-                    .foregroundStyle(AppTheme.textBase)
-                    .tint(AppTheme.success)
+        LibraryPage(title: "History") {
+            if !viewModel.history.isEmpty || !searchText.isEmpty {
+                LibrarySearch(text: $searchText, prompt: "Search dictations")
             }
-            .listRowBackground(AppTheme.bgBase)
 
             Section {
                 if recordings.isEmpty {
                     emptyStateRow
+                        .listRowBackground(Color.clear)
                 } else {
                     ForEach(recordings) { item in
                         NavigationLink(value: AppRoute.historyDetail(item.id)) {
-                            VStack(alignment: .leading, spacing: 6) {
-                                Text(item.cleanedText)
-                                    .font(.subheadline)
-                                    .foregroundStyle(AppTheme.textBase)
-                                    .lineLimit(3)
-                                    .multilineTextAlignment(.leading)
-
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(Self.modelSummary(for: item))
-                                        .font(.caption)
-                                        .foregroundStyle(AppTheme.textMuted)
-
-                                    HStack(spacing: 6) {
-                                        Text(item.createdAt, style: .relative)
-                                        Text("·")
-                                        Text("\(item.transcriptionMs + item.cleanupMs) ms")
-                                            .monospacedDigit()
-                                    }
-                                    .font(.caption)
-                                    .foregroundStyle(AppTheme.textFaint)
-                                }
-                            }
-                            .padding(.vertical, 4)
+                            LibraryRowLabel(
+                                title: item.cleanedText,
+                                detail: item.createdAt.formatted(.dateTime.month(.abbreviated).day().hour().minute()),
+                                showsChevron: false
+                            )
                         }
-                        .swipeActions(edge: .trailing, allowsFullSwipe: true) {
-                            Button(role: .destructive) {
-                                viewModel.deleteHistoryItem(item)
-                            } label: {
-                                Label("Delete", systemImage: "trash")
-                            }
+                        .swipeToDelete {
+                            viewModel.deleteHistoryItem(item)
                         }
                         .contextMenu {
                             Button {
-                                viewModel.copyToClipboard(item.cleanedText, toast: "Copied cleaned text")
+                                viewModel.copyFromMenu(item.cleanedText, announcement: "Copied cleaned text")
                             } label: {
                                 Label("Copy Cleaned Text", systemImage: "doc.on.doc")
                             }
                             Button {
-                                viewModel.copyToClipboard(item.rawTranscript, toast: "Copied raw transcript")
+                                viewModel.copyFromMenu(item.rawTranscript, announcement: "Copied raw transcript")
                             } label: {
                                 Label("Copy Raw Transcript", systemImage: "text.quote")
                             }
@@ -874,98 +670,48 @@ struct HistoryPage: View {
                         }
                     }
                 }
-            } header: {
-                Text("Recent Recordings")
-                    .font(.subheadline.weight(.medium))
-                    .foregroundStyle(AppTheme.textMuted)
-                    .textCase(nil)
             }
             .listRowBackground(AppTheme.bgBase)
             .listRowSeparatorTint(AppTheme.borderWeak)
         }
-        .listStyle(.insetGrouped)
-        .scrollContentBackground(.hidden)
-        .scrollDismissesKeyboard(.interactively)
-        .background(AppTheme.bgDeep.ignoresSafeArea())
-        .navigationTitle("History")
-        .navigationBarTitleDisplayMode(.inline)
-        .searchable(text: $searchText, prompt: "Search recordings")
         .toolbar {
-            if !viewModel.history.isEmpty {
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button(role: .destructive) {
-                        showClearConfirmation = true
-                    } label: {
-                        Label("Clear All", systemImage: "trash")
+            if searchText.isEmpty && !viewModel.history.isEmpty {
+                ToolbarItem(placement: .primaryAction) {
+                    Menu("History Options", systemImage: "ellipsis") {
+                        Button("Delete All History…", role: .destructive) {
+                            confirmDeleteHistory = true
+                        }
                     }
-                    .tint(AppTheme.danger)
                 }
+            }
+        }
+        .alert("Delete All History?", isPresented: $confirmDeleteHistory) {
+            Button("Delete All History", role: .destructive, action: viewModel.clearHistory)
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            if viewModel.history.count == 1 {
+                Text("This permanently deletes 1 saved dictation from this iPhone.")
+            } else {
+                Text("This permanently deletes all \(viewModel.history.count) saved dictations from this iPhone.")
             }
         }
         .onAppear {
             viewModel.refreshLiveState()
         }
-        .onChange(of: viewModel.config) { _, _ in
-            viewModel.saveConfig()
-        }
-        .alert("Clear Recording History?", isPresented: $showClearConfirmation) {
-            Button("Clear All", role: .destructive) {
-                viewModel.clearHistory()
-            }
-            Button("Cancel", role: .cancel) {}
-        } message: {
-            Text("This permanently deletes all saved dictation recordings on this iPhone.")
-        }
     }
 
-    @ViewBuilder
-    private var emptyStateRow: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            if !viewModel.history.isEmpty {
-                Text("No Matching Recordings")
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(AppTheme.textBase)
-                Text("Try a different search term to find a saved dictation.")
-                    .font(.footnote)
-                    .foregroundStyle(AppTheme.textMuted)
-            } else if !viewModel.config.saveHistory {
-                Text("History Is Off")
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(AppTheme.textBase)
-                Text("Turn on Save Dictation History above to keep recent dictations on this iPhone.")
-                    .font(.footnote)
-                    .foregroundStyle(AppTheme.textMuted)
-            } else {
-                Text("No Recordings Yet")
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(AppTheme.textBase)
-                Text("Recent dictations appear here so you can copy text or teach new spellings to your dictionary.")
-                    .font(.footnote)
-                    .foregroundStyle(AppTheme.textMuted)
-
-                Button {
-                    viewModel.navigationPath.append(.scratchpad)
-                } label: {
-                    Label("Try Dictating", systemImage: "waveform")
-                        .font(.footnote.weight(.semibold))
-                        .foregroundStyle(AppTheme.textContrast)
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 8)
-                        .background(AppTheme.bgContrast, in: Capsule())
-                        .frame(minHeight: 44)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(PlainActionButtonStyle())
+    @ViewBuilder private var emptyStateRow: some View {
+        if !viewModel.history.isEmpty {
+            LibraryMessage(text: "No matching dictations")
+        } else if viewModel.config.saveHistory {
+            LibraryStart(title: "No dictations yet", action: viewModel.scratchpadActionTitle, icon: "keyboard") {
+                viewModel.showScratchpad()
+            }
+        } else {
+            LibraryStart(title: "History is off", action: "Open Settings", icon: "gearshape") {
+                viewModel.navigationPath.append(.historySettings)
             }
         }
-        .padding(.vertical, 6)
-    }
-
-    private static func modelSummary(for item: DictationHistoryItem) -> String {
-        if let engine = item.transcriptionEngine {
-            return "\(engine.shortName) → \(item.model)"
-        }
-        return item.model
     }
 }
 
@@ -997,9 +743,9 @@ struct HistoryDetailDestination: View {
                 }
             )
         } else {
-            PlainPageScaffold(title: "Recording") {
+            PlainPageScaffold(title: "Dictation") {
                 PlainCard {
-                    Text("This recording is no longer available.")
+                    Text("This dictation was deleted.")
                         .font(.subheadline)
                         .foregroundStyle(AppTheme.textMuted)
                         .padding(16)
@@ -1029,34 +775,38 @@ private struct HistoryDetailView: View {
     @State private var resetTask: Task<Void, Never>?
 
     var body: some View {
-        PlainPageScaffold(title: "Recording") {
-            PlainSectionHeader(title: "Cleaned")
-            PlainCard {
-                Text(item.cleanedText)
-                    .font(.body)
-                    .foregroundStyle(AppTheme.textBase)
-                    .textSelection(.enabled)
-                    .padding(16)
-            }
+        PlainPageScaffold(title: "Dictation") {
+            Text(item.createdAt, format: .dateTime.month().day().year().hour().minute())
+                .font(.footnote)
+                .foregroundStyle(AppTheme.textMuted)
+            Text(item.cleanedText)
+                .font(.title3)
+                .lineSpacing(4)
+                .textSelection(.enabled)
+                .padding(.bottom, 16)
 
-            PlainSectionHeader(title: "Raw Transcript")
             PlainCard {
-                Text(item.rawTranscript)
-                    .font(.subheadline)
-                    .foregroundStyle(AppTheme.textMuted)
-                    .textSelection(.enabled)
-                    .padding(16)
-            }
-
-            PlainSectionHeader(title: "Details")
-            PlainCard {
-                VStack(spacing: 10) {
-                    if let engine = item.transcriptionEngine {
-                        metricRow("Speech Model", engine.shortName)
+                if item.cleanedText != item.rawTranscript {
+                    DisclosureGroup("Original Transcript") {
+                        Text(item.rawTranscript)
+                            .font(.body)
+                            .foregroundStyle(AppTheme.textMuted)
+                            .textSelection(.enabled)
+                            .padding(.vertical, 10)
                     }
-                    metricRow("Cleanup Model", item.model)
-                    metricRow("Transcription", "\(item.transcriptionMs) ms")
-                    metricRow("Cleanup", "\(item.cleanupMs) ms")
+                    .padding(16)
+                    PlainDivider()
+                }
+                DisclosureGroup("Details") {
+                    VStack(spacing: 10) {
+                        if let engine = item.transcriptionEngine {
+                            metricRow("Speech Model", engine.shortName)
+                        }
+                        metricRow("Cleanup Model", item.model)
+                        metricRow("Transcription", "\(item.transcriptionMs) ms")
+                        metricRow("Cleanup", "\(item.cleanupMs) ms")
+                    }
+                    .padding(.top, 12)
                 }
                 .padding(16)
             }
@@ -1066,7 +816,7 @@ private struct HistoryDetailView: View {
                 flashCopied(.cleaned)
             } label: {
                 PlainPrimaryButtonLabel(
-                    title: copiedKind == .cleaned ? "Copied Cleaned Text" : "Copy Cleaned Text",
+                    title: copiedKind == .cleaned ? "Copied" : "Copy Text",
                     icon: copiedKind == .cleaned ? "checkmark" : "doc.on.doc"
                 )
             }
@@ -1079,7 +829,7 @@ private struct HistoryDetailView: View {
                 HStack(spacing: 6) {
                     Image(systemName: copiedKind == .addedToDictionary ? "checkmark" : "text.book.closed")
                         .font(.subheadline.weight(.semibold))
-                    Text(copiedKind == .addedToDictionary ? "Added to Dictionary" : "Add Term to Dictionary")
+                    Text(copiedKind == .addedToDictionary ? "Added to Dictionary" : "Add to Dictionary")
                         .multilineTextAlignment(.center)
                 }
                 .font(.subheadline.weight(.medium))
@@ -1151,9 +901,7 @@ private struct HistoryDetailView: View {
                     flashCopied(.addedToDictionary)
                 }
             )
-            .tint(AppTheme.textBase)
-            .presentationDetents([.medium, .large])
-            .presentationDragIndicator(.visible)
+            .tint(AppTheme.accent)
         }
         .onDisappear {
             resetTask?.cancel()
@@ -1164,12 +912,11 @@ private struct HistoryDetailView: View {
     private func flashCopied(_ kind: CopiedKind) {
         resetTask?.cancel()
         copiedKind = kind
-        let announcement: String = switch kind {
-        case .cleaned: "Copied cleaned text"
-        case .raw: "Copied raw transcript"
-        case .addedToDictionary: "Added term to dictionary"
+        // Adding a term is already announced by upsertVocabularyTerm.
+        if kind != .addedToDictionary {
+            let announcement = kind == .cleaned ? "Copied cleaned text" : "Copied raw transcript"
+            AccessibilityNotification.Announcement(announcement).post()
         }
-        AccessibilityNotification.Announcement(announcement).post()
         resetTask = Task { @MainActor in
             try? await Task.sleep(for: .seconds(1.5))
             guard !Task.isCancelled else { return }
@@ -1212,12 +959,10 @@ private struct HistoryQuickAddDictionarySheet: View {
     let customDictionaries: [CustomDictionary]
     let onSave: (DictionarySelection, String, String) -> Void
 
-    @Environment(\.dismiss) private var dismiss
     @FocusState private var focusedField: Field?
     @State private var destination: DictionarySelection = .general
     @State private var term = ""
     @State private var rule = ""
-    @State private var showDiscardConfirmation = false
 
     private var canSave: Bool {
         !term.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -1229,118 +974,62 @@ private struct HistoryQuickAddDictionarySheet: View {
     }
 
     var body: some View {
-        NavigationStack {
-            PlainPageScaffold(title: "Add to Dictionary") {
-                if !rawTranscript.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    PlainSectionHeader(title: "From Raw Transcript")
-                    PlainCard {
-                        Text(rawTranscript)
-                            .font(.footnote)
-                            .foregroundStyle(AppTheme.textMuted)
-                            .textSelection(.enabled)
-                            .lineLimit(4)
-                            .padding(14)
-                    }
-                }
-
-                PlainSectionHeader(title: "Target Spelling")
+        EditorPage(
+            title: "Add to Dictionary",
+            canSave: canSave,
+            hasUnsavedChanges: hasUnsavedChanges,
+            onSave: { onSave(destination, term, rule) }
+        ) {
+            if !rawTranscript.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                PlainSectionHeader(title: "From Raw Transcript")
                 PlainCard {
-                    TextField(
-                        "",
-                        text: $term,
-                        prompt: Text("e.g. Kirsten, Oso, PostgreSQL").foregroundStyle(AppTheme.textFaint)
-                    )
-                    .font(.body)
-                    .foregroundStyle(AppTheme.textBase)
-                    .autocorrectionDisabled()
-                    .submitLabel(.next)
-                    .focused($focusedField, equals: .term)
-                    .onSubmit { focusedField = .rule }
-                    .padding(16)
-                    .accessibilityLabel("Target spelling")
-                }
-
-                PlainSectionHeader(title: "Context / Rule")
-                PlainCard {
-                    TextField(
-                        "",
-                        text: $rule,
-                        prompt: Text("e.g. Sounds like 'Kristen' — optional").foregroundStyle(AppTheme.textFaint),
-                        axis: .vertical
-                    )
-                    .font(.subheadline)
-                    .foregroundStyle(AppTheme.textBase)
-                    .lineLimit(2...4)
-                    .focused($focusedField, equals: .rule)
-                    .padding(16)
-                    .accessibilityLabel("Context or rule")
-                }
-
-                if !customDictionaries.isEmpty {
-                    PlainSectionHeader(title: "Save To")
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 8) {
-                            destinationPill(title: "General", isSelected: destination == .general) {
-                                destination = .general
-                            }
-                            ForEach(customDictionaries) { dictionary in
-                                let target = DictionarySelection.custom(dictionary.id)
-                                destinationPill(title: dictionary.name, isSelected: destination == target) {
-                                    destination = target
-                                }
-                            }
-                        }
-                        .padding(.vertical, 2)
-                    }
-                    .scrollEdgeEffectHidden(true, for: .all)
+                    Text(rawTranscript)
+                        .font(.footnote)
+                        .foregroundStyle(AppTheme.textMuted)
+                        .textSelection(.enabled)
+                        .lineLimit(4)
+                        .padding(14)
                 }
             }
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("Cancel") {
-                        if hasUnsavedChanges {
-                            showDiscardConfirmation = true
-                        } else {
-                            dismiss()
-                        }
-                    }
-                }
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("Save") {
-                        onSave(destination, term, rule)
-                        dismiss()
-                    }
-                    .fontWeight(.semibold)
-                    .disabled(!canSave)
-                }
+
+            PlainSectionHeader(title: "Spelling")
+            PlainCard {
+                TextField(
+                    "",
+                    text: $term,
+                    prompt: Text("Kirsten").foregroundStyle(AppTheme.textFaint)
+                )
+                .font(.body)
+                .foregroundStyle(AppTheme.textBase)
+                .autocorrectionDisabled()
+                .submitLabel(.next)
+                .focused($focusedField, equals: .term)
+                .onSubmit { focusedField = .rule }
+                .padding(16)
+                .accessibilityLabel("Target spelling")
             }
-            .interactiveDismissDisabled(hasUnsavedChanges)
-            .confirmationDialog(
-                "Discard unsaved changes?",
-                isPresented: $showDiscardConfirmation,
-                titleVisibility: .visible
-            ) {
-                Button("Discard Changes", role: .destructive) {
-                    dismiss()
-                }
-                Button("Keep Editing", role: .cancel) {}
+
+            PlainSectionHeader(title: "Context")
+            PlainCard {
+                TextField(
+                    "",
+                    text: $rule,
+                    prompt: Text("Optional pronunciation or rule").foregroundStyle(AppTheme.textFaint),
+                    axis: .vertical
+                )
+                .font(.subheadline)
+                .foregroundStyle(AppTheme.textBase)
+                .lineLimit(2...4)
+                .focused($focusedField, equals: .rule)
+                .padding(16)
+                .accessibilityLabel("Context or rule")
+            }
+
+            if !customDictionaries.isEmpty {
+                PlainSectionHeader(title: "Save To")
+                DictionaryPills(dictionaries: customDictionaries, selection: $destination)
             }
         }
-    }
-
-    private func destinationPill(title: String, isSelected: Bool, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            Text(title)
-                .font(.subheadline.weight(isSelected ? .semibold : .medium))
-                .foregroundStyle(isSelected ? AppTheme.textContrast : AppTheme.textBase)
-                .padding(.horizontal, 14)
-                .padding(.vertical, 8)
-                .background(isSelected ? AppTheme.bgContrast : AppTheme.layer01, in: Capsule())
-                .frame(minHeight: 44)
-                .contentShape(Rectangle())
-        }
-        .buttonStyle(PlainActionButtonStyle())
-        .accessibilityAddTraits(isSelected ? AccessibilityTraits.isSelected : [])
     }
 }
 

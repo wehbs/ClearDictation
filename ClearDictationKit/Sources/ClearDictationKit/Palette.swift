@@ -22,64 +22,65 @@ public enum ClearDictationPalette {
             self.b = Double(hex & 0xFF) / 255.0
             self.a = a
         }
+
+        fileprivate init(gray: UInt8, a: Double = 1) {
+            let value = Double(gray) / 255
+            self.init(r: value, g: value, b: value, a: a)
+        }
     }
 
-    // Cool-neutral dark surfaces (base)
-    public static let bgDeep = RGBA(hex: 0x0A0B0D)
-    public static let bgBase = RGBA(hex: 0x14171B)
-    public static let layer01 = RGBA(hex: 0x1B1F25)
-    public static let layer02 = RGBA(hex: 0x242931)
+    // Surfaces
+    public static let bgDeep = RGBA(gray: 0x00)
+    public static let bgBase = RGBA(gray: 0x17)
+    public static let layer01 = RGBA(gray: 0x23)
+    public static let layer02 = RGBA(gray: 0x30)
 
-    // Cool-neutral dark surfaces (elevated modal sheets)
-    public static let bgDeepDarkElevated = RGBA(hex: 0x121418)
-    public static let bgBaseDarkElevated = RGBA(hex: 0x1B1F25)
-    public static let layer01DarkElevated = RGBA(hex: 0x232830)
-    public static let layer02DarkElevated = RGBA(hex: 0x2C323C)
+    public static let bgDeepDarkElevated = RGBA(gray: 0x0F)
+    public static let bgBaseDarkElevated = layer01
+    public static let layer01DarkElevated = RGBA(gray: 0x2B)
+    public static let layer02DarkElevated = RGBA(gray: 0x36)
 
-    // Cool-neutral light surfaces
-    public static let bgDeepLight = RGBA(hex: 0xF2F4F7)
-    public static let bgBaseLight = RGBA(hex: 0xFFFFFF)
-    public static let layer01Light = RGBA(hex: 0xE9EDF2)
-    public static let layer02Light = RGBA(hex: 0xDFE4EB)
+    public static let bgDeepLight = RGBA(gray: 0xF4)
+    public static let bgBaseLight = RGBA(gray: 0xFF)
+    public static let layer01Light = RGBA(gray: 0xEB)
+    public static let layer02Light = RGBA(gray: 0xE1)
 
-    // Dark ink / monochrome accents (WCAG AA/AAA verified on bgDeep..layer02)
-    public static let textBaseDark = RGBA(r: 1, g: 1, b: 1, a: 0.95)
-    public static let textMutedDark = RGBA(r: 1, g: 1, b: 1, a: 0.64)
-    public static let textFaintDark = RGBA(r: 1, g: 1, b: 1, a: 0.52)
-    public static let textMutedDarkHighContrast = RGBA(r: 1, g: 1, b: 1, a: 0.80)
-    public static let textFaintDarkHighContrast = RGBA(r: 1, g: 1, b: 1, a: 0.68)
-    public static let bgContrastDark = RGBA(r: 1, g: 1, b: 1, a: 0.96)
+    public static let accentDark = RGBA(gray: 0xFF)
+    public static let accentLight = RGBA(gray: 0x0D)
+
+    // Text and inverse controls
+    public static let textBaseDark = RGBA(gray: 0xFF, a: 0.95)
+    public static let textMutedDark = RGBA(gray: 0xFF, a: 0.71)
+    public static let textFaintDark = RGBA(gray: 0xFF, a: 0.60)
+    public static let textMutedDarkHighContrast = RGBA(gray: 0xFF, a: 0.80)
+    public static let textFaintDarkHighContrast = RGBA(gray: 0xFF, a: 0.68)
+    public static let bgContrastDark = accentDark
     public static let textContrastDark = bgDeep
 
-    // Light ink / monochrome accents (WCAG AA/AAA verified on bgDeepLight..layer02Light)
-    public static let textBaseLight = RGBA(hex: 0x14161B)
-    public static let textMutedLight = RGBA(hex: 0x4B5260)
-    public static let textFaintLight = RGBA(hex: 0x586070)
-    public static let textMutedLightHighContrast = RGBA(hex: 0x2E333D)
-    public static let textFaintLightHighContrast = RGBA(hex: 0x3D4350)
-    public static let bgContrastLight = RGBA(hex: 0x14161B)
-    public static let textContrastLight = RGBA(hex: 0xFFFFFF)
+    public static let textBaseLight = RGBA(gray: 0x16)
+    public static let textMutedLight = RGBA(gray: 0x51)
+    public static let textFaintLight = RGBA(gray: 0x5F)
+    public static let textMutedLightHighContrast = RGBA(gray: 0x33)
+    public static let textFaintLightHighContrast = RGBA(gray: 0x42)
+    public static let bgContrastLight = accentLight
+    public static let textContrastLight = bgBaseLight
 
     // Borders
-    public static let borderWeakDark = RGBA(r: 1, g: 1, b: 1, a: 0.09)
-    public static let borderStrongDark = RGBA(r: 1, g: 1, b: 1, a: 0.18)
-    public static let borderHighContrastDark = RGBA(r: 1, g: 1, b: 1, a: 0.34)
-    public static let borderWeakLight = RGBA(hex: 0x14161B, a: 0.09)
-    public static let borderStrongLight = RGBA(hex: 0x14161B, a: 0.18)
-    public static let borderHighContrastLight = RGBA(hex: 0x14161B, a: 0.36)
+    public static let borderWeakDark = RGBA(gray: 0xFF, a: 0.09)
+    public static let borderStrongDark = RGBA(gray: 0xFF, a: 0.18)
+    public static let borderHighContrastDark = RGBA(gray: 0xFF, a: 0.34)
+    public static let borderWeakLight = RGBA(gray: 0x16, a: 0.09)
+    public static let borderStrongLight = RGBA(gray: 0x16, a: 0.18)
+    public static let borderHighContrastLight = RGBA(gray: 0x16, a: 0.36)
 
-    // Semantic accents (Dark: >= 4.8:1 on layer02 & dangerSurface; Light: >= 4.65:1 even on #D5D7DD chrome)
-    public static let danger = RGBA(hex: 0xFF5C52)
-    public static let dangerSurface = RGBA(hex: 0xFF5C52, a: 0.14)
-    public static let warning = RGBA(hex: 0xFF9F0A)
-    public static let success = RGBA(hex: 0x30D158)
+    // Status is also conveyed through text and symbols.
+    public static let danger = RGBA(gray: 0xDC)
+    public static let dangerSurface = RGBA(gray: 0xFF, a: 0.09)
+    public static let warning = RGBA(gray: 0xD2)
+    public static let success = RGBA(gray: 0xAD)
 
-    public static let dangerLight = RGBA(hex: 0xB32018)
-    public static let dangerSurfaceLight = RGBA(hex: 0xB32018, a: 0.10)
-    public static let warningLight = RGBA(hex: 0x994F00)
-    public static let successLight = RGBA(hex: 0x106C2B)
-
-    // Waveform dot tints (cool-neutral to match the monochrome palette)
-    public static let waveformDotDark = RGBA(hex: 0xEBEFF5)
-    public static let waveformDotLight = RGBA(hex: 0x4B5260)
+    public static let dangerLight = RGBA(gray: 0x2C)
+    public static let dangerSurfaceLight = RGBA(gray: 0x00, a: 0.08)
+    public static let warningLight = RGBA(gray: 0x40)
+    public static let successLight = RGBA(gray: 0x4F)
 }

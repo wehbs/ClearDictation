@@ -30,6 +30,9 @@ struct KeyboardUtilityLayout: Equatable, Sendable {
     let glyphPointSize: CGFloat
     let cornerRadius: CGFloat
 
+    // Size the symbol independently of the key frame and the other editing keys.
+    var globePointSize: CGFloat { 20 }
+
     /// Center X of the Globe keycap in `UIInputViewController.view`-local coordinates,
     /// or `nil` when the system provides its own Globe bar (`needsInputModeSwitchKey == false`).
     var globeCenterX: CGFloat? {

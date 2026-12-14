@@ -90,7 +90,7 @@ public struct DictationConfig: Codable, Equatable, Sendable {
 
 public enum ClearDictationPalette {
     public struct RGBA: Equatable, Sendable { ... }
-    // Shared cool-neutral dark & light RGBA color tokens (no SwiftUI/UIKit dependency)
+    // Shared grayscale dark & light RGBA color tokens (no SwiftUI/UIKit dependency)
 }
 
 public struct DictationHistoryItem: Codable, Identifiable, Equatable, Sendable {
@@ -191,6 +191,11 @@ On-device modules in `ClearDictationKit/Sources/ClearDictationKit/OnDevice/`:
 - `ApplePrivateCloudCleaner` (`PrivateCloudComputeLanguageModel`)
 - `AppleOnDeviceCleaner` (`SystemLanguageModel`)
 - `CohereNanoModelStore`, `CohereNanoInstaller`, `CohereNanoRuntime`, `CohereNanoFrontend`, `CohereNanoArchive`, `CohereNanoLoadGuard`, `CohereNanoLiveChunker`
+
+## UI Design Iteration
+- Review early UI concepts on the simulator at the default text size. Once Shamir approves a direction, check the full Dynamic Type range, including accessibility sizes. Test other sizes earlier only when requested or when fixing a text-scaling issue.
+- Keep the app surfaces, waveform and icon grayscale. Preserve iOS system colors for controls and status feedback, including green switches and red destructive actions. Check swipe actions against the app's white accent.
+- Keep the keyboard globe key in its native position across iPhone Duo poses. Size the symbol independently of the key frame, spacing, and touch target.
 
 ## Build & Verify
 ```sh

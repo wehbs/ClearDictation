@@ -94,6 +94,15 @@ struct KeyboardWebCaptureTests {
         """
     }
 
+    private func checkMeterCadence(peakCount: Int, chunkSizes: [Int]) {
+        // Check while live, before stop flushes a partial chunk. At most one
+        // additional reading can have arrived from the next half-filled buffer.
+        #expect(!chunkSizes.isEmpty)
+        #expect(chunkSizes.allSatisfy { $0 == 1_600 * MemoryLayout<Int16>.size })
+        let expected = chunkSizes.count * 2
+        #expect(peakCount == expected || peakCount == expected + 1)
+    }
+
     @Test("Start does not self-abort after startTimeoutTask cancels, produces audible 16 kHz WAV via AudioWorklet")
     func startLiveAndStopViaAudioWorklet() async throws {
         let host = makeHostContainer()
@@ -112,12 +121,14 @@ struct KeyboardWebCaptureTests {
 
         var didGoLive = false
         var peakCount = 0
+        var chunkSizes: [Int] = []
         var receivedError: String?
 
         try await capture.startCapture(
             onLive: { didGoLive = true },
             onLevel: { _ in peakCount += 1 },
-            onError: { receivedError = $0 }
+            onError: { receivedError = $0 },
+            onPCMChunk: { data, _ in chunkSizes.append(data.count) }
         )
 
         // Regression guard: `finishStart(.success)` cancels `startTimeoutTask`.
@@ -128,7 +139,7 @@ struct KeyboardWebCaptureTests {
         #expect(capture.isBusy == true)
         #expect(capture.debugCaptureGeneration == genAfterStart)
         #expect(didGoLive == true)
-        #expect(peakCount > 0)
+        checkMeterCadence(peakCount: peakCount, chunkSizes: chunkSizes)
 
         let result = try #require(await capture.stopCapture())
         defer { try? FileManager.default.removeItem(at: result.wavURL) }
@@ -161,16 +172,20 @@ struct KeyboardWebCaptureTests {
         #expect(workletUndefined == true)
 
         var didGoLive = false
+        var peakCount = 0
+        var chunkSizes: [Int] = []
         var receivedError: String?
         try await capture.startCapture(
             onLive: { didGoLive = true },
-            onLevel: { _ in },
-            onError: { receivedError = $0 }
+            onLevel: { _ in peakCount += 1 },
+            onError: { receivedError = $0 },
+            onPCMChunk: { data, _ in chunkSizes.append(data.count) }
         )
 
         try? await Task.sleep(for: .milliseconds(450))
         #expect(receivedError == nil)
         #expect(didGoLive == true)
+        checkMeterCadence(peakCount: peakCount, chunkSizes: chunkSizes)
 
         let result = try #require(await capture.stopCapture())
         defer { try? FileManager.default.removeItem(at: result.wavURL) }

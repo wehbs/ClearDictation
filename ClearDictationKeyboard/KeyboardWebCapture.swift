@@ -523,7 +523,7 @@ extension KeyboardWebCapture: WKScriptMessageHandler {
 
         // Ignore stale JS messages belonging to a superseded or cancelled capture generation.
         if let genNumber = payload["generation"] as? NSNumber {
-            if type != "pcm" {
+            if type != "pcm" && type != "level" {
                 Self.logger.notice("didReceive type=\(type, privacy: .public) msgGen=\(genNumber.uint64Value, privacy: .public) curGen=\(self.captureGeneration, privacy: .public) payload=\(String(describing: payload), privacy: .public)")
             }
             guard genNumber.uint64Value == captureGeneration else { return }
@@ -586,11 +586,12 @@ extension KeyboardWebCapture: WKScriptMessageHandler {
                 writer.append(pcm16Data: pcmData)
                 onPCMChunkCallback?(pcmData, writer.sampleRate)
             }
-            if isCapturing {
-                let peakDouble = (payload["peak"] as? Double) ?? 0
-                let clamped = Float(min(max(peakDouble, 0), 1))
-                onLevelCallback?(clamped)
-            }
+            // PCM carries the second half's peak. The midpoint message has no audio.
+            fallthrough
+
+        case "level":
+            guard isCapturing, let peak = payload["peak"] as? Double else { return }
+            onLevelCallback?(Float(min(max(peak, 0), 1)))
 
         case "stopped":
             finishStop()
@@ -790,7 +791,11 @@ private extension KeyboardWebCapture {
               if (abs > this.peak) this.peak = abs;
               const clamped = Math.max(-1, Math.min(1, sample));
               this.outBuffer[this.outIndex++] = clamped < 0 ? Math.round(clamped * 32768) : Math.round(clamped * 32767);
-              if (this.outIndex >= this.chunkSize) {
+              // Meter each half independently. Only the second peak travels with PCM.
+              if (this.outIndex === this.chunkSize / 2) {
+                this.port.postMessage({ type: 'level', peak: this.peak });
+                this.peak = 0;
+              } else if (this.outIndex >= this.chunkSize) {
                 const payload = this.outBuffer.slice(0, this.outIndex);
                 const peak = this.peak;
                 this.outIndex = 0;
@@ -1200,6 +1205,8 @@ private extension KeyboardWebCapture {
                 if (data.type === 'live') {
                   markFirstAudio();
                   post({ type: 'live' }, generation);
+                } else if (data.type === 'level') {
+                  post({ type: 'level', peak: data.peak }, generation);
                 } else if (data.type === 'chunk' && data.buffer) {
                   markFirstAudio();
                   postPCM(new Int16Array(data.buffer), data.peak, generation);
@@ -1219,7 +1226,8 @@ private extension KeyboardWebCapture {
               // Fallback for WebKit contexts where blob AudioWorklet modules stall or are unavailable.
               const ratio = targetCtx.sampleRate / outputRate;
               const invRatio = 1.0 / ratio;
-              const bufferFrames = targetCtx.sampleRate <= 24000 ? 1024 : 4096;
+              // Keep fallback callbacks within a 50 ms meter interval at common rates.
+              const bufferFrames = targetCtx.sampleRate >= 44100 ? 2048 : targetCtx.sampleRate >= 22050 ? 1024 : 512;
               const outBuffer = new Int16Array(CHUNK_SAMPLES);
               let outIndex = 0;
               let peak = 0;
@@ -1232,7 +1240,10 @@ private extension KeyboardWebCapture {
                 if (abs > peak) peak = abs;
                 const clamped = Math.max(-1, Math.min(1, sample));
                 outBuffer[outIndex++] = clamped < 0 ? Math.round(clamped * 32768) : Math.round(clamped * 32767);
-                if (outIndex >= CHUNK_SAMPLES) {
+                if (outIndex === CHUNK_SAMPLES / 2) {
+                  post({ type: 'level', peak }, generation);
+                  peak = 0;
+                } else if (outIndex >= CHUNK_SAMPLES) {
                   const payload = outBuffer.slice(0, outIndex);
                   const currentPeak = peak;
                   outIndex = 0;

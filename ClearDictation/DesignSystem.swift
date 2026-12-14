@@ -37,7 +37,7 @@ private extension UIColor {
 }
 
 enum AppTheme {
-    // System-adaptive cool-neutral palette (Light, Dark, Elevated Dark sheets, and Increase Contrast).
+    // System-adaptive grayscale palette (Light, Dark, Elevated Dark sheets, and Increase Contrast).
     static let bgDeep = Color(uiColor: .adaptive(
         light: ClearDictationPalette.bgDeepLight,
         dark: ClearDictationPalette.bgDeep,
@@ -98,27 +98,20 @@ enum AppTheme {
         dark: ClearDictationPalette.textContrastDark
     ))
 
-    static let danger = Color(uiColor: .adaptive(
-        light: ClearDictationPalette.dangerLight,
-        dark: ClearDictationPalette.danger
-    ))
-    static let dangerSurface = Color(uiColor: .adaptive(
-        light: ClearDictationPalette.dangerSurfaceLight,
-        dark: ClearDictationPalette.dangerSurface
-    ))
-    static let warning = Color(uiColor: .adaptive(
-        light: ClearDictationPalette.warningLight,
-        dark: ClearDictationPalette.warning
-    ))
-    static let success = Color(uiColor: .adaptive(
-        light: ClearDictationPalette.successLight,
-        dark: ClearDictationPalette.success
-    ))
+    static let danger = Color(uiColor: .systemRed)
+    static let dangerSurface = danger.opacity(0.10)
+    static let warning = Color(uiColor: .systemOrange)
+    static let success = Color(uiColor: .systemGreen)
 
-    static let cardRadius: CGFloat = 24
+    static let accent = Color(uiColor: .adaptive(
+        light: ClearDictationPalette.accentLight,
+        dark: ClearDictationPalette.accentDark
+    ))
+    static let cardRadius: CGFloat = 16
     static let controlRadius: CGFloat = 14
-    static let pageMargin: CGFloat = 16
+    static let pageMargin: CGFloat = 20
     static let maxColumnWidth: CGFloat = 500
+    static let editorDetents: Set<PresentationDetent> = [.height(490), .large]
 }
 
 enum AppMotion {
@@ -146,56 +139,25 @@ struct PlainActionButtonStyle: ButtonStyle {
     }
 }
 
-/// Simple geometric waveform glyph for Clear Dictation (scales with Dynamic Type).
-struct ClearDictationMark: View {
-    var color: Color = AppTheme.textBase
-    @ScaledMetric(relativeTo: .title3) private var size: CGFloat = 20
-
-    var body: some View {
-        Image(systemName: "waveform")
-            .font(.title3.weight(.semibold))
-            .foregroundStyle(color)
-            .frame(minWidth: size, minHeight: size)
-            .accessibilityHidden(true)
-    }
-}
-
-struct PlainStatusDot: View {
-    let color: Color
-    var size: CGFloat = 7
-
-    var body: some View {
-        Circle()
-            .fill(color)
-            .frame(width: size, height: size)
-            .accessibilityHidden(true)
-    }
-}
-
-/// Adaptive rounded card (`bgBase`, 24 pt continuous corners matching iOS 27 grouped lists)
-/// with a crisp hairline stroke that strengthens automatically when Increase Contrast is enabled.
+/// Group related controls on one surface. Avoid outlining every section.
 struct PlainCard<Content: View>: View {
-    @Environment(\.displayScale) private var displayScale
-    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
+    @Environment(\.colorSchemeContrast) private var contrast
     @ViewBuilder var content: Content
 
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: AppTheme.cardRadius, style: .continuous)
-        let strokeWidth: CGFloat = colorSchemeContrast == .increased ? 1.0 : (1.0 / max(displayScale, 1.0))
-
         VStack(alignment: .leading, spacing: 0) {
             content
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(AppTheme.bgBase, in: shape)
         .clipShape(shape)
-        .overlay(
-            shape
-                .strokeBorder(
-                    colorSchemeContrast == .increased ? AppTheme.borderStrong : AppTheme.borderWeak,
-                    lineWidth: strokeWidth
-                )
-        )
+        .overlay {
+            if contrast == .increased {
+                shape.strokeBorder(AppTheme.borderStrong)
+                    .allowsHitTesting(false)
+            }
+        }
     }
 }
 
@@ -216,9 +178,9 @@ struct PlainSectionHeader: View {
 
     var body: some View {
         Text(title)
-            .font(.subheadline.weight(.medium))
-            .foregroundStyle(AppTheme.textMuted)
-            .padding(.leading, 16)
+            .font(.headline)
+            .foregroundStyle(AppTheme.textBase)
+            .padding(.leading, 2)
             .padding(.top, 10)
             .padding(.bottom, 2)
             .accessibilityAddTraits(.isHeader)
@@ -238,56 +200,20 @@ struct PlainSectionFooter: View {
     }
 }
 
-/// Single clean 54 pt navigation or action row inside a `PlainCard`.
-/// Displays an accessible text status alongside any badge color so status is never color-only,
-/// and adapts cleanly at Accessibility Dynamic Type sizes.
 struct PlainLinkRow: View {
-    let title: String
+    let title: LocalizedStringKey
     let icon: String
-    var trailingIcon: String = "chevron.right"
-    var badgeColor: Color? = nil
-    var statusText: String? = nil
-
-    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
-    @ScaledMetric(relativeTo: .body) private var iconWidth: CGFloat = 24
-    @ScaledMetric(relativeTo: .body) private var minHeight: CGFloat = 54
+    var trailingIcon = "chevron.right"
 
     var body: some View {
         HStack(spacing: 12) {
             Image(systemName: icon)
-                .font(.body)
+                .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
                 .foregroundStyle(AppTheme.textMuted)
-                .frame(width: iconWidth, alignment: .center)
+                .frame(width: 24)
                 .accessibilityHidden(true)
-
-            if dynamicTypeSize.isAccessibilitySize {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(title)
-                        .font(.body)
-                        .foregroundStyle(AppTheme.textBase)
-
-                    if let statusText, !statusText.isEmpty {
-                        statusBadge(text: statusText)
-                    }
-                }
-            } else {
-                Text(title)
-                    .font(.body)
-                    .foregroundStyle(AppTheme.textBase)
-
-                Spacer(minLength: 8)
-
-                if let statusText, !statusText.isEmpty {
-                    statusBadge(text: statusText)
-                } else if let badgeColor {
-                    PlainStatusDot(color: badgeColor, size: 7)
-                }
-            }
-
-            if dynamicTypeSize.isAccessibilitySize {
-                Spacer(minLength: 8)
-            }
-
+            Text(title).foregroundStyle(AppTheme.textBase)
+            Spacer(minLength: 8)
             Image(systemName: trailingIcon)
                 .font(.footnote.weight(.semibold))
                 .foregroundStyle(AppTheme.textFaint)
@@ -295,33 +221,32 @@ struct PlainLinkRow: View {
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 10)
-        .frame(minHeight: minHeight)
+        .frame(minHeight: 54)
         .contentShape(Rectangle())
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel(title)
-        .accessibilityValue(statusText ?? "")
-    }
-
-    private func statusBadge(text: String) -> some View {
-        HStack(spacing: 5) {
-            if let badgeColor {
-                PlainStatusDot(color: badgeColor, size: 7)
-            }
-            Text(text)
-                .font(.footnote.weight(.medium))
-                .foregroundStyle(badgeColor ?? AppTheme.textMuted)
-                .lineLimit(dynamicTypeSize.isAccessibilitySize ? 2 : 1)
-        }
     }
 }
 
-/// Standard single-column settings/subpage scaffold.
-/// Leaves navigation bar background unmanaged so iOS 27 Liquid Glass and scroll edge effects apply natively.
 struct PlainPageScaffold<Content: View>: View {
     let title: String
+    var onClose: (() -> Void)?
     @ViewBuilder var content: Content
 
     var body: some View {
+        if let onClose {
+            NavigationStack {
+                page
+                    .toolbar {
+                        ToolbarItem(placement: .cancellationAction) {
+                            Button(role: .close, action: onClose)
+                        }
+                    }
+            }
+        } else {
+            page
+        }
+    }
+
+    private var page: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 12) {
                 content
@@ -329,7 +254,7 @@ struct PlainPageScaffold<Content: View>: View {
             .frame(maxWidth: AppTheme.maxColumnWidth, alignment: .leading)
             .padding(.horizontal, AppTheme.pageMargin)
             .padding(.top, 8)
-            .padding(.bottom, 32)
+            .padding(.bottom, 24)
             .frame(maxWidth: .infinity)
         }
         .scrollBounceBehavior(.basedOnSize)
@@ -340,8 +265,51 @@ struct PlainPageScaffold<Content: View>: View {
     }
 }
 
-struct PlainPrimaryButtonLabel: View {
+struct EditorPage<Content: View>: View {
     let title: String
+    var actionTitle: LocalizedStringKey = "Save"
+    let canSave: Bool
+    var hasUnsavedChanges = false
+    let onSave: () -> Void
+    @ViewBuilder var content: Content
+    @Environment(\.dismiss) private var dismiss
+    @State private var confirmDiscard = false
+
+    var body: some View {
+        PlainPageScaffold(title: title, onClose: close) {
+            content
+        }
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+            Button {
+                onSave()
+                dismiss()
+            } label: {
+                PlainPrimaryButtonLabel(title: actionTitle)
+            }
+            .buttonStyle(PlainActionButtonStyle())
+            .disabled(!canSave)
+            .opacity(canSave ? 1 : 0.45)
+            .frame(maxWidth: AppTheme.maxColumnWidth)
+            .padding(.horizontal, AppTheme.pageMargin)
+            .padding(.vertical, 8)
+            .frame(maxWidth: .infinity)
+            .background(AppTheme.bgDeep)
+        }
+        .interactiveDismissDisabled(hasUnsavedChanges)
+        .confirmationDialog("Discard unsaved changes?", isPresented: $confirmDiscard, titleVisibility: .visible) {
+            Button("Discard Changes", role: .destructive) { dismiss() }
+            Button("Keep Editing", role: .cancel) {}
+        }
+    }
+
+    private func close() {
+        if hasUnsavedChanges { confirmDiscard = true }
+        else { dismiss() }
+    }
+}
+
+struct PlainPrimaryButtonLabel: View {
+    let title: LocalizedStringKey
     var icon: String? = nil
 
     var body: some View {
@@ -359,7 +327,7 @@ struct PlainPrimaryButtonLabel: View {
         .padding(.vertical, 12)
         .frame(maxWidth: .infinity, minHeight: 46)
         .background(
-            AppTheme.bgContrast,
+            AppTheme.accent,
             in: RoundedRectangle(cornerRadius: AppTheme.controlRadius, style: .continuous)
         )
     }
@@ -367,17 +335,21 @@ struct PlainPrimaryButtonLabel: View {
 
 struct PlainToastBanner: View {
     let message: String
-    var isError: Bool = false
-    var actionTitle: String? = nil
-    var onAction: (() -> Void)? = nil
+    let isError: Bool
+    let actionTitle: String?
+    let onAction: () -> Void
 
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
     var body: some View {
         let messageContent = HStack(alignment: dynamicTypeSize.isAccessibilitySize ? .top : .center, spacing: 10) {
-            PlainStatusDot(color: isError ? AppTheme.danger : AppTheme.success, size: 7)
-                .padding(.top, dynamicTypeSize.isAccessibilitySize ? 8 : 0)
+            if isError || actionTitle == nil || !dynamicTypeSize.isAccessibilitySize {
+                Image(systemName: isError ? "exclamationmark.triangle" : "checkmark")
+                    .font(.footnote.weight(.semibold))
+                    .foregroundStyle(isError ? AppTheme.danger : AppTheme.success)
+                    .accessibilityHidden(true)
+            }
             Text(message)
                 .font(.subheadline.weight(.medium))
                 .foregroundStyle(AppTheme.textBase)
@@ -387,12 +359,12 @@ struct PlainToastBanner: View {
         }
 
         let actionButton = Group {
-            if let actionTitle, let onAction {
+            if let actionTitle {
                 Button(action: onAction) {
                     Text(actionTitle)
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(AppTheme.textContrast)
-                        .padding(.horizontal, 14)
+                        .padding(.horizontal, dynamicTypeSize.isAccessibilitySize ? 10 : 14)
                         .padding(.vertical, 8)
                         .background(AppTheme.bgContrast, in: Capsule())
                         .frame(minHeight: dynamicTypeSize.isAccessibilitySize ? 44 : 36)
@@ -402,22 +374,27 @@ struct PlainToastBanner: View {
             }
         }
 
+        let inline = HStack(spacing: dynamicTypeSize.isAccessibilitySize ? 8 : 10) {
+            messageContent
+            actionButton
+        }
+
         Group {
             if dynamicTypeSize.isAccessibilitySize && actionTitle != nil {
-                VStack(alignment: .leading, spacing: 10) {
-                    messageContent
-                    actionButton
+                ViewThatFits(in: .horizontal) {
+                    inline.fixedSize()
+                    VStack(alignment: .leading, spacing: 10) {
+                        messageContent
+                        actionButton
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 }
-                .frame(maxWidth: .infinity, alignment: .leading)
             } else {
-                HStack(spacing: 10) {
-                    messageContent
-                    actionButton
-                }
+                inline
             }
         }
         .padding(.leading, 14)
-        .padding(.trailing, actionTitle != nil && !dynamicTypeSize.isAccessibilitySize ? 8 : 14)
+        .padding(.trailing, actionTitle != nil ? 8 : 14)
         .padding(.vertical, actionTitle != nil && !dynamicTypeSize.isAccessibilitySize ? 6 : 10)
         .background(
             AppTheme.layer02,
@@ -427,10 +404,201 @@ struct PlainToastBanner: View {
             RoundedRectangle(cornerRadius: 22, style: .continuous)
                 .strokeBorder(AppTheme.borderStrong, lineWidth: 1)
         )
+        .allowsHitTesting(actionTitle != nil)
         .shadow(
             color: Color.black.opacity(colorScheme == .dark ? 0.35 : 0.12),
             radius: 12,
             y: 6
         )
+    }
+}
+
+struct LibraryStart: View {
+    var title: LocalizedStringKey?
+    let action: LocalizedStringKey
+    var icon = "plus"
+    let onAction: () -> Void
+
+    var body: some View {
+        VStack(spacing: 18) {
+            if let title {
+                Text(title)
+                    .multilineTextAlignment(.center)
+                    .foregroundStyle(AppTheme.textMuted)
+            }
+            Button(action: onAction) {
+                Label(action, systemImage: icon)
+                    .font(.headline)
+                    .foregroundStyle(AppTheme.textContrast)
+                    .padding(.horizontal, 20)
+                    .padding(.vertical, 12)
+                    .background(AppTheme.accent, in: Capsule())
+            }
+            .buttonStyle(PlainActionButtonStyle())
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.vertical, 60)
+    }
+}
+
+struct LibraryRowLabel: View {
+    let title: String
+    let detail: String
+    var showsChevron = true
+
+    @ScaledMetric(relativeTo: .body) private var minimumHeight: CGFloat = 44
+
+    private func preview(_ text: String) -> Text {
+        Text(text.split(whereSeparator: \.isNewline).joined(separator: " "))
+    }
+
+    private var titleLabel: some View {
+        preview(title)
+            .font(.body.weight(.medium))
+            .foregroundStyle(AppTheme.textBase)
+    }
+
+    private func twoLines(_ subtitle: String) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            titleLabel
+            preview(subtitle)
+                .font(.footnote)
+                .foregroundStyle(AppTheme.textMuted)
+        }
+    }
+
+    var body: some View {
+        HStack(spacing: 12) {
+            Group {
+                if detail.isEmpty {
+                    // Reserve the real two-line height even when it exceeds the scaled minimum.
+                    twoLines(" ")
+                        .hidden()
+                        .overlay(alignment: .leading) { titleLabel }
+                } else {
+                    twoLines(detail)
+                }
+            }
+            .lineLimit(1)
+            .truncationMode(.tail)
+            .frame(maxWidth: .infinity, alignment: .leading)
+
+            if showsChevron {
+                Image(systemName: "chevron.right")
+                    .font(.footnote.weight(.semibold))
+                    .foregroundStyle(AppTheme.textFaint)
+                    .accessibilityHidden(true)
+            }
+        }
+        .frame(minHeight: minimumHeight)
+        .contentShape(Rectangle())
+    }
+}
+
+struct LibraryMessage: View {
+    let text: LocalizedStringKey
+
+    var body: some View {
+        Text(text)
+            .font(.body)
+            .foregroundStyle(AppTheme.textMuted)
+            .multilineTextAlignment(.center)
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 30)
+    }
+}
+
+extension View {
+    func swipeToDelete(perform action: @escaping () -> Void) -> some View {
+        swipeActions(edge: .trailing, allowsFullSwipe: true) {
+            // The navigation stack's white tint otherwise hides the white trash symbol.
+            Button("Delete", systemImage: "trash", role: .destructive, action: action)
+                .tint(AppTheme.danger)
+        }
+    }
+}
+
+struct LibraryPage<Rows: View>: View {
+    let title: String
+    @ViewBuilder var rows: Rows
+    // Leave a small outer margin so the Duo's side rail doesn't absorb the list's trailing inset.
+    private let listInset: CGFloat = 16
+
+    var body: some View {
+        List { rows }
+            .listStyle(.insetGrouped)
+            .listSectionSpacing(16)
+            .scrollContentBackground(.hidden)
+            .scrollDismissesKeyboard(.interactively)
+            .contentMargins(.top, 12, for: .scrollContent)
+            .contentMargins(.horizontal, listInset, for: .scrollContent)
+            .frame(maxWidth: AppTheme.maxColumnWidth + 2 * listInset)
+            .padding(.horizontal, AppTheme.pageMargin - listInset)
+            .background(AppTheme.bgDeep.ignoresSafeArea())
+            .navigationTitle(title)
+            .navigationBarTitleDisplayMode(.inline)
+    }
+}
+
+struct LibrarySearch: View {
+    @Binding var text: String
+    let prompt: String
+    @FocusState private var focused: Bool
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "magnifyingglass")
+                .foregroundStyle(AppTheme.textMuted)
+                .accessibilityHidden(true)
+            TextField("", text: $text, prompt: Text(prompt).foregroundStyle(AppTheme.textFaint))
+                .focused($focused)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+                .submitLabel(.search)
+                .onSubmit { focused = false }
+                .accessibilityLabel(prompt)
+            if !text.isEmpty {
+                Button {
+                    text = ""
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .foregroundStyle(AppTheme.textMuted)
+                        .frame(width: 44, height: 44)
+                }
+                .accessibilityLabel("Clear search")
+            }
+        }
+        .padding(.leading, 14)
+        .frame(minHeight: 44)
+        .background(AppTheme.bgBase, in: RoundedRectangle(cornerRadius: AppTheme.controlRadius))
+        .buttonStyle(.borderless)
+        .listRowInsets(EdgeInsets())
+        .listRowBackground(Color.clear)
+        .listRowSeparator(.hidden)
+    }
+}
+
+struct LibraryTemplateMenu: View {
+    let title: LocalizedStringKey
+    let template: ClearDictTemplate?
+    let onImport: () -> Void
+
+    var body: some View {
+        Menu(title, systemImage: "ellipsis") {
+            Button("Import…", systemImage: "square.and.arrow.down", action: onImport)
+                .accessibilityLabel("Import Template")
+            if let template {
+                ShareLink(
+                    item: ShareableClearDictTemplate(template: template),
+                    preview: SharePreview(
+                        template.suggestedFileName,
+                        image: Image(systemName: template.kind == .snippets ? "text.quote" : "text.book.closed")
+                    )
+                ) {
+                    Label(template.kind == .snippets ? "Share Snippets" : "Share Dictionary", systemImage: "square.and.arrow.up")
+                }
+                .accessibilityLabel(template.kind == .snippets ? "Share All Snippets" : "Share \(template.name) Dictionary")
+            }
+        }
     }
 }
