@@ -15,7 +15,6 @@ struct SnippetsView: View {
     }
 
     @Bindable var viewModel: AppViewModel
-    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
     @State private var searchText = ""
     @State private var activeSheet: ActiveSheet?
@@ -52,25 +51,7 @@ struct SnippetsView: View {
                         Button {
                             activeSheet = .editSnippet(snippet)
                         } label: {
-                            HStack(spacing: 12) {
-                                VStack(alignment: .leading, spacing: 3) {
-                                    Text(snippet.trigger)
-                                        .font(.body.weight(.medium))
-                                        .foregroundStyle(AppTheme.textBase)
-                                    Text(snippet.expansion)
-                                        .font(.footnote)
-                                        .foregroundStyle(AppTheme.textMuted)
-                                        .lineLimit(dynamicTypeSize.isAccessibilitySize ? 4 : 2)
-                                        .multilineTextAlignment(.leading)
-                                }
-                                Spacer(minLength: 8)
-                                Image(systemName: "chevron.right")
-                                    .font(.footnote.weight(.semibold))
-                                    .foregroundStyle(AppTheme.textFaint)
-                                    .accessibilityHidden(true)
-                            }
-                            .padding(.vertical, 4)
-                            .contentShape(Rectangle())
+                            LibraryRowLabel(title: snippet.trigger, detail: snippet.expansion)
                         }
                         .buttonStyle(PlainRowButtonStyle())
                         .swipeToDelete {

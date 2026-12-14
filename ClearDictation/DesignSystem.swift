@@ -433,6 +433,45 @@ struct LibraryStart: View {
     }
 }
 
+struct LibraryRowLabel: View {
+    let title: String
+    let detail: String
+    var showsChevron = true
+
+    @ScaledMetric(relativeTo: .body) private var minimumHeight: CGFloat = 44
+
+    private func preview(_ text: String) -> Text {
+        Text(text.split(whereSeparator: \.isNewline).joined(separator: " "))
+    }
+
+    var body: some View {
+        HStack(spacing: 12) {
+            VStack(alignment: .leading, spacing: 3) {
+                preview(title)
+                    .font(.body.weight(.medium))
+                    .foregroundStyle(AppTheme.textBase)
+                if !detail.isEmpty {
+                    preview(detail)
+                        .font(.footnote)
+                        .foregroundStyle(AppTheme.textMuted)
+                }
+            }
+            .lineLimit(1)
+            .truncationMode(.tail)
+            .frame(maxWidth: .infinity, alignment: .leading)
+
+            if showsChevron {
+                Image(systemName: "chevron.right")
+                    .font(.footnote.weight(.semibold))
+                    .foregroundStyle(AppTheme.textFaint)
+                    .accessibilityHidden(true)
+            }
+        }
+        .frame(minHeight: minimumHeight)
+        .contentShape(Rectangle())
+    }
+}
+
 struct LibraryMessage: View {
     let text: LocalizedStringKey
 

@@ -40,6 +40,7 @@
 		EBABD89B98003E23F9ECCEB5 /* KeyboardViewModelTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 626DB0EB1769A3D546EB4873 /* KeyboardViewModelTests.swift */; };
 		F296A8336AF38CDE834805DA /* DesignSystem.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1A53D720B305B1D01B69E275 /* DesignSystem.swift */; };
 		F446FAD543E8E298B04631F8 /* PrivacyInfo.xcprivacy in Resources */ = {isa = PBXBuildFile; fileRef = 5C71475D965ABCC395A29E34 /* PrivacyInfo.xcprivacy */; };
+		F6C4C99598963051E5E304DC /* LibraryRowTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 500E4927B95B552859116408 /* LibraryRowTests.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -84,6 +85,7 @@
 		49C2D4FF34CF5632F983AF1B /* HomeView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HomeView.swift; sourceTree = "<group>"; };
 		4BDD13041B4F3D4F93FE8E5E /* ClearDictationKit */ = {isa = PBXFileReference; lastKnownFileType = folder; name = ClearDictationKit; path = ClearDictationKit; sourceTree = SOURCE_ROOT; };
 		4FF2A961AB5EC266ED4BEDFF /* AppViewModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppViewModel.swift; sourceTree = "<group>"; };
+		500E4927B95B552859116408 /* LibraryRowTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LibraryRowTests.swift; sourceTree = "<group>"; };
 		5691E554FE619829A67A604A /* SnippetsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SnippetsView.swift; sourceTree = "<group>"; };
 		5C71475D965ABCC395A29E34 /* PrivacyInfo.xcprivacy */ = {isa = PBXFileReference; path = PrivacyInfo.xcprivacy; sourceTree = "<group>"; };
 		626DB0EB1769A3D546EB4873 /* KeyboardViewModelTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KeyboardViewModelTests.swift; sourceTree = "<group>"; };
@@ -142,6 +144,7 @@
 				C6D106CDB01ADB37C42FFD5D /* KeyboardLocalSTTRunnerTests.swift */,
 				626DB0EB1769A3D546EB4873 /* KeyboardViewModelTests.swift */,
 				E2FD42708BCE5FDD7747721A /* KeyboardWebCaptureTests.swift */,
+				500E4927B95B552859116408 /* LibraryRowTests.swift */,
 			);
 			path = ClearDictationTests;
 			sourceTree = "<group>";
@@ -399,6 +402,7 @@
 				EBABD89B98003E23F9ECCEB5 /* KeyboardViewModelTests.swift in Sources */,
 				960D4BC6881B5C4BFC392577 /* KeyboardWebCapture.swift in Sources */,
 				1E8AD07803662BE1289193D9 /* KeyboardWebCaptureTests.swift in Sources */,
+				F6C4C99598963051E5E304DC /* LibraryRowTests.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

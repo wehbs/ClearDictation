@@ -641,18 +641,11 @@ struct HistoryPage: View {
                 } else {
                     ForEach(recordings) { item in
                         NavigationLink(value: AppRoute.historyDetail(item.id)) {
-                            VStack(alignment: .leading, spacing: 6) {
-                                Text(item.cleanedText)
-                                    .font(.body)
-                                    .foregroundStyle(AppTheme.textBase)
-                                    .lineLimit(3)
-                                    .multilineTextAlignment(.leading)
-
-                                Text(item.createdAt, format: .dateTime.month(.abbreviated).day().hour().minute())
-                                    .font(.footnote)
-                                    .foregroundStyle(AppTheme.textMuted)
-                            }
-                            .padding(.vertical, 4)
+                            LibraryRowLabel(
+                                title: item.cleanedText,
+                                detail: item.createdAt.formatted(.dateTime.month(.abbreviated).day().hour().minute()),
+                                showsChevron: false
+                            )
                         }
                         .swipeToDelete {
                             viewModel.deleteHistoryItem(item)

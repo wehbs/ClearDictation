@@ -147,7 +147,6 @@ struct DictionaryView: View {
     }
 
     @Bindable var viewModel: AppViewModel
-    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
     @State private var searchText = ""
     @State private var activeSheet: ActiveSheet?
@@ -364,27 +363,7 @@ struct DictionaryView: View {
                     Button {
                         activeSheet = .editWord(DictionaryEntryItem(term: entry.term, rule: entry.rule))
                     } label: {
-                        HStack(spacing: 12) {
-                            VStack(alignment: .leading, spacing: 3) {
-                                Text(entry.term)
-                                    .font(.body.weight(.medium))
-                                    .foregroundStyle(AppTheme.textBase)
-                                if !entry.rule.isEmpty {
-                                    Text(entry.rule)
-                                        .font(.footnote)
-                                        .foregroundStyle(AppTheme.textMuted)
-                                        .lineLimit(dynamicTypeSize.isAccessibilitySize ? 4 : 2)
-                                        .multilineTextAlignment(.leading)
-                                }
-                            }
-                            Spacer(minLength: 8)
-                            Image(systemName: "chevron.right")
-                                .font(.footnote.weight(.semibold))
-                                .foregroundStyle(AppTheme.textFaint)
-                                .accessibilityHidden(true)
-                        }
-                        .padding(.vertical, 4)
-                        .contentShape(Rectangle())
+                        LibraryRowLabel(title: entry.term, detail: entry.rule)
                     }
                     .buttonStyle(PlainRowButtonStyle())
                     .swipeToDelete {
