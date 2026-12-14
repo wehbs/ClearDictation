@@ -260,6 +260,9 @@ public enum CohereNanoModelStore {
     /// - Transcription spike (~16 MB) + margin (8 MB) + ~128 KB/s audio working headroom.
     public static let minimumKeyboardProcessLimit: UInt64 = 131 << 20
     public static let minimumKeyboardLoadHeadroom: UInt64 = 58 << 20
+    /// Free headroom (`72 MB`) above which the keyboard overlaps Cohere Nano warm-up immediately
+    /// alongside `WKWebView` boot instead of waiting for page load.
+    public static let minimumKeyboardParallelWarmupHeadroom: UInt64 = 72 << 20
     public static let minimumKeyboardTranscribeHeadroom: UInt64 = 24 << 20
     public static let keyboardAudioCostPerSecondBytes: UInt64 = (1 << 20) / 8
     /// Single encoder/decoder window ceiling for Cohere Nano (`CohereNanoRuntime` chunks longer audio into `<= 30 s` windows).
@@ -349,6 +352,26 @@ public enum CohereNanoModelStore {
         // iOS device, `footprint > 0 && available == 0` means the process is at/over its Jetsam cap.
         guard !(mem.footprint == 0 && mem.available == 0) else { return true }
         return mem.limit >= minimumKeyboardProcessLimit && mem.available >= minimumKeyboardLoadHeadroom
+    }
+
+    /// True when the keyboard has enough headroom (`>= 72 MB` free) to kick off Cohere Nano
+    /// warm-up immediately alongside `WKWebView` prewarm without risking peak-RAM overlap.
+    public static func allowsParallelKeyboardWarmup(
+        snapshot: KeyboardMemorySnapshot? = nil
+    ) -> Bool {
+        let mem: KeyboardMemorySnapshot
+        if let snapshot {
+            mem = snapshot
+        } else {
+            #if os(macOS) || targetEnvironment(simulator)
+            return true
+            #else
+            mem = .current()
+            #endif
+        }
+        guard !(mem.footprint == 0 && mem.available == 0) else { return true }
+        return mem.limit >= minimumKeyboardProcessLimit
+            && mem.available >= minimumKeyboardParallelWarmupHeadroom
     }
 
     /// True when a single-window recording (`<= 35 s`) can safely run through Cohere Nano inside the keyboard.

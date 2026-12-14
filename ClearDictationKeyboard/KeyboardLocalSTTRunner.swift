@@ -51,6 +51,19 @@ final class KeyboardLocalSTTRunner {
     private var lastMemoryWarningAt: Date?
     private var usedAppleSpeechInProcess = false
 
+    private(set) var isLoadingCohereNano = false
+    private(set) var cohereLoadStartedAt: Date?
+    var onLoadStateChanged: (@MainActor (Bool, Date?) -> Void)?
+
+    private func updateLoadState(isLoading: Bool, startedAt: Date?) {
+        let changed = (isLoadingCohereNano != isLoading) || (cohereLoadStartedAt != startedAt)
+        isLoadingCohereNano = isLoading
+        cohereLoadStartedAt = startedAt
+        if changed {
+            onLoadStateChanged?(isLoading, startedAt)
+        }
+    }
+
     func warmUpIfNeeded(for engine: TranscriptionEngine) {
         noteLaunchOnce()
         guard engine == .cohereNano else {
@@ -111,6 +124,7 @@ final class KeyboardLocalSTTRunner {
         loadGeneration &+= 1
         let activeGen = loadGeneration
         let startedAt = Date()
+        updateLoadState(isLoading: true, startedAt: startedAt)
         let guardCopy = loadGuard
 
         let priorLoadWork = lastLoadWorkTask
@@ -197,6 +211,7 @@ final class KeyboardLocalSTTRunner {
             defer {
                 if let self, self.loadGeneration == activeGen {
                     self.loadTask = nil
+                    self.updateLoadState(isLoading: false, startedAt: nil)
                     self.resumeAllLoadWaiters()
                 }
             }
@@ -263,6 +278,7 @@ final class KeyboardLocalSTTRunner {
         loadGeneration &+= 1
         loadTask?.cancel()
         loadTask = nil
+        updateLoadState(isLoading: false, startedAt: nil)
         resumeAllLoadWaiters()
         cancelLiveTranscription()
         if isTranscribing {
@@ -635,6 +651,7 @@ final class KeyboardLocalSTTRunner {
         loadGeneration &+= 1
         loadTask?.cancel()
         loadTask = nil
+        updateLoadState(isLoading: false, startedAt: nil)
         resumeAllLoadWaiters()
         setAsideInProcess = false
         lastLoadError = nil

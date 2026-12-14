@@ -495,7 +495,7 @@ struct SettingsPage: View {
         case .preparing:
             return "Preparing speech model…"
         case .warmingNeuralEngine:
-            return "Optimizing for this iPhone (one-time)…"
+            return "Verifying Neural Engine…"
         case .ready(let bytesOnDisk, let aneWarmed):
             let size = ByteCountFormatter.string(fromByteCount: max(bytesOnDisk, CohereNanoModelStore.release.bytes), countStyle: .file)
             if !localModels.isKeyboardHardwareEligible {

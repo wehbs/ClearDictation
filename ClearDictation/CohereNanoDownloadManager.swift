@@ -171,18 +171,12 @@ final class CohereNanoDownloadManager {
         beginBackgroundWork(name: "ClearDictation.CohereNanoWarmup")
 
         downloadTask = Task.detached(priority: .userInitiated) { [weak self] in
-            // Load once in the full companion app at user-initiated QoS so foreground ANE plan
-            // compilation finishes promptly and the keyboard extension never has to double-load.
-            let warmed: Bool = autoreleasepool {
-                do {
-                    _ = try CohereNanoRuntime(installed: installed)
-                    return true
-                } catch {
-                    return false
-                }
-            }
+            // Verify Neural Engine eligibility via lightweight MLComputePlan (~1 s) without
+            // compiling a duplicate 349 MB E5RT cache inside the companion app's own sandbox
+            // (which the keyboard extension's separate sandbox cannot read and which would
+            // contend on `aned` if the user opens Scratchpad immediately).
             let aneVerified: Bool
-            if warmed, !Task.isCancelled {
+            if !Task.isCancelled {
                 aneVerified = await Self.plansNeuralEngine(installed.encoder)
             } else {
                 aneVerified = false
@@ -280,16 +274,8 @@ final class CohereNanoDownloadManager {
                     guard let self, self.generation == activeGen else { return }
                     self.state = .warmingNeuralEngine
                 }
-                let warmed: Bool = autoreleasepool {
-                    do {
-                        _ = try CohereNanoRuntime(installed: installed)
-                        return true
-                    } catch {
-                        return false
-                    }
-                }
                 let aneVerified: Bool
-                if warmed, !Task.isCancelled {
+                if !Task.isCancelled {
                     aneVerified = await Self.plansNeuralEngine(installed.encoder)
                 } else {
                     aneVerified = false

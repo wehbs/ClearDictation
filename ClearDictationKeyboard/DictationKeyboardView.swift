@@ -172,10 +172,22 @@ struct DictationKeyboardView: View {
             }
 
         case .transcribing:
-            Text("Transcribing…")
-                .font(.footnote.weight(.medium))
-                .foregroundStyle(p.textMuted)
-                .lineLimit(1)
+            if let warmupStart = viewModel.speechModelWarmupStartedAt,
+               viewModel.config.transcriptionEngine == .cohereNano,
+               !viewModel.config.provider.usesDirectAudio {
+                TimelineView(.periodic(from: warmupStart, by: 1.0)) { context in
+                    let elapsed = context.date.timeIntervalSince(warmupStart)
+                    Text(elapsed >= 4.0 ? "Optimizing speech model…" : "Loading speech model…")
+                        .font(.footnote.weight(.medium))
+                        .foregroundStyle(p.textMuted)
+                        .lineLimit(1)
+                }
+            } else {
+                Text("Transcribing…")
+                    .font(.footnote.weight(.medium))
+                    .foregroundStyle(p.textMuted)
+                    .lineLimit(1)
+            }
 
         case .cleaningUp:
             Text("Cleaning up…")
@@ -443,13 +455,29 @@ struct DictationKeyboardView: View {
 
             // Keep the touch target mounted until the drag ends, even when
             // recording controls replace the idle label beneath the finger.
-            HStack(spacing: 14) {
-                VoiceTrace()
-                    .frame(height: 30)
-                Label(setup ? "Set Up" : "Dictate", systemImage: setup ? "gearshape" : "mic.fill")
-                    .font(.body.weight(.semibold))
-                    .foregroundStyle(p.textBase)
-                    .fixedSize()
+            VStack(spacing: 4) {
+                HStack(spacing: 14) {
+                    VoiceTrace()
+                        .frame(height: 30)
+                    Label(setup ? "Set Up" : "Dictate", systemImage: setup ? "gearshape" : "mic.fill")
+                        .font(.body.weight(.semibold))
+                        .foregroundStyle(p.textBase)
+                        .fixedSize()
+                }
+                if !setup,
+                   viewModel.showIdleWarmupHint,
+                   viewModel.config.transcriptionEngine == .cohereNano,
+                   !viewModel.config.provider.usesDirectAudio {
+                    HStack(spacing: 5) {
+                        ProgressView()
+                            .controlSize(.mini)
+                            .tint(nil)
+                        Text("Preparing speech model…")
+                            .font(.caption)
+                            .foregroundStyle(p.textMuted)
+                            .lineLimit(1)
+                    }
+                }
             }
             .padding(.horizontal, 16)
             .frame(maxWidth: .infinity, maxHeight: .infinity)

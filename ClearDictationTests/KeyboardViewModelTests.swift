@@ -1282,6 +1282,43 @@ struct KeyboardViewModelTests {
         #expect(timeoutVM.canRetryLastCapture == true)
         timeoutVM.teardown()
     }
+
+    @Test("KeyboardViewModel delays idle warm-up hint to avoid warm-load flicker and clears immediately when ready")
+    func keyboardWarmupHintLifecycle() async throws {
+        let suite = "test.cleardictation.kb.warmup.\(UUID().uuidString)"
+        let store = DictationSettingsStore(suiteName: suite)
+        defer { UserDefaults.standard.removePersistentDomain(forName: suite) }
+
+        let vm = KeyboardViewModel(
+            settingsStore: store,
+            webCapture: MockAudioCapture(),
+            localTranscriber: { _, _ in "ok" },
+            idleWarmupHintDelay: .milliseconds(60)
+        )
+
+        // Fast warm load (< delay) never flashes the idle warm-up hint.
+        let fastStart = Date()
+        vm.updateSpeechModelWarmupState(isLoading: true, startedAt: fastStart)
+        #expect(vm.speechModelWarmupStartedAt == fastStart)
+        #expect(vm.showIdleWarmupHint == false)
+        try await Task.sleep(for: .milliseconds(15))
+        vm.updateSpeechModelWarmupState(isLoading: false, startedAt: nil)
+        try await Task.sleep(for: .milliseconds(75))
+        #expect(vm.speechModelWarmupStartedAt == nil)
+        #expect(vm.showIdleWarmupHint == false)
+
+        // Slow cold E5RT compile (>= delay) shows the idle hint and clears immediately once ready.
+        let coldStart = Date()
+        vm.updateSpeechModelWarmupState(isLoading: true, startedAt: coldStart)
+        #expect(vm.showIdleWarmupHint == false)
+        try await Task.sleep(for: .milliseconds(100))
+        #expect(vm.speechModelWarmupStartedAt == coldStart)
+        #expect(vm.showIdleWarmupHint == true)
+
+        vm.updateSpeechModelWarmupState(isLoading: false, startedAt: nil)
+        #expect(vm.speechModelWarmupStartedAt == nil)
+        #expect(vm.showIdleWarmupHint == false)
+    }
 }
 
 @Suite("AppViewModel")
