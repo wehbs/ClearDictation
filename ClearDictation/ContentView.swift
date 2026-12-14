@@ -13,6 +13,11 @@ struct ContentView: View {
                     switch route {
                     case .settings:
                         SettingsPage(viewModel: viewModel)
+                    case .historySettings:
+                        ScrollViewReader { scroll in
+                            SettingsPage(viewModel: viewModel)
+                                .onAppear { scroll.scrollTo(route, anchor: .center) }
+                        }
                     case .licenses:
                         ThirdPartyLicensesPage()
                     case .dictionary:

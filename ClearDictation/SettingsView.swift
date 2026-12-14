@@ -96,11 +96,7 @@ struct SettingsPage: View {
                 {
                     PlainDivider()
 
-                    Toggle("Clean Up Offline on iPhone", isOn: $viewModel.config.fallbackToAppleOnDeviceCleanup)
-                        .foregroundStyle(AppTheme.textBase)
-                        .tint(nil)
-                        .padding(.horizontal, 16)
-                        .padding(.vertical, 12)
+                    settingsToggle("Clean Up Offline on iPhone", isOn: $viewModel.config.fallbackToAppleOnDeviceCleanup)
 
                     if viewModel.config.fallbackToAppleOnDeviceCleanup && !viewModel.appleAvailability.isAvailable {
                         PlainDivider()
@@ -170,19 +166,16 @@ struct SettingsPage: View {
             PlainSectionHeader(title: "Keyboard")
 
             PlainCard {
-                Toggle("Record When Keyboard Opens", isOn: $viewModel.config.autoStartOnOpen)
-                    .foregroundStyle(AppTheme.textBase)
-                    .tint(nil)
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 12)
+                settingsToggle("Record When Keyboard Opens", isOn: $viewModel.config.autoStartOnOpen)
 
                 PlainDivider()
 
-                Toggle("Haptics", isOn: $viewModel.config.hapticsEnabled)
-                    .foregroundStyle(AppTheme.textBase)
-                    .tint(nil)
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 12)
+                settingsToggle("Save Dictation History", isOn: $viewModel.config.saveHistory)
+                    .id(AppRoute.historySettings)
+
+                PlainDivider()
+
+                settingsToggle("Haptics", isOn: $viewModel.config.hapticsEnabled)
             }
 
             PlainCard {
@@ -255,6 +248,14 @@ struct SettingsPage: View {
     }
 
     // MARK: - Adaptive Row Builders
+
+    private func settingsToggle(_ title: LocalizedStringKey, isOn: Binding<Bool>) -> some View {
+        Toggle(title, isOn: isOn)
+            .foregroundStyle(AppTheme.textBase)
+            .tint(nil)
+            .padding(.horizontal, 16)
+            .padding(.vertical, 12)
+    }
 
     private func menuPickerLabel(_ value: String) -> some View {
         HStack(spacing: 6) {
@@ -686,11 +687,9 @@ struct HistoryPage: View {
             .listRowSeparatorTint(AppTheme.borderWeak)
         }
         .toolbar {
-            ToolbarItem(placement: .primaryAction) {
-                Menu("History Options", systemImage: "ellipsis") {
-                    Toggle("Save on This iPhone", isOn: $viewModel.config.saveHistory)
-                    if searchText.isEmpty && !viewModel.history.isEmpty {
-                        Divider()
+            if searchText.isEmpty && !viewModel.history.isEmpty {
+                ToolbarItem(placement: .primaryAction) {
+                    Menu("History Options", systemImage: "ellipsis") {
                         Button("Delete All History…", role: .destructive) {
                             confirmDeleteHistory = true
                         }
@@ -711,18 +710,19 @@ struct HistoryPage: View {
         .onAppear {
             viewModel.refreshLiveState()
         }
-        .onChange(of: viewModel.config) { _, _ in
-            viewModel.saveConfig()
-        }
     }
 
     @ViewBuilder private var emptyStateRow: some View {
-        if viewModel.history.isEmpty && viewModel.config.saveHistory {
+        if !viewModel.history.isEmpty {
+            LibraryMessage(text: "No matching dictations")
+        } else if viewModel.config.saveHistory {
             LibraryStart(title: "No dictations yet", action: viewModel.scratchpadActionTitle, icon: "keyboard") {
                 viewModel.showScratchpad()
             }
         } else {
-            LibraryMessage(text: viewModel.history.isEmpty ? "History is off" : "No matching dictations")
+            LibraryStart(title: "History is off", action: "Open Settings", icon: "gearshape") {
+                viewModel.navigationPath.append(.historySettings)
+            }
         }
     }
 }

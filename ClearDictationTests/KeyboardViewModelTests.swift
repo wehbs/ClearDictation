@@ -172,10 +172,17 @@ struct KeyboardViewModelTests {
         return condition()
     }
 
-    @Test("Quick tap locks into hands-free recording, finishes cleanly, and inserts cleaned text")
+    @Test("Quick tap inserts cleaned text without changing saved dictations when history is off")
     func quickTapHandsFreeEndToEnd() async {
         let (store, suite) = makeIsolatedStore()
         defer { UserDefaults.standard.removePersistentDomain(forName: suite) }
+
+        let previous = DictationHistoryItem(
+            rawTranscript: "earlier note", cleanedText: "Earlier note.",
+            provider: .applePrivateCloud, model: "Apple Private Cloud",
+            transcriptionMs: 40, cleanupMs: 60
+        )
+        store.appendHistory(previous)
 
         let capture = MockAudioCapture()
         capture.autoFireLive = false
@@ -217,6 +224,7 @@ struct KeyboardViewModelTests {
             return false
         })
         #expect(proxy.insertedTexts == ["Hello, world."])
+        #expect(store.loadHistory() == [previous])
         #expect(vm.canUndoLastDictation == true)
 
         vm.undoLastDictation()

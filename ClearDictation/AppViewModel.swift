@@ -6,7 +6,7 @@ import SwiftUI
 import UIKit
 
 enum AppRoute: Hashable {
-    case settings, licenses
+    case settings, historySettings, licenses
     case dictionary, snippets, history
     case historyDetail(UUID)
 }
