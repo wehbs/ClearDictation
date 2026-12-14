@@ -206,7 +206,7 @@ private struct HeldTextView: View {
                     .foregroundStyle(AppTheme.textMuted)
                 HStack(spacing: 20) {
                     Button("Copy & Dismiss") {
-                        viewModel.copyToClipboard(held.text, toast: "Copied")
+                        viewModel.copyToClipboard(held.text)
                         viewModel.clearHeldDictation()
                     }
                     Button("Dismiss", role: .destructive) { viewModel.clearHeldDictation() }

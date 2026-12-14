@@ -58,20 +58,8 @@ struct ScratchpadFooter: View {
                     Spacer(minLength: 0)
                 }
                 if !viewModel.playgroundText.isEmpty {
-                    Button("Clear", role: .destructive) {
-                        let previous = viewModel.playgroundText
-                        viewModel.playgroundText = ""
-                        viewModel.showToast("Cleared", actionTitle: "Undo") {
-                            viewModel.playgroundText = previous + viewModel.playgroundText
-                        }
-                    }
-                    Button {
-                        viewModel.copyToClipboard(viewModel.playgroundText, toast: "Copied")
-                    } label: {
-                        Label("Copy", systemImage: "doc.on.doc")
-                            .labelStyle(.iconOnly)
-                            .frame(minWidth: 44, minHeight: 44)
-                    }
+                    Button("Clear", role: .destructive, action: viewModel.clearScratchpad)
+                    ScratchpadCopyButton(viewModel: viewModel)
                 }
                 Button("Done") { viewModel.isEditingScratchpad = false }
                     .frame(minWidth: 44, minHeight: 44)
@@ -79,6 +67,29 @@ struct ScratchpadFooter: View {
             .buttonStyle(.borderless)
             .font(.subheadline.weight(.semibold))
             .frame(maxWidth: .infinity, alignment: .trailing)
+        }
+    }
+}
+
+private struct ScratchpadCopyButton: View {
+    let viewModel: AppViewModel
+    @State private var copyID: UUID?
+
+    var body: some View {
+        Button {
+            viewModel.copyToClipboard(viewModel.playgroundText)
+            copyID = UUID()
+        } label: {
+            Label("Copy", systemImage: copyID == nil ? "doc.on.doc" : "checkmark")
+                .labelStyle(.iconOnly)
+                .foregroundStyle(copyID == nil ? AppTheme.accent : AppTheme.success)
+                .frame(minWidth: 44, minHeight: 44)
+        }
+        .onChange(of: viewModel.playgroundText) { copyID = nil }
+        .task(id: copyID) {
+            guard copyID != nil else { return }
+            try? await Task.sleep(for: .seconds(1.5))
+            if !Task.isCancelled { copyID = nil }
         }
     }
 }

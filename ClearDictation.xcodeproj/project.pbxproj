@@ -33,6 +33,7 @@
 		BCA47A5EE343972A1BBE2D92 /* KeyboardWebCapture.swift in Sources */ = {isa = PBXBuildFile; fileRef = 424312026314D94C0B44C22B /* KeyboardWebCapture.swift */; };
 		BD00E4981162BA49A300DAD6 /* KeyboardLocalSTTRunnerTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = C6D106CDB01ADB37C42FFD5D /* KeyboardLocalSTTRunnerTests.swift */; };
 		C9898557A74BDC1988E86A2A /* VoiceTrace.swift in Sources */ = {isa = PBXBuildFile; fileRef = B8FD7EECF87BB21B511EDC45 /* VoiceTrace.swift */; };
+		CABDA20ED6E6140DE208D090 /* FeedbackTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 02771491D57A209C303CB350 /* FeedbackTests.swift */; };
 		D93BFD7691530E296AC7A56C /* KeyboardLocalSTTRunner.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2E59679927A8E114262FE451 /* KeyboardLocalSTTRunner.swift */; };
 		DE1D5B8FF6D324F12E45683B /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 1E9978E716679662E442C8CE /* Assets.xcassets */; };
 		DF03BE920CF31171999DF68C /* KeyboardViewController.swift in Sources */ = {isa = PBXBuildFile; fileRef = D19BBB3B9AB013E5160FE0BC /* KeyboardViewController.swift */; };
@@ -76,6 +77,7 @@
 /* End PBXCopyFilesBuildPhase section */
 
 /* Begin PBXFileReference section */
+		02771491D57A209C303CB350 /* FeedbackTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FeedbackTests.swift; sourceTree = "<group>"; };
 		0F58ABAABBED0A0B87B8DC0A /* PrivacyInfo.xcprivacy */ = {isa = PBXFileReference; path = PrivacyInfo.xcprivacy; sourceTree = "<group>"; };
 		1A53D720B305B1D01B69E275 /* DesignSystem.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DesignSystem.swift; sourceTree = "<group>"; };
 		1E9978E716679662E442C8CE /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
@@ -143,6 +145,7 @@
 		5474124527DC99A74BE58A3B /* ClearDictationTests */ = {
 			isa = PBXGroup;
 			children = (
+				02771491D57A209C303CB350 /* FeedbackTests.swift */,
 				C6D106CDB01ADB37C42FFD5D /* KeyboardLocalSTTRunnerTests.swift */,
 				626DB0EB1769A3D546EB4873 /* KeyboardViewModelTests.swift */,
 				E2FD42708BCE5FDD7747721A /* KeyboardWebCaptureTests.swift */,
@@ -398,6 +401,7 @@
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				CABDA20ED6E6140DE208D090 /* FeedbackTests.swift in Sources */,
 				D93BFD7691530E296AC7A56C /* KeyboardLocalSTTRunner.swift in Sources */,
 				BD00E4981162BA49A300DAD6 /* KeyboardLocalSTTRunnerTests.swift in Sources */,
 				93BB93352250F01BEF46DCCA /* KeyboardUtilityLayout.swift in Sources */,

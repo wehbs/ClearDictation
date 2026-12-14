@@ -32,7 +32,8 @@ struct ScratchpadLayoutTests {
 
         model.playgroundText = ""
         let doneOnly = height(at: narrow)
-        model.showToast("Cleared", actionTitle: "Undo") { model.playgroundText = "Sample" }
+        model.playgroundText = "Sample"
+        model.clearScratchpad()
         #expect(height(at: narrow) > doneOnly)
         #expect(height(at: narrow) == height(at: wide))
         model.performToastAction()

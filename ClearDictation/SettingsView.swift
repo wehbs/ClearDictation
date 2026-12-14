@@ -531,7 +531,7 @@ struct SettingsPage: View {
                 Button {
                     Task {
                         if await localModels.prepareAppleSpeech(languageCode: activeLanguageCode) {
-                            viewModel.showToast("Apple Speech ready")
+                            viewModel.announce("Apple Speech ready")
                         }
                     }
                 } label: {
@@ -550,7 +550,7 @@ struct SettingsPage: View {
                 Button {
                     Task {
                         if await localModels.prepareAppleSpeech(languageCode: activeLanguageCode) {
-                            viewModel.showToast("Apple Speech ready")
+                            viewModel.announce("Apple Speech ready")
                         }
                     }
                 } label: {
@@ -652,12 +652,12 @@ struct HistoryPage: View {
                         }
                         .contextMenu {
                             Button {
-                                viewModel.copyToClipboard(item.cleanedText, toast: "Copied cleaned text")
+                                viewModel.copyFromMenu(item.cleanedText, announcement: "Copied cleaned text")
                             } label: {
                                 Label("Copy Cleaned Text", systemImage: "doc.on.doc")
                             }
                             Button {
-                                viewModel.copyToClipboard(item.rawTranscript, toast: "Copied raw transcript")
+                                viewModel.copyFromMenu(item.rawTranscript, announcement: "Copied raw transcript")
                             } label: {
                                 Label("Copy Raw Transcript", systemImage: "text.quote")
                             }
@@ -912,12 +912,11 @@ private struct HistoryDetailView: View {
     private func flashCopied(_ kind: CopiedKind) {
         resetTask?.cancel()
         copiedKind = kind
-        let announcement: String = switch kind {
-        case .cleaned: "Copied cleaned text"
-        case .raw: "Copied raw transcript"
-        case .addedToDictionary: "Added term to dictionary"
+        // Adding a term is already announced by upsertVocabularyTerm.
+        if kind != .addedToDictionary {
+            let announcement = kind == .cleaned ? "Copied cleaned text" : "Copied raw transcript"
+            AccessibilityNotification.Announcement(announcement).post()
         }
-        AccessibilityNotification.Announcement(announcement).post()
         resetTask = Task { @MainActor in
             try? await Task.sleep(for: .seconds(1.5))
             guard !Task.isCancelled else { return }
