@@ -45,7 +45,6 @@ final class AppViewModel {
     private let openAIKeyValidator: @Sendable (String) async throws -> Void
     @ObservationIgnored weak var undoManager: UndoManager?
     @ObservationIgnored private var configSaveTask: Task<Void, Never>?
-    @ObservationIgnored private var noticeTask: Task<Void, Never>?
     @ObservationIgnored private var keyValidationTask: Task<Void, Never>?
     @ObservationIgnored private var lastPersistedConfig: DictationConfig
     @ObservationIgnored private var queuedRootSheet: RootSheet?
@@ -53,6 +52,7 @@ final class AppViewModel {
     var navigationPath: [AppRoute] = []
     var isEditingScratchpad = false
     var activeRootSheet: RootSheet?
+    var importErrorMessage: String?
     var selectedDictionarySelection: DictionarySelection = .general
     var config: DictationConfig
     private(set) var history: [DictationHistoryItem]
@@ -63,13 +63,8 @@ final class AppViewModel {
     private(set) var pccAvailability: ApplePrivateCloudAvailability
     private(set) var hasOpenAIAPIKey: Bool
     private(set) var openAIKeyValidationState: OpenAIKeyValidationState = .idle
-    private var notice: Notice?
-    private var pendingUndos: [UndoAction] = []
+    @ObservationIgnored private var registeredUndos: [WeakUndoAction] = []
     @ObservationIgnored private var historyGeneration = UUID()
-
-    var toastMessage: String? { pendingUndos.last?.message ?? notice?.message }
-    var toastIsError: Bool { pendingUndos.isEmpty && notice?.isError == true }
-    var toastActionTitle: String? { pendingUndos.isEmpty ? nil : "Undo" }
 
     var playgroundText: String = ""
 
@@ -241,102 +236,65 @@ final class AppViewModel {
         config.customDictionaries.first { $0.id == id }
     }
 
-    // MARK: - Toast Feedback & Durable Undo
-
-    private struct Notice {
-        let message: String
-        let isError: Bool
-    }
+    // MARK: - Accessibility, Alerts & System Undo
 
     private final class UndoAction {
-        let message: String
         let canRestore: @MainActor (AppViewModel) -> Bool
         var restore: (@MainActor (AppViewModel) -> Void)?
 
         init(
-            _ message: String,
             canRestore: @escaping @MainActor (AppViewModel) -> Bool,
             restore: @escaping @MainActor (AppViewModel) -> Void
         ) {
-            self.message = message
             self.canRestore = canRestore
             self.restore = restore
         }
+    }
+
+    private struct WeakUndoAction {
+        weak var action: UndoAction?
     }
 
     func announce(_ message: String) {
         AccessibilityNotification.Announcement(message).post()
     }
 
-    func showToast(_ message: String, isError: Bool = false) {
+    func presentImportError(_ error: Error) {
+        let message = error.localizedDescription
+        importErrorMessage = message
         announce(message)
-        // Keep a single banner. An import or move result can wait for Undo.
-        guard isError || notice?.isError != true else { return }
-        notice = Notice(message: message, isError: isError)
-        scheduleNoticeDismissal()
     }
 
-    private func scheduleNoticeDismissal() {
-        noticeTask?.cancel()
-        guard pendingUndos.isEmpty, let notice else { return }
-        noticeTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(for: .seconds(notice.isError ? 3 : 2))
-            guard !Task.isCancelled else { return }
-            self?.notice = nil
-        }
-    }
-
-    private func offerUndo(
-        _ message: String,
-        actionName: String? = nil,
+    private func registerUndo(
+        actionName: String,
         canRestore: @escaping @MainActor (AppViewModel) -> Bool = { _ in true },
         restore: @escaping @MainActor (AppViewModel) -> Void
     ) {
-        let action = UndoAction(message, canRestore: canRestore, restore: restore)
-        if let actionName, let undoManager {
-            undoManager.registerUndo(withTarget: self) { model in
-                model.performUndo(action)
-            }
-            undoManager.setActionName(actionName)
+        guard let undoManager else { return }
+        let action = UndoAction(canRestore: canRestore, restore: restore)
+        registeredUndos.removeAll { $0.action == nil }
+        registeredUndos.append(WeakUndoAction(action: action))
+        undoManager.registerUndo(withTarget: self) { model in
+            model.performUndo(action)
         }
-        if pendingUndos.isEmpty {
-            noticeTask?.cancel()
-            notice = nil
-        }
-        pendingUndos.append(action)
-        announce("\(message). Undo available.")
-        // Each deletion keeps its own time window, even during another deletion.
-        Task { @MainActor [weak self, weak action] in
-            try? await Task.sleep(for: .seconds(7.5))
-            guard let self, let action else { return }
-            self.dismissUndo(action)
-        }
-    }
-
-    private func dismissUndo(_ action: UndoAction) {
-        guard let index = pendingUndos.firstIndex(where: { $0 === action }) else { return }
-        pendingUndos.remove(at: index)
-        if pendingUndos.isEmpty { scheduleNoticeDismissal() }
+        undoManager.setActionName(actionName)
     }
 
     private func discardObsoleteUndos() {
-        for action in pendingUndos where !action.canRestore(self) {
-            action.restore = nil
-            dismissUndo(action)
+        registeredUndos.removeAll { entry in
+            guard let action = entry.action else { return true }
+            if !action.canRestore(self) {
+                action.restore = nil
+                return true
+            }
+            return false
         }
     }
 
     private func performUndo(_ action: UndoAction) {
         guard let restore = action.restore else { return }
         action.restore = nil
-        dismissUndo(action)
-        // System Undo can still be invoked after the banner has expired.
         if action.canRestore(self) { restore(self) }
-    }
-
-    func performToastAction() {
-        guard let action = pendingUndos.last else { return }
-        performUndo(action)
     }
 
     // MARK: - Live Refresh & Deep Links
@@ -527,11 +485,11 @@ final class AppViewModel {
             hasOpenAIAPIKey = true
             openAIKeyValidationState = .idle
             triggerLightHaptic()
-            showToast("OpenAI API key saved")
+            announce("OpenAI API key saved")
             return true
         } catch {
             openAIKeyValidationState = .failed(error.localizedDescription)
-            showToast(error.localizedDescription, isError: true)
+            announce(error.localizedDescription)
             return false
         }
     }
@@ -544,9 +502,10 @@ final class AppViewModel {
             hasOpenAIAPIKey = false
             openAIKeyValidationState = .idle
             triggerLightHaptic()
-            showToast("OpenAI API key removed")
+            announce("OpenAI API key removed")
         } catch {
-            showToast(error.localizedDescription, isError: true)
+            openAIKeyValidationState = .failed(error.localizedDescription)
+            announce(error.localizedDescription)
         }
     }
 
@@ -582,14 +541,14 @@ final class AppViewModel {
                     try keychain.saveOpenAIAPIKey(cleanedDraft)
                 } catch {
                     openAIKeyValidationState = .failed(error.localizedDescription)
-                    showToast(error.localizedDescription, isError: true)
+                    announce(error.localizedDescription)
                     return false
                 }
             }
             hasOpenAIAPIKey = keychain.hasOpenAIAPIKey()
             openAIKeyValidationState = .valid
             triggerLightHaptic()
-            showToast("OpenAI API key verified")
+            announce("OpenAI API key verified")
             return true
         case .failure(let error):
             if error is CancellationError {
@@ -653,7 +612,7 @@ final class AppViewModel {
         guard let removedRule else { return }
         saveConfig()
         let key = normalizedLookupKey(term)
-        offerUndo("Deleted \"\(term)\"", actionName: "Delete Term", canRestore: { model in
+        registerUndo(actionName: "Delete Term", canRestore: { model in
             let entries: [String: String]
             switch selection {
             case .general: entries = model.config.vocabulary
@@ -665,6 +624,7 @@ final class AppViewModel {
         }) { model in
             model.upsertVocabularyTerm(in: selection, term: term, rule: removedRule)
         }
+        announce("Deleted \"\(term)\"")
     }
 
     func moveVocabularyTerm(
@@ -710,7 +670,7 @@ final class AppViewModel {
         }
 
         saveConfig()
-        showToast("Moved to \(destinationName)")
+        announce("Moved to \(destinationName)")
     }
 
     // MARK: - Voice Snippets
@@ -753,7 +713,7 @@ final class AppViewModel {
         config.snippets.removeAll { $0.id == id }
         saveConfig()
         let key = normalizedLookupKey(removed.trigger)
-        offerUndo("Deleted snippet", actionName: "Delete Snippet", canRestore: { model in
+        registerUndo(actionName: "Delete Snippet", canRestore: { model in
             !model.config.snippets.contains {
                 $0.id == removed.id || model.normalizedLookupKey($0.trigger) == key
             }
@@ -762,6 +722,7 @@ final class AppViewModel {
             model.saveConfig()
             model.announce("Restored snippet")
         }
+        announce("Deleted snippet")
     }
 
     @discardableResult
@@ -825,7 +786,7 @@ final class AppViewModel {
             let template = try ClearDictTemplate.decode(fromFileURL: url)
             presentRootSheet(.importTemplate(template))
         } catch {
-            showToast(error.localizedDescription, isError: true)
+            presentImportError(error)
         }
     }
 
@@ -848,7 +809,7 @@ final class AppViewModel {
         saveConfig()
         triggerLightHaptic()
         let count = dictionary.entries.count
-        showToast("Imported \(finalName) (\(count) \(count == 1 ? "term" : "terms"))")
+        announce("Imported \(finalName) (\(count) \(count == 1 ? "term" : "terms"))")
         return dictionary
     }
 
@@ -893,7 +854,7 @@ final class AppViewModel {
         show(.dictionary)
         saveConfig()
         triggerLightHaptic()
-        showToast(Self.mergeToastMessage(summary: summary, noun: "term", target: destinationName))
+        announce(Self.mergeAnnouncement(summary: summary, noun: "term", target: destinationName))
         return summary
     }
 
@@ -913,11 +874,11 @@ final class AppViewModel {
         show(.snippets)
         saveConfig()
         triggerLightHaptic()
-        showToast(Self.mergeToastMessage(summary: summary, noun: "snippet", target: "Snippets"))
+        announce(Self.mergeAnnouncement(summary: summary, noun: "snippet", target: "Snippets"))
         return summary
     }
 
-    private static func mergeToastMessage(
+    private static func mergeAnnouncement(
         summary: ClearDictTemplate.MergeSummary,
         noun: String,
         target: String
@@ -949,13 +910,14 @@ final class AppViewModel {
         settingsStore.deleteHistoryItem(id: item.id)
         history.removeAll { $0.id == item.id }
         let generation = historyGeneration
-        offerUndo("Deleted dictation", actionName: "Delete Dictation", canRestore: {
+        registerUndo(actionName: "Delete Dictation", canRestore: {
             $0.historyGeneration == generation
         }) { model in
             model.settingsStore.restoreHistoryItem(item)
             model.refreshHistory()
             model.announce("Restored dictation")
         }
+        announce("Deleted dictation")
     }
 
     func historyItem(for id: UUID) -> DictationHistoryItem? {
@@ -976,26 +938,15 @@ final class AppViewModel {
     }
 
     func clearScratchpad() {
-        let previous = playgroundText
-        guard !previous.isEmpty else { return }
+        guard !playgroundText.isEmpty else { return }
         playgroundText = ""
-        offerUndo("Cleared") { model in
-            model.playgroundText = previous + model.playgroundText
-            model.announce("Restored draft")
-        }
+        announce("Scratchpad cleared")
     }
 
     func copyToClipboard(_ text: String, announcement: String = "Copied") {
         UIPasteboard.general.string = text
+        triggerLightHaptic()
         announce(announcement)
-    }
-
-    func copyFromMenu(_ text: String, announcement: String) {
-        copyToClipboard(text, announcement: announcement)
-        // Don't replay a stale copy confirmation after the Undo window closes.
-        guard pendingUndos.isEmpty, notice?.isError != true else { return }
-        notice = Notice(message: "Copied", isError: false)
-        scheduleNoticeDismissal()
     }
 
     // MARK: - Helpers

@@ -5,7 +5,7 @@ import Testing
 
 @MainActor
 struct ScratchpadLayoutTests {
-    @Test("At maximum text size, Done stays on one line and Undo has its own space")
+    @Test("At maximum text size, ScratchpadFooter stays on a single row at narrow and wide widths")
     func accessibleFooter() {
         let suite = "test.cleardictation.scratchpad.\(UUID())"
         defer { UserDefaults.standard.removePersistentDomain(forName: suite) }
@@ -30,14 +30,8 @@ struct ScratchpadLayoutTests {
         model.playgroundText = "Sample"
         #expect(height(at: narrow) == height(at: wide))
 
-        model.playgroundText = ""
-        let doneOnly = height(at: narrow)
-        model.playgroundText = "Sample"
         model.clearScratchpad()
-        #expect(height(at: narrow) > doneOnly)
+        #expect(model.playgroundText.isEmpty)
         #expect(height(at: narrow) == height(at: wide))
-        model.performToastAction()
-        #expect(model.playgroundText == "Sample")
-        #expect(model.toastMessage == nil)
     }
 }

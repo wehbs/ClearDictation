@@ -41,33 +41,24 @@ struct ScratchpadFooter: View {
     @Environment(\.dynamicTypeSize) private var typeSize
 
     var body: some View {
-        VStack(spacing: 8) {
-            if let banner = PlainToastBanner(viewModel) {
-                banner
-                    .fixedSize(horizontal: false, vertical: true)
-                    .frame(maxWidth: .infinity)
-                    .transition(.opacity)
+        HStack(spacing: 16) {
+            if !typeSize.isAccessibilitySize && !viewModel.playgroundText.isEmpty {
+                let count = viewModel.playgroundText.split(whereSeparator: \.isWhitespace).count
+                Text(count == 1 ? "1 word" : "\(count) words")
+                    .font(.footnote)
+                    .foregroundStyle(AppTheme.textMuted)
+                Spacer(minLength: 0)
             }
-
-            HStack(spacing: 16) {
-                if !typeSize.isAccessibilitySize && !viewModel.playgroundText.isEmpty {
-                    let count = viewModel.playgroundText.split(whereSeparator: \.isWhitespace).count
-                    Text(count == 1 ? "1 word" : "\(count) words")
-                        .font(.footnote)
-                        .foregroundStyle(AppTheme.textMuted)
-                    Spacer(minLength: 0)
-                }
-                if !viewModel.playgroundText.isEmpty {
-                    Button("Clear", role: .destructive, action: viewModel.clearScratchpad)
-                    ScratchpadCopyButton(viewModel: viewModel)
-                }
-                Button("Done") { viewModel.isEditingScratchpad = false }
-                    .frame(minWidth: 44, minHeight: 44)
+            if !viewModel.playgroundText.isEmpty {
+                Button("Clear", role: .destructive, action: viewModel.clearScratchpad)
+                ScratchpadCopyButton(viewModel: viewModel)
             }
-            .buttonStyle(.borderless)
-            .font(.subheadline.weight(.semibold))
-            .frame(maxWidth: .infinity, alignment: .trailing)
+            Button("Done") { viewModel.isEditingScratchpad = false }
+                .frame(minWidth: 44, minHeight: 44)
         }
+        .buttonStyle(.borderless)
+        .font(.subheadline.weight(.semibold))
+        .frame(maxWidth: .infinity, alignment: .trailing)
     }
 }
 

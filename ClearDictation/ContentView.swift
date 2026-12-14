@@ -3,7 +3,6 @@ import SwiftUI
 struct ContentView: View {
     @Bindable var viewModel: AppViewModel
     @State private var openScratchpadAfterSetup = false
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.undoManager) private var undoManager
 
     var body: some View {
@@ -66,39 +65,24 @@ struct ContentView: View {
                     .tint(AppTheme.accent)
             }
         }
-        .overlay(alignment: .bottom) {
-            if !viewModel.isEditingScratchpad, let banner = PlainToastBanner(viewModel) {
-                banner
-                    .padding(.horizontal, 16)
-                    .padding(.bottom, 20)
-                    .transition(
-                        reduceMotion
-                            ? .opacity
-                            : .move(edge: .bottom).combined(with: .opacity)
-                    )
+        .alert(
+            "Couldn’t Import File",
+            isPresented: Binding(
+                get: { viewModel.importErrorMessage != nil },
+                set: { if !$0 { viewModel.importErrorMessage = nil } }
+            )
+        ) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            if let message = viewModel.importErrorMessage {
+                Text(message)
             }
         }
-        .animation(
-            reduceMotion ? .easeInOut(duration: 0.16) : AppMotion.settle,
-            value: viewModel.toastMessage
-        )
         .onAppear {
             viewModel.undoManager = undoManager
         }
         .onChange(of: undoManager) { _, newValue in
             viewModel.undoManager = newValue
         }
-    }
-}
-
-extension PlainToastBanner {
-    init?(_ viewModel: AppViewModel) {
-        guard let message = viewModel.toastMessage else { return nil }
-        self.init(
-            message: message,
-            isError: viewModel.toastIsError,
-            actionTitle: viewModel.toastActionTitle,
-            onAction: viewModel.performToastAction
-        )
     }
 }

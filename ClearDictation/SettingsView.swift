@@ -877,13 +877,13 @@ struct HistoryPage: View {
                         }
                         .contextMenu {
                             Button {
-                                viewModel.copyFromMenu(item.cleanedText, announcement: "Copied cleaned text")
+                                viewModel.copyToClipboard(item.cleanedText, announcement: "Copied cleaned text")
                             } label: {
                                 Label("Copy Cleaned Text", systemImage: "doc.on.doc")
                             }
                             if item.cleanedText != item.rawTranscript {
                                 Button {
-                                    viewModel.copyFromMenu(item.rawTranscript, announcement: "Copied raw transcript")
+                                    viewModel.copyToClipboard(item.rawTranscript, announcement: "Copied raw transcript")
                                 } label: {
                                     Label("Copy Raw Transcript", systemImage: "text.quote")
                                 }
