@@ -33,10 +33,20 @@ final class AppViewModel {
         }
     }
 
+    enum OpenAIKeyValidationState: Equatable {
+        case idle
+        case validating
+        case valid
+        case failed(String)
+    }
+
     private let settingsStore: DictationSettingsStore
+    private let keychain: SharedKeychain
+    private let openAIKeyValidator: @Sendable (String) async throws -> Void
     @ObservationIgnored weak var undoManager: UndoManager?
     @ObservationIgnored private var configSaveTask: Task<Void, Never>?
     @ObservationIgnored private var noticeTask: Task<Void, Never>?
+    @ObservationIgnored private var keyValidationTask: Task<Void, Never>?
     @ObservationIgnored private var lastPersistedConfig: DictationConfig
     @ObservationIgnored private var queuedRootSheet: RootSheet?
 
@@ -51,6 +61,8 @@ final class AppViewModel {
     private(set) var isKeyboardEnabled: Bool
     private(set) var appleAvailability: AppleOnDeviceAvailability
     private(set) var pccAvailability: ApplePrivateCloudAvailability
+    private(set) var hasOpenAIAPIKey: Bool
+    private(set) var openAIKeyValidationState: OpenAIKeyValidationState = .idle
     private var notice: Notice?
     private var pendingUndos: [UndoAction] = []
     @ObservationIgnored private var historyGeneration = UUID()
@@ -105,12 +117,18 @@ final class AppViewModel {
 
     init(
         settingsStore: DictationSettingsStore = .shared,
+        keychain: SharedKeychain = .shared,
+        openAIKeyValidator: @escaping @Sendable (String) async throws -> Void = { key in
+            try await OpenAIResponsesClient.validateAPIKey(key)
+        },
         micPermission: AVAudioApplication.recordPermission? = nil,
         isKeyboardEnabled: Bool? = nil,
         appleAvailability: AppleOnDeviceAvailability? = nil,
         pccAvailability: ApplePrivateCloudAvailability? = nil
     ) {
         self.settingsStore = settingsStore
+        self.keychain = keychain
+        self.openAIKeyValidator = openAIKeyValidator
         let loadedConfig = settingsStore.loadConfig()
         self.config = loadedConfig
         self.lastPersistedConfig = loadedConfig
@@ -120,6 +138,7 @@ final class AppViewModel {
         self.isKeyboardEnabled = isKeyboardEnabled ?? settingsStore.hasVerifiedKeyboardFullAccess()
         self.appleAvailability = appleAvailability ?? AppleOnDeviceCleaner.availability()
         self.pccAvailability = pccAvailability ?? ApplePrivateCloudCleaner.availability()
+        self.hasOpenAIAPIKey = keychain.hasOpenAIAPIKey()
     }
 
     func presentRootSheet(_ sheet: RootSheet) {
@@ -157,19 +176,23 @@ final class AppViewModel {
             pccAvailability.isAvailable
         case .appleIntelligence:
             appleAvailability.isAvailable
+        case .openAIFast, .openAIAudio:
+            hasOpenAIAPIKey
         case .off:
             true
         }
     }
 
-    /// False when this device's hardware does not support Apple Intelligence / Private Cloud Compute.
-    /// On unsupported devices, Clear Dictation completes setup with raw on-device transcription.
+    /// False when this device's hardware does not support Apple Intelligence / Private Cloud Compute
+    /// and an Apple cleanup mode is selected. OpenAI BYOK modes are supported on any device.
     var isAppleCleanupSupported: Bool {
         switch config.provider {
         case .applePrivateCloud:
             pccAvailability != .deviceNotEligible && pccAvailability != .requiresIOS27
         case .appleIntelligence:
             appleAvailability != .deviceNotEligible && appleAvailability != .unsupportedPlatform
+        case .openAIFast, .openAIAudio:
+            true
         case .off:
             (pccAvailability != .deviceNotEligible && pccAvailability != .requiresIOS27)
                 || (appleAvailability != .deviceNotEligible && appleAvailability != .unsupportedPlatform)
@@ -335,6 +358,13 @@ final class AppViewModel {
         if pccAvailability != latestPCC {
             pccAvailability = latestPCC
         }
+        let latestHasOpenAIKey = keychain.hasOpenAIAPIKey()
+        if hasOpenAIAPIKey != latestHasOpenAIKey {
+            hasOpenAIAPIKey = latestHasOpenAIKey
+            if !latestHasOpenAIKey {
+                openAIKeyValidationState = .idle
+            }
+        }
         flushPendingConfigSave()
         let latestConfig = settingsStore.loadConfig()
         if latestConfig != config {
@@ -482,6 +512,96 @@ final class AppViewModel {
         config.customInstructions = ""
         saveConfig()
         announce("Custom instructions cleared")
+    }
+
+    // MARK: - Optional BYOK OpenAI API Key
+
+    @discardableResult
+    func saveOpenAIAPIKey(_ rawKey: String) -> Bool {
+        let cleaned = trimmed(rawKey)
+        guard !cleaned.isEmpty else { return false }
+        keyValidationTask?.cancel()
+        keyValidationTask = nil
+        do {
+            try keychain.saveOpenAIAPIKey(cleaned)
+            hasOpenAIAPIKey = true
+            openAIKeyValidationState = .idle
+            triggerLightHaptic()
+            showToast("OpenAI API key saved")
+            return true
+        } catch {
+            openAIKeyValidationState = .failed(error.localizedDescription)
+            showToast(error.localizedDescription, isError: true)
+            return false
+        }
+    }
+
+    func removeOpenAIAPIKey() {
+        keyValidationTask?.cancel()
+        keyValidationTask = nil
+        do {
+            try keychain.deleteOpenAIAPIKey()
+            hasOpenAIAPIKey = false
+            openAIKeyValidationState = .idle
+            triggerLightHaptic()
+            showToast("OpenAI API key removed")
+        } catch {
+            showToast(error.localizedDescription, isError: true)
+        }
+    }
+
+    @discardableResult
+    func validateOpenAIAPIKey(draft: String = "") async -> Bool {
+        keyValidationTask?.cancel()
+        let cleanedDraft = trimmed(draft)
+        let candidate = cleanedDraft.isEmpty ? (keychain.loadOpenAIAPIKey() ?? "") : cleanedDraft
+        let resolved = trimmed(candidate)
+        guard !resolved.isEmpty else {
+            openAIKeyValidationState = .failed(OpenAIClientError.missingAPIKey.localizedDescription)
+            return false
+        }
+
+        openAIKeyValidationState = .validating
+        let validator = openAIKeyValidator
+        let task = Task<Result<Void, Error>, Never> {
+            do {
+                try await validator(resolved)
+                return .success(())
+            } catch {
+                return .failure(error)
+            }
+        }
+        keyValidationTask = Task { _ = await task.value }
+        let outcome = await task.value
+        keyValidationTask = nil
+
+        switch outcome {
+        case .success:
+            if !cleanedDraft.isEmpty {
+                do {
+                    try keychain.saveOpenAIAPIKey(cleanedDraft)
+                } catch {
+                    openAIKeyValidationState = .failed(error.localizedDescription)
+                    showToast(error.localizedDescription, isError: true)
+                    return false
+                }
+            }
+            hasOpenAIAPIKey = keychain.hasOpenAIAPIKey()
+            openAIKeyValidationState = .valid
+            triggerLightHaptic()
+            showToast("OpenAI API key verified")
+            return true
+        case .failure(let error):
+            if error is CancellationError {
+                if openAIKeyValidationState == .validating {
+                    openAIKeyValidationState = .idle
+                }
+                return false
+            }
+            openAIKeyValidationState = .failed(error.localizedDescription)
+            announce(error.localizedDescription)
+            return false
+        }
     }
 
     // MARK: - Vocabulary & Custom Dictionaries

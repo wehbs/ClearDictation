@@ -1,0 +1,552 @@
+import CryptoKit
+import Foundation
+import os
+
+public enum OpenAIClientError: LocalizedError, Equatable, Sendable {
+    case missingAPIKey
+    case invalidAPIKey
+    case quotaExceeded
+    case rateLimited
+    case offline
+    case timedOut
+    case emptyResponse
+    case httpError(Int, String)
+    case networkError(String)
+
+    public var errorDescription: String? {
+        switch self {
+        case .missingAPIKey:
+            "Add your OpenAI API key in Clear Dictation Settings."
+        case .invalidAPIKey:
+            "OpenAI rejected your API key. Check it in Settings."
+        case .quotaExceeded:
+            "OpenAI API quota reached. Check your OpenAI account."
+        case .rateLimited:
+            "OpenAI rate limit hit — tap Retry in a moment."
+        case .offline:
+            "No internet connection."
+        case .timedOut:
+            "OpenAI request timed out — tap Retry."
+        case .emptyResponse:
+            "OpenAI returned empty text."
+        case .httpError(let code, let detail):
+            detail.isEmpty ? "OpenAI error (HTTP \(code))." : "OpenAI error (\(code)): \(detail)"
+        case .networkError(let detail):
+            detail.isEmpty ? "Network error reaching OpenAI." : detail
+        }
+    }
+
+    var isConfigurationError: Bool {
+        switch self {
+        case .missingAPIKey, .invalidAPIKey, .quotaExceeded:
+            true
+        case .rateLimited, .offline, .timedOut, .emptyResponse, .httpError, .networkError:
+            false
+        }
+    }
+
+    var fallbackReason: CleanupFallbackReason {
+        switch self {
+        case .offline: .offline
+        case .quotaExceeded, .rateLimited: .quotaLimitReached
+        case .timedOut: .timeout
+        case .emptyResponse: .emptyResponse
+        case .missingAPIKey, .invalidAPIKey: .unavailable
+        case .httpError, .networkError: .error
+        }
+    }
+}
+
+/// Optional BYOK OpenAI Responses API client supporting ClearDictation's two empirically verified modes:
+/// - **OpenAI Fast (`gpt-6.2-sol`, `fast` tier, `effort: low`)**: streaming text cleanup after on-device STT.
+/// - **OpenAI Audio (`gpt-6.3-astra`, Standard tier, `effort: low`)**: single-pass 32 kbps M4A native audio.
+///
+/// Uses explicit developer-block prompt caching (`>= 1,024` tokens, `ttl: 30m`) and `store: false`.
+public enum OpenAIResponsesClient {
+    public static let fastCleanupModel = "gpt-6.2-sol"
+    public static let nativeAudioModel = "gpt-6.3-astra"
+    static let responsesEndpoint = URL(string: "https://api.openai.com/v1/responses")!
+    static let validateModelEndpoint = URL(string: "https://api.openai.com/v1/models/\(fastCleanupModel)")!
+
+    public struct ResponseResult: Sendable, Equatable {
+        public let text: String
+        public let cachedTokens: Int?
+
+        public init(text: String, cachedTokens: Int?) {
+            self.text = text
+            self.cachedTokens = cachedTokens
+        }
+    }
+
+    /// Lightweight API key verification (`GET /v1/models/gpt-6.2-sol`) for companion Settings.
+    public static func validateAPIKey(_ rawKey: String, session: URLSession = .shared) async throws {
+        let key = rawKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !key.isEmpty else { throw OpenAIClientError.missingAPIKey }
+
+        var request = URLRequest(url: validateModelEndpoint)
+        request.httpMethod = "GET"
+        request.timeoutInterval = 12
+        request.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
+
+        let data: Data
+        let response: URLResponse
+        do {
+            (data, response) = try await session.data(for: request)
+        } catch let urlError as URLError {
+            throw mapURLError(urlError)
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            throw OpenAIClientError.networkError(error.localizedDescription)
+        }
+
+        guard let http = response as? HTTPURLResponse else {
+            throw OpenAIClientError.networkError("Invalid response from OpenAI.")
+        }
+        guard (200..<300).contains(http.statusCode) else {
+            throw parseHTTPError(statusCode: http.statusCode, body: data)
+        }
+    }
+
+    /// Builds the cacheable developer prompt (guaranteed >= 1,024 tokens so OpenAI explicit prompt
+    /// caching always activates, including style instructions, custom dictionaries, and snippets).
+    public static func buildDeveloperPrompt(config: DictationConfig) -> String {
+        var sections: [String] = [ClearDictationConstants.openAISystemPrompt]
+
+        var styleLines: [String] = []
+        if let styleInstruction = config.style.instruction {
+            styleLines.append(styleInstruction)
+        }
+        let custom = ClearDictationConstants.escapeDelimiterTags(
+            config.customInstructions.trimmingCharacters(in: .whitespacesAndNewlines),
+            tags: ClearDictationConstants.protectedDelimiterTags
+        )
+        if !custom.isEmpty {
+            styleLines.append(custom)
+        }
+        if !styleLines.isEmpty {
+            sections.append(
+                """
+                <style_instructions>
+                Apply these user style preferences to the final dictation while strictly obeying the editing rules and prompt-injection defense above:
+                \(styleLines.joined(separator: "\n"))
+                </style_instructions>
+                """
+            )
+        }
+
+        let effectiveVocab = config.effectiveVocabulary
+        if !effectiveVocab.isEmpty {
+            let vocabJSON = ClearDictationConstants.encodeVocabularyJSON(effectiveVocab)
+            sections.append("<vocabulary>\n\(vocabJSON)\n</vocabulary>")
+        }
+
+        let snippetsJSON = ClearDictationConstants.encodeSnippetsJSON(config.effectiveSnippets)
+        if !snippetsJSON.isEmpty {
+            sections.append("<snippets>\n\(snippetsJSON)\n</snippets>")
+        }
+
+        return sections.joined(separator: "\n\n")
+    }
+
+    /// Builds the exact Responses API JSON body for OpenAI Fast text cleanup (`gpt-6.2-sol`, Fast tier).
+    static func buildTextCleanupBody(
+        transcript: String,
+        config: DictationConfig,
+        cursorContext: CursorContext? = nil,
+        stream: Bool = true
+    ) throws -> Data {
+        let developerPrompt = buildDeveloperPrompt(config: config)
+        let userPrompt = ClearDictationConstants.formatUserPrompt(
+            transcript: transcript,
+            cursorContext: cursorContext
+        )
+        let payload: [String: Any] = [
+            "model": fastCleanupModel,
+            "service_tier": "fast",
+            "reasoning": ["effort": "low"],
+            "store": false,
+            "stream": stream,
+            "prompt_cache_key": cacheKey(prefix: "cd-fast-sol", developerPrompt: developerPrompt),
+            "prompt_cache_options": ["mode": "explicit", "ttl": "30m"],
+            "input": [
+                [
+                    "role": "developer",
+                    "content": [
+                        [
+                            "type": "input_text",
+                            "text": developerPrompt,
+                            "prompt_cache_breakpoint": ["mode": "explicit"],
+                        ]
+                    ],
+                ],
+                [
+                    "role": "user",
+                    "content": [
+                        [
+                            "type": "input_text",
+                            "text": userPrompt,
+                        ]
+                    ],
+                ],
+            ],
+        ]
+        return try JSONSerialization.data(withJSONObject: payload, options: [])
+    }
+
+    /// Builds the exact Responses API JSON body for OpenAI Audio (`gpt-6.3-astra`, Standard tier, M4A/WAV).
+    static func buildNativeAudioBody(
+        encodedAudio: AudioM4AEncoder.EncodedAudio,
+        config: DictationConfig,
+        cursorContext: CursorContext? = nil,
+        stream: Bool = true
+    ) throws -> Data {
+        let developerPrompt = buildDeveloperPrompt(config: config)
+        let base64Audio = encodedAudio.data.base64EncodedString()
+
+        var instructionLines: [String] = []
+        switch DictationLanguage.resolved(from: config.language) {
+        case .english:
+            instructionLines.append("Transcribe and clean this English dictation.")
+        case .spanish:
+            instructionLines.append("Transcribe and clean this Spanish dictation.")
+        case .auto:
+            instructionLines.append("Transcribe and clean this dictation in the exact language spoken.")
+        }
+        if let cursorContext {
+            var contextLines: [String] = []
+            if !cursorContext.beforeCursor.isEmpty {
+                let escapedBefore = ClearDictationConstants.escapeDelimiterTags(
+                    cursorContext.beforeCursor,
+                    tags: ClearDictationConstants.protectedDelimiterTags
+                )
+                contextLines.append("before_cursor: \(escapedBefore)")
+            }
+            if !cursorContext.afterCursor.isEmpty {
+                let escapedAfter = ClearDictationConstants.escapeDelimiterTags(
+                    cursorContext.afterCursor,
+                    tags: ClearDictationConstants.protectedDelimiterTags
+                )
+                contextLines.append("after_cursor: \(escapedAfter)")
+            }
+            if !contextLines.isEmpty {
+                instructionLines.append("<surrounding_text>\n\(contextLines.joined(separator: "\n"))\n</surrounding_text>")
+            }
+        }
+
+        let payload: [String: Any] = [
+            "model": nativeAudioModel,
+            "reasoning": ["effort": "low"],
+            "store": false,
+            "stream": stream,
+            "prompt_cache_key": cacheKey(prefix: "cd-audio-astra", developerPrompt: developerPrompt),
+            "prompt_cache_options": ["mode": "explicit", "ttl": "30m"],
+            "input": [
+                [
+                    "role": "developer",
+                    "content": [
+                        [
+                            "type": "input_text",
+                            "text": developerPrompt,
+                            "prompt_cache_breakpoint": ["mode": "explicit"],
+                        ]
+                    ],
+                ],
+                [
+                    "role": "user",
+                    "content": [
+                        [
+                            "type": "input_audio",
+                            "audio_url": "data:\(encodedAudio.mimeType);base64,\(base64Audio)",
+                        ],
+                        [
+                            "type": "input_text",
+                            "text": instructionLines.joined(separator: "\n\n"),
+                        ],
+                    ],
+                ],
+            ],
+        ]
+        return try JSONSerialization.data(withJSONObject: payload, options: [])
+    }
+
+    /// Streams text cleanup through `gpt-6.2-sol` (Fast tier).
+    public static func cleanTextStreaming(
+        _ rawTranscript: String,
+        config: DictationConfig,
+        cursorContext: CursorContext? = nil,
+        apiKey: String? = nil,
+        session: URLSession = .shared,
+        onPartialText: (@Sendable (String) -> Void)? = nil
+    ) async throws -> ResponseResult {
+        let resolvedKey = try resolveAPIKey(apiKey)
+        guard !ApplePrivateCloudCleaner.isDefinitelyOffline else {
+            throw OpenAIClientError.offline
+        }
+        let body = try buildTextCleanupBody(
+            transcript: rawTranscript,
+            config: config,
+            cursorContext: cursorContext,
+            stream: true
+        )
+        let extraSeconds = min(8.0, Double(rawTranscript.count) / 400.0)
+        return try await streamResponses(
+            body: body,
+            apiKey: resolvedKey,
+            rawTranscriptForNormalization: rawTranscript,
+            cursorContext: cursorContext,
+            style: config.style,
+            firstTokenTimeout: .seconds(6.0 + min(3.0, extraSeconds / 2.0)),
+            stallTimeout: .seconds(4.0),
+            totalTimeout: .seconds(15.0 + extraSeconds),
+            session: session,
+            onPartialText: onPartialText
+        )
+    }
+
+    /// Compresses `wavURL` to 32 kbps AAC `.m4a` and streams single-pass native audio through `gpt-6.3-astra`.
+    public static func transcribeAndCleanAudioStreaming(
+        wavURL: URL,
+        config: DictationConfig,
+        cursorContext: CursorContext? = nil,
+        apiKey: String? = nil,
+        session: URLSession = .shared,
+        onPartialText: (@Sendable (String) -> Void)? = nil
+    ) async throws -> ResponseResult {
+        let resolvedKey = try resolveAPIKey(apiKey)
+        guard !ApplePrivateCloudCleaner.isDefinitelyOffline else {
+            throw OpenAIClientError.offline
+        }
+        let encoded = try AudioM4AEncoder.encodeForUpload(wavURL: wavURL)
+        let body = try buildNativeAudioBody(
+            encodedAudio: encoded,
+            config: config,
+            cursorContext: cursorContext,
+            stream: true
+        )
+        let extraSeconds = min(15.0, Double(encoded.data.count) / 24_000.0)
+        return try await streamResponses(
+            body: body,
+            apiKey: resolvedKey,
+            rawTranscriptForNormalization: "",
+            cursorContext: cursorContext,
+            style: config.style,
+            firstTokenTimeout: .seconds(12.0 + min(6.0, extraSeconds / 2.0)),
+            stallTimeout: .seconds(5.0),
+            totalTimeout: .seconds(25.0 + extraSeconds),
+            session: session,
+            onPartialText: onPartialText
+        )
+    }
+
+    // MARK: - SSE Streaming Engine
+
+    static func parseSSEEventData(_ dataString: String) -> (delta: String?, completedText: String?, cachedTokens: Int?, errorMessage: String?) {
+        guard let jsonData = dataString.data(using: .utf8),
+              let event = try? JSONSerialization.jsonObject(with: jsonData) as? [String: Any],
+              let type = event["type"] as? String else {
+            return (nil, nil, nil, nil)
+        }
+
+        switch type {
+        case "response.output_text.delta":
+            return (event["delta"] as? String, nil, nil, nil)
+
+        case "response.completed":
+            var text = ""
+            var cachedTokens: Int?
+            if let resp = event["response"] as? [String: Any] {
+                if let usage = resp["usage"] as? [String: Any],
+                   let details = usage["input_tokens_details"] as? [String: Any],
+                   let cached = details["cached_tokens"] as? Int {
+                    cachedTokens = cached
+                }
+                if let output = resp["output"] as? [[String: Any]] {
+                    for item in output where (item["type"] as? String) == "message" {
+                        if let content = item["content"] as? [[String: Any]] {
+                            for part in content where (part["type"] as? String) == "output_text" {
+                                if let t = part["text"] as? String {
+                                    text += t
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            return (nil, text.isEmpty ? nil : text, cachedTokens, nil)
+
+        case "error", "response.failed":
+            if let err = event["error"] as? [String: Any],
+               let msg = err["message"] as? String {
+                return (nil, nil, nil, msg)
+            }
+            if let resp = event["response"] as? [String: Any],
+               let err = resp["error"] as? [String: Any],
+               let msg = err["message"] as? String {
+                return (nil, nil, nil, msg)
+            }
+            return (nil, nil, nil, "OpenAI failed to complete the request.")
+
+        default:
+            return (nil, nil, nil, nil)
+        }
+    }
+
+    private static func streamResponses(
+        body: Data,
+        apiKey: String,
+        rawTranscriptForNormalization: String,
+        cursorContext: CursorContext?,
+        style: DictationStyle,
+        firstTokenTimeout: Duration,
+        stallTimeout: Duration,
+        totalTimeout: Duration,
+        session: URLSession,
+        onPartialText: (@Sendable (String) -> Void)?
+    ) async throws -> ResponseResult {
+        var mutableRequest = URLRequest(url: responsesEndpoint)
+        mutableRequest.httpMethod = "POST"
+        mutableRequest.httpBody = body
+        mutableRequest.timeoutInterval = 45
+        mutableRequest.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
+        mutableRequest.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        mutableRequest.setValue("text/event-stream", forHTTPHeaderField: "Accept")
+        let request = mutableRequest
+
+        let policy = CleanupStreamTimeoutPolicy(
+            firstToken: firstTokenTimeout,
+            interChunkStall: stallTimeout,
+            totalCeiling: totalTimeout
+        )
+        return try await CleanupTimeoutRace.run(
+            policy: policy,
+            timeoutError: { _ in OpenAIClientError.timedOut }
+        ) { progress in
+            let bytes: URLSession.AsyncBytes
+            let response: URLResponse
+            do {
+                (bytes, response) = try await session.bytes(for: request)
+            } catch let urlError as URLError {
+                throw mapURLError(urlError)
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                throw OpenAIClientError.networkError(error.localizedDescription)
+            }
+
+            guard let http = response as? HTTPURLResponse else {
+                throw OpenAIClientError.networkError("Invalid response from OpenAI.")
+            }
+
+            guard (200..<300).contains(http.statusCode) else {
+                var errorData = Data()
+                for try await byte in bytes {
+                    errorData.append(byte)
+                    if errorData.count >= 4096 { break }
+                }
+                throw parseHTTPError(statusCode: http.statusCode, body: errorData)
+            }
+
+            var accumulated = ""
+            var completedFallbackText: String?
+            var cachedTokens: Int?
+            var lastEmittedPrefix = ""
+
+            for try await rawLine in bytes.lines {
+                try Task.checkCancellation()
+                guard !progress.isFinished else { break }
+                let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard line.hasPrefix("data:") else { continue }
+                let payloadStr = line.dropFirst(5).trimmingCharacters(in: .whitespaces)
+                if payloadStr.isEmpty || payloadStr == "[DONE]" { continue }
+
+                let parsed = parseSSEEventData(payloadStr)
+                if let errMsg = parsed.errorMessage {
+                    throw OpenAIClientError.httpError(500, errMsg)
+                }
+                if let delta = parsed.delta, !delta.isEmpty {
+                    accumulated += delta
+                    progress.noteProgress()
+                    if let onPartialText,
+                       !progress.isFinished,
+                       let safePrefix = ApplePrivateCloudCleaner.streamingStablePrefix(
+                           from: accumulated,
+                           rawTranscript: rawTranscriptForNormalization,
+                           cursorContext: cursorContext
+                       ),
+                       safePrefix.count > lastEmittedPrefix.count,
+                       safePrefix.hasPrefix(lastEmittedPrefix) {
+                        lastEmittedPrefix = safePrefix
+                        onPartialText(safePrefix)
+                    }
+                }
+                if let completed = parsed.completedText {
+                    completedFallbackText = completed
+                }
+                if let cached = parsed.cachedTokens {
+                    cachedTokens = cached
+                }
+            }
+
+            let rawFinal = accumulated.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                ? (completedFallbackText ?? "")
+                : accumulated
+            let normalized = ClearDictationConstants.normalizeAppleCleanupOutput(
+                rawFinal,
+                rawTranscript: rawTranscriptForNormalization,
+                cursorContext: cursorContext,
+                style: style
+            )
+            return ResponseResult(text: normalized, cachedTokens: cachedTokens)
+        }
+    }
+
+    private static func resolveAPIKey(_ explicit: String?) throws -> String {
+        let candidate = explicit ?? SharedKeychain.shared.loadOpenAIAPIKey() ?? ""
+        let trimmed = candidate.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            throw OpenAIClientError.missingAPIKey
+        }
+        return trimmed
+    }
+
+    private static func cacheKey(prefix: String, developerPrompt: String) -> String {
+        let digest = SHA256.hash(data: Data(developerPrompt.utf8))
+        let hex = digest.prefix(8).map { String(format: "%02x", $0) }.joined()
+        return "\(prefix)-\(hex)"
+    }
+
+    private static func mapURLError(_ error: URLError) -> OpenAIClientError {
+        switch error.code {
+        case .notConnectedToInternet, .networkConnectionLost, .dataNotAllowed, .internationalRoamingOff:
+            return .offline
+        case .timedOut:
+            return .timedOut
+        default:
+            return .networkError(error.localizedDescription)
+        }
+    }
+
+    private static func parseHTTPError(statusCode: Int, body: Data) -> OpenAIClientError {
+        var message = ""
+        var code = ""
+        if let json = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
+           let err = json["error"] as? [String: Any] {
+            message = (err["message"] as? String) ?? ""
+            code = (err["code"] as? String) ?? ""
+        }
+        let lowered = (message + " " + code).lowercased()
+        switch statusCode {
+        case 401:
+            return .invalidAPIKey
+        case 429:
+            if lowered.contains("insufficient_quota") || lowered.contains("quota") || lowered.contains("billing") {
+                return .quotaExceeded
+            }
+            return .rateLimited
+        default:
+            let sanitized = message.count > 160 ? String(message.prefix(160)) + "…" : message
+            return .httpError(statusCode, sanitized)
+        }
+    }
+}

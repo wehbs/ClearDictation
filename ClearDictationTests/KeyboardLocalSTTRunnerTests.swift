@@ -77,6 +77,17 @@ struct KeyboardLocalSTTRunnerTests {
         )
         #expect(CohereNanoModelStore.allowsKeyboardModelLoad(snapshot: busy) == false)
         #expect(CohereNanoModelStore.allowsKeyboardTranscription(audioSeconds: 10, snapshot: busy) == true)
+
+        // Parallel warm-up requires >= 72 MB free (leaving 58–71 MB devices serialized after WKWebView).
+        #expect(CohereNanoModelStore.allowsParallelKeyboardWarmup(snapshot: healthy) == true)
+        let tightLoad = CohereNanoModelStore.KeyboardMemorySnapshot(
+            footprint: 85 * mb,
+            available: 65 * mb,
+            neural: 0
+        )
+        #expect(CohereNanoModelStore.allowsKeyboardModelLoad(snapshot: tightLoad) == true)
+        #expect(CohereNanoModelStore.allowsParallelKeyboardWarmup(snapshot: tightLoad) == false)
+        #expect(CohereNanoModelStore.allowsParallelKeyboardWarmup(snapshot: constrained) == false)
     }
 
     @Test("Clean keyboard dismissal mid-load never triggers false-positive memory lockout")

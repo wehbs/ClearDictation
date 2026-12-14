@@ -1,0 +1,164 @@
+import Foundation
+import Testing
+@testable import ClearDictationKit
+
+@Suite("OpenAIResponsesClient & AudioM4AEncoder")
+struct OpenAIResponsesClientTests {
+    private func makeToneWAV(durationSeconds: Double = 2.0) throws -> URL {
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("openai-tone-\(UUID().uuidString).wav")
+        let writer = try AudioWAVWriter(url: url, sampleRate: 16_000)
+        let frames = Int(16_000 * durationSeconds)
+        var pcm = Data(capacity: frames * 2)
+        for i in 0..<frames {
+            let t = Double(i) / 16_000.0
+            let signal = 0.4 * sin(2.0 * .pi * 440.0 * t) + 0.2 * sin(2.0 * .pi * 880.0 * t)
+            let sample = Int16(max(-32767, min(32767, Int(signal * 32767.0))))
+            var le = sample.littleEndian
+            withUnsafeBytes(of: &le) { pcm.append(contentsOf: $0) }
+        }
+        writer.append(pcm16Data: pcm)
+        _ = writer.finish()
+        return url
+    }
+
+    @Test("AudioM4AEncoder compresses 16 kHz mono WAV into valid 32 kbps MP4/M4A at >= 4x ratio")
+    func m4aEncoderCompressesAudioCleanly() throws {
+        let wavURL = try makeToneWAV(durationSeconds: 2.0)
+        defer { try? FileManager.default.removeItem(at: wavURL) }
+
+        let wavSize = (try Data(contentsOf: wavURL)).count
+        let encoded = try AudioM4AEncoder.encodeForUpload(wavURL: wavURL)
+
+        #expect(encoded.mimeType == "audio/mp4")
+        #expect(encoded.fileExtension == "m4a")
+        #expect(encoded.data.count > 128)
+        #expect(encoded.data.count * 4 < wavSize)
+        // ISO BMFF MP4/M4A files contain the `ftyp` atom at bytes 4..<8.
+        let ftyp = String(data: encoded.data[4..<8], encoding: .ascii)
+        #expect(ftyp == "ftyp")
+    }
+
+    @Test("OpenAI system prompt exceeds 1,024-token explicit cache threshold and stays English/Spanish focused")
+    func openAISystemPromptCacheSizingAndLanguages() {
+        let prompt = ClearDictationConstants.openAISystemPrompt
+        #expect(prompt.count >= 4_500)
+        #expect(prompt.contains("English"))
+        #expect(prompt.contains("Spanish"))
+        #expect(!prompt.localizedCaseInsensitiveContains("spanglish"))
+        #expect(ClearDictationConstants.systemPrompt(for: .openAIFast) == prompt)
+        #expect(ClearDictationConstants.systemPrompt(for: .openAIAudio) == prompt)
+    }
+
+    @Test("buildTextCleanupBody encodes gpt-6.2-sol fast tier, explicit 30m cache breakpoint, and cursor context")
+    func textCleanupRequestBodyStructure() throws {
+        var config = DictationConfig.default
+        config.provider = .openAIFast
+        config.style = .conciseChat
+        config.customInstructions = "Prefer em dashes."
+        config.vocabulary = ["Oso": "My dog"]
+        config.snippets = [DictationSnippet(trigger: "my email", expansion: "shamir@example.com")]
+
+        let cursor = CursorContext(beforeCursor: "Hey Alex, ", afterCursor: " today")
+        let data = try OpenAIResponsesClient.buildTextCleanupBody(
+            transcript: "um let us meet at three thirty",
+            config: config,
+            cursorContext: cursor,
+            stream: true
+        )
+        let json = try #require(try JSONSerialization.jsonObject(with: data) as? [String: Any])
+
+        #expect(json["model"] as? String == "gpt-6.2-sol")
+        #expect(json["service_tier"] as? String == "fast")
+        #expect((json["reasoning"] as? [String: Any])?["effort"] as? String == "low")
+        #expect(json["store"] as? Bool == false)
+        #expect(json["stream"] as? Bool == true)
+        #expect((json["prompt_cache_key"] as? String)?.hasPrefix("cd-fast-sol-") == true)
+        let cacheOpts = try #require(json["prompt_cache_options"] as? [String: Any])
+        #expect(cacheOpts["mode"] as? String == "explicit")
+        #expect(cacheOpts["ttl"] as? String == "30m")
+
+        let input = try #require(json["input"] as? [[String: Any]])
+        #expect(input.count == 2)
+        #expect(input[0]["role"] as? String == "developer")
+        let devPart = try #require((input[0]["content"] as? [[String: Any]])?.first)
+        #expect((devPart["prompt_cache_breakpoint"] as? [String: Any])?["mode"] as? String == "explicit")
+        let devText = try #require(devPart["text"] as? String)
+        #expect(devText.contains("<style_instructions>"))
+        #expect(devText.contains("Prefer em dashes."))
+        #expect(devText.contains("\"Oso\":\"My dog\""))
+        #expect(devText.contains("\"my email\":\"shamir@example.com\""))
+
+        #expect(input[1]["role"] as? String == "user")
+        let userPart = try #require((input[1]["content"] as? [[String: Any]])?.first)
+        let userText = try #require(userPart["text"] as? String)
+        #expect(userText.contains("<transcript>\num let us meet at three thirty\n</transcript>"))
+        #expect(userText.contains("before_cursor: Hey Alex, "))
+        #expect(userText.contains("after_cursor:  today"))
+    }
+
+    @Test("buildNativeAudioBody encodes gpt-6.3-astra Standard tier with M4A data URL and language hint")
+    func nativeAudioRequestBodyStructure() throws {
+        var config = DictationConfig.default
+        config.provider = .openAIAudio
+        config.language = "es"
+        config.vocabulary = ["Shamir": "First name"]
+
+        let encoded = AudioM4AEncoder.EncodedAudio(
+            data: Data([0x00, 0x01, 0x02, 0x03]),
+            mimeType: "audio/mp4",
+            fileExtension: "m4a"
+        )
+        let cursor = CursorContext(beforeCursor: "Hola ", afterCursor: nil)
+        let data = try OpenAIResponsesClient.buildNativeAudioBody(
+            encodedAudio: encoded,
+            config: config,
+            cursorContext: cursor,
+            stream: true
+        )
+        let json = try #require(try JSONSerialization.jsonObject(with: data) as? [String: Any])
+
+        #expect(json["model"] as? String == "gpt-6.3-astra")
+        #expect(json["service_tier"] == nil) // Standard tier empirically beat Fast on cost with identical median latency
+        #expect((json["reasoning"] as? [String: Any])?["effort"] as? String == "low")
+        #expect(json["store"] as? Bool == false)
+        #expect((json["prompt_cache_key"] as? String)?.hasPrefix("cd-audio-astra-") == true)
+
+        let input = try #require(json["input"] as? [[String: Any]])
+        #expect(input.count == 2)
+        let userContent = try #require(input[1]["content"] as? [[String: Any]])
+        #expect(userContent.count == 2)
+        #expect(userContent[0]["type"] as? String == "input_audio")
+        #expect(userContent[0]["audio_url"] as? String == "data:audio/mp4;base64,AAECAw==")
+        let instructionText = try #require(userContent[1]["text"] as? String)
+        #expect(instructionText.contains("Spanish"))
+        #expect(instructionText.contains("before_cursor: Hola "))
+    }
+
+    @Test("parseSSEEventData handles streaming deltas, completed cached_tokens, and server errors")
+    func sseEventParsing() {
+        let delta = OpenAIResponsesClient.parseSSEEventData(
+            #"{"type":"response.output_text.delta","delta":"Hello "}"#
+        )
+        #expect(delta.delta == "Hello ")
+        #expect(delta.completedText == nil)
+        #expect(delta.cachedTokens == nil)
+        #expect(delta.errorMessage == nil)
+
+        let completed = OpenAIResponsesClient.parseSSEEventData(
+            #"{"type":"response.completed","response":{"usage":{"input_tokens":1400,"input_tokens_details":{"cached_tokens":1152}},"output":[{"type":"message","content":[{"type":"output_text","text":"Hello world."}]}]}}"#
+        )
+        #expect(completed.delta == nil)
+        #expect(completed.completedText == "Hello world.")
+        #expect(completed.cachedTokens == 1152)
+        #expect(completed.errorMessage == nil)
+
+        let failed = OpenAIResponsesClient.parseSSEEventData(
+            #"{"type":"response.failed","response":{"error":{"message":"Quota exceeded"}}}"#
+        )
+        #expect(failed.errorMessage == "Quota exceeded")
+
+        let ignored = OpenAIResponsesClient.parseSSEEventData(#"{"type":"response.in_progress"}"#)
+        #expect(ignored.delta == nil && ignored.completedText == nil && ignored.errorMessage == nil)
+    }
+}

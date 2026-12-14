@@ -1,6 +1,7 @@
 import AVFAudio
 import ClearDictationKit
 import Foundation
+import os
 import SwiftUI
 import Testing
 import UIKit
@@ -1190,6 +1191,136 @@ struct KeyboardViewModelTests {
         #expect(FileManager.default.fileExists(atPath: secondWav.path) == false)
         #expect(vm2.state == .idle)
     }
+
+    @Test("KeyboardViewModel runs OpenAI Audio single-pass without local STT and classifies OpenAI errors cleanly")
+    func keyboardOpenAIModeExecutionAndRetryClassification() async throws {
+        let suite = "test.cleardictation.kb.openai.\(UUID().uuidString)"
+        let store = DictationSettingsStore(suiteName: suite)
+        defer { UserDefaults.standard.removePersistentDomain(forName: suite) }
+
+        var cfg = DictationConfig.default
+        cfg.provider = .openAIAudio
+        cfg.saveHistory = true
+        store.saveConfig(cfg)
+
+        let capture = MockAudioCapture()
+        let proxy = MockTextProxy()
+        let localCounter = OSAllocatedUnfairLock<Int>(initialState: 0)
+
+        let vm = KeyboardViewModel(
+            settingsStore: store,
+            webCapture: capture,
+            localTranscriber: { _, _ in
+                localCounter.withLock { $0 += 1 }
+                return "Should never be invoked"
+            },
+            openAIAudioTranscriber: { _, _ in
+                (text: "Dinner at 7 PM.", cachedTokens: 1152)
+            }
+        )
+        vm.bind(
+            proxyProvider: { proxy },
+            advanceInputMode: {},
+            handleInputModeList: { _, _ in }
+        )
+        let host = UIView()
+        vm.handleAppear(hostView: host, hasFullAccess: true, needsInputModeSwitchKey: true)
+
+        vm.toggleHandsFreeLock()
+        try await Task.sleep(for: .milliseconds(40))
+        vm.finishRecording()
+
+        for _ in 0..<40 {
+            if case .inserted = vm.state { break }
+            try await Task.sleep(for: .milliseconds(25))
+        }
+
+        #expect(localCounter.withLock { $0 } == 0)
+        #expect(proxy.documentContextBeforeInput == "Dinner at 7 PM.")
+        let history = store.loadHistory()
+        #expect(history.count == 1)
+        #expect(history.first?.provider == .openAIAudio)
+        #expect(history.first?.model == "OpenAI Audio (gpt-6.3-astra)")
+        #expect(history.first?.transcriptionEngine == nil)
+        #expect(history.first?.transcriptionMs == 0)
+        #expect(history.first?.cachedInputTokens == 1152)
+
+        // Configuration error (missing API key) is non-retryable and clears retryable audio.
+        let missingKeyCapture = MockAudioCapture()
+        let missingKeyVM = KeyboardViewModel(
+            settingsStore: store,
+            webCapture: missingKeyCapture,
+            openAIAudioTranscriber: { _, _ in throw OpenAIClientError.missingAPIKey }
+        )
+        missingKeyVM.bind(proxyProvider: { proxy }, advanceInputMode: {}, handleInputModeList: { _, _ in })
+        missingKeyVM.handleAppear(hostView: host, hasFullAccess: true, needsInputModeSwitchKey: true)
+        missingKeyVM.toggleHandsFreeLock()
+        try await Task.sleep(for: .milliseconds(40))
+        missingKeyVM.finishRecording()
+        for _ in 0..<40 {
+            if case .error = missingKeyVM.state { break }
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        #expect(missingKeyVM.canRetryLastCapture == false)
+
+        // Transient timeout on OpenAI Audio remains retryable.
+        let timeoutCapture = MockAudioCapture()
+        let timeoutVM = KeyboardViewModel(
+            settingsStore: store,
+            webCapture: timeoutCapture,
+            openAIAudioTranscriber: { _, _ in throw OpenAIClientError.timedOut }
+        )
+        timeoutVM.bind(proxyProvider: { proxy }, advanceInputMode: {}, handleInputModeList: { _, _ in })
+        timeoutVM.handleAppear(hostView: host, hasFullAccess: true, needsInputModeSwitchKey: true)
+        timeoutVM.toggleHandsFreeLock()
+        try await Task.sleep(for: .milliseconds(40))
+        timeoutVM.finishRecording()
+        for _ in 0..<40 {
+            if case .error = timeoutVM.state { break }
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        #expect(timeoutVM.canRetryLastCapture == true)
+        timeoutVM.teardown()
+    }
+
+    @Test("KeyboardViewModel delays idle warm-up hint to avoid warm-load flicker and clears immediately when ready")
+    func keyboardWarmupHintLifecycle() async throws {
+        let suite = "test.cleardictation.kb.warmup.\(UUID().uuidString)"
+        let store = DictationSettingsStore(suiteName: suite)
+        defer { UserDefaults.standard.removePersistentDomain(forName: suite) }
+
+        let vm = KeyboardViewModel(
+            settingsStore: store,
+            webCapture: MockAudioCapture(),
+            localTranscriber: { _, _ in "ok" },
+            idleWarmupHintDelay: .milliseconds(120)
+        )
+
+        // Fast warm load that finishes before the delay never flashes the idle warm-up hint.
+        let fastStart = Date()
+        vm.updateSpeechModelWarmupState(isLoading: true, startedAt: fastStart)
+        #expect(vm.speechModelWarmupStartedAt == fastStart)
+        #expect(vm.showIdleWarmupHint == false)
+        vm.updateSpeechModelWarmupState(isLoading: false, startedAt: nil)
+        try await Task.sleep(for: .milliseconds(180))
+        #expect(vm.speechModelWarmupStartedAt == nil)
+        #expect(vm.showIdleWarmupHint == false)
+
+        // Slow cold E5RT compile (>= delay) shows the idle hint and clears immediately once ready.
+        let coldStart = Date()
+        vm.updateSpeechModelWarmupState(isLoading: true, startedAt: coldStart)
+        #expect(vm.showIdleWarmupHint == false)
+        for _ in 0..<80 {
+            if vm.showIdleWarmupHint { break }
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        #expect(vm.speechModelWarmupStartedAt == coldStart)
+        #expect(vm.showIdleWarmupHint == true)
+
+        vm.updateSpeechModelWarmupState(isLoading: false, startedAt: nil)
+        #expect(vm.speechModelWarmupStartedAt == nil)
+        #expect(vm.showIdleWarmupHint == false)
+    }
 }
 
 @Suite("AppViewModel")
@@ -1539,5 +1670,93 @@ struct AppViewModelCompatibilityTests {
         undoManager.undo()
         #expect(vm.history.count == 1)
         #expect(vm.history.first?.id == item.id)
+    }
+
+    @Test("AppViewModel tracks OpenAI BYOK readiness, key save/validate/remove, and setup completion")
+    func appViewModelOpenAIKeyLifecycle() async {
+        let suite = "test.cleardictation.appvm.openai.\(UUID().uuidString)"
+        let store = DictationSettingsStore(suiteName: suite)
+        defer { UserDefaults.standard.removePersistentDomain(forName: suite) }
+
+        let service = "wehbellc.ClearDictation.appvm.tests.\(UUID().uuidString)"
+        let keychain = SharedKeychain(service: service)
+        defer { try? keychain.deleteOpenAIAPIKey() }
+
+        var cfg = DictationConfig.default
+        cfg.provider = .openAIFast
+        store.saveConfig(cfg)
+
+        let vm = AppViewModel(
+            settingsStore: store,
+            keychain: keychain,
+            openAIKeyValidator: { key in
+                if key == "sk-valid-key" { return }
+                throw OpenAIClientError.invalidAPIKey
+            },
+            micPermission: .granted,
+            isKeyboardEnabled: true,
+            appleAvailability: .deviceNotEligible,
+            pccAvailability: .deviceNotEligible
+        )
+
+        // OpenAI BYOK is supported even on non-Apple-Intelligence devices, and waits for an API key.
+        #expect(vm.isAppleCleanupSupported == true)
+        #expect(vm.hasOpenAIAPIKey == false)
+        #expect(vm.isCleanupReady == false)
+        #expect(vm.needsCleanupAttention == true)
+        #expect(vm.isSetupComplete == false)
+
+        // Invalid draft fails validation without persisting a key.
+        let invalidResult = await vm.validateOpenAIAPIKey(draft: "sk-bad-key")
+        #expect(invalidResult == false)
+        #expect(vm.hasOpenAIAPIKey == false)
+        if case .failed(let message) = vm.openAIKeyValidationState {
+            #expect(message.contains("API key"))
+        } else {
+            Issue.record("Expected failed validation state")
+        }
+
+        // Valid draft passes validation, persists automatically, and completes setup.
+        let validResult = await vm.validateOpenAIAPIKey(draft: "sk-valid-key")
+        #expect(validResult == true)
+        #expect(vm.hasOpenAIAPIKey == true)
+        #expect(vm.openAIKeyValidationState == .valid)
+        #expect(vm.isCleanupReady == true)
+        #expect(vm.needsCleanupAttention == false)
+        #expect(vm.isSetupComplete == true)
+        #expect(keychain.loadOpenAIAPIKey() == "sk-valid-key")
+
+        // Removing key clears Keychain and resets readiness cleanly.
+        vm.removeOpenAIAPIKey()
+        #expect(vm.hasOpenAIAPIKey == false)
+        #expect(vm.openAIKeyValidationState == .idle)
+        #expect(vm.isCleanupReady == false)
+    }
+
+    @Test("SharedKeychain saves, trims, overwrites, clears on blank, and deletes OpenAI API keys in iOS app host")
+    func sharedKeychainLifecycleInAppHost() throws {
+        let service = "wehbellc.ClearDictation.ios.tests.\(UUID().uuidString)"
+        let keychain = SharedKeychain(service: service)
+        defer { try? keychain.deleteOpenAIAPIKey() }
+
+        #expect(keychain.loadOpenAIAPIKey() == nil)
+        #expect(keychain.hasOpenAIAPIKey() == false)
+
+        try keychain.saveOpenAIAPIKey("  sk-ios-first\n ")
+        #expect(keychain.hasOpenAIAPIKey() == true)
+        #expect(keychain.loadOpenAIAPIKey() == "sk-ios-first")
+
+        try keychain.saveOpenAIAPIKey("sk-ios-second")
+        #expect(keychain.loadOpenAIAPIKey() == "sk-ios-second")
+
+        try keychain.saveOpenAIAPIKey("   \t ")
+        #expect(keychain.loadOpenAIAPIKey() == nil)
+        #expect(keychain.hasOpenAIAPIKey() == false)
+
+        try keychain.saveOpenAIAPIKey("sk-ios-third")
+        try keychain.deleteOpenAIAPIKey()
+        #expect(keychain.loadOpenAIAPIKey() == nil)
+        try keychain.deleteOpenAIAPIKey()
+        #expect(keychain.hasOpenAIAPIKey() == false)
     }
 }

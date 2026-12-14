@@ -9,6 +9,9 @@ struct SettingsPage: View {
     @State private var localModels = CohereNanoDownloadManager.shared
     @Environment(\.openURL) private var openURL
     @State private var showRemoveModelConfirmation = false
+    @State private var showRemoveOpenAIKeyConfirmation = false
+    @State private var openAIKeyDraft = ""
+    @FocusState private var isOpenAIKeyFieldFocused: Bool
 
     private var speechEngineBinding: Binding<TranscriptionEngine> {
         Binding(
@@ -29,21 +32,23 @@ struct SettingsPage: View {
             PlainSectionHeader(title: "Speech")
 
             PlainCard {
-                adaptivePickerRow(title: "Model") {
-                    Menu {
-                        Picker("Speech Model", selection: speechEngineBinding) {
-                            ForEach(TranscriptionEngine.allCases) { engine in
-                                Text(engine.shortName).tag(engine)
+                if !viewModel.config.provider.usesDirectAudio {
+                    adaptivePickerRow(title: "Model") {
+                        Menu {
+                            Picker("Speech Model", selection: speechEngineBinding) {
+                                ForEach(TranscriptionEngine.allCases) { engine in
+                                    Text(engine.shortName).tag(engine)
+                                }
                             }
+                        } label: {
+                            menuPickerLabel(viewModel.config.transcriptionEngine.shortName)
                         }
-                    } label: {
-                        menuPickerLabel(viewModel.config.transcriptionEngine.shortName)
+                        .accessibilityLabel("Speech Model")
+                        .accessibilityValue(viewModel.config.transcriptionEngine.shortName)
                     }
-                    .accessibilityLabel("Speech Model")
-                    .accessibilityValue(viewModel.config.transcriptionEngine.shortName)
-                }
 
-                PlainDivider()
+                    PlainDivider()
+                }
 
                 adaptivePickerRow(title: "Language") {
                     let currentLanguage = DictationLanguage.resolved(from: viewModel.config.language)
@@ -62,7 +67,13 @@ struct SettingsPage: View {
 
                 PlainDivider()
 
-                if viewModel.config.transcriptionEngine == .cohereNano {
+                if viewModel.config.provider.usesDirectAudio {
+                    Text("Handled directly by OpenAI Audio (gpt-6.3-astra). On-device speech models are skipped.")
+                        .font(.footnote)
+                        .foregroundStyle(AppTheme.textMuted)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(16)
+                } else if viewModel.config.transcriptionEngine == .cohereNano {
                     cohereNanoRow
                 } else {
                     appleSpeechRow
@@ -89,7 +100,12 @@ struct SettingsPage: View {
                     .accessibilityValue(viewModel.config.provider.displayName)
                 }
 
-                if viewModel.config.provider == .applePrivateCloud
+                if viewModel.config.provider.isOpenAI {
+                    PlainDivider()
+                    openAIKeySection
+                }
+
+                if (viewModel.config.provider == .applePrivateCloud || viewModel.config.provider == .openAIFast)
                     && viewModel.isAppleCleanupSupported
                     && viewModel.appleAvailability != .deviceNotEligible
                     && viewModel.appleAvailability != .unsupportedPlatform
@@ -232,6 +248,7 @@ struct SettingsPage: View {
             viewModel.scheduleSaveConfig()
         }
         .onDisappear {
+            openAIKeyDraft = ""
             viewModel.flushPendingConfigSave()
         }
         .alert(
@@ -244,6 +261,18 @@ struct SettingsPage: View {
             Button("Cancel", role: .cancel) {}
         } message: {
             Text("Frees ~440 MB of storage. Switch Model to Apple Speech or download Cohere Nano again to dictate.")
+        }
+        .alert(
+            "Remove OpenAI API Key?",
+            isPresented: $showRemoveOpenAIKeyConfirmation
+        ) {
+            Button("Remove Key", role: .destructive) {
+                openAIKeyDraft = ""
+                viewModel.removeOpenAIAPIKey()
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("Deletes your saved OpenAI API key from this device's Keychain.")
         }
     }
 
@@ -466,7 +495,7 @@ struct SettingsPage: View {
         case .preparing:
             return "Preparing speech model…"
         case .warmingNeuralEngine:
-            return "Optimizing for this iPhone (one-time)…"
+            return "Verifying Neural Engine…"
         case .ready(let bytesOnDisk, let aneWarmed):
             let size = ByteCountFormatter.string(fromByteCount: max(bytesOnDisk, CohereNanoModelStore.release.bytes), countStyle: .file)
             if !localModels.isKeyboardHardwareEligible {
@@ -586,6 +615,196 @@ struct SettingsPage: View {
         .padding(16)
     }
 
+    private var openAIKeySection: some View {
+        let trimmedDraft = openAIKeyDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        let isValidating = viewModel.openAIKeyValidationState == .validating
+
+        return VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 8) {
+                Text("OpenAI API Key")
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(AppTheme.textBase)
+                Spacer(minLength: 8)
+                openAIKeyStatusBadge
+            }
+
+            SecureField(
+                "",
+                text: $openAIKeyDraft,
+                prompt: Text(viewModel.hasOpenAIAPIKey ? "Replace saved key (sk-…)" : "sk-…")
+                    .foregroundStyle(AppTheme.textFaint)
+            )
+            .font(.system(.subheadline, design: .monospaced))
+            .foregroundStyle(AppTheme.textBase)
+            .textInputAutocapitalization(.never)
+            .autocorrectionDisabled()
+            .submitLabel(.done)
+            .focused($isOpenAIKeyFieldFocused)
+            .onSubmit {
+                if !trimmedDraft.isEmpty, viewModel.saveOpenAIAPIKey(trimmedDraft) {
+                    openAIKeyDraft = ""
+                }
+            }
+            .padding(.horizontal, 12)
+            .frame(minHeight: 44)
+            .background(
+                AppTheme.layer01,
+                in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .strokeBorder(AppTheme.borderWeak, lineWidth: 1)
+            )
+            .accessibilityLabel("OpenAI API key")
+
+            openAIKeyActions(trimmedDraft: trimmedDraft, isValidating: isValidating)
+
+            switch viewModel.openAIKeyValidationState {
+            case .idle, .validating:
+                EmptyView()
+            case .valid:
+                HStack(spacing: 6) {
+                    Image(systemName: "checkmark.circle.fill")
+                        .font(.footnote)
+                        .foregroundStyle(AppTheme.success)
+                        .accessibilityHidden(true)
+                    Text("Connected to OpenAI")
+                        .font(.footnote)
+                        .foregroundStyle(AppTheme.textMuted)
+                }
+            case .failed(let message):
+                HStack(alignment: .top, spacing: 6) {
+                    Image(systemName: "exclamationmark.triangle")
+                        .font(.footnote)
+                        .foregroundStyle(AppTheme.danger)
+                        .accessibilityHidden(true)
+                    Text(message)
+                        .font(.footnote)
+                        .foregroundStyle(AppTheme.danger)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+        }
+        .padding(16)
+    }
+
+    @ViewBuilder
+    private var openAIKeyStatusBadge: some View {
+        if viewModel.openAIKeyValidationState == .validating {
+            HStack(spacing: 6) {
+                ProgressView()
+                    .controlSize(.mini)
+                Text("Testing…")
+                    .font(.footnote)
+                    .foregroundStyle(AppTheme.textMuted)
+            }
+        } else if viewModel.hasOpenAIAPIKey {
+            HStack(spacing: 4) {
+                Image(systemName: "checkmark")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(AppTheme.success)
+                    .accessibilityHidden(true)
+                Text(viewModel.openAIKeyValidationState == .valid ? "Verified" : "Saved")
+                    .font(.footnote)
+                    .foregroundStyle(AppTheme.textMuted)
+            }
+        } else {
+            Text("Not set")
+                .font(.footnote)
+                .foregroundStyle(AppTheme.textFaint)
+        }
+    }
+
+    @ViewBuilder
+    private func openAIKeyActions(trimmedDraft: String, isValidating: Bool) -> some View {
+        let buttons = Group {
+            if !trimmedDraft.isEmpty {
+                Button {
+                    isOpenAIKeyFieldFocused = false
+                    if viewModel.saveOpenAIAPIKey(trimmedDraft) {
+                        openAIKeyDraft = ""
+                    }
+                } label: {
+                    Text("Save")
+                        .font(.footnote.weight(.semibold))
+                        .foregroundStyle(AppTheme.textContrast)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 7)
+                        .background(AppTheme.bgContrast, in: Capsule())
+                        .frame(minHeight: 44)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(PlainActionButtonStyle())
+                .disabled(isValidating)
+
+                Button {
+                    isOpenAIKeyFieldFocused = false
+                    Task {
+                        if await viewModel.validateOpenAIAPIKey(draft: trimmedDraft) {
+                            openAIKeyDraft = ""
+                        }
+                    }
+                } label: {
+                    Text("Test & Save")
+                        .font(.footnote.weight(.medium))
+                        .foregroundStyle(AppTheme.textBase)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 7)
+                        .background(AppTheme.layer02, in: Capsule())
+                        .frame(minHeight: 44)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(PlainActionButtonStyle())
+                .disabled(isValidating)
+            } else if viewModel.hasOpenAIAPIKey {
+                Button {
+                    isOpenAIKeyFieldFocused = false
+                    Task {
+                        _ = await viewModel.validateOpenAIAPIKey()
+                    }
+                } label: {
+                    Text("Test Key")
+                        .font(.footnote.weight(.medium))
+                        .foregroundStyle(AppTheme.textBase)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 7)
+                        .background(AppTheme.layer02, in: Capsule())
+                        .frame(minHeight: 44)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(PlainActionButtonStyle())
+                .disabled(isValidating)
+
+                Button(role: .destructive) {
+                    isOpenAIKeyFieldFocused = false
+                    showRemoveOpenAIKeyConfirmation = true
+                } label: {
+                    Text("Remove")
+                        .font(.footnote.weight(.medium))
+                        .foregroundStyle(AppTheme.danger)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 7)
+                        .background(AppTheme.dangerSurface, in: Capsule())
+                        .frame(minHeight: 44)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(PlainActionButtonStyle())
+                .disabled(isValidating)
+            }
+        }
+
+        if !trimmedDraft.isEmpty || viewModel.hasOpenAIAPIKey {
+            if dynamicTypeSize.isAccessibilitySize {
+                VStack(alignment: .leading, spacing: 8) { buttons }
+            } else {
+                HStack(spacing: 8) {
+                    buttons
+                    Spacer(minLength: 0)
+                }
+            }
+        }
+    }
+
     private var cleanupFooterText: String {
         let contextNote = "Cleanup uses nearby text for names and punctuation. Passwords, codes and payment fields are skipped."
         switch viewModel.config.provider {
@@ -604,6 +823,10 @@ struct SettingsPage: View {
                 return contextNote
             }
             return "\(viewModel.appleAvailability.detailMessage) \(contextNote)"
+        case .openAIFast:
+            return "Audio stays on your iPhone. Transcripts are cleaned with OpenAI (gpt-6.2-sol) using your API key, stored in this device's Keychain. \(contextNote)"
+        case .openAIAudio:
+            return "Compressed 32 kbps audio is transcribed and cleaned in one pass with OpenAI (gpt-6.3-astra) using your API key, stored in this device's Keychain. \(contextNote)"
         case .off:
             return "Styles, snippets and custom instructions are off. Cohere Nano skips dictionary corrections."
         }
@@ -658,10 +881,12 @@ struct HistoryPage: View {
                             } label: {
                                 Label("Copy Cleaned Text", systemImage: "doc.on.doc")
                             }
-                            Button {
-                                viewModel.copyFromMenu(item.rawTranscript, announcement: "Copied raw transcript")
-                            } label: {
-                                Label("Copy Raw Transcript", systemImage: "text.quote")
+                            if item.cleanedText != item.rawTranscript {
+                                Button {
+                                    viewModel.copyFromMenu(item.rawTranscript, announcement: "Copied raw transcript")
+                                } label: {
+                                    Label("Copy Raw Transcript", systemImage: "text.quote")
+                                }
                             }
                             Divider()
                             Button(role: .destructive) {
@@ -805,8 +1030,12 @@ private struct HistoryDetailView: View {
                             metricRow("Speech Model", engine.shortName)
                         }
                         metricRow("Cleanup Model", item.model)
-                        metricRow("Transcription", "\(item.transcriptionMs) ms")
-                        metricRow("Cleanup", "\(item.cleanupMs) ms")
+                        if item.transcriptionEngine != nil || item.transcriptionMs > 0 {
+                            metricRow("Transcription", "\(item.transcriptionMs) ms")
+                            metricRow("Cleanup", "\(item.cleanupMs) ms")
+                        } else {
+                            metricRow("Processing", "\(item.cleanupMs) ms")
+                        }
                     }
                     .padding(.top, 12)
                 }
@@ -847,29 +1076,31 @@ private struct HistoryDetailView: View {
             .buttonStyle(PlainActionButtonStyle())
 
             let secondaryButtons = Group {
-                Button {
-                    onCopyRaw()
-                    flashCopied(.raw)
-                } label: {
-                    HStack(spacing: 6) {
-                        if copiedKind == .raw {
-                            Image(systemName: "checkmark")
-                                .font(.footnote.weight(.semibold))
+                if item.cleanedText != item.rawTranscript {
+                    Button {
+                        onCopyRaw()
+                        flashCopied(.raw)
+                    } label: {
+                        HStack(spacing: 6) {
+                            if copiedKind == .raw {
+                                Image(systemName: "checkmark")
+                                    .font(.footnote.weight(.semibold))
+                            }
+                            Text(copiedKind == .raw ? "Copied Raw" : "Copy Raw")
+                                .multilineTextAlignment(.center)
                         }
-                        Text(copiedKind == .raw ? "Copied Raw" : "Copy Raw")
-                            .multilineTextAlignment(.center)
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(AppTheme.textBase)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 12)
+                        .frame(maxWidth: .infinity, minHeight: 46)
+                        .background(
+                            AppTheme.layer01,
+                            in: RoundedRectangle(cornerRadius: AppTheme.controlRadius, style: .continuous)
+                        )
                     }
-                    .font(.subheadline.weight(.medium))
-                    .foregroundStyle(AppTheme.textBase)
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 12)
-                    .frame(maxWidth: .infinity, minHeight: 46)
-                    .background(
-                        AppTheme.layer01,
-                        in: RoundedRectangle(cornerRadius: AppTheme.controlRadius, style: .continuous)
-                    )
+                    .buttonStyle(PlainActionButtonStyle())
                 }
-                .buttonStyle(PlainActionButtonStyle())
 
                 Button(role: .destructive) {
                     onDelete()

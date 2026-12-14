@@ -431,4 +431,24 @@ struct DictationSettingsStoreTests {
         store.restoreHistoryItem(middle)
         #expect(store.loadHistory().map(\.id) == [newest.id, middle.id, oldest.id])
     }
+
+    @Test("OpenAI Fast and OpenAI Audio providers round-trip cleanly while legacy openAI migrates to Apple Private Cloud")
+    func openAIProvidersRoundTrip() throws {
+        let (store, suiteName) = makeIsolatedStore()
+        defer { cleanupSuite(suiteName) }
+
+        for provider in [CleanupProvider.openAIFast, .openAIAudio] {
+            var cfg = DictationConfig.default
+            cfg.provider = provider
+            store.saveConfig(cfg)
+            let loaded = store.loadConfig()
+            #expect(loaded.provider == provider)
+            #expect(loaded.provider.isOpenAI == true)
+            #expect(loaded.provider.usesDirectAudio == (provider == .openAIAudio))
+        }
+
+        let legacy = Data(#"{"provider":"openAI"}"#.utf8)
+        let decoded = try JSONDecoder().decode(DictationConfig.self, from: legacy)
+        #expect(decoded.provider == .applePrivateCloud)
+    }
 }

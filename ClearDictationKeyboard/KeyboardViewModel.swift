@@ -79,6 +79,8 @@ final class KeyboardViewModel {
     private(set) var recentAudioLevels = emptyWaveform
     private(set) var canRetryLastCapture: Bool = false
     private(set) var hasStreamedPartialText: Bool = false
+    private(set) var speechModelWarmupStartedAt: Date?
+    private(set) var showIdleWarmupHint: Bool = false
 
     var canUndoLastDictation: Bool {
         guard let lastInsertedText, !lastInsertedText.isEmpty else { return false }
@@ -94,7 +96,7 @@ final class KeyboardViewModel {
         result: DictationResult
     ) -> Bool {
         guard result.usedOfflineFallback,
-              config.provider == .applePrivateCloud else {
+              config.provider == .applePrivateCloud || config.provider == .openAIFast else {
             return false
         }
         return result.cleanupOutcome == .onDeviceFallback
@@ -111,6 +113,10 @@ final class KeyboardViewModel {
             return "Apple Private Cloud"
         case .appleIntelligence:
             return "Apple On-Device"
+        case .openAIFast:
+            return "OpenAI Fast (gpt-6.2-sol)"
+        case .openAIAudio:
+            return "OpenAI Audio (gpt-6.3-astra)"
         case .off:
             return "Off (Speech Only)"
         }
@@ -151,6 +157,8 @@ final class KeyboardViewModel {
     private let usesDefaultLocalSTTRunner: Bool
     private let localCleaner: (@Sendable (String, DictationConfig) async throws -> String)?
     private let privateCloudCleaner: (@Sendable (String, DictationConfig) async throws -> String)?
+    private let openAICleaner: DictationPipeline.OpenAICleaner?
+    private let openAIAudioTranscriber: DictationPipeline.OpenAIAudioTranscriber?
     private let privateCloudPrewarmer: @Sendable (DictationConfig) -> Void
     private let privateCloudCacheClearer: @Sendable () -> Void
     private let autoStartDelay: Duration
@@ -359,7 +367,9 @@ final class KeyboardViewModel {
     @ObservationIgnored private var pipelineTask: Task<Void, Never>?
     @ObservationIgnored private var statusResetTask: Task<Void, Never>?
     @ObservationIgnored private var retryableAudioExpiryTask: Task<Void, Never>?
+    @ObservationIgnored private var idleWarmupHintTask: Task<Void, Never>?
     @ObservationIgnored private let retryableAudioTTL: Duration
+    @ObservationIgnored private let idleWarmupHintDelay: Duration
 
     @ObservationIgnored private var impactGenerators: [UIImpactFeedbackGenerator.FeedbackStyle: UIImpactFeedbackGenerator] = [:]
     @ObservationIgnored private lazy var notificationGenerator = UINotificationFeedbackGenerator()
@@ -372,6 +382,8 @@ final class KeyboardViewModel {
         localTranscriberWithEngine: (@Sendable (URL, DictationConfig) async throws -> LocalTranscriptionOutput)? = nil,
         localCleaner: (@Sendable (String, DictationConfig) async throws -> String)? = nil,
         privateCloudCleaner: (@Sendable (String, DictationConfig) async throws -> String)? = nil,
+        openAICleaner: DictationPipeline.OpenAICleaner? = nil,
+        openAIAudioTranscriber: DictationPipeline.OpenAIAudioTranscriber? = nil,
         privateCloudPrewarmer: @escaping @Sendable (DictationConfig) -> Void = { config in
             Task.detached(priority: .userInitiated) {
                 ApplePrivateCloudCleaner.prewarm(config: config)
@@ -381,13 +393,15 @@ final class KeyboardViewModel {
             ApplePrivateCloudCleaner.clearPrewarmedSession()
         },
         autoStartDelay: Duration = .zero,
-        retryableAudioTTL: Duration = .seconds(30)
+        retryableAudioTTL: Duration = .seconds(30),
+        idleWarmupHintDelay: Duration = .milliseconds(1500)
     ) {
         self.settingsStore = settingsStore
         self.pipeline = pipeline
         self.webCapture = webCapture
         self.localTranscriber = localTranscriber
         self.retryableAudioTTL = retryableAudioTTL
+        self.idleWarmupHintDelay = idleWarmupHintDelay
         if let localTranscriberWithEngine {
             self.localTranscriberWithEngine = localTranscriberWithEngine
             self.usesDefaultLocalSTTRunner = false
@@ -402,11 +416,51 @@ final class KeyboardViewModel {
         }
         self.localCleaner = localCleaner
         self.privateCloudCleaner = privateCloudCleaner
+        self.openAICleaner = openAICleaner
+        self.openAIAudioTranscriber = openAIAudioTranscriber
         self.privateCloudPrewarmer = privateCloudPrewarmer
         self.privateCloudCacheClearer = privateCloudCacheClearer
         self.autoStartDelay = autoStartDelay
         self.config = settingsStore.loadConfig()
         self.heldDictation = settingsStore.loadHeldDictation()
+        if self.usesDefaultLocalSTTRunner {
+            let runner = KeyboardLocalSTTRunner.shared
+            runner.onLoadStateChanged = { [weak self] isLoading, startedAt in
+                self?.updateSpeechModelWarmupState(isLoading: isLoading, startedAt: startedAt)
+            }
+            if runner.isLoadingCohereNano {
+                self.updateSpeechModelWarmupState(isLoading: true, startedAt: runner.cohereLoadStartedAt)
+            }
+        }
+    }
+
+    func updateSpeechModelWarmupState(isLoading: Bool, startedAt: Date?) {
+        idleWarmupHintTask?.cancel()
+        idleWarmupHintTask = nil
+        guard isLoading else {
+            speechModelWarmupStartedAt = nil
+            showIdleWarmupHint = false
+            return
+        }
+        let anchor = startedAt ?? Date()
+        speechModelWarmupStartedAt = anchor
+        let delay = idleWarmupHintDelay
+        if delay <= .zero {
+            showIdleWarmupHint = true
+            return
+        }
+        let elapsed = Date().timeIntervalSince(anchor)
+        let delaySeconds = Double(delay.components.seconds) + Double(delay.components.attoseconds) / 1e18
+        if elapsed >= delaySeconds {
+            showIdleWarmupHint = true
+            return
+        }
+        let remaining = Duration.seconds(max(0, delaySeconds - elapsed))
+        idleWarmupHintTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: remaining)
+            guard let self, !Task.isCancelled, self.speechModelWarmupStartedAt == anchor else { return }
+            self.showIdleWarmupHint = true
+        }
     }
 
     // MARK: - Controller Wiring & Lifecycle
@@ -432,13 +486,7 @@ final class KeyboardViewModel {
             ApplePrivateCloudCleaner.startNetworkMonitoring()
         }
         webCapture.attach(to: hostView)
-        let engine = config.transcriptionEngine
-        webCapture.prewarmIfPermitted(hasFullAccess: hasFullAccess) { [weak self] in
-            Task { @MainActor [weak self] in
-                guard let self, self.hasFullAccess else { return }
-                KeyboardLocalSTTRunner.shared.warmUpIfNeeded(for: engine)
-            }
-        }
+        prewarmCaptureAndLocalSTT(hasFullAccess: hasFullAccess, requireVisible: false)
     }
 
     func handleAppear(
@@ -462,18 +510,7 @@ final class KeyboardViewModel {
         }
         refreshEnvironment()
         webCapture.attach(to: hostView)
-        // Sequence warmups so WKWebView settles before Cohere Nano measures memory headroom,
-        // without skipping warm-up when Auto-Start begins recording immediately.
-        let engine = config.transcriptionEngine
-        webCapture.prewarmIfPermitted(hasFullAccess: hasFullAccess) { [weak self] in
-            Task { @MainActor [weak self] in
-                guard let self,
-                      !Task.isCancelled,
-                      self.isKeyboardVisible,
-                      self.hasFullAccess else { return }
-                KeyboardLocalSTTRunner.shared.warmUpIfNeeded(for: engine)
-            }
-        }
+        prewarmCaptureAndLocalSTT(hasFullAccess: hasFullAccess, requireVisible: true)
         sweepOrphanedTempAudioOnce()
     }
 
@@ -497,10 +534,33 @@ final class KeyboardViewModel {
         }
         refreshEnvironment()
         webCapture.attach(to: hostView)
+        prewarmCaptureAndLocalSTT(hasFullAccess: hasFullAccess, requireVisible: true)
+    }
+
+    private func prewarmCaptureAndLocalSTT(
+        hasFullAccess: Bool,
+        requireVisible: Bool
+    ) {
         let engine = config.transcriptionEngine
+        let shouldWarmLocalSTT = !config.provider.usesDirectAudio
+        if hasFullAccess,
+           shouldWarmLocalSTT,
+           engine == .cohereNano,
+           CohereNanoModelStore.allowsParallelKeyboardWarmup() {
+            // Ample Jetsam headroom (>= 72 MB free): start Cohere Nano warm-up immediately
+            // alongside WKWebView boot instead of waiting for page load.
+            KeyboardLocalSTTRunner.shared.warmUpIfNeeded(for: engine)
+            webCapture.prewarmIfPermitted(hasFullAccess: hasFullAccess, onReady: nil)
+            return
+        }
+        // Under tighter headroom, let WKWebView settle before Cohere Nano measures memory.
         webCapture.prewarmIfPermitted(hasFullAccess: hasFullAccess) { [weak self] in
             Task { @MainActor [weak self] in
-                guard let self, self.isKeyboardVisible, self.hasFullAccess else { return }
+                guard let self,
+                      !Task.isCancelled,
+                      self.hasFullAccess,
+                      (!requireVisible || self.isKeyboardVisible),
+                      !self.config.provider.usesDirectAudio else { return }
                 KeyboardLocalSTTRunner.shared.warmUpIfNeeded(for: engine)
             }
         }
@@ -632,8 +692,13 @@ final class KeyboardViewModel {
         pipelineTask = nil
         statusResetTask?.cancel()
         statusResetTask = nil
+        idleWarmupHintTask?.cancel()
+        idleWarmupHintTask = nil
+        speechModelWarmupStartedAt = nil
+        showIdleWarmupHint = false
         privateCloudCacheClearer()
         if usesDefaultLocalSTTRunner {
+            KeyboardLocalSTTRunner.shared.onLoadStateChanged = nil
             KeyboardLocalSTTRunner.shared.cancelLiveTranscription()
         }
         clearRetryableAudio()
@@ -1082,7 +1147,7 @@ final class KeyboardViewModel {
             // extension is foregrounded & active, avoiding premature viewWillAppear misses).
             privateCloudPrewarmer(activeConfig)
         }
-        let useLiveTranscription = usesDefaultLocalSTTRunner
+        let useLiveTranscription = usesDefaultLocalSTTRunner && !activeConfig.provider.usesDirectAudio
         if useLiveTranscription {
             KeyboardLocalSTTRunner.shared.beginLiveTranscription(config: activeConfig)
         }
@@ -1107,7 +1172,9 @@ final class KeyboardViewModel {
                         // Crisp tactile "Go!" cue the instant CoreAudio begins delivering real frames.
                         self.triggerImpact(.rigid)
                         UIAccessibility.post(notification: .announcement, argument: "Recording")
-                        if self.usesDefaultLocalSTTRunner, activeConfig.transcriptionEngine == .cohereNano {
+                        if self.usesDefaultLocalSTTRunner,
+                           !activeConfig.provider.usesDirectAudio,
+                           activeConfig.transcriptionEngine == .cohereNano {
                             KeyboardLocalSTTRunner.shared.warmUpIfNeeded(for: .cohereNano)
                         }
                     },
@@ -1287,7 +1354,9 @@ final class KeyboardViewModel {
                     localTranscriber: self.localTranscriber,
                     localTranscriberWithEngine: self.localTranscriberWithEngine,
                     localCleaner: self.localCleaner,
-                    privateCloudCleaner: self.privateCloudCleaner
+                    privateCloudCleaner: self.privateCloudCleaner,
+                    openAICleaner: self.openAICleaner,
+                    openAIAudioTranscriber: self.openAIAudioTranscriber
                 )
 
                 guard self.sessionID == currentSession, !Task.isCancelled else {
@@ -1332,7 +1401,9 @@ final class KeyboardViewModel {
                         self.showInsertedStatus(status)
                     }
                     // Now that capture & pipeline are idle, warm Cohere Nano if deferred during auto-start.
-                    KeyboardLocalSTTRunner.shared.warmUpIfNeeded(for: activeConfig.transcriptionEngine)
+                    if !activeConfig.provider.usesDirectAudio {
+                        KeyboardLocalSTTRunner.shared.warmUpIfNeeded(for: activeConfig.transcriptionEngine)
+                    }
                 } else {
                     // Keyboard dismissed mid-flight: preserve cleaned text for one-tap recovery next time.
                     let textToHold: String
@@ -1500,6 +1571,14 @@ final class KeyboardViewModel {
             }
             return true
         }
+        if let openAIError = error as? OpenAIClientError {
+            switch openAIError {
+            case .missingAPIKey, .invalidAPIKey, .quotaExceeded:
+                return false
+            case .rateLimited, .offline, .timedOut, .emptyResponse, .httpError, .networkError:
+                return true
+            }
+        }
         if let pipelineError = error as? DictationPipelineError {
             switch pipelineError {
             case .emptyAudio, .emptyTranscript:
@@ -1535,6 +1614,9 @@ final class KeyboardViewModel {
             case .recoverableFallback(let reason):
                 return reason
             }
+        }
+        if let openAIError = error as? OpenAIClientError {
+            return openAIError.localizedDescription
         }
         if let pipelineError = error as? DictationPipelineError {
             switch pipelineError {
