@@ -517,12 +517,29 @@ struct KeyboardViewModelTests {
         #expect(saved[0].model == "Apple Private Cloud")
     }
 
+    @Test("Soft microphone peaks move the wave while silence and very low noise stay flat")
+    func waveformSensitivity() {
+        let energy = KeyboardViewModel.waveformEnergy(for:)
+        #expect(energy(0) == 0)
+        #expect(energy(0.005) == 0)
+        // A 1% peak used to disappear. It should open the strands visibly
+        // without using up the range needed for normally spoken syllables.
+        let quiet = sqrt(energy(0.01))
+        #expect(quiet > 0.15 && quiet < 0.35)
+        #expect(energy(0.01) < energy(0.05))
+        #expect(energy(0.05) < energy(0.15))
+        #expect(energy(0.15) < energy(0.35))
+        #expect(energy(0.35) < energy(1))
+        #expect(energy(1) == 1)
+    }
+
     @Test("Voice trace follows a new peak from the center out, with no jump at a sample boundary")
     func voiceTracePropagation() {
-        let peak: [Float] = [0.08, 0.08, 0.48]
-        let next: [Float] = [0.08, 0.48, 0.08]
+        let soft = KeyboardViewModel.waveformEnergy(for: 0.01)
+        let peak: [Float] = [0, 0, soft]
+        let next: [Float] = [0, soft, 0]
         #expect(VoiceTrace.energy([], age: 0, fraction: 1) == 0)
-        #expect(VoiceTrace.energy([0.08], age: 0, fraction: 1) == 0)
+        #expect(VoiceTrace.energy([0], age: 0, fraction: 1) == 0)
         #expect(VoiceTrace.energy([1], age: 0, fraction: 1) == 1)
         let rising = VoiceTrace.energy(peak, age: 0, fraction: 0.5)
         let crest = VoiceTrace.energy(peak, age: 0, fraction: 1)

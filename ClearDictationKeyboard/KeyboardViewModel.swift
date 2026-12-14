@@ -64,7 +64,7 @@ final class KeyboardViewModel {
     }
 
     private static let quickTapLockThreshold: TimeInterval = 0.35
-    private static let waveformBarCount = 24
+    private static let emptyWaveform = [Float](repeating: 0, count: 24)
     private static let staleTempAudioAge: TimeInterval = 300
 
     private(set) var state: DictationState = .idle
@@ -76,7 +76,7 @@ final class KeyboardViewModel {
     private(set) var keyboardAppearance: UIKeyboardAppearance = .default
     private(set) var isPadIdiom: Bool = UIDevice.current.userInterfaceIdiom == .pad
     private(set) var lastInsertedText: String?
-    private(set) var recentAudioLevels: [Float] = Array(repeating: 0.08, count: waveformBarCount)
+    private(set) var recentAudioLevels = emptyWaveform
     private(set) var canRetryLastCapture: Bool = false
     private(set) var hasStreamedPartialText: Bool = false
 
@@ -1050,12 +1050,21 @@ final class KeyboardViewModel {
         return false
     }
 
+    // Display only. Expand soft syllables above 0.5% of full scale while keeping
+    // room for loud peaks up to roughly the previous saturation point.
+    static func waveformEnergy(for peak: Float) -> Float {
+        let floor: Float = 0.005
+        let ceiling: Float = 0.45
+        guard peak > floor else { return 0 }
+        return min(1, (sqrt(peak) - sqrt(floor)) / (sqrt(ceiling) - sqrt(floor)))
+    }
+
     private func startRecording(locked: Bool) {
         statusResetTask?.cancel()
         statusResetTask = nil
         startTask?.cancel()
         clearRetryableAudio()
-        recentAudioLevels = Array(repeating: 0.08, count: Self.waveformBarCount)
+        recentAudioLevels = Self.emptyWaveform
 
         sessionID &+= 1
         let currentSession = sessionID
@@ -1117,16 +1126,11 @@ final class KeyboardViewModel {
                         }
                     },
                     onLevel: { [weak self] peak in
-                        guard let self, self.sessionID == currentSession else { return }
-                        if case .recording = self.state {
-                            let barHeight = min(1.0, max(0.08, pow(peak, 0.65)))
-                            var updated = self.recentAudioLevels
-                            if !updated.isEmpty {
-                                updated.removeFirst()
-                            }
-                            updated.append(barHeight)
-                            self.recentAudioLevels = updated
-                        }
+                        guard let self, self.sessionID == currentSession, self.state.isRecording else { return }
+                        var updated = self.recentAudioLevels
+                        updated.removeFirst()
+                        updated.append(Self.waveformEnergy(for: peak))
+                        self.recentAudioLevels = updated
                     },
                     onError: { [weak self] message in
                         guard let self, self.sessionID == currentSession else { return }

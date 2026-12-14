@@ -4,7 +4,9 @@ The companion opens to a single page. A serif wordmark sits above the waveform. 
 
 ![Keyboard moving from idle through recording, processing and insertion](VoiceTrace.gif)
 
-The simulator clip shows the dark and light keyboards responding to the same synthetic peaks. The app still uses the microphone. The preview code lives outside the project.
+The simulator clip starts with soft peaks, rises into louder syllables, then pauses before a second phrase. Both keyboards use the same synthetic input. The preview code lives outside the project.
+
+The wave responds above 0.5% of full scale. Each 100 ms audio chunk supplies two independent 50 ms peak readings, so a quiet syllable can follow a loud one without inheriting its peak. This changes the visual response only. The recording level and the threshold for transcribing speech stay the same.
 
 <img src="Home.png" width="34%" alt="Home on iPhone 17 Pro"> <img src="Settings.png" width="34%" alt="Speech, cleanup and writing preferences">
 

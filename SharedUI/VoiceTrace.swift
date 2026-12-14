@@ -8,6 +8,8 @@ struct VoiceTrace: View {
 
     var phase: Phase = .resting
     var levels: [Float] = []
+    // The keyboard sends two independent peak readings per 100 ms PCM chunk.
+    private static let levelInterval: TimeInterval = 0.05
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.colorScheme) private var colorScheme
     @State private var sampleTime = Date.now
@@ -20,7 +22,7 @@ struct VoiceTrace: View {
                 TimelineView(.animation(minimumInterval: 1.0 / 30)) { tick in
                     trace(
                         time: tick.date.timeIntervalSinceReferenceDate,
-                        fraction: min(1, max(0, tick.date.timeIntervalSince(sampleTime) / 0.1))
+                        fraction: min(1, max(0, tick.date.timeIntervalSince(sampleTime) / Self.levelInterval))
                     )
                 }
                 .onChange(of: levels) { sampleTime = .now }
@@ -173,8 +175,8 @@ struct VoiceTrace: View {
         }
     }
 
-    // The input is a rolling buffer of compressed peaks, oldest first, at 10 Hz.
-    // Interpolate across the most recent sample instead of snapping every 100 ms.
+    // Interpolate normalized levels, oldest first. Keep the leading edge moving
+    // between readings without applying a second noise floor.
     static func energy(_ levels: [Float], age: Double, fraction: Double) -> Double {
         guard !levels.isEmpty else { return 0 }
         let last = levels.count - 1
@@ -182,7 +184,6 @@ struct VoiceTrace: View {
         let lower = Int(position)
         let a = Double(levels[lower])
         let b = Double(levels[min(lower + 1, last)])
-        let signal = a + (b - a) * (position - Double(lower))
-        return min(1, max(0, (signal - 0.08) * 1.9))
+        return a + (b - a) * (position - Double(lower))
     }
 }
