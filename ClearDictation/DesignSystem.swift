@@ -479,7 +479,7 @@ struct LibraryPage<Rows: View>: View {
 struct LibrarySearch: View {
     @Binding var text: String
     let prompt: String
-    @FocusState.Binding var focused: Bool
+    @FocusState private var focused: Bool
 
     var body: some View {
         HStack(spacing: 8) {
@@ -514,29 +514,16 @@ struct LibrarySearch: View {
     }
 }
 
-// Keep the app-wide Undo banner above the footer's hit targets.
-struct LibraryFooterHeight: PreferenceKey {
-    static let defaultValue: CGFloat = 0
-
-    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
-        value = max(value, nextValue())
-    }
-}
-
-struct LibraryTemplateFooter: View {
+struct LibraryTemplateMenu: View {
+    let title: LocalizedStringKey
     let template: ClearDictTemplate?
     let onImport: () -> Void
 
     var body: some View {
-        HStack(spacing: 0) {
-            Button(action: onImport) {
-                Label("Import", systemImage: "square.and.arrow.down")
-                    .frame(maxWidth: .infinity, minHeight: 44)
-                    .contentShape(Rectangle())
-            }
-            .accessibilityLabel("Import Template")
+        Menu(title, systemImage: "ellipsis") {
+            Button("Import…", systemImage: "square.and.arrow.down", action: onImport)
+                .accessibilityLabel("Import Template")
             if let template {
-                Divider().frame(height: 18)
                 ShareLink(
                     item: ShareableClearDictTemplate(template: template),
                     preview: SharePreview(
@@ -544,25 +531,9 @@ struct LibraryTemplateFooter: View {
                         image: Image(systemName: template.kind == .snippets ? "text.quote" : "text.book.closed")
                     )
                 ) {
-                    Label("Share", systemImage: "square.and.arrow.up")
-                        .frame(maxWidth: .infinity, minHeight: 44)
-                        .contentShape(Rectangle())
+                    Label(template.kind == .snippets ? "Share Snippets" : "Share Dictionary", systemImage: "square.and.arrow.up")
                 }
                 .accessibilityLabel(template.kind == .snippets ? "Share All Snippets" : "Share \(template.name) Dictionary")
-            }
-        }
-        .buttonStyle(PlainActionButtonStyle())
-        .font(.subheadline.weight(.medium))
-        .foregroundStyle(AppTheme.textMuted)
-        .padding(.vertical, 6)
-        .overlay(alignment: .top) { Divider() }
-        .frame(maxWidth: AppTheme.maxColumnWidth)
-        .padding(.horizontal, AppTheme.pageMargin)
-        .frame(maxWidth: .infinity)
-        .background(AppTheme.bgDeep)
-        .background {
-            GeometryReader { proxy in
-                Color.clear.preference(key: LibraryFooterHeight.self, value: proxy.size.height)
             }
         }
     }

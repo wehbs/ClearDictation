@@ -29,7 +29,7 @@ Export [AppIcon.svg](AppIcon.svg) at 1024 × 1024 in grayscale with square corne
 | Medium | Setup | Completed steps kept showing instructions, status labels and actions. | Collapse completed steps to checkmarks. Keep the microphone explanation, Full Access instructions and a way to try the keyboard. |
 | Medium | Settings | Every model and style had a description, status or recommendation. | Show current choices in menus. Keep storage, privacy, fallback and availability information close to the affected choice. |
 | Medium | Dictionary | The picker hid other dictionaries and their sizes. The empty state repeated the add action in helper text. | Keep dictionary pills, term counts and “+ New” together. Show linked styles beside “Edit Dictionary”. Use the same placement for Add, Import and Share as Snippets. |
-| Medium | Snippets | Add crowded the search field. Import and Share separated search from its results. | Pin Import to the bottom. Once there are entries, show Share beside it and move Add into native navigation. Hide the footer during search. Keep Say and Insert in the editor. |
+| Medium | Snippets | Add crowded the search field. Import and Share took up space even when browsing. | Keep Add one tap away. Put Import and Share in the native ••• menu. Hide Share when the list is empty or filtered. Keep Say and Insert in the editor. |
 | Medium | History | Model identifiers and timings competed with the dictated words. “Recordings” suggested stored audio. | Show text and date. Keep the original transcript and timing details available on demand. |
 | Medium | Globe | The custom symbol measured 16 points across on the closed Duo. Apple's measured 20. | Draw the globe at 20 points. Keep the button frame, center, long press and utility row unchanged. |
 
@@ -39,9 +39,9 @@ At the default text size, all four links fit on the iPhone Duo and iPhone 17 Pro
 
 <img src="Scratchpad.png" width="42%" alt="Scratchpad with the keyboard open on iPhone Duo"> <img src="DuoSettings.png" width="42%" alt="Duo Settings with Haptics on in green and Record When Keyboard Opens off in gray">
 
-<img src="Snippets.png" width="26%" alt="Snippets on iPhone 17 Pro with Import and Share pinned at the bottom"> <img src="DuoDictionary.png" width="39%" alt="Dictionary on iPhone Duo with a fixed footer and Add below Back in the right rail"> <img src="HistoryMenu.png" width="26%" alt="The History menu on iPhone 17 Pro with Save on This iPhone and Delete All History">
+<img src="Snippets.png" width="26%" alt="Snippets on iPhone 17 Pro with the Import and Share menu open"> <img src="DuoDictionary.png" width="39%" alt="Dictionary on iPhone Duo with Add and More below Back in the right rail"> <img src="HistoryMenu.png" width="26%" alt="The History menu on iPhone 17 Pro with Save on This iPhone and Delete All History">
 
-The screenshots use sample data. The footer stayed in place as we scrolled through 30 terms on the Duo. The last term was fully visible. On both phones, Undo appeared above the footer and focusing search hid the footer. We opened the file picker and share sheet without transferring any data. The term editor keeps Delete above Save on the Duo. Adding a term from History opens a full-height sheet so you can see the destination.
+The screenshots use sample data. On both phones, filtering the list left Import in the ••• menu and hid Share. Add still opened the editor. We opened the file picker and verified that Share offered the selected dictionary on the Duo and the snippets collection on the 17 Pro. We canceled each sheet without transferring any data. The term editor keeps Delete above Save on the Duo. Adding a term from History opens a full-height sheet so you can see the destination.
 
 The History menu appears in the Duo’s right rail and at the top right on the 17 Pro. We checked the save toggle with an empty history, filtered three dictations down to one to verify that Delete All disappeared, and canceled the confirmation for the full list.
 

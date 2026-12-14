@@ -613,7 +613,6 @@ struct HistoryPage: View {
     @Bindable var viewModel: AppViewModel
     @State private var searchText = ""
     @State private var confirmDeleteHistory = false
-    @FocusState private var searchFocused: Bool
 
     private var filteredHistory: [DictationHistoryItem] {
         let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -631,7 +630,7 @@ struct HistoryPage: View {
 
         LibraryPage(title: "History") {
             if !viewModel.history.isEmpty || !searchText.isEmpty {
-                LibrarySearch(text: $searchText, prompt: "Search dictations", focused: $searchFocused)
+                LibrarySearch(text: $searchText, prompt: "Search dictations")
             }
 
             Section {
