@@ -67,21 +67,15 @@ struct ContentView: View {
             }
         }
         .overlay(alignment: .bottom) {
-            if let toast = viewModel.toastMessage {
-                PlainToastBanner(
-                    message: toast,
-                    isError: viewModel.toastIsError,
-                    actionTitle: viewModel.toastActionTitle,
-                    onAction: viewModel.toastActionTitle != nil ? { viewModel.performToastAction() } : nil
-                )
-                .padding(.horizontal, 16)
-                .padding(.bottom, 20)
-                .allowsHitTesting(viewModel.toastActionTitle != nil)
-                .transition(
-                    reduceMotion
-                        ? .opacity
-                        : .move(edge: .bottom).combined(with: .opacity)
-                )
+            if !viewModel.isEditingScratchpad, let banner = PlainToastBanner(viewModel) {
+                banner
+                    .padding(.horizontal, 16)
+                    .padding(.bottom, 20)
+                    .transition(
+                        reduceMotion
+                            ? .opacity
+                            : .move(edge: .bottom).combined(with: .opacity)
+                    )
             }
         }
         .animation(
@@ -94,5 +88,17 @@ struct ContentView: View {
         .onChange(of: undoManager) { _, newValue in
             viewModel.undoManager = newValue
         }
+    }
+}
+
+extension PlainToastBanner {
+    init?(_ viewModel: AppViewModel) {
+        guard let message = viewModel.toastMessage else { return nil }
+        self.init(
+            message: message,
+            isError: viewModel.toastIsError,
+            actionTitle: viewModel.toastActionTitle,
+            onAction: viewModel.performToastAction
+        )
     }
 }

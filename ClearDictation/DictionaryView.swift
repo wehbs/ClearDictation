@@ -94,7 +94,7 @@ struct DictionaryPills: View {
                 Text(title)
                     .font(.subheadline.weight(.semibold))
                     .lineLimit(1)
-                    .frame(maxWidth: 160)
+                    .frame(maxWidth: target == .general ? nil : 160)
                     .truncationMode(.middle)
                 if let count, count > 0 {
                     Text("\(count)")

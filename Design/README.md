@@ -49,6 +49,10 @@ Save Dictation History is under Settings → Keyboard. Turning it off leaves exi
 
 Opening Scratchpad from Keyboard Setup now waits for the sheet to close. On both simulators, Done stayed above the keyboard and returned home. We also checked search, clearing a query and closing a form with unsaved changes.
 
+We checked Home at all 12 Dynamic Type sizes on the iPhone Duo and 17 Pro simulators. At the largest size, the General dictionary name now fits in full and the Scratchpad controls stay on one line. The Undo message has its own space above the controls. We verified that Undo restored the draft and Done worked while Undo was visible. If you leave immediately, Undo remains available on Home until the timer expires.
+
+<img src="DuoDraftAX.png" width="39%" alt="Clear, Copy and Done at the largest text size on iPhone Duo"> <img src="DuoClearAX.png" width="39%" alt="Undo above the Done button after clearing the same draft">
+
 To check the waveform after a background transition, open Scratchpad with the keyboard visible. Go to the Home Screen, return to Scratchpad and start hands-free dictation. Pause for two seconds, speak, then cancel. Repeat several times without terminating the app. The trace should stay visible through silence, respond to speech and return to the idle wave. On the Duo simulator, a SwiftUI Canvas could go blank after several returns while its drawing code kept running. The waveform now uses gradient strokes on SwiftUI paths.
 
 The companion uses a black background, charcoal surfaces and white primary controls. Switches use iOS green when on and gray when off. Destructive actions use system red. We checked the white trash symbol on a red background in Dictionary, Snippets and History. We also deleted and restored a sample term, snippet and Scratchpad draft.
@@ -57,6 +61,6 @@ The companion uses a black background, charcoal surfaces and white primary contr
 
 The waveform uses a white line on black or a black line on white. The surrounding strands vary in brightness to stay distinct at crossings. The keyboard shows a red microphone or lock while recording and a green checkmark after insertion. Warnings use system orange. Symbols and text keep each state recognizable without color.
 
-The globe measured 60 × 60 pixels on both keyboards at 3× in closed portrait and open landscape on the Duo simulator. Layout tests cover the centers in all four Duo poses. The other two poses still need a visual comparison. Check live microphone response on hardware and the full Dynamic Type range after choosing the design.
+The globe measured 60 × 60 pixels on both keyboards at 3× in closed portrait and open landscape on the Duo simulator. Layout tests cover the centers in all four Duo poses. The other two poses still need a visual comparison. Check live microphone response on hardware.
 
 The priority ratings are design judgments. The review used Apple's Human Interface Guidelines on [visual hierarchy](https://developer.apple.com/design/human-interface-guidelines/layout#Visual-hierarchy) (“Order content by relative importance”), [motion](https://developer.apple.com/design/human-interface-guidelines/motion#Best-practices) (“Make motion optional”) and [custom keyboards](https://developer.apple.com/design/human-interface-guidelines/virtual-keyboards#Custom-keyboards) (“Provide an obvious and easy way to switch between keyboards”).

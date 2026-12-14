@@ -3,7 +3,6 @@ import SwiftUI
 struct ScratchpadView: View {
     @Bindable var viewModel: AppViewModel
     @FocusState private var isFocused: Bool
-    @Environment(\.dynamicTypeSize) private var typeSize
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -25,14 +24,39 @@ struct ScratchpadView: View {
                     }
                 }
 
+            ScratchpadFooter(viewModel: viewModel)
+        }
+        .padding(.horizontal, AppTheme.pageMargin)
+        .padding(.bottom, 8)
+        .frame(maxWidth: 620)
+        .frame(maxWidth: .infinity)
+        .navigationTitle("Scratchpad")
+        .navigationBarTitleDisplayMode(.inline)
+        .onAppear { isFocused = true }
+    }
+}
+
+struct ScratchpadFooter: View {
+    let viewModel: AppViewModel
+    @Environment(\.dynamicTypeSize) private var typeSize
+
+    var body: some View {
+        VStack(spacing: 8) {
+            if let banner = PlainToastBanner(viewModel) {
+                banner
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity)
+                    .transition(.opacity)
+            }
+
             HStack(spacing: 16) {
                 if !typeSize.isAccessibilitySize && !viewModel.playgroundText.isEmpty {
                     let count = viewModel.playgroundText.split(whereSeparator: \.isWhitespace).count
                     Text(count == 1 ? "1 word" : "\(count) words")
                         .font(.footnote)
                         .foregroundStyle(AppTheme.textMuted)
+                    Spacer(minLength: 0)
                 }
-                Spacer()
                 if !viewModel.playgroundText.isEmpty {
                     Button("Clear", role: .destructive) {
                         let previous = viewModel.playgroundText
@@ -54,13 +78,7 @@ struct ScratchpadView: View {
             }
             .buttonStyle(.borderless)
             .font(.subheadline.weight(.semibold))
+            .frame(maxWidth: .infinity, alignment: .trailing)
         }
-        .padding(.horizontal, AppTheme.pageMargin)
-        .padding(.bottom, 8)
-        .frame(maxWidth: 620)
-        .frame(maxWidth: .infinity)
-        .navigationTitle("Scratchpad")
-        .navigationBarTitleDisplayMode(.inline)
-        .onAppear { isFocused = true }
     }
 }
