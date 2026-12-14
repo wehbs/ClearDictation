@@ -35,7 +35,10 @@ extension View {
                     viewModel.importTemplate(fromFileURL: url, cleanInboxCopy: false)
                 }
             case .failure(let error):
-                viewModel.showToast(error.localizedDescription, isError: true)
+                Task { @MainActor in
+                    try? await Task.sleep(for: .milliseconds(150))
+                    viewModel.presentImportError(error)
+                }
             }
         }
     }

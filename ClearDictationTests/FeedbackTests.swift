@@ -25,54 +25,40 @@ final class FeedbackTests {
         UserDefaults.standard.removePersistentDomain(forName: suite)
     }
 
-    @Test("Visible edits and settings changes need no confirmation banner")
-    func quietEdits() {
-        model.selectTranscriptionEngine(.appleSpeech)
-        model.selectProvider(.appleIntelligence)
-        model.selectStyle(.conciseChat)
-        model.config.customInstructions = "Test"
-        model.clearCustomInstructions()
-        let dictionary = model.createCustomDictionary(name: "Travel", linkedStyles: [])
-        model.updateCustomDictionary(id: dictionary.id, name: "Trips", linkedStyles: [])
-        model.deleteCustomDictionary(id: dictionary.id)
-        model.upsertVocabularyTerm(term: "Sample", rule: "")
-        model.upsertSnippet(trigger: "hours", expansion: "Open 9–5")
-        model.clearHistory()
-        #expect(model.toastMessage == nil)
-    }
-
-    @Test("Undo keeps its place and the draft preserves new typing")
-    func scratchpadUndo() {
+    @Test("Clearing the scratchpad empties the draft immediately")
+    func scratchpadClear() {
         model.playgroundText = "Before"
         model.clearScratchpad()
-        model.selectStyle(.polishedEmail)
-        model.showToast("Import failed", isError: true)
-        model.playgroundText = " After"
-        #expect(model.toastMessage == "Cleared")
-        #expect(model.toastActionTitle == "Undo")
-        #expect(!model.toastIsError)
-
-        model.performToastAction()
-        #expect(model.playgroundText == "Before After")
-        #expect(model.toastMessage == "Import failed")
-        #expect(model.toastIsError)
-        #expect(model.toastActionTitle == nil)
+        #expect(model.playgroundText.isEmpty)
+        #expect(model.importErrorMessage == nil)
     }
 
-    @Test("Rapid deletions undo newest first with no extra restoration banner")
+    @Test("Rapid deletions undo newest first via system UndoManager")
     func consecutiveDeletes() throws {
+        let manager = UndoManager()
+        manager.groupsByEvent = false
+        model.undoManager = manager
         model.upsertVocabularyTerm(term: "Sample", rule: "Example")
         model.upsertSnippet(trigger: "hours", expansion: "Open 9–5")
         let id = try #require(model.config.snippets.first?.id)
+
+        manager.beginUndoGrouping()
         model.deleteVocabularyTerm("Sample")
+        manager.endUndoGrouping()
+
+        manager.beginUndoGrouping()
         model.deleteSnippet(id: id)
-        #expect(model.toastMessage == "Deleted snippet")
-        model.performToastAction()
+        manager.endUndoGrouping()
+
+        #expect(model.config.snippets.isEmpty)
+        #expect(model.config.vocabulary["Sample"] == nil)
+
+        manager.undo()
         #expect(model.config.snippets.first?.id == id)
-        #expect(model.toastMessage == "Deleted \"Sample\"")
-        model.performToastAction()
+        #expect(model.config.vocabulary["Sample"] == nil)
+
+        manager.undo()
         #expect(model.config.vocabulary["Sample"] == "Example")
-        #expect(model.toastMessage == nil)
     }
 
     @Test("Undo cannot overwrite replacements with the same term or trigger")
@@ -82,7 +68,6 @@ final class FeedbackTests {
         model.upsertVocabularyTerm(term: "Sample", rule: "Old")
         model.deleteVocabularyTerm("Sample")
         model.upsertVocabularyTerm(term: "sample", rule: "New")
-        #expect(model.toastMessage == nil)
         manager.undo()
         #expect(model.config.vocabulary["sample"] == "New")
         #expect(model.config.vocabulary["Sample"] == nil)
@@ -91,7 +76,6 @@ final class FeedbackTests {
         let id = try #require(model.config.snippets.first?.id)
         model.deleteSnippet(id: id)
         model.upsertSnippet(trigger: "Hours", expansion: "New")
-        #expect(model.toastMessage == nil)
         manager.undo()
         #expect(model.config.snippets.map(\.expansion) == ["New"])
     }
@@ -107,21 +91,20 @@ final class FeedbackTests {
         store.appendHistory(item)
         model.refreshHistory()
         model.deleteHistoryItem(item)
-        #expect(model.toastMessage == "Deleted dictation")
         model.clearHistory()
-        #expect(model.toastMessage == nil)
         manager.undo()
         #expect(store.loadHistory().isEmpty)
     }
 
-    @Test("Imports and moves still show their destination")
-    func destinationFeedback() {
-        let dictionary = model.importDictionaryAsNew(
-            from: .dictionary(name: "Travel", entries: ["Trip": ""]),
-            name: "Travel", linkedStyles: []
-        )
-        #expect(model.toastMessage == "Imported Travel (1 term)")
-        model.moveVocabularyTerm("Trip", rule: "", from: .custom(dictionary.id), to: .general)
-        #expect(model.toastMessage == "Moved to General")
+    @Test("Invalid template import surfaces an alert error message")
+    func importErrorAlert() throws {
+        let badFile = FileManager.default.temporaryDirectory
+            .appendingPathComponent("invalid-\(UUID().uuidString).cleardict")
+        try Data("not json".utf8).write(to: badFile)
+        defer { try? FileManager.default.removeItem(at: badFile) }
+
+        model.importTemplate(fromFileURL: badFile)
+        #expect(model.activeRootSheet == nil)
+        #expect(model.importErrorMessage != nil)
     }
 }

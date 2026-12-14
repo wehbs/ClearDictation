@@ -114,10 +114,6 @@ enum AppTheme {
     static let editorDetents: Set<PresentationDetent> = [.height(490), .large]
 }
 
-enum AppMotion {
-    static let settle = Animation.spring(duration: 0.28, bounce: 0.0)
-}
-
 /// Tactile press state for full-row navigation/selection buttons inside `PlainCard`.
 struct PlainRowButtonStyle: ButtonStyle {
     func makeBody(configuration: Configuration) -> some View {
@@ -329,86 +325,6 @@ struct PlainPrimaryButtonLabel: View {
         .background(
             AppTheme.accent,
             in: RoundedRectangle(cornerRadius: AppTheme.controlRadius, style: .continuous)
-        )
-    }
-}
-
-struct PlainToastBanner: View {
-    let message: String
-    let isError: Bool
-    let actionTitle: String?
-    let onAction: () -> Void
-
-    @Environment(\.colorScheme) private var colorScheme
-    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
-
-    var body: some View {
-        let messageContent = HStack(alignment: dynamicTypeSize.isAccessibilitySize ? .top : .center, spacing: 10) {
-            if isError || actionTitle == nil || !dynamicTypeSize.isAccessibilitySize {
-                Image(systemName: isError ? "exclamationmark.triangle" : "checkmark")
-                    .font(.footnote.weight(.semibold))
-                    .foregroundStyle(isError ? AppTheme.danger : AppTheme.success)
-                    .accessibilityHidden(true)
-            }
-            Text(message)
-                .font(.subheadline.weight(.medium))
-                .foregroundStyle(AppTheme.textBase)
-                .lineLimit(dynamicTypeSize.isAccessibilitySize ? 4 : 2)
-                .multilineTextAlignment(.leading)
-                .fixedSize(horizontal: false, vertical: true)
-        }
-
-        let actionButton = Group {
-            if let actionTitle {
-                Button(action: onAction) {
-                    Text(actionTitle)
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(AppTheme.textContrast)
-                        .padding(.horizontal, dynamicTypeSize.isAccessibilitySize ? 10 : 14)
-                        .padding(.vertical, 8)
-                        .background(AppTheme.bgContrast, in: Capsule())
-                        .frame(minHeight: dynamicTypeSize.isAccessibilitySize ? 44 : 36)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(PlainActionButtonStyle())
-            }
-        }
-
-        let inline = HStack(spacing: dynamicTypeSize.isAccessibilitySize ? 8 : 10) {
-            messageContent
-            actionButton
-        }
-
-        Group {
-            if dynamicTypeSize.isAccessibilitySize && actionTitle != nil {
-                ViewThatFits(in: .horizontal) {
-                    inline.fixedSize()
-                    VStack(alignment: .leading, spacing: 10) {
-                        messageContent
-                        actionButton
-                    }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                }
-            } else {
-                inline
-            }
-        }
-        .padding(.leading, 14)
-        .padding(.trailing, actionTitle != nil ? 8 : 14)
-        .padding(.vertical, actionTitle != nil && !dynamicTypeSize.isAccessibilitySize ? 6 : 10)
-        .background(
-            AppTheme.layer02,
-            in: RoundedRectangle(cornerRadius: 22, style: .continuous)
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 22, style: .continuous)
-                .strokeBorder(AppTheme.borderStrong, lineWidth: 1)
-        )
-        .allowsHitTesting(actionTitle != nil)
-        .shadow(
-            color: Color.black.opacity(colorScheme == .dark ? 0.35 : 0.12),
-            radius: 12,
-            y: 6
         )
     }
 }

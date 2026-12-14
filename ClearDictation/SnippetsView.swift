@@ -59,7 +59,7 @@ struct SnippetsView: View {
                         }
                         .contextMenu {
                             Button {
-                                viewModel.copyFromMenu(snippet.expansion, announcement: "Copied replacement")
+                                viewModel.copyToClipboard(snippet.expansion, announcement: "Copied replacement")
                             } label: {
                                 Label("Copy Replacement", systemImage: "doc.on.doc")
                             }
