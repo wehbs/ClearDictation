@@ -485,6 +485,9 @@ final class KeyboardViewModel {
             if wasBlocking && isKeyboardVisible {
                 triggerImpact(.light)
                 UIAccessibility.post(notification: .announcement, argument: "Speech model ready")
+                if hasFullAccess {
+                    webCapture.prewarmIfPermitted(hasFullAccess: true, onReady: nil)
+                }
             }
             return
         }
@@ -617,27 +620,32 @@ final class KeyboardViewModel {
         }
         if hasFullAccess,
            engine == .cohereNano,
+           KeyboardLocalSTTRunner.shared.willPerformColdCohereWarmup() {
+            // Cold E5RT compilation spikes temporary compiler RAM; defer WKWebView prewarm
+            // until the compile completes so the two never overlap peak memory.
+            isPendingColdWarmup = false
+            KeyboardLocalSTTRunner.shared.warmUpIfNeeded(for: engine)
+            if !KeyboardLocalSTTRunner.shared.isLoadingCohereNano {
+                webCapture.prewarmIfPermitted(hasFullAccess: hasFullAccess, onReady: nil)
+            }
+            return
+        }
+        if hasFullAccess,
+           engine == .cohereNano,
            CohereNanoModelStore.allowsParallelKeyboardWarmup() {
             isPendingColdWarmup = false
-            // Ample Jetsam headroom (>= 72 MB free): start Cohere Nano warm-up immediately
+            // Ample Jetsam headroom (>= 72 MB free): start routine warm load immediately
             // alongside WKWebView boot instead of waiting for page load.
             KeyboardLocalSTTRunner.shared.warmUpIfNeeded(for: engine)
             webCapture.prewarmIfPermitted(hasFullAccess: hasFullAccess, onReady: nil)
             return
         }
-        if hasFullAccess,
-           engine == .cohereNano,
-           KeyboardLocalSTTRunner.shared.willPerformColdCohereWarmup() {
-            isPendingColdWarmup = true
-        } else {
-            isPendingColdWarmup = false
-        }
+        isPendingColdWarmup = false
         // Under tighter headroom, let WKWebView settle before Cohere Nano measures memory.
         webCapture.prewarmIfPermitted(hasFullAccess: hasFullAccess) { [weak self] in
             Task { @MainActor [weak self] in
-                guard let self else { return }
-                defer { self.isPendingColdWarmup = false }
-                guard !Task.isCancelled,
+                guard let self,
+                      !Task.isCancelled,
                       self.hasFullAccess,
                       (!requireVisible || self.isKeyboardVisible),
                       !self.config.provider.usesDirectAudio else { return }
@@ -1270,7 +1278,7 @@ final class KeyboardViewModel {
                         if self.usesDefaultLocalSTTRunner,
                            !activeConfig.provider.usesDirectAudio,
                            activeConfig.transcriptionEngine == .cohereNano {
-                            KeyboardLocalSTTRunner.shared.warmUpIfNeeded(for: .cohereNano)
+                            KeyboardLocalSTTRunner.shared.warmUpIfNeeded(for: .cohereNano, isUserInitiated: true)
                         }
                     },
                     onLevel: { [weak self] peak in

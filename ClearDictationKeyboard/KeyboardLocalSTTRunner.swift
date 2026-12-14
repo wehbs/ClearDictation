@@ -19,7 +19,31 @@ final class KeyboardLocalSTTRunner {
     static let shared = KeyboardLocalSTTRunner()
 
     private static let logger = Logger(subsystem: "wehbellc.ClearDictation", category: "LocalSTT")
-    private static let reloadCooldownAfterMemoryWarning: TimeInterval = 20
+    static let reloadCooldownAfterMemoryWarning: TimeInterval = 20
+    /// Minimum free headroom (`48 MB`: `24 MB` for deferred `WKWebView` boot + `24 MB` transcribe
+    /// floor) required to retain a freshly compiled runtime in RAM if a memory warning fired mid-load.
+    static let minimumRetainAfterWarningHeadroom: UInt64 =
+        CohereNanoModelStore.minimumKeyboardAvailableMemory
+        + CohereNanoModelStore.minimumKeyboardTranscribeHeadroom
+
+    static func shouldSkipForMemoryWarningCooldown(
+        lastMemoryWarningAt: Date?,
+        now: Date = Date(),
+        isUserInitiated: Bool
+    ) -> Bool {
+        guard !isUserInitiated, let warnedAt = lastMemoryWarningAt else {
+            return false
+        }
+        return now.timeIntervalSince(warnedAt) < reloadCooldownAfterMemoryWarning
+    }
+
+    static func canRetainRuntimeAfterMemoryWarning(
+        snapshot: CohereNanoModelStore.KeyboardMemorySnapshot
+    ) -> Bool {
+        guard !(snapshot.footprint == 0 && snapshot.available == 0) else { return true }
+        return snapshot.limit >= CohereNanoModelStore.minimumKeyboardProcessLimit
+            && snapshot.available >= minimumRetainAfterWarningHeadroom
+    }
 
     private struct LiveChunkSession {
         let generation: UInt64
@@ -96,7 +120,7 @@ final class KeyboardLocalSTTRunner {
         return CohereNanoModelStore.allowsKeyboardModelLoad()
     }
 
-    func warmUpIfNeeded(for engine: TranscriptionEngine) {
+    func warmUpIfNeeded(for engine: TranscriptionEngine, isUserInitiated: Bool = false) {
         noteLaunchOnce()
         guard engine == .cohereNano else {
             cancelLoadAndRelease()
@@ -130,8 +154,10 @@ final class KeyboardLocalSTTRunner {
             return
         }
 
-        if let warnedAt = lastMemoryWarningAt,
-           Date().timeIntervalSince(warnedAt) < Self.reloadCooldownAfterMemoryWarning {
+        if Self.shouldSkipForMemoryWarningCooldown(
+            lastMemoryWarningAt: lastMemoryWarningAt,
+            isUserInitiated: isUserInitiated
+        ) {
             lastLoadError = .lowMemoryHeadroom
             return
         }
@@ -271,14 +297,23 @@ final class KeyboardLocalSTTRunner {
                     return
                 case .loaded(let readyRuntime):
                     guard !Task.isCancelled else { return }
-                    if let warnedAt = self.lastMemoryWarningAt, warnedAt >= startedAt {
-                        self.lastLoadError = .lowMemoryHeadroom
+                    let finalMem = CohereNanoModelStore.KeyboardMemorySnapshot.current()
+                    let warnedDuringLoad = self.lastMemoryWarningAt.map { $0 >= startedAt } ?? false
+                    if warnedDuringLoad,
+                       !Self.canRetainRuntimeAfterMemoryWarning(snapshot: finalMem) {
+                        // Cold E5RT compilation already wrote its on-disk cache and marked warmed,
+                        // but live RAM is still tight after the warning: release the runtime now so
+                        // the next user dictation does a fast warm load once memory settles.
+                        self.cachedRuntime = nil
+                        self.lastLoadError = nil
+                        Self.logger.notice(
+                            "cohere-nano: E5RT warmed on disk; releasing runtime after memory warning (footprint=\(finalMem.footprint >> 20, privacy: .public)MB avail=\(finalMem.available >> 20, privacy: .public)MB)"
+                        )
                         return
                     }
                     self.lastLoadError = nil
                     self.cachedRuntime = readyRuntime
                     let elapsed = Date().timeIntervalSince(startedAt)
-                    let finalMem = CohereNanoModelStore.KeyboardMemorySnapshot.current()
                     Self.logger.notice(
                         "cohere-nano: ready in \(elapsed, format: .fixed(precision: 2), privacy: .public)s (footprint=\(finalMem.footprint >> 20, privacy: .public)MB avail=\(finalMem.available >> 20, privacy: .public)MB neural=\(finalMem.neural >> 20, privacy: .public)MB)"
                     )
@@ -309,11 +344,18 @@ final class KeyboardLocalSTTRunner {
 
     func handleMemoryWarning() {
         lastMemoryWarningAt = Date()
-        loadGeneration &+= 1
-        loadTask?.cancel()
-        loadTask = nil
-        updateLoadState(.idle)
-        resumeAllLoadWaiters()
+        // A cold E5RT compile inside Core ML is non-interruptible: cancelling the Swift task
+        // wouldn't free compiler RAM early, would falsely unlock Dictate mid-compile, and would
+        // drop the warmed cache marker once Core ML finishes. Let it complete and re-evaluate live
+        // headroom when it returns.
+        let keepColdCompileAlive = loadTask != nil && loadState.isColdCompile
+        if !keepColdCompileAlive {
+            loadGeneration &+= 1
+            loadTask?.cancel()
+            loadTask = nil
+            updateLoadState(.idle)
+            resumeAllLoadWaiters()
+        }
         cancelLiveTranscription()
         if isTranscribing {
             releaseAfterTranscription = true
@@ -349,7 +391,7 @@ final class KeyboardLocalSTTRunner {
                     languageTokenID: tokenID
                 )
             } else {
-                warmUpIfNeeded(for: .cohereNano)
+                warmUpIfNeeded(for: .cohereNano, isUserInitiated: true)
             }
 
         case .appleSpeech:
@@ -633,7 +675,7 @@ final class KeyboardLocalSTTRunner {
             return runtime
         }
         if loadTask == nil {
-            warmUpIfNeeded(for: .cohereNano)
+            warmUpIfNeeded(for: .cohereNano, isUserInitiated: true)
         }
         if loadTask != nil {
             try await awaitActiveLoad()
