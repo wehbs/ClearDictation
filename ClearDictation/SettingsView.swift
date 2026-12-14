@@ -105,7 +105,10 @@ struct SettingsPage: View {
                     if viewModel.config.fallbackToAppleOnDeviceCleanup && !viewModel.appleAvailability.isAvailable {
                         PlainDivider()
                         HStack(spacing: 8) {
-                            PlainStatusDot(color: AppTheme.warning, size: 7)
+                            Image(systemName: "exclamationmark.triangle")
+                                .font(.footnote)
+                                .foregroundStyle(AppTheme.warning)
+                                .accessibilityHidden(true)
                             Text("Apple On-Device unavailable: \(viewModel.appleAvailability.shortStatus)")
                                 .font(.footnote)
                                 .foregroundStyle(AppTheme.warning)
@@ -662,6 +665,7 @@ struct HistoryPage: View {
                             } label: {
                                 Label("Delete", systemImage: "trash")
                             }
+                            .tint(AppTheme.layer02)
                         }
                         .contextMenu {
                             Button {

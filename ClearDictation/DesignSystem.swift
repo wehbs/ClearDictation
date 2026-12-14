@@ -37,7 +37,7 @@ private extension UIColor {
 }
 
 enum AppTheme {
-    // System-adaptive cool-neutral palette (Light, Dark, Elevated Dark sheets, and Increase Contrast).
+    // System-adaptive grayscale palette (Light, Dark, Elevated Dark sheets, and Increase Contrast).
     static let bgDeep = Color(uiColor: .adaptive(
         light: ClearDictationPalette.bgDeepLight,
         dark: ClearDictationPalette.bgDeep,
@@ -148,18 +148,6 @@ struct PlainActionButtonStyle: ButtonStyle {
             .opacity(configuration.isPressed ? 0.78 : 1.0)
             .scaleEffect(configuration.isPressed && !reduceMotion ? 0.985 : 1.0)
             .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: configuration.isPressed)
-    }
-}
-
-struct PlainStatusDot: View {
-    let color: Color
-    var size: CGFloat = 7
-
-    var body: some View {
-        Circle()
-            .fill(color)
-            .frame(width: size, height: size)
-            .accessibilityHidden(true)
     }
 }
 
@@ -368,8 +356,10 @@ struct PlainToastBanner: View {
 
     var body: some View {
         let messageContent = HStack(alignment: dynamicTypeSize.isAccessibilitySize ? .top : .center, spacing: 10) {
-            PlainStatusDot(color: isError ? AppTheme.danger : AppTheme.success, size: 7)
-                .padding(.top, dynamicTypeSize.isAccessibilitySize ? 8 : 0)
+            Image(systemName: isError ? "exclamationmark.triangle" : "checkmark")
+                .font(.footnote.weight(.semibold))
+                .foregroundStyle(AppTheme.textBase)
+                .accessibilityHidden(true)
             Text(message)
                 .font(.subheadline.weight(.medium))
                 .foregroundStyle(AppTheme.textBase)
@@ -584,8 +574,11 @@ struct LibraryDeleteAll: View {
 
     var body: some View {
         Section {
-            Button("\(title)…", role: .destructive) {
+            Button(role: .destructive) {
                 showConfirmation = true
+            } label: {
+                Label("\(title)…", systemImage: "trash")
+                    .foregroundStyle(AppTheme.danger)
             }
             .tint(AppTheme.danger)
             .alert("\(title)?", isPresented: $showConfirmation) {

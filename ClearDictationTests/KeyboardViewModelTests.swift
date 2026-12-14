@@ -532,27 +532,46 @@ struct KeyboardViewModelTests {
         #expect(VoiceTrace.energy(next, age: 0, fraction: 1) == 0)
     }
 
-    @Test("The recording bar draws a visible trace even before the first microphone sample",
-          arguments: [ColorScheme.dark, .light])
-    func recordingTraceIsVisibleInSilence(scheme: ColorScheme) throws {
-        let trace = VoiceTrace(phase: .listening, levels: [])
+    @Test("The waveform stays monochrome and visible in both keyboard appearances",
+          arguments: [ColorScheme.dark, .light], [VoiceTrace.Phase.resting, .listening, .processing])
+    func waveformAppearance(scheme: ColorScheme, phase: VoiceTrace.Phase) throws {
+        let trace = VoiceTrace(phase: phase, levels: [])
             .frame(width: 332, height: 39)
             .environment(\.colorScheme, scheme)
         let image = try #require(ImageRenderer(content: trace).cgImage)
-        let stride = image.width * 4
-        var pixels = [UInt8](repeating: 0, count: stride * image.height)
+        let rowBytes = image.width * 4
+        let space = try #require(CGColorSpace(name: CGColorSpace.sRGB))
+        var pixels = [UInt8](repeating: 0, count: rowBytes * image.height)
         try pixels.withUnsafeMutableBytes { bytes in
             let context = try #require(CGContext(
                 data: bytes.baseAddress, width: image.width, height: image.height, bitsPerComponent: 8,
-                bytesPerRow: stride, space: CGColorSpaceCreateDeviceRGB(),
+                bytesPerRow: rowBytes, space: space,
                 bitmapInfo: CGBitmapInfo.byteOrder32Big.rawValue | CGImageAlphaInfo.premultipliedLast.rawValue
             ))
             context.draw(image, in: CGRect(x: 0, y: 0, width: image.width, height: image.height))
         }
-        // The center half should have an unbroken stroke, even at the quietest level.
+        let offsets = stride(from: 0, to: pixels.count, by: 4)
+        // Gradient dithering can accumulate at crossings. Keep the total channel
+        // spread below 1% of the visible trace, excluding transparent padding.
+        var spread = 0
+        var coverage = 0
+        for i in offsets {
+            let r = pixels[i], g = pixels[i + 1], b = pixels[i + 2]
+            spread += Int(max(r, g, b) - min(r, g, b))
+            coverage += Int(pixels[i + 3])
+        }
+        #expect(spread * 100 < coverage)
+        // The bitmap is premultiplied. Look for bright ink on dark and dark ink on light.
+        #expect(offsets.contains { i in
+            let alpha = Int(pixels[i + 3])
+            let ink = Int(pixels[i])
+            return alpha > 96 && (scheme == .dark ? ink * 2 > alpha : ink * 2 < alpha)
+        })
+        guard phase == .listening else { return }
+        // Before the first microphone sample, the center half still needs an unbroken stroke.
         let center = image.width / 4 ..< image.width * 3 / 4
         #expect(center.allSatisfy { x in
-            (0..<image.height).contains { y in pixels[y * stride + 4 * x + 3] > 64 }
+            (0..<image.height).contains { y in pixels[y * rowBytes + 4 * x + 3] > 64 }
         })
     }
 

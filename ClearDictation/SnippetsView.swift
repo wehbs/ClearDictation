@@ -86,6 +86,7 @@ struct SnippetsView: View {
                             } label: {
                                 Label("Delete", systemImage: "trash")
                             }
+                            .tint(AppTheme.layer02)
                         }
                         .contextMenu {
                             Button {

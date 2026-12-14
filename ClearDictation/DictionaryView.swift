@@ -401,6 +401,7 @@ struct DictionaryView: View {
                         } label: {
                             Label("Delete", systemImage: "trash")
                         }
+                        .tint(AppTheme.layer02)
                     }
                     .contextMenu {
                         if !destinations.isEmpty {
@@ -888,10 +889,10 @@ struct TemplateImportSheet: View {
         PlainCard {
             VStack(alignment: .leading, spacing: 0) {
                 HStack(spacing: 8) {
-                    PlainStatusDot(
-                        color: summary.totalChanges > 0 ? AppTheme.success : AppTheme.textFaint,
-                        size: 7
-                    )
+                    Image(systemName: summary.totalChanges > 0 ? "square.and.arrow.down" : "checkmark")
+                        .font(.footnote.weight(.medium))
+                        .foregroundStyle(AppTheme.textMuted)
+                        .accessibilityHidden(true)
                     Text(mergeSummaryText(summary: summary, noun: noun))
                         .font(.subheadline)
                         .foregroundStyle(AppTheme.textBase)

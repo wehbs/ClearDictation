@@ -133,9 +133,9 @@ struct DictationKeyboardView: View {
                     viewModel.openCompanionSettings()
                 } label: {
                     HStack(spacing: 5) {
-                        Circle()
-                            .fill(p.warning)
-                            .frame(width: 6, height: 6)
+                        Image(systemName: "exclamationmark.triangle")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(p.warning)
                             .accessibilityHidden(true)
                         Text(issue.badgeText)
                             .font(.footnote.weight(.medium))
@@ -190,9 +190,9 @@ struct DictationKeyboardView: View {
             case .cleaned: "Inserted"
             }
             HStack(spacing: 5) {
-                Circle()
-                    .fill(p.success)
-                    .frame(width: 6, height: 6)
+                Image(systemName: "checkmark")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(p.textBase)
                     .accessibilityHidden(true)
                 Text(statusLabel)
                     .font(.footnote.weight(.medium))
@@ -626,10 +626,6 @@ private struct KeyboardChromePalette {
 
     var warning: Color {
         Color(token: isDark ? ClearDictationPalette.warning : ClearDictationPalette.warningLight)
-    }
-
-    var success: Color {
-        Color(token: isDark ? ClearDictationPalette.success : ClearDictationPalette.successLight)
     }
 
     var chipIdleFill: Color {

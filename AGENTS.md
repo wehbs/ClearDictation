@@ -90,7 +90,7 @@ public struct DictationConfig: Codable, Equatable, Sendable {
 
 public enum ClearDictationPalette {
     public struct RGBA: Equatable, Sendable { ... }
-    // Shared cool-neutral dark & light RGBA color tokens (no SwiftUI/UIKit dependency)
+    // Shared grayscale dark & light RGBA color tokens (no SwiftUI/UIKit dependency)
 }
 
 public struct DictationHistoryItem: Codable, Identifiable, Equatable, Sendable {

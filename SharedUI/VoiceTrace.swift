@@ -1,7 +1,6 @@
-import ClearDictationKit
 import SwiftUI
 
-/// A bright edge and two fans of colored strands respond to each syllable.
+/// A bright edge and two fans of silver strands respond to each syllable.
 struct VoiceTrace: View {
     enum Phase {
         case resting, listening, processing
@@ -48,12 +47,12 @@ struct VoiceTrace: View {
                                     .opacity(strand.alpha)
                             }
                         }
-                        .blur(radius: large ? 6 : 2.3)
+                        .blur(radius: large ? 5 : 2.3)
+                        .opacity(0.40)
                     }
                     ForEach(strands) { strand in
                         strand.path.stroke(strand.ink, lineWidth: strand.width)
                             .opacity(strand.alpha)
-                            .blendMode(dark ? .plusLighter : .normal)
                     }
                 }
             }
@@ -79,44 +78,38 @@ struct VoiceTrace: View {
         let samples = (0...count).map { column in
             contours(at: Double(column) / Double(count), time: time, fraction: fraction)
         }
-        return (-depth...depth).map { index in
+        // Paint from the outside in so the bright center stays crisp at crossings.
+        let order = (1...depth).reversed().flatMap { [-$0, $0] } + [0]
+        return order.map { index in
             let offset = Double(index) / Double(depth)
-            let gradient = Spectrum.gradient(offset: offset, dark: dark)
+            let gradient = Ink.gradient(offset: offset, dark: dark)
             return Strand(
                 id: index,
                 path: Self.strand(samples, offset: offset, size: size),
                 ink: LinearGradient(gradient: gradient, startPoint: .leading, endPoint: .trailing),
-                alpha: index == 0 ? 1 : (index < 0 ? 0.52 : 0.31),
+                alpha: index == 0 ? 1 : (0.78 - 0.32 * abs(offset)),
                 width: index == 0 ? (large ? 1.85 : 1.25) : (large ? 1.05 : 0.68)
             )
         }
     }
 
-    private enum Spectrum {
-        static let highlight = gradient([
-            0x5620FF, 0xDA39F5, 0xFFAA48, 0xFFD7FD, 0x92BDFF, 0xB9C8FF, 0xFFBB5C, 0xFE365F, 0x4424FB
-        ])
-        static let outer = gradient([
-            0x4F16EC, 0x8224F8, 0x432AFF, 0xEF31AC, 0x5945FF, 0x472EFF, 0xFF3436, 0xA428FA, 0x4224F0
-        ])
-        static let inner = gradient([
-            0x442ADA, 0xCA37D9, 0xFF4225, 0xB24BFF, 0x833AFF, 0x425BFF, 0xFF408A, 0xFF4B27, 0x4C28C5
-        ])
-        static let onWhite = gradient([
-            0x352496, 0x7D1CC1, 0xD54126, 0x8D2685, 0x3524A7, 0x1841B4, 0xAE194D, 0xB82A79, 0x4522B5
-        ])
+    private struct Ink {
+        // Stagger highlights across the fans and invert them for a light keyboard.
+        static let center = Ink([0.46, 0.93, 1, 1, 1, 0.93, 0.46])
+        static let upper = Ink([0.32, 0.95, 0.42, 0.84, 0.48, 0.91, 0.32])
+        static let lower = Ink([0.26, 0.44, 0.88, 0.39, 0.97, 0.44, 0.26])
 
-        static func gradient(offset: Double, dark: Bool) -> Gradient {
-            guard dark else { return onWhite }
-            if offset == 0 { return highlight }
-            return offset < -0.6 ? outer : inner
+        let onDark: Gradient
+        let onLight: Gradient
+
+        init(_ values: [Double]) {
+            onDark = Gradient(colors: values.map { Color(white: $0) })
+            onLight = Gradient(colors: values.map { Color(white: 1 - $0) })
         }
 
-        private static func gradient(_ colors: [UInt32]) -> Gradient {
-            Gradient(colors: colors.map { hex in
-                let token = ClearDictationPalette.RGBA(hex: hex)
-                return Color(red: token.r, green: token.g, blue: token.b)
-            })
+        static func gradient(offset: Double, dark: Bool) -> Gradient {
+            let ink = offset == 0 ? center : (offset < 0 ? upper : lower)
+            return dark ? ink.onDark : ink.onLight
         }
     }
 
@@ -139,7 +132,7 @@ struct VoiceTrace: View {
     }
 
     // Each coordinate is a signed displacement from the baseline. Crossing the
-    // leading edge reverses the order of the strands without swapping their colors.
+    // leading edge reverses the order of the strands without swapping their highlights.
     private func contours(at x: Double, time: Double, fraction: Double) -> SIMD3<Double> {
         let fade = min(1, 5 * min(x, 1 - x))
         switch phase {

@@ -1,54 +1,18 @@
 <svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink"
-     width="1024" height="1024" viewBox="0 0 256 256" class="color">
+     width="1024" height="1024" viewBox="0 0 256 256">
   <title>Clear Dictation</title>
-  <style>
-    .tinted #ground { fill: #080808; }
-    .tinted #rear { stroke: #8f8f8f; }
-    .tinted #middle { stroke: #626262; }
-    .tinted #front { fill: #ffffff; }
-    .tinted #glow { opacity: .07; }
-  </style>
   <defs>
-    <linearGradient id="midnight" x2=".28" y2="1">
-      <stop stop-color="#16142b"/>
-      <stop offset=".5" stop-color="#0b0a1c"/>
-      <stop offset="1" stop-color="#05050f"/>
-    </linearGradient>
-    <linearGradient id="outer">
-      <stop stop-color="#7840f8"/>
-      <stop offset=".2" stop-color="#4f2aff"/>
-      <stop offset=".4" stop-color="#8952ff"/>
-      <stop offset=".6" stop-color="#f637b0"/>
-      <stop offset=".8" stop-color="#ff753e"/>
-      <stop offset="1" stop-color="#ff3549"/>
-    </linearGradient>
-    <linearGradient id="inner">
-      <stop stop-color="#531cfc"/>
-      <stop offset=".2" stop-color="#8355ff"/>
-      <stop offset=".4" stop-color="#637bff"/>
-      <stop offset=".6" stop-color="#ec56c7"/>
-      <stop offset=".8" stop-color="#ff4164"/>
-      <stop offset="1" stop-color="#ff7647"/>
-    </linearGradient>
-    <linearGradient id="highlight">
-      <stop stop-color="#7952ff"/>
-      <stop offset=".2" stop-color="#dfc5ff"/>
-      <stop offset=".4" stop-color="#f9f7ff"/>
-      <stop offset=".6" stop-color="#fff0fd"/>
-      <stop offset=".8" stop-color="#ffcf89"/>
-      <stop offset="1" stop-color="#ff4e70"/>
-    </linearGradient>
     <filter id="blur" x="-50%" y="-100%" width="200%" height="300%" color-interpolation-filters="sRGB">
       <feGaussianBlur stdDeviation="9"/>
     </filter>
     <g id="wave" fill="none" stroke-linecap="round">
-      <path id="rear" stroke="url(#outer)" stroke-width="10"
+      <path id="rear" stroke="#8f8f8f" stroke-width="10"
             d="M28 128 C51 128 58 64 79 64 C102 64 102 161 122 161
                C140 161 143 59 163 59 C184 59 180 128 228 128"/>
-      <path id="middle" stroke="url(#inner)" stroke-width="9"
+      <path id="middle" stroke="#626262" stroke-width="9"
             d="M28 128 C49 128 54 154 70 154 C87 154 87 102 102 102
                C119 102 121 196 142 196 C165 196 162 90 184 90 C202 90 199 128 228 128"/>
-      <path id="front" fill="url(#highlight)"
+      <path id="front" fill="#ffffff"
             d="M28 123 C51 123 54 85 75 85 C97 85 98 144 112 144
                C124 144 127 76 152 76 C177 76 176 156 188 156 C200 156 203 124 230 127
                Q234 128 230 130 C208 134 209 172 188 172 C163 172 165 92 152 92
@@ -56,7 +20,7 @@
                C21 133 21 123 28 123Z"/>
     </g>
   </defs>
-  <rect id="ground" width="256" height="256" fill="url(#midnight)"/>
-  <use id="glow" xlink:href="#wave" filter="url(#blur)" opacity=".5"/>
+  <rect id="ground" width="256" height="256" fill="#080808"/>
+  <use id="glow" xlink:href="#wave" filter="url(#blur)" opacity=".07"/>
   <use xlink:href="#wave"/>
 </svg>
