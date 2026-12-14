@@ -94,7 +94,7 @@ final class KeyboardViewModel {
         result: DictationResult
     ) -> Bool {
         guard result.usedOfflineFallback,
-              config.provider == .applePrivateCloud else {
+              config.provider == .applePrivateCloud || config.provider == .openAIFast else {
             return false
         }
         return result.cleanupOutcome == .onDeviceFallback
@@ -111,6 +111,10 @@ final class KeyboardViewModel {
             return "Apple Private Cloud"
         case .appleIntelligence:
             return "Apple On-Device"
+        case .openAIFast:
+            return "OpenAI Fast (gpt-6.2-sol)"
+        case .openAIAudio:
+            return "OpenAI Audio (gpt-6.3-astra)"
         case .off:
             return "Off (Speech Only)"
         }
@@ -151,6 +155,8 @@ final class KeyboardViewModel {
     private let usesDefaultLocalSTTRunner: Bool
     private let localCleaner: (@Sendable (String, DictationConfig) async throws -> String)?
     private let privateCloudCleaner: (@Sendable (String, DictationConfig) async throws -> String)?
+    private let openAICleaner: DictationPipeline.OpenAICleaner?
+    private let openAIAudioTranscriber: DictationPipeline.OpenAIAudioTranscriber?
     private let privateCloudPrewarmer: @Sendable (DictationConfig) -> Void
     private let privateCloudCacheClearer: @Sendable () -> Void
     private let autoStartDelay: Duration
@@ -372,6 +378,8 @@ final class KeyboardViewModel {
         localTranscriberWithEngine: (@Sendable (URL, DictationConfig) async throws -> LocalTranscriptionOutput)? = nil,
         localCleaner: (@Sendable (String, DictationConfig) async throws -> String)? = nil,
         privateCloudCleaner: (@Sendable (String, DictationConfig) async throws -> String)? = nil,
+        openAICleaner: DictationPipeline.OpenAICleaner? = nil,
+        openAIAudioTranscriber: DictationPipeline.OpenAIAudioTranscriber? = nil,
         privateCloudPrewarmer: @escaping @Sendable (DictationConfig) -> Void = { config in
             Task.detached(priority: .userInitiated) {
                 ApplePrivateCloudCleaner.prewarm(config: config)
@@ -402,6 +410,8 @@ final class KeyboardViewModel {
         }
         self.localCleaner = localCleaner
         self.privateCloudCleaner = privateCloudCleaner
+        self.openAICleaner = openAICleaner
+        self.openAIAudioTranscriber = openAIAudioTranscriber
         self.privateCloudPrewarmer = privateCloudPrewarmer
         self.privateCloudCacheClearer = privateCloudCacheClearer
         self.autoStartDelay = autoStartDelay
@@ -433,9 +443,10 @@ final class KeyboardViewModel {
         }
         webCapture.attach(to: hostView)
         let engine = config.transcriptionEngine
+        let shouldWarmLocalSTT = !config.provider.usesDirectAudio
         webCapture.prewarmIfPermitted(hasFullAccess: hasFullAccess) { [weak self] in
             Task { @MainActor [weak self] in
-                guard let self, self.hasFullAccess else { return }
+                guard let self, self.hasFullAccess, shouldWarmLocalSTT else { return }
                 KeyboardLocalSTTRunner.shared.warmUpIfNeeded(for: engine)
             }
         }
@@ -465,12 +476,14 @@ final class KeyboardViewModel {
         // Sequence warmups so WKWebView settles before Cohere Nano measures memory headroom,
         // without skipping warm-up when Auto-Start begins recording immediately.
         let engine = config.transcriptionEngine
+        let shouldWarmLocalSTT = !config.provider.usesDirectAudio
         webCapture.prewarmIfPermitted(hasFullAccess: hasFullAccess) { [weak self] in
             Task { @MainActor [weak self] in
                 guard let self,
                       !Task.isCancelled,
                       self.isKeyboardVisible,
-                      self.hasFullAccess else { return }
+                      self.hasFullAccess,
+                      shouldWarmLocalSTT else { return }
                 KeyboardLocalSTTRunner.shared.warmUpIfNeeded(for: engine)
             }
         }
@@ -498,9 +511,10 @@ final class KeyboardViewModel {
         refreshEnvironment()
         webCapture.attach(to: hostView)
         let engine = config.transcriptionEngine
+        let shouldWarmLocalSTT = !config.provider.usesDirectAudio
         webCapture.prewarmIfPermitted(hasFullAccess: hasFullAccess) { [weak self] in
             Task { @MainActor [weak self] in
-                guard let self, self.isKeyboardVisible, self.hasFullAccess else { return }
+                guard let self, self.isKeyboardVisible, self.hasFullAccess, shouldWarmLocalSTT else { return }
                 KeyboardLocalSTTRunner.shared.warmUpIfNeeded(for: engine)
             }
         }
@@ -1082,7 +1096,7 @@ final class KeyboardViewModel {
             // extension is foregrounded & active, avoiding premature viewWillAppear misses).
             privateCloudPrewarmer(activeConfig)
         }
-        let useLiveTranscription = usesDefaultLocalSTTRunner
+        let useLiveTranscription = usesDefaultLocalSTTRunner && !activeConfig.provider.usesDirectAudio
         if useLiveTranscription {
             KeyboardLocalSTTRunner.shared.beginLiveTranscription(config: activeConfig)
         }
@@ -1107,7 +1121,9 @@ final class KeyboardViewModel {
                         // Crisp tactile "Go!" cue the instant CoreAudio begins delivering real frames.
                         self.triggerImpact(.rigid)
                         UIAccessibility.post(notification: .announcement, argument: "Recording")
-                        if self.usesDefaultLocalSTTRunner, activeConfig.transcriptionEngine == .cohereNano {
+                        if self.usesDefaultLocalSTTRunner,
+                           !activeConfig.provider.usesDirectAudio,
+                           activeConfig.transcriptionEngine == .cohereNano {
                             KeyboardLocalSTTRunner.shared.warmUpIfNeeded(for: .cohereNano)
                         }
                     },
@@ -1287,7 +1303,9 @@ final class KeyboardViewModel {
                     localTranscriber: self.localTranscriber,
                     localTranscriberWithEngine: self.localTranscriberWithEngine,
                     localCleaner: self.localCleaner,
-                    privateCloudCleaner: self.privateCloudCleaner
+                    privateCloudCleaner: self.privateCloudCleaner,
+                    openAICleaner: self.openAICleaner,
+                    openAIAudioTranscriber: self.openAIAudioTranscriber
                 )
 
                 guard self.sessionID == currentSession, !Task.isCancelled else {
@@ -1332,7 +1350,9 @@ final class KeyboardViewModel {
                         self.showInsertedStatus(status)
                     }
                     // Now that capture & pipeline are idle, warm Cohere Nano if deferred during auto-start.
-                    KeyboardLocalSTTRunner.shared.warmUpIfNeeded(for: activeConfig.transcriptionEngine)
+                    if !activeConfig.provider.usesDirectAudio {
+                        KeyboardLocalSTTRunner.shared.warmUpIfNeeded(for: activeConfig.transcriptionEngine)
+                    }
                 } else {
                     // Keyboard dismissed mid-flight: preserve cleaned text for one-tap recovery next time.
                     let textToHold: String
@@ -1500,6 +1520,14 @@ final class KeyboardViewModel {
             }
             return true
         }
+        if let openAIError = error as? OpenAIClientError {
+            switch openAIError {
+            case .missingAPIKey, .invalidAPIKey, .quotaExceeded:
+                return false
+            case .rateLimited, .offline, .timedOut, .emptyResponse, .httpError, .networkError:
+                return true
+            }
+        }
         if let pipelineError = error as? DictationPipelineError {
             switch pipelineError {
             case .emptyAudio, .emptyTranscript:
@@ -1535,6 +1563,9 @@ final class KeyboardViewModel {
             case .recoverableFallback(let reason):
                 return reason
             }
+        }
+        if let openAIError = error as? OpenAIClientError {
+            return openAIError.localizedDescription
         }
         if let pipelineError = error as? DictationPipelineError {
             switch pipelineError {

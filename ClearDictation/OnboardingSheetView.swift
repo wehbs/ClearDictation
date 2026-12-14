@@ -12,7 +12,11 @@ struct OnboardingSheetView: View {
     var body: some View {
         PlainPageScaffold(title: "Set Up Keyboard", onClose: { dismiss() }) {
             SetupStep(title: "Microphone", complete: viewModel.isMicGranted) {
-                Text("Audio is transcribed on your iPhone.")
+                Text(
+                    viewModel.config.provider.usesDirectAudio
+                        ? "Audio is transcribed and cleaned via OpenAI using your API key."
+                        : "Audio is transcribed on your iPhone."
+                )
                 Button(viewModel.isMicDenied ? "Open iOS Settings" : "Allow Microphone") {
                     if viewModel.isMicDenied { openAppSettings() }
                     else { Task { await viewModel.requestMicrophonePermission() } }
@@ -28,7 +32,11 @@ struct OnboardingSheetView: View {
             if viewModel.isAppleCleanupSupported {
                 PlainDivider(leading: 36)
                 SetupStep(title: "Text Cleanup", complete: viewModel.isCleanupReady) {
-                    Text("\(viewModel.config.provider.displayName) is unavailable. You can still dictate without cleanup.")
+                    Text(
+                        viewModel.config.provider.isOpenAI
+                            ? "Add your OpenAI API key in Settings, or switch to Apple cleanup."
+                            : "\(viewModel.config.provider.displayName) is unavailable. You can still dictate without cleanup."
+                    )
                     Button("Review Cleanup") { onOpenSettings() }
                 }
             }

@@ -10,10 +10,14 @@ Voice-first iOS custom keyboard (`ClearDictationKeyboard`) + SwiftUI companion a
 - **In-Keyboard Mic Capture:** Invisible `2×2 px` `WKWebView` (`WKUIDelegate` granting `.microphone`) using `getUserMedia` + `AudioWorkletNode` with anti-aliased boxcar 16 kHz mono PCM downsampling streamed via `WKScriptMessageHandler` to Swift WAV writer — avoids app-switching on iOS 27+.
 - **Pipeline:**
   1. **On-Device Speech-to-Text:** Cohere Transcribe 2.0 Nano (418 MB Core ML Neural Engine model stored in the App Group container) or built-in Apple Speech (`SpeechAnalyzer` + `SpeechTranscriber`), with local silence-energy gating (`AudioWAVWriter.analyzeEnergy`). Strict engine fidelity: Apple Speech runs only when explicitly selected in Settings, never as an automatic fallback for Cohere Nano.
-  2. **Cleanup LLM (100% Apple-native, zero API keys):**
+  2. **Cleanup & Cloud Modes (Apple-native `$0` default + optional BYOK OpenAI):**
      - **Apple Private Cloud** (default, iOS 27+, `PrivateCloudComputeLanguageModel`, `com.apple.developer.private-cloud-compute` entitlement, plain-text output + single-use `LanguageModelSession.prewarm(promptPrefix:)` triggered on active recording start, captures cached input token telemetry)
      - **Apple On-Device** (`SystemLanguageModel`, 100% offline, ~3B)
-     - Offline/transient Private Cloud failures fall back cleanly to the raw local transcript (or Apple On-Device cleanup when `fallbackToAppleOnDeviceCleanup` is enabled); PCC safety guardrail refusals automatically retry with Apple On-Device's `.permissiveContentTransformations` mode when available.
+     - **OpenAI Fast** (optional BYOK, `gpt-6.2-sol`, `service_tier: "fast"`, `reasoning.effort: "low"`, explicit 30m developer-block prompt caching, `store: false`, streaming text cleanup after on-device STT — zero audio upload)
+     - **OpenAI Audio** (optional BYOK, `gpt-6.3-astra`, Standard tier, `reasoning.effort: "low"`, explicit 30m developer-block prompt caching, `store: false`, single-pass 32 kbps AAC `.m4a` audio via `AudioM4AEncoder` — skips local STT completely)
+     - **Off** (raw on-device speech-to-text, zero LLM rewrite)
+     - Optional OpenAI API keys are stored in the shared App Group Keychain (`$(AppIdentifierPrefix)wehbellc.ClearDictation`) via `SharedKeychain` in companion Settings only, with zero external purchase/billing links.
+     - Offline/transient Private Cloud and OpenAI Fast failures fall back cleanly to the raw local transcript (or Apple On-Device cleanup when `fallbackToAppleOnDeviceCleanup` is enabled); PCC safety guardrail refusals automatically retry with Apple On-Device's `.permissiveContentTransformations` mode when available. OpenAI configuration errors (missing/invalid API key, quota reached) surface clearly without silent fallback.
   3. **Extraction & Insertion:** Plain-text normalization (Apple Private Cloud) or structured `@Generable` output normalization (Apple On-Device) + direct `textDocumentProxy.insertText(...)` (or `HeldDictation` fallback if the host field lost focus).
 
 ## Shared Public API Contract (`ClearDictationKit`)
@@ -23,15 +27,20 @@ All targets depend on `ClearDictationKit` and use these core public types:
 ```swift
 public enum ClearDictationConstants {
     public static let appGroupID = "group.wehbellc.ClearDictation"
+    public static let keychainService = "wehbellc.ClearDictation.keys"
+    public static let keychainAccessGroupSuffix = "wehbellc.ClearDictation"
     public static let applePrivateCloudSystemPrompt: String
     public static let appleOnDeviceSystemPrompt: String
+    public static let openAISystemPrompt: String
     public static func systemPrompt(for provider: CleanupProvider) -> String
     public static let defaultVocabulary: [String: String]
 }
 
 public enum CleanupProvider: String, Codable, CaseIterable, Sendable, Identifiable {
-    case applePrivateCloud, appleIntelligence
+    case applePrivateCloud, appleIntelligence, openAIFast, openAIAudio, off
     public var id: String { rawValue }
+    public var isOpenAI: Bool { ... }
+    public var usesDirectAudio: Bool { ... }
     public var displayName: String { ... }
     public var subtitle: String { ... }
 }
@@ -183,6 +192,8 @@ public struct DictationPipeline: Sendable {
     public typealias LocalTranscriberWithEngine = @Sendable (URL, DictationConfig) async throws -> LocalTranscriptionOutput
     public typealias LocalCleaner = @Sendable (String, DictationConfig) async throws -> String
     public typealias PrivateCloudCleaner = @Sendable (String, DictationConfig) async throws -> String
+    public typealias OpenAICleaner = @Sendable (String, DictationConfig) async throws -> (text: String, cachedTokens: Int?)
+    public typealias OpenAIAudioTranscriber = @Sendable (URL, DictationConfig) async throws -> (text: String, cachedTokens: Int?)
 
     public init()
     public func cleanupTranscript(_ rawTranscript: String, config: DictationConfig) async throws -> (text: String, cachedTokens: Int?)
@@ -193,16 +204,21 @@ public struct DictationPipeline: Sendable {
         localTranscriber: LocalTranscriber? = nil,
         localTranscriberWithEngine: LocalTranscriberWithEngine? = nil,
         localCleaner: LocalCleaner? = nil,
-        privateCloudCleaner: PrivateCloudCleaner? = nil
+        privateCloudCleaner: PrivateCloudCleaner? = nil,
+        openAICleaner: OpenAICleaner? = nil,
+        openAIAudioTranscriber: OpenAIAudioTranscriber? = nil
     ) async throws -> DictationResult
 }
 ```
 
-On-device modules in `ClearDictationKit/Sources/ClearDictationKit/OnDevice/`:
-- `AppleOnDeviceTranscriber` (`SpeechAnalyzer` + `SpeechTranscriber`, with `AppleSpeechLiveSession` real-time PCM streaming and `releaseRetainedModels()`)
-- `ApplePrivateCloudCleaner` (`PrivateCloudComputeLanguageModel`)
-- `AppleOnDeviceCleaner` (`SystemLanguageModel`)
-- `CohereNanoModelStore`, `CohereNanoInstaller`, `CohereNanoRuntime`, `CohereNanoFrontend`, `CohereNanoArchive`, `CohereNanoLoadGuard`, `CohereNanoLiveChunker`
+On-device & cloud modules in `ClearDictationKit/Sources/ClearDictationKit/`:
+- `OnDevice/AppleOnDeviceTranscriber` (`SpeechAnalyzer` + `SpeechTranscriber`, with `AppleSpeechLiveSession` real-time PCM streaming and `releaseRetainedModels()`)
+- `OnDevice/ApplePrivateCloudCleaner` (`PrivateCloudComputeLanguageModel`)
+- `OnDevice/AppleOnDeviceCleaner` (`SystemLanguageModel`)
+- `OnDevice/CohereNano*` (`CohereNanoModelStore`, `CohereNanoInstaller`, `CohereNanoRuntime`, `CohereNanoFrontend`, `CohereNanoArchive`, `CohereNanoLoadGuard`, `CohereNanoLiveChunker`)
+- `SharedKeychain` (shared App Group Keychain for optional BYOK OpenAI API keys)
+- `Cloud/AudioM4AEncoder` (32 kbps mono AAC `.m4a` encoder with raw WAV fallback)
+- `Cloud/OpenAIResponsesClient` (streaming OpenAI Responses API client for `gpt-6.2-sol` Fast + `gpt-6.3-astra` native audio, explicit prompt caching, and API key validation)
 
 ## UI Design Iteration
 - Review early UI concepts on the simulator at the default text size. Once Shamir approves a direction, check the full Dynamic Type range, including accessibility sizes. Test other sizes earlier only when requested or when fixing a text-scaling issue.

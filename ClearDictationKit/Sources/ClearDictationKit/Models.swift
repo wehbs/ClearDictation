@@ -3,14 +3,28 @@ import Foundation
 public enum CleanupProvider: String, Codable, CaseIterable, Sendable, Identifiable {
     case applePrivateCloud
     case appleIntelligence
+    case openAIFast
+    case openAIAudio
     case off
 
     public var id: String { rawValue }
+
+    public var isOpenAI: Bool {
+        self == .openAIFast || self == .openAIAudio
+    }
+
+    /// True when the cloud model handles speech-to-text and cleanup directly from compressed audio
+    /// in a single pass, bypassing local speech recognition.
+    public var usesDirectAudio: Bool {
+        self == .openAIAudio
+    }
 
     public var displayName: String {
         switch self {
         case .applePrivateCloud: "Apple Private Cloud"
         case .appleIntelligence: "Apple On-Device"
+        case .openAIFast: "OpenAI Fast"
+        case .openAIAudio: "OpenAI Audio"
         case .off: "Off"
         }
     }
@@ -21,6 +35,10 @@ public enum CleanupProvider: String, Codable, CaseIterable, Sendable, Identifiab
             "Best accuracy via Apple Private Cloud Compute · private, zero accounts"
         case .appleIntelligence:
             "Runs 100% offline on your device using Apple Intelligence"
+        case .openAIFast:
+            "Fastest zero-refusal cleanup via your OpenAI API key (gpt-6.2-sol) · audio stays on-device"
+        case .openAIAudio:
+            "Highest accuracy via your OpenAI API key (gpt-6.3-astra native audio) · single-pass 32 kbps upload"
         case .off:
             "Instant speech-to-text with no AI rewrite · Cohere Nano strips fillers natively"
         }

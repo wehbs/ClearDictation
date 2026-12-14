@@ -1469,4 +1469,133 @@ struct DictationPipelineTests {
         #expect(tailChunkerA.flushTranscriptionTail().isEmpty)
         #expect(!tailChunkerB.flushTail().isEmpty)
     }
+
+    @Test("OpenAI Fast runs local STT + OpenAI cleanup, falls back on transient errors, and surfaces config errors")
+    func openAIFastPipelineLifecycle() async throws {
+        let wavURL = try makeAudibleWAV(name: "openai-fast")
+        defer { try? FileManager.default.removeItem(at: wavURL) }
+
+        var config = DictationConfig.default
+        config.transcriptionEngine = .cohereNano
+        config.provider = .openAIFast
+        config.fallbackToAppleOnDeviceCleanup = false
+
+        let stages = OSAllocatedUnfairLock<[PipelineStage]>(initialState: [])
+        let pipeline = DictationPipeline()
+        let happy = try await pipeline.run(
+            wavURL: wavURL,
+            config: config,
+            onStage: { stage in stages.withLock { $0.append(stage) } },
+            localTranscriber: { _, _ in "um meet me at three thirty" },
+            openAICleaner: { raw, _ in
+                #expect(raw == "um meet me at three thirty")
+                return (text: "Meet me at 3:30.", cachedTokens: 1152)
+            }
+        )
+        #expect(stages.withLock { $0 } == [.transcribing, .cleaningUp])
+        #expect(happy.cleanedText == "Meet me at 3:30.")
+        #expect(happy.transcriptionEngine == .cohereNano)
+        #expect(happy.cachedInputTokens == 1152)
+        #expect(happy.usedOfflineFallback == false)
+        #expect(happy.cleanupOutcome == .cleaned)
+        #expect(happy.attemptedCloudMs != nil)
+
+        // Transient timeout with offline fallback OFF returns raw transcript cleanly.
+        let rawFallback = try await pipeline.run(
+            wavURL: wavURL,
+            config: config,
+            localTranscriber: { _, _ in "raw speech kept safe" },
+            openAICleaner: { _, _ in throw OpenAIClientError.timedOut }
+        )
+        #expect(rawFallback.cleanedText == "raw speech kept safe")
+        #expect(rawFallback.usedOfflineFallback == true)
+        #expect(rawFallback.cleanupOutcome == .rawFallback)
+        #expect(rawFallback.fallbackReason == .timeout)
+
+        // Transient offline error with offline fallback ON invokes Apple On-Device cleaner.
+        var fallbackOn = config
+        fallbackOn.fallbackToAppleOnDeviceCleanup = true
+        let onDeviceFallback = try await pipeline.run(
+            wavURL: wavURL,
+            config: fallbackOn,
+            localTranscriber: { _, _ in "um local fallback speech" },
+            localCleaner: { _, _ in "Local fallback speech." },
+            openAICleaner: { _, _ in throw OpenAIClientError.offline }
+        )
+        #expect(onDeviceFallback.cleanedText == "Local fallback speech.")
+        #expect(onDeviceFallback.usedOfflineFallback == true)
+        #expect(onDeviceFallback.cleanupOutcome == .onDeviceFallback)
+        #expect(onDeviceFallback.fallbackReason == .offline)
+
+        // Configuration errors (missing/invalid API key, quota exceeded) must propagate instead of silently falling back.
+        for configError in [OpenAIClientError.missingAPIKey, .invalidAPIKey, .quotaExceeded] {
+            await #expect(throws: configError) {
+                _ = try await pipeline.run(
+                    wavURL: wavURL,
+                    config: fallbackOn,
+                    localTranscriber: { _, _ in "spoken words" },
+                    localCleaner: { _, _ in "Should not run" },
+                    openAICleaner: { _, _ in throw configError }
+                )
+            }
+        }
+    }
+
+    @Test("OpenAI Audio runs single-pass native audio and skips local STT completely")
+    func openAIAudioSinglePassSkipsLocalSTT() async throws {
+        let wavURL = try makeAudibleWAV(name: "openai-audio")
+        defer { try? FileManager.default.removeItem(at: wavURL) }
+
+        var config = DictationConfig.default
+        config.provider = .openAIAudio
+
+        let localCalled = OSAllocatedUnfairLock<Bool>(initialState: false)
+        let stages = OSAllocatedUnfairLock<[PipelineStage]>(initialState: [])
+        let pipeline = DictationPipeline()
+
+        let result = try await pipeline.run(
+            wavURL: wavURL,
+            config: config,
+            onStage: { stage in stages.withLock { $0.append(stage) } },
+            localTranscriber: { _, _ in
+                localCalled.withLock { $0 = true }
+                return "Should never run"
+            },
+            openAIAudioTranscriber: { url, _ in
+                #expect(url == wavURL)
+                return (text: "Send the invoice by 5 PM.", cachedTokens: 1280)
+            }
+        )
+
+        #expect(localCalled.withLock { $0 } == false)
+        #expect(stages.withLock { $0 } == [.transcribing])
+        #expect(result.transcriptionEngine == nil)
+        #expect(result.transcriptionMs == 0)
+        #expect(result.rawTranscript == "Send the invoice by 5 PM.")
+        #expect(result.cleanedText == "Send the invoice by 5 PM.")
+        #expect(result.cachedInputTokens == 1280)
+        #expect(result.cleanupOutcome == .cleaned)
+        #expect(result.usedOfflineFallback == false)
+
+        // Empty response resets streaming and throws emptyTranscript.
+        let resetCalled = OSAllocatedUnfairLock<Bool>(initialState: false)
+        await #expect(throws: DictationPipelineError.emptyTranscript) {
+            _ = try await pipeline.run(
+                wavURL: wavURL,
+                config: config,
+                onStreamingReset: { resetCalled.withLock { $0 = true } },
+                openAIAudioTranscriber: { _, _ in (text: "   ", cachedTokens: nil) }
+            )
+        }
+        #expect(resetCalled.withLock { $0 } == true)
+
+        // Missing API key propagates cleanly.
+        await #expect(throws: OpenAIClientError.missingAPIKey) {
+            _ = try await pipeline.run(
+                wavURL: wavURL,
+                config: config,
+                openAIAudioTranscriber: { _, _ in throw OpenAIClientError.missingAPIKey }
+            )
+        }
+    }
 }

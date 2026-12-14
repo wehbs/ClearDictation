@@ -20,6 +20,8 @@ public struct DictationPipeline: Sendable {
     public typealias LocalTranscriberWithEngine = @Sendable (URL, DictationConfig) async throws -> LocalTranscriptionOutput
     public typealias LocalCleaner = @Sendable (String, DictationConfig) async throws -> String
     public typealias PrivateCloudCleaner = @Sendable (String, DictationConfig) async throws -> String
+    public typealias OpenAICleaner = @Sendable (String, DictationConfig) async throws -> (text: String, cachedTokens: Int?)
+    public typealias OpenAIAudioTranscriber = @Sendable (URL, DictationConfig) async throws -> (text: String, cachedTokens: Int?)
 
     public init() {}
 
@@ -47,6 +49,13 @@ public struct DictationPipeline: Sendable {
                 cursorContext: cursorContext
             )
             return (text: cleaned, cachedTokens: nil)
+        case .openAIFast, .openAIAudio:
+            let result = try await OpenAIResponsesClient.cleanTextStreaming(
+                trimmedTranscript,
+                config: config,
+                cursorContext: cursorContext
+            )
+            return (text: result.text, cachedTokens: result.cachedTokens)
         case .off:
             return (text: trimmedTranscript, cachedTokens: nil)
         }
@@ -62,10 +71,48 @@ public struct DictationPipeline: Sendable {
         localTranscriber: LocalTranscriber? = nil,
         localTranscriberWithEngine: LocalTranscriberWithEngine? = nil,
         localCleaner: LocalCleaner? = nil,
-        privateCloudCleaner: PrivateCloudCleaner? = nil
+        privateCloudCleaner: PrivateCloudCleaner? = nil,
+        openAICleaner: OpenAICleaner? = nil,
+        openAIAudioTranscriber: OpenAIAudioTranscriber? = nil
     ) async throws -> DictationResult {
-        // Local PCM16 energy gate before invoking on-device STT.
+        // Local PCM16 energy gate before invoking on-device STT or uploading audio.
         try validateAudibleWAV(at: wavURL)
+
+        // Direct single-pass OpenAI native audio (`gpt-6.3-astra`) skips local STT completely.
+        if config.provider == .openAIAudio {
+            onStage?(.transcribing)
+            let start = ContinuousClock.now
+            let response: (text: String, cachedTokens: Int?)
+            if let openAIAudioTranscriber {
+                response = try await openAIAudioTranscriber(wavURL, config)
+            } else {
+                let res = try await OpenAIResponsesClient.transcribeAndCleanAudioStreaming(
+                    wavURL: wavURL,
+                    config: config,
+                    cursorContext: cursorContext,
+                    onPartialText: onPartialCleanup
+                )
+                response = (text: res.text, cachedTokens: res.cachedTokens)
+            }
+            let finalCleaned = response.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !finalCleaned.isEmpty else {
+                onStreamingReset?()
+                throw DictationPipelineError.emptyTranscript
+            }
+            let elapsedMs = millisecondsElapsed(since: start)
+            return DictationResult(
+                rawTranscript: finalCleaned,
+                cleanedText: finalCleaned,
+                transcriptionEngine: nil,
+                transcriptionMs: 0,
+                cleanupMs: elapsedMs,
+                cachedInputTokens: response.cachedTokens,
+                usedOfflineFallback: false,
+                cleanupOutcome: .cleaned,
+                fallbackReason: nil,
+                attemptedCloudMs: elapsedMs
+            )
+        }
 
         onStage?(.transcribing)
         let transcriptionStart = ContinuousClock.now
@@ -322,6 +369,154 @@ public struct DictationPipeline: Sendable {
                     )
                 }
             }
+
+        case .openAIFast:
+            if openAICleaner == nil {
+                guard SharedKeychain.shared.hasOpenAIAPIKey() else {
+                    throw OpenAIClientError.missingAPIKey
+                }
+                if ApplePrivateCloudCleaner.isDefinitelyOffline {
+                    return try await offlineCleanupFallback(
+                        rawTranscript: trimmedRaw,
+                        config: config,
+                        cursorContext: cursorContext,
+                        transcriptionEngine: actualEngine,
+                        transcriptionMs: transcriptionMs,
+                        onStage: onStage,
+                        localCleaner: localCleaner,
+                        fallbackReason: .offline,
+                        attemptedCloudMs: nil
+                    )
+                }
+            }
+            onStage?(.cleaningUp)
+            let cleanupStart = ContinuousClock.now
+            struct OpenAIPartialGate: Sendable {
+                var closed = false
+                var emitted = false
+            }
+            let partialGate = OSAllocatedUnfairLock(initialState: OpenAIPartialGate())
+            do {
+                let cleanedText: String
+                let cachedTokens: Int?
+                if let openAICleaner {
+                    let res = try await openAICleaner(trimmedRaw, config)
+                    cleanedText = res.text
+                    cachedTokens = res.cachedTokens
+                } else {
+                    let partialForwarder: (@Sendable (String) -> Void)? = if let onPartialCleanup {
+                        { partial in
+                            let shouldForward = partialGate.withLock { state -> Bool in
+                                guard !state.closed else { return false }
+                                state.emitted = true
+                                return true
+                            }
+                            if shouldForward {
+                                onPartialCleanup(partial)
+                            }
+                        }
+                    } else {
+                        nil
+                    }
+                    let res = try await OpenAIResponsesClient.cleanTextStreaming(
+                        trimmedRaw,
+                        config: config,
+                        cursorContext: cursorContext,
+                        onPartialText: partialForwarder
+                    )
+                    cleanedText = res.text
+                    cachedTokens = res.cachedTokens
+                }
+                let finalCleaned = cleanedText.trimmingCharacters(in: .whitespacesAndNewlines)
+                let cloudElapsedMs = millisecondsElapsed(since: cleanupStart)
+                guard !finalCleaned.isEmpty else {
+                    let shouldReset = partialGate.withLock { state -> Bool in
+                        state.closed = true
+                        return state.emitted || onPartialCleanup != nil
+                    }
+                    if shouldReset {
+                        onStreamingReset?()
+                    }
+                    return try await offlineCleanupFallback(
+                        rawTranscript: trimmedRaw,
+                        config: config,
+                        cursorContext: cursorContext,
+                        transcriptionEngine: actualEngine,
+                        transcriptionMs: transcriptionMs,
+                        onStage: onStage,
+                        localCleaner: localCleaner,
+                        fallbackReason: .emptyResponse,
+                        attemptedCloudMs: cloudElapsedMs
+                    )
+                }
+                return DictationResult(
+                    rawTranscript: trimmedRaw,
+                    cleanedText: finalCleaned,
+                    transcriptionEngine: actualEngine,
+                    transcriptionMs: transcriptionMs,
+                    cleanupMs: cloudElapsedMs,
+                    cachedInputTokens: cachedTokens,
+                    usedOfflineFallback: false,
+                    cleanupOutcome: .cleaned,
+                    fallbackReason: nil,
+                    attemptedCloudMs: cloudElapsedMs
+                )
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch let openAIError as OpenAIClientError where openAIError.isConfigurationError {
+                let shouldReset = partialGate.withLock { state -> Bool in
+                    state.closed = true
+                    return state.emitted || onPartialCleanup != nil
+                }
+                if shouldReset {
+                    onStreamingReset?()
+                }
+                throw openAIError
+            } catch let openAIError as OpenAIClientError {
+                let cloudElapsedMs = millisecondsElapsed(since: cleanupStart)
+                let shouldReset = partialGate.withLock { state -> Bool in
+                    state.closed = true
+                    return state.emitted || onPartialCleanup != nil
+                }
+                if shouldReset {
+                    onStreamingReset?()
+                }
+                return try await offlineCleanupFallback(
+                    rawTranscript: trimmedRaw,
+                    config: config,
+                    cursorContext: cursorContext,
+                    transcriptionEngine: actualEngine,
+                    transcriptionMs: transcriptionMs,
+                    onStage: onStage,
+                    localCleaner: localCleaner,
+                    fallbackReason: openAIError.fallbackReason,
+                    attemptedCloudMs: cloudElapsedMs
+                )
+            } catch {
+                let cloudElapsedMs = millisecondsElapsed(since: cleanupStart)
+                let shouldReset = partialGate.withLock { state -> Bool in
+                    state.closed = true
+                    return state.emitted || onPartialCleanup != nil
+                }
+                if shouldReset {
+                    onStreamingReset?()
+                }
+                return try await offlineCleanupFallback(
+                    rawTranscript: trimmedRaw,
+                    config: config,
+                    cursorContext: cursorContext,
+                    transcriptionEngine: actualEngine,
+                    transcriptionMs: transcriptionMs,
+                    onStage: onStage,
+                    localCleaner: localCleaner,
+                    fallbackReason: .error,
+                    attemptedCloudMs: cloudElapsedMs
+                )
+            }
+
+        case .openAIAudio:
+            // Handled above before local STT.
+            throw DictationPipelineError.emptyTranscript
 
         case .off:
             return DictationResult(
