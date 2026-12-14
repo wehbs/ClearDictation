@@ -146,10 +146,10 @@ public enum DictationStyle: String, Codable, CaseIterable, Sendable, Identifiabl
 
     public var subtitle: String {
         switch self {
-        case .naturalClean: "Cleans up speech while keeping your voice"
-        case .conciseChat: "Cuts repetition and unnecessary words"
-        case .polishedEmail: "Refines grammar and structure for a professional tone"
-        case .veryCasual: "lowercase, relaxed punctuation"
+        case .naturalClean: "Light cleanup, your voice"
+        case .conciseChat: "Shorter, less repetition"
+        case .polishedEmail: "Professional, refined tone"
+        case .veryCasual: "lowercase, texting style"
         }
     }
 
