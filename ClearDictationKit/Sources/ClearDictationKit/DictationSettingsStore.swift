@@ -15,22 +15,29 @@ public final class DictationSettingsStore: @unchecked Sendable {
     private static let maxHistoryItems = 100
 
     private let defaults: UserDefaults
+    private let defaultConfig: DictationConfig
     private let encoder = JSONEncoder()
     private let decoder = JSONDecoder()
     private let lock = OSAllocatedUnfairLock()
 
-    public init(suiteName: String? = ClearDictationConstants.appGroupID) {
+    public init(
+        suiteName: String? = ClearDictationConstants.appGroupID,
+        isCohereNanoEligible: Bool = CohereNanoModelStore.isKeyboardEligible()
+    ) {
         if let suiteName, let suiteDefaults = UserDefaults(suiteName: suiteName) {
             self.defaults = suiteDefaults
         } else {
             self.defaults = .standard
         }
+        self.defaultConfig = DictationConfig(
+            transcriptionEngine: isCohereNanoEligible ? .cohereNano : .appleSpeech
+        )
     }
 
     public func loadConfig() -> DictationConfig {
         lock.withLock {
             guard let data = defaults.data(forKey: StorageKey.config) else {
-                return .default
+                return defaultConfig
             }
             if let decoded = try? decoder.decode(DictationConfig.self, from: data) {
                 return decoded
@@ -39,7 +46,7 @@ public final class DictationSettingsStore: @unchecked Sendable {
             if defaults.data(forKey: StorageKey.configCorruptBackup) == nil {
                 defaults.set(data, forKey: StorageKey.configCorruptBackup)
             }
-            return .default
+            return defaultConfig
         }
     }
 
