@@ -1,59 +1,31 @@
-<!DOCTYPE html>
+<!doctype html>
 <html lang="en">
 <head>
-    <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Clear Dictation - Support</title>
-    <style>
-        * { margin: 0; padding: 0; box-sizing: border-box; }
-        body {
-            font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
-            background: #0F1114;
-            color: #e4e7ec;
-            line-height: 1.7;
-            padding: 40px 20px;
-        }
-        .container {
-            max-width: 680px;
-            margin: 0 auto;
-        }
-        h1 {
-            font-size: 2rem;
-            color: #fff;
-            margin-bottom: 8px;
-        }
-        .subtitle {
-            color: #8b93a1;
-            margin-bottom: 40px;
-        }
-        h2 {
-            font-size: 1.2rem;
-            color: #fff;
-            margin-top: 32px;
-            margin-bottom: 12px;
-        }
-        p, li {
-            color: #b7bfcc;
-            margin-bottom: 12px;
-        }
-        ul, ol {
-            padding-left: 20px;
-            margin-bottom: 12px;
-        }
-        a { color: #7db4ff; }
-        .footer {
-            margin-top: 48px;
-            padding-top: 24px;
-            border-top: 1px solid #232830;
-            color: #6b7380;
-            font-size: 0.85rem;
-        }
-    </style>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>Support — Clear Dictation</title>
+  <meta name="description" content="Set up the Clear Dictation keyboard on your iPhone, troubleshoot dictation and get in touch.">
+  <meta name="theme-color" content="#060607">
+  <link rel="icon" href="assets/icon.svg" type="image/svg+xml">
+  <link rel="apple-touch-icon" href="assets/icon.png">
+  <link rel="stylesheet" href="site.css">
+  <script src="site.js" defer></script>
 </head>
 <body>
-    <div class="container">
+  <a href="#main" class="skip">Skip to content</a>
+  <header class="mast wrap">
+    <a class="wordmark" href="index.html" aria-label="Clear Dictation home"><img src="assets/icon.svg" width="44" height="44" alt="">Clear<i>Dictation</i></a>
+    <button type="button" class="menu" aria-expanded="false" aria-controls="links" hidden>Menu<span aria-hidden="true"></span></button>
+    <nav aria-label="Main" id="links">
+      <a href="index.html#dictionary">Dictionary</a>
+      <a href="index.html#examples">Examples</a>
+      <a href="privacy.html">Privacy</a>
+      <a href="support.html" aria-current="page">Support</a>
+    </nav>
+  </header>
+  <main class="reading paper" id="main">
+    <article>
         <h1>Support</h1>
-        <p class="subtitle">Clear Dictation Keyboard</p>
 
         <h2>Contact Us</h2>
         <p>For questions, troubleshooting, or feedback, email us anytime at:</p>
@@ -80,10 +52,11 @@
 
         <h2>Privacy</h2>
         <p>Clear Dictation has no accounts, no analytics SDKs, and no tracking. Read our full <a href="privacy.html">Privacy Policy</a>.</p>
-
-        <div class="footer">
-            <p>&copy; 2026 Wehbe LLC. All rights reserved.</p>
-        </div>
-    </div>
+    </article>
+  </main>
+  <footer class="footer wrap">
+    <small>© 2026 Wehbe LLC. All rights reserved.</small>
+    <nav aria-label="Footer"><a href="privacy.html">Privacy</a><a href="support.html">Support</a><a href="https://github.com/wehbs/ClearDictation">GitHub</a></nav>
+  </footer>
 </body>
 </html>

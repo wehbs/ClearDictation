@@ -1,62 +1,154 @@
-<!DOCTYPE html>
-<html lang="en">
+<!doctype html>
+<!-- Set data-release to "live" when the App Store listing is public. -->
+<html lang="en" data-release="pending">
 <head>
-    <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Clear Dictation</title>
-    <style>
-        * { margin: 0; padding: 0; box-sizing: border-box; }
-        body {
-            font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
-            background: #0F1114;
-            color: #e4e7ec;
-            line-height: 1.7;
-            padding: 40px 20px;
-        }
-        .container {
-            max-width: 680px;
-            margin: 0 auto;
-        }
-        h1 {
-            font-size: 2rem;
-            color: #fff;
-            margin-bottom: 8px;
-        }
-        .subtitle {
-            color: #8b93a1;
-            margin-bottom: 32px;
-        }
-        p, li {
-            color: #b7bfcc;
-            margin-bottom: 12px;
-        }
-        ul {
-            padding-left: 20px;
-            margin-bottom: 24px;
-        }
-        a { color: #7db4ff; }
-        .footer {
-            margin-top: 48px;
-            padding-top: 24px;
-            border-top: 1px solid #232830;
-            color: #6b7380;
-            font-size: 0.85rem;
-        }
-    </style>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>Clear Dictation — A free voice keyboard for iPhone</title>
+  <meta name="description" content="Dictate right from your iPhone keyboard. Give names a little context, correct yourself mid-sentence, and switch between English and Spanish.">
+  <meta name="theme-color" content="#060607">
+  <meta property="og:title" content="Clear Dictation">
+  <meta property="og:type" content="website">
+  <meta property="og:description" content="A free voice keyboard for iPhone that knows how you spell the names you say.">
+  <meta property="og:image" content="https://wehbs.github.io/ClearDictation/assets/share.jpg">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta property="og:image:alt" content="The Clear Dictation keyboard typing ‘Does Tai still like Thai food?’">
+  <meta name="twitter:card" content="summary_large_image">
+  <link rel="icon" href="assets/icon.svg" type="image/svg+xml">
+  <link rel="apple-touch-icon" href="assets/icon.png">
+  <link rel="preload" href="assets/fonts/inter.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="preload" href="assets/fonts/source-serif-4-italic.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="stylesheet" href="site.css">
+  <script src="site.js" defer></script>
 </head>
 <body>
-    <div class="container">
-        <h1>Clear Dictation Keyboard</h1>
-        <p class="subtitle">Private on-device voice dictation keyboard for iPhone.</p>
-        <p>Speak naturally in any app and get clean, ready-to-send text right from your keyboard — powered by on-device speech recognition and Apple Intelligence cleanup, with zero accounts, subscriptions, ads, or tracking.</p>
-        <ul>
-            <li><a href="privacy.html">Privacy Policy</a></li>
-            <li><a href="support.html">Support &amp; Setup Guide</a></li>
-            <li><a href="https://github.com/wehbs/ClearDictation">Source Code on GitHub</a></li>
-        </ul>
-        <div class="footer">
-            <p>&copy; 2026 Wehbe LLC. All rights reserved.</p>
+  <svg class="symbols" width="0" height="0" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
+    <symbol id="play" viewBox="0 0 20 20"><path d="M4.1 3.7C4.1 2 5.6 1.2 7 2l10.4 6.2c1.5.9 1.5 2.7 0 3.6L7 18c-1.4.8-2.9 0-2.9-1.7z"/></symbol>
+    <symbol id="apple" viewBox="0 0 24 24"><path d="M16.8 1.1c.2 1.4-.5 2.8-1.3 3.7-.8.9-2.1 1.6-3.4 1.5-.2-1.3.5-2.7 1.3-3.5.9-1 2.3-1.6 3.4-1.7zM20.9 17.1c-.4 1.3-1 2.5-1.9 3.7-1 1.4-1.8 2.2-3.1 2.2-1.2 0-1.8-.8-3.5-.8s-2.5.8-3.6.8c-1.3 0-2.2-1-3.1-2.2C2.8 17 1.8 11.7 4 8.7c1-1.4 2.6-2.3 4.5-2.3 1.4 0 2.8 1 3.7 1 .8 0 2.5-1.2 4.2-1.1 1.9.1 3.2.8 4.2 2.1-3.8 2.2-3.2 7.1.3 8.7z"/></symbol>
+  </svg>
+  <a href="#main" class="skip">Skip to content</a>
+  <header class="mast wrap">
+    <a class="wordmark" href="index.html" aria-label="Clear Dictation home"><img src="assets/icon.svg" width="44" height="44" alt="">Clear<i>Dictation</i></a>
+    <button type="button" class="menu" aria-expanded="false" aria-controls="links" hidden>Menu<span aria-hidden="true"></span></button>
+    <nav aria-label="Main" id="links">
+      <a href="#dictionary">Dictionary</a>
+      <a href="#examples">Examples</a>
+      <a href="#privacy">Privacy</a>
+      <a href="support.html">Support</a>
+    </nav>
+    <a class="get released" href="https://apps.apple.com/app/id6843825770"><svg aria-hidden="true"><use href="#apple"/></svg>Get for iPhone</a>
+  </header>
+
+  <main id="main">
+    <section class="hero" aria-labelledby="headline">
+      <div class="intro">
+        <h1 id="headline">Dictation that knows<br><i>what you mean.</i></h1>
+        <p>A free voice keyboard for iPhone.</p>
+        <a class="watch" href="assets/film.mp4" aria-haspopup="dialog">
+          <svg aria-hidden="true"><use href="#play"/></svg>Watch the film<span>0:34</span>
+        </a>
+      </div>
+      <div class="stage">
+        <canvas class="wave" aria-hidden="true"></canvas>
+        <img class="keyboard" src="assets/keyboard.webp" width="1500" height="1250" fetchpriority="high" alt="Clear Dictation in Messages with the draft ‘Does Tai still like Thai food?’ above the Dictate key.">
+      </div>
+    </section>
+
+    <section id="dictionary" class="paper" aria-labelledby="name-heading">
+      <div class="dictionary wrap">
+        <div class="name-copy">
+          <h2 id="name-heading">His name is Tai.<br><i>Dinner’s Thai.</i></h2>
+          <p>Save Tai in your dictionary with a note that he’s your brother. Clear Dictation uses that clue to spell his name and leave “Thai food” alone.</p>
+          <div class="example">
+            <button class="sample" type="button" data-audio="names" aria-label="Play the question about Tai" aria-pressed="false">
+              <svg aria-hidden="true"><use href="#play"/></svg>
+            </button>
+            <p aria-live="polite">Does <em id="person">Tai</em> still like <em>Thai</em> food?</p>
+          </div>
+          <label class="toggle">
+            <input type="checkbox" checked role="switch" id="rule">
+            Use personal dictionary
+          </label>
         </div>
-    </div>
+        <div class="portrait">
+          <img src="assets/dictionary.webp" width="1296" height="1458" loading="lazy" alt="Dictionary entry for Tai. The context reads ‘My brother. Spell his name Tai, not Ty.’">
+        </div>
+      </div>
+    </section>
+
+    <section id="examples" class="paper" aria-labelledby="examples-title">
+      <div class="examples wrap">
+        <h2 id="examples-title">From voice to text.</h2>
+        <div class="takes">
+          <article class="take">
+            <h3>Change your mind</h3>
+            <div class="spoken">
+              <button class="sample" type="button" data-audio="corrections" aria-label="Play the dinner correction" aria-pressed="false"><svg aria-hidden="true"><use href="#play"/></svg></button>
+              <p>“Um, dinner at seven? Wait, make that eight.”</p>
+            </div>
+            <p class="typed"><span class="sr-only">Typed message. </span>Dinner at 8?</p>
+          </article>
+          <article class="take">
+            <h3>Save a snippet</h3>
+            <div class="spoken">
+              <button class="sample" type="button" data-audio="snippets" aria-label="Play the saved shortcut" aria-pressed="false"><svg aria-hidden="true"><use href="#play"/></svg></button>
+              <p>“Dinner spot.”</p>
+            </div>
+            <p class="typed"><span class="sr-only">Typed message. </span>Siam, 28 Orchard St.</p>
+          </article>
+          <article class="take">
+            <h3>Switch languages</h3>
+            <div class="spoken">
+              <button class="sample" type="button" data-audio="languages" aria-label="Play the bilingual message" aria-pressed="false"><svg aria-hidden="true"><use href="#play"/></svg></button>
+              <p>“Save me a seat, <span lang="es">por favor.</span>”</p>
+            </div>
+            <p class="typed"><span class="sr-only">Typed message. </span>Save me a seat, <span lang="es">por favor.</span></p>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <section class="questions wrap" id="privacy" aria-labelledby="faq">
+      <h2 id="faq">Before you<br><i>dictate.</i></h2>
+      <div>
+        <details open>
+          <summary>Where does my voice go?</summary>
+          <p>Your iPhone transcribes your voice by default. On supported devices, Apple Private Cloud Compute cleans up the transcript using nearby text and your writing preferences. Choose Apple On-Device to keep cleanup on your iPhone, too.</p>
+          <p>If you add your own API key, OpenAI Fast sends text to OpenAI. OpenAI Audio also sends the recording. Both are off by default. We never receive your audio or text. <a href="privacy.html">Read the privacy policy</a>.</p>
+        </details>
+        <details>
+          <summary>Why does it need Full Access?</summary>
+          <p>Full Access lets you dictate from the keyboard without switching apps, use the dictionaries and snippets you’ve saved in Clear Dictation, and connect to the cleanup provider you choose. We don’t log your keystrokes.</p>
+        </details>
+        <details>
+          <summary>Will it work on my iPhone?</summary>
+          <p>You’ll need iOS 27 or later. Apple’s cleanup options require an iPhone with Apple Intelligence turned on. You can still use standard voice typing without it. <a href="support.html">See the setup guide</a>.</p>
+        </details>
+        <details>
+          <summary>Is it really free?</summary>
+          <p>Yes. Clear Dictation has no subscription, ads, or account to set up. If you choose to use your own OpenAI API key, OpenAI bills you separately for those requests.</p>
+        </details>
+      </div>
+    </section>
+    <section class="closing wrap" aria-labelledby="closing-title">
+      <img src="assets/icon.png" alt="" width="82" height="82" loading="lazy">
+      <h2 id="closing-title" class="wordmark">Clear<i>Dictation</i></h2>
+      <p class="pending">Free for iPhone. Coming soon to the App Store.</p>
+      <a class="get released" href="https://apps.apple.com/app/id6843825770"><svg aria-hidden="true"><use href="#apple"/></svg>Get for iPhone</a>
+    </section>
+  </main>
+  <footer class="footer wrap">
+    <small>© 2026 Wehbe LLC</small>
+    <nav aria-label="Footer"><a href="privacy.html">Privacy</a><a href="support.html">Support</a><a href="https://github.com/wehbs/ClearDictation">GitHub</a></nav>
+  </footer>
+  <p class="sr-only" role="status" id="notice"></p>
+  <dialog id="theater" aria-label="Clear Dictation launch film">
+    <form method="dialog"><button aria-label="Close film" autofocus><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" aria-hidden="true"><path d="m5 5 14 14M5 19 19 5"/></svg></button></form>
+    <video controls playsinline preload="none" aria-label="Clear Dictation, 34 seconds">
+      <track kind="captions" label="English" srclang="en" src="assets/film.vtt">
+    </video>
+    <p hidden>Can’t play the film here? <a href="assets/film.mp4">Open the video</a>.</p>
+  </dialog>
 </body>
 </html>

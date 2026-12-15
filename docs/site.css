@@ -1,0 +1,403 @@
+@font-face {
+  font-family: Inter;
+  src: url("assets/fonts/inter.woff2") format("woff2");
+  font-weight: 100 900;
+  font-display: swap;
+}
+@font-face {
+  font-family: "Source Serif";
+  src: url("assets/fonts/source-serif-4.woff2") format("woff2");
+  font-weight: 200 900;
+  font-display: swap;
+}
+@font-face {
+  font-family: "Source Serif";
+  src: url("assets/fonts/source-serif-4-italic.woff2") format("woff2");
+  font-weight: 200 900;
+  font-style: italic;
+  font-display: swap;
+}
+:root {
+  color-scheme: dark;
+  --black: #060607;
+  --white: #fafafa;
+  --muted: #b7b7bc;
+  --ink: #131315;
+  --serif: "Source Serif", Georgia, serif;
+  --measure: min(85%, 1216px);
+  --bar: clamp(70px, 10svh, 102px);
+}
+* {box-sizing: border-box}
+body, h1, h2, h3, p {margin: 0}
+body {
+  font: 400 1rem/1.5 Inter, -apple-system, BlinkMacSystemFont, sans-serif;
+  font-optical-sizing: auto;
+  letter-spacing: -.022em;
+  background: var(--black);
+  color: var(--white);
+  -webkit-font-smoothing: antialiased;
+}
+a {color: inherit; text-underline-offset: .2em}
+img, svg {display: block; max-width: 100%}
+svg:not([fill]) {fill: currentColor}
+button, input {padding: 0; margin: 0; border: 0; background: none; color: inherit; font: inherit}
+button, label, summary, input {cursor: pointer}
+:focus-visible {outline: 3px solid #559eff; outline-offset: 5px}
+::selection {background: #bdd8ff; color: #060608}
+.sr-only, .skip:not(:focus), .symbols {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  clip-path: inset(50%);
+  overflow: hidden;
+  white-space: nowrap;
+}
+.skip:focus {position: absolute; background: white; color: black; padding: .65em; z-index: 5}
+.wrap {width: var(--measure); margin-inline: auto}
+.mast, .footer, nav, .wordmark, .get, .watch {display: flex; align-items: center}
+.mast, .footer {justify-content: space-between}
+.mast {height: var(--bar); position: relative; z-index: 2}
+.wordmark {
+  color: #fff;
+  font: 610 1.7rem/1 var(--serif);
+  letter-spacing: -.056em;
+  text-decoration: none;
+  white-space: nowrap;
+}
+.wordmark i {font-weight: 610; margin-left: .165em}
+.wordmark img {margin: 0 .32em 0 -.21em; width: 1.64em; height: auto; border-radius: 26%}
+nav {gap: clamp(22px, 3vw, 44px); font-weight: 450; font-size: .96rem}
+nav a {color: #c6c6c9; text-decoration: none; padding-block: 12px}
+nav a:hover {color: white}
+.get, .watch {
+  width: fit-content;
+  white-space: nowrap;
+  justify-content: center;
+  text-decoration: none;
+  background: var(--white);
+  color: #09090b;
+  line-height: 1;
+  font-weight: 570;
+  font-size: 1rem;
+  min-height: 50px;
+  border-radius: 50px;
+  padding: 0 23px;
+  gap: 11px;
+  transition: background .18s, transform .18s;
+}
+.get:hover, .watch:hover {background: #e3e3e5; transform: translateY(-2px)}
+.get:active, .watch:active {transform: scale(.98)}
+.get svg {width: 1.24em; height: 1.24em; margin-top: -.1em}
+.mast .get {font-size: .92rem; min-height: 42px; padding: 0 19px; gap: 7px}
+[data-release="pending"] .released, [data-release="live"] .pending {display: none}
+
+/* The waveform and the keyboard share a centerline through the Dictate key. */
+.hero {
+  --phone: clamp(388px, min(39vw, 52.4svh), 562px);
+  position: relative;
+  overflow: hidden;
+  text-align: center;
+  padding-top: clamp(32px, 5.2svh, 76px);
+}
+.intro {position: relative; z-index: 1; padding: 0 16px}
+h1, h2:not(.wordmark) {
+  font-weight: 505;
+  letter-spacing: -.045em;
+  word-spacing: .018em;
+  line-height: 1.01;
+  text-wrap: balance;
+}
+h1 {font-size: clamp(3.8rem, min(7.1vw, 9.9svh), 7.3rem)}
+h1 i, h2:not(.wordmark) i {
+  font-family: var(--serif);
+  font-weight: 475;
+  font-size: 1.112em;
+  letter-spacing: -.035em;
+  line-height: .95;
+}
+.intro p {font-size: clamp(1.14rem, 1.52vw, 1.44rem); color: #c2c2c6; margin-top: clamp(20px, 3.1svh, 36px); letter-spacing: -.025em}
+.watch {margin: clamp(20px, 2.95svh, 34px) auto 0; padding-inline: 21px 23px}
+.watch svg {width: 16px; height: 16px}
+.watch span {font-size: .89em; color: #636367; font-weight: 460; padding-left: 12px; border-left: 1px solid #c7c7c9}
+.stage {
+  width: 100%;
+  height: calc(var(--phone) * .86);
+  margin: clamp(4px, .8svh, 15px) auto 0;
+  position: relative;
+  isolation: isolate;
+}
+.wave {
+  position: absolute; pointer-events: none;
+  top: 52%; transform: translateY(-50%); left: 0;
+  height: 115%; width: 100%;
+  background: radial-gradient(ellipse 54% 50% at 50% 49%, #1a1a1e 0%, transparent 100%);
+  mask-image: linear-gradient(transparent, black 14% 86%, transparent);
+}
+.keyboard {
+  position: relative; margin: auto;
+  height: auto; width: var(--phone);
+  mask-image: linear-gradient(transparent 1%, #000 20%);
+  filter: drop-shadow(0 30px 34px #000a);
+}
+.hero::after {content: ""; display: block; height: clamp(28px, 4.1svh, 70px)}
+
+.paper {background: #f7f7f8; color: var(--ink); color-scheme: light}
+h2:not(.wordmark) {font-size: clamp(3rem, 5.45vw, 5.25rem)}
+.dictionary {
+  display: grid;
+  grid-template-columns: 51% 49%;
+  align-items: center;
+  padding-top: clamp(30px, 4.5vw, 74px);
+}
+.name-copy {padding: 48px 0 88px 3%}
+.name-copy > p, details p {
+  max-width: 38ch;
+  font-size: clamp(1.07rem, 1.35vw, 1.25rem);
+  line-height: 1.52;
+  color: #515157;
+  letter-spacing: -.021em;
+  text-wrap: pretty;
+  margin-top: 24px;
+}
+.portrait {
+  position: relative;
+  align-self: end;
+  aspect-ratio: 1.055;
+  width: 100%;
+}
+.portrait img {
+  display: block;
+  position: absolute;
+  inset: 0 0 auto;
+  width: 100%;
+  height: auto;
+  filter: drop-shadow(8px 26px 35px #14141a45);
+}
+.example, .spoken, .toggle {display: flex; align-items: center}
+.example {margin-top: 44px; gap: 16px}
+.example p {font-size: clamp(1.19rem, 1.88vw, 1.63rem); line-height: 1.3; font-weight: 500; letter-spacing: -.035em}
+.example em {font: italic 530 1.11em var(--serif); letter-spacing: -.04em; text-decoration: underline; text-decoration-thickness: .066em; text-underline-offset: .1em}
+.toggle {gap: 10px; padding: 12px 0; margin: 10px 0 0 58px; font-size: .94rem; color: #4c4c52; width: fit-content}
+.toggle input {appearance: none; background: #909096; border-radius: 48px; width: 36px; height: 22px; padding: 3px; transition: background .2s}
+.toggle input:checked {background: var(--ink)}
+.toggle input::before {
+  content: ""; display: block;
+  background: white; width: 16px; height: 16px; border-radius: 50%;
+  box-shadow: 0 1px 3px #0004;
+  transition: transform .2s;
+}
+.toggle input:checked::before {transform: translateX(14px)}
+.sample {
+  background: var(--ink); color: white;
+  border-radius: 50%;
+  width: 42px; height: 42px; flex: none;
+  display: grid; place-items: center;
+  transition: transform .16s;
+}
+.sample:hover {transform: scale(1.07)}
+.sample svg {width: 14px; height: 14px}
+.sample[aria-pressed="true"] svg {display: none}
+.sample[aria-pressed="true"]::after {content: ""; width: 11px; height: 11px; background: currentColor; border-radius: 2px}
+#dictionary {overflow: hidden}
+#examples {background: white; position: relative}
+.examples {padding-block: clamp(74px, 8vw, 132px)}
+.takes {margin-top: clamp(44px, 5vw, 74px)}
+.take {
+  display: grid;
+  grid-template-columns: 23% 41% 32%;
+  column-gap: 2%;
+  align-items: center;
+  border-top: 1px solid #d7d7db;
+  padding: 30px 0;
+  font-size: clamp(1rem, 1.34vw, 1.19rem);
+}
+.take:last-child {border-bottom: 1px solid #d7d7db}
+.take h3 {font-size: 1.07em; font-weight: 570; letter-spacing: -.035em}
+.spoken {gap: 1em; color: #626268}
+.spoken p {max-width: 24ch; text-wrap: balance}
+.typed {
+  justify-self: end;
+  color: var(--ink);
+  background: #eeeef0;
+  padding: 11px 20px;
+  border-radius: 24px 24px 5px 24px;
+  transition: color .28s, background .28s;
+}
+.take:has([aria-pressed="true"]) .typed {background: #126cda; color: white}
+.questions {display: grid; grid-template-columns: 43% 57%; padding-block: clamp(80px, 10vw, 170px)}
+.questions h2 {padding-block: 12px}
+details {border-bottom: 1px solid #343438; padding: 25px 0}
+summary {
+  list-style: none; display: flex; align-items: center; justify-content: space-between;
+  font-size: clamp(1.14rem, 1.5vw, 1.4rem);
+  letter-spacing: -.032em; font-weight: 510; gap: 24px;
+}
+summary::-webkit-details-marker {display: none}
+summary::after {
+  content: ""; width: 16px; flex: 0 0 16px; height: 16px;
+  background: linear-gradient(currentColor, currentColor) center/100% 1.6px no-repeat,
+              linear-gradient(currentColor, currentColor) center/1.6px 100% no-repeat;
+}
+details[open] summary::after {background-size: 100% 1.6px, 0 0}
+details p {max-width: 55ch; margin: 16px 6% 4px 0; font-size: 1.035rem; color: var(--muted)}
+details a {color: #eee}
+.closing {
+  display: flex; flex-direction: column; align-items: center;
+  text-align: center; padding: 36px 0 clamp(82px, 9vw, 128px);
+}
+.closing > img {border-radius: 25%; box-shadow: 0 0 0 1px #454549, 0 0 80px #cddafd15}
+.closing h2 {font-size: clamp(2.6rem, 5.4vw, 5.3rem); margin: 24px 0}
+.closing p {font-size: 1.075rem; color: var(--muted)}
+.closing .get {margin-top: 12px}
+.footer {padding: 24px 0 max(32px, env(safe-area-inset-bottom)); border-top: 1px solid #303033; color: #adadb1}
+.footer nav, .footer small {font-size: .89rem}
+.footer nav {gap: 26px}
+
+/* Native playback controls keep captions, AirPlay and keyboard shortcuts. */
+html:has(dialog[open]) {overflow: hidden}
+dialog {
+  overflow: visible;
+  padding: 0; border: none;
+  width: fit-content; max-width: 94vw; max-height: none;
+  background: transparent; color: white;
+}
+dialog::backdrop {background: #030304f7}
+dialog video {
+  width: min(92vw, 146dvh, 1660px);
+  aspect-ratio: 16/9;
+  display: block;
+  max-height: 82dvh;
+  border-radius: 12px; background: #000;
+}
+dialog.portrait-film video {width: min(92vw, 46dvh); aspect-ratio: 9/16}
+dialog button {
+  position: fixed; top: max(12px,env(safe-area-inset-top)); right: max(14px,env(safe-area-inset-right));
+  color: white; background: #252527;
+  display: grid; place-items: center;
+  width: 44px; height: 44px; border-radius: 50%;
+}
+dialog button:hover {background: #39393b}
+dialog button svg {width: 20px; height: 20px}
+dialog p {text-align: center; padding: 14px}
+
+.menu {display: none}
+nav [aria-current="page"] {color: white; text-decoration: underline; text-underline-offset: .4em}
+
+.reading {padding: clamp(48px, 7vw, 112px) 0}
+.reading article {width: min(740px, var(--measure)); margin: auto; overflow-wrap: anywhere}
+.reading h1 {font-size: clamp(2.6rem, 5vw, 4.4rem); font-weight: 530; margin: 0 0 34px}
+.reading h2 {font-size: clamp(1.35rem, 3vw, 1.72rem); margin: 2em 0 .68em; font-weight: 580; line-height: 1.15; letter-spacing: -.033em; text-wrap: pretty}
+.reading :is(p, li) {font-size: clamp(1.02rem, 1.5vw, 1.125rem); color: #414144; line-height: 1.64; margin: .67em 0}
+.reading :is(ol, ul) {padding-left: 1.4em}
+.reading li {padding-left: .27em}
+.reading a, .reading strong {color: var(--ink); font-weight: 565}
+.reading a:hover {text-decoration-thickness: 2px}
+.reading code {font-size: .9em}
+
+@media (max-aspect-ratio: 7/5) and (min-width: 901px) {
+  .hero {padding-top: clamp(58px, 7svh, 100px)}
+}
+@media (max-width: 1050px) {
+  :root {--measure: 89%}
+  .wordmark {font-size: 1.5rem}
+  nav {gap: 24px}
+  .dictionary {grid-template-columns: 52% 48%}
+  .name-copy {padding-left: 0}
+  .portrait {width: 115%; margin-left: -6%}
+  .take {grid-template-columns: 24% 38% 34%}
+}
+@media (max-width: 820px) {
+  .mast nav {gap: 18px}
+  .mast nav a {font-size: .9rem}
+  h1 {font-size: 8.8vw}
+  .hero {--phone: min(60vw, 415px); padding-top: 8svh}
+  .stage {margin-top: 26px}
+  .wave {height: 100%}
+  .dictionary, .questions {grid-template-columns: 1fr}
+  .name-copy {padding: 40px 0 0; max-width: 500px; margin: auto}
+  .portrait {width: min(95%, 510px); min-height: 0; aspect-ratio: 1; margin: 24px auto 0}
+  .questions h2 {padding-bottom: 44px}
+  .take {grid-template-columns: 54% 43%; gap: 18px 3%}
+  .take h3 {grid-column: 1/-1}
+  .example {margin-top: 28px}
+}
+@media (min-width: 651px) and (max-width: 820px) {
+  .questions br, [data-release="live"] .mast a[href="#examples"] {display: none}
+  .questions i::before {content: " "}
+}
+@media (max-width: 650px) {
+  :root {--measure: calc(100% - 42px); --bar: 72px}
+  .mast .wordmark {font-size: 1.36rem}
+  .mast nav {gap: 17px}
+  .mast nav a {font-size: .875rem}
+  .mast .get {margin-left: auto}
+  .menu:not([hidden]) {
+    display: flex; align-items: center; justify-content: end; gap: 10px;
+    height: 44px; order: 2; margin-left: 18px; font-size: .92rem;
+  }
+  .menu span, .menu span::after {
+    content: ""; display: block; width: 17px; height: 1.5px; background: currentColor;
+    transform: translateY(-3px); border-radius: 1px;
+  }
+  .menu span::after {transform: translateY(6px)}
+  .menu[aria-expanded="true"] span {transform: rotate(45deg)}
+  .menu[aria-expanded="true"] span::after {transform: rotate(90deg)}
+  .menu:not([hidden]) + nav {
+    position: absolute; left: -21px; top: 100%; width: 100vw; flex-direction: column; align-items: stretch;
+    padding: 8px 21px 26px; gap: 0; background: var(--black); border-bottom: 1px solid #FFFFFF21;
+    box-shadow: 0 22px 36px #0003;
+  }
+  .menu:not([hidden])[aria-expanded="false"] + nav {display: none}
+  .menu:not([hidden]) + nav a {font-size: 1.05rem; display: block; padding: 13px 0}
+  [data-release="live"] .menu {font-size: 0; gap: 0; padding-left: 15px; margin-left: 5px; width: 34px}
+  .menu[hidden] + nav a:is([href$="#dictionary"], [href$="#examples"]) {display: none}
+  .mast .get {min-height: 36px; font-size: .78rem; padding-inline: 13px}
+  .hero {--phone: min(82vw, 366px); padding-top: clamp(59px, 10svh, 104px)}
+  .hero::after {height: clamp(52px, 9svh, 95px)}
+  .intro {padding: 0}
+  h1 {font-size: 9.9vw; line-height: 1.09; letter-spacing: -.053em}
+  h1 i {font-size: 1.19em; letter-spacing: -.034em}
+  .intro p {font-size: clamp(1rem, 4.3vw, 1.23rem); margin-top: 22px}
+  .watch {min-height: 46px; font-size: .93rem; margin-top: 24px}
+  .stage {margin-top: clamp(85px, 12svh, 134px)}
+  .wave {top: 1%; height: 72%}
+  h2:not(.wordmark) {font-size: clamp(2.48rem, 11.4vw, 3.5rem); line-height: 1.07}
+  .name-copy > p {margin-top: 20px; font-size: 1.04rem}
+  .example {gap: 12px}
+  .example p {font-size: clamp(1rem, 4.9vw, 1.375rem)}
+  .toggle {margin: 6px 0 0 54px}
+  .take {display: flex; flex-direction: column; gap: 19px; align-items: flex-start}
+  .take h3 {font-size: 1.2rem}
+  .typed {align-self: flex-end}
+  .spoken p {max-width: 26ch}
+  .questions {padding-block: 72px}
+  .questions h2 {padding-bottom: 26px}
+  summary {font-size: 1.1rem}
+  details {padding-block: 20px}
+  details p {font-size: 1rem}
+  .closing {padding-top: 20px}
+  .closing p {font-size: .98rem; max-width: 24ch; text-wrap: balance}
+  .closing > img {width: 64px; height: auto}
+  .footer {flex-direction: column-reverse; padding: 20px 0 32px; gap: 10px}
+}
+@media (max-width: 365px) {
+  :root {--measure: calc(100% - 34px)}
+  .mast .wordmark {font-size: 1.18rem}
+  .mast .get {font-size: .74rem; padding: 0 10px}
+  .menu:not([hidden]) + nav {left: -17px; padding-inline: 17px}
+  .toggle {margin-left: 0}
+  .example {gap: 8px}
+  .example p {font-size: 1rem}
+  .reading h1 {font-size: 2.2rem}
+}
+@media (prefers-reduced-motion: no-preference) {
+  html {scroll-behavior: smooth}
+}
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {transition-duration: 0s !important; animation: none !important}
+}
+@media (forced-colors: active) {
+  .toggle input {appearance: auto}
+  .sample {border: 1px solid}
+  .toggle input::before {display: none}
+}
