@@ -1402,10 +1402,11 @@ struct DictationPipelineTests {
         #expect(rescued.usedOfflineFallback == true)
         #expect(rescued.cleanupOutcome == .onDeviceFallback)
         #expect(rescued.fallbackReason == .guardrailRefusal)
+        #expect(rescued.fallbackDetail == ApplePrivateCloudCleanupError.guardrailFallbackDescription)
         #expect(rescued.attemptedCloudMs != nil)
 
         // Non-guardrail PCC error with offline fallback OFF returns raw transcript with cleanupMs == 0
-        // while preserving attemptedCloudMs and typed fallbackReason.
+        // while preserving attemptedCloudMs, typed fallbackReason, and fallbackDetail.
         let rawFallback = try await pipeline.run(
             wavURL: wavURL,
             config: guardrailCfg,
@@ -1420,7 +1421,43 @@ struct DictationPipelineTests {
         #expect(rawFallback.usedOfflineFallback == true)
         #expect(rawFallback.cleanupOutcome == .rawFallback)
         #expect(rawFallback.fallbackReason == .timeout)
+        #expect(rawFallback.fallbackDetail == "Private Cloud timed out waiting for first token.")
         #expect(rawFallback.attemptedCloudMs != nil)
+
+        // When on-device fallback is enabled (or triggered by guardrail) and ALSO fails,
+        // fallbackDetail captures both the primary cloud reason and the secondary on-device failure.
+        var doubleFallbackCfg = guardrailCfg
+        doubleFallbackCfg.fallbackToAppleOnDeviceCleanup = true
+        let doubleFallback = try await pipeline.run(
+            wavURL: wavURL,
+            config: doubleFallbackCfg,
+            localTranscriber: { _, _ in "raw speech after double fallback" },
+            localCleaner: { _, _ in
+                throw AppleOnDeviceCleanupError.recoverableFallback("Apple On-Device cleanup timed out.")
+            },
+            privateCloudCleaner: { _, _ in
+                throw ApplePrivateCloudCleanupError.recoverableFallback("Private Cloud stalled mid-response.")
+            }
+        )
+        #expect(doubleFallback.cleanedText == "raw speech after double fallback")
+        #expect(doubleFallback.cleanupOutcome == .rawFallback)
+        #expect(doubleFallback.fallbackReason == .timeout)
+        #expect(doubleFallback.fallbackDetail == "Private Cloud stalled mid-response. On-device fallback failed (Apple On-Device cleanup timed out.).")
+
+        // Direct Apple On-Device timeout classifies as .timeout with detail.
+        var onDeviceOnlyCfg = DictationConfig.default
+        onDeviceOnlyCfg.provider = .appleIntelligence
+        let onDeviceTimeout = try await pipeline.run(
+            wavURL: wavURL,
+            config: onDeviceOnlyCfg,
+            localTranscriber: { _, _ in "local timeout speech" },
+            localCleaner: { _, _ in
+                throw AppleOnDeviceCleanupError.recoverableFallback("Apple On-Device cleanup timed out.")
+            }
+        )
+        #expect(onDeviceTimeout.cleanupOutcome == .rawFallback)
+        #expect(onDeviceTimeout.fallbackReason == .timeout)
+        #expect(onDeviceTimeout.fallbackDetail == "Apple On-Device cleanup timed out.")
 
         // 6. CohereNanoLiveChunker adaptive quiet threshold & flushTranscriptionTail vs lossless flushTail.
         #expect(CohereNanoFrontend.maxChunkSamples == 30 * 16_000)
@@ -1511,6 +1548,7 @@ struct DictationPipelineTests {
         #expect(rawFallback.usedOfflineFallback == true)
         #expect(rawFallback.cleanupOutcome == .rawFallback)
         #expect(rawFallback.fallbackReason == .timeout)
+        #expect(rawFallback.fallbackDetail == "OpenAI request timed out.")
 
         // Transient offline error with offline fallback ON invokes Apple On-Device cleaner.
         var fallbackOn = config
@@ -1526,6 +1564,7 @@ struct DictationPipelineTests {
         #expect(onDeviceFallback.usedOfflineFallback == true)
         #expect(onDeviceFallback.cleanupOutcome == .onDeviceFallback)
         #expect(onDeviceFallback.fallbackReason == .offline)
+        #expect(onDeviceFallback.fallbackDetail == "No internet connection.")
 
         // Configuration errors (missing/invalid API key, quota exceeded) must propagate instead of silently falling back.
         for configError in [OpenAIClientError.missingAPIKey, .invalidAPIKey, .quotaExceeded] {

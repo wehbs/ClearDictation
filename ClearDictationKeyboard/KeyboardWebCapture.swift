@@ -19,10 +19,13 @@ protocol KeyboardAudioCapturing: AnyObject {
     ) async throws
     func stopCapture() async -> KeyboardWebCapture.CaptureResult?
     func cancelCapture()
+    func resetAudioContextIfIdle()
     func teardown()
 }
 
 extension KeyboardAudioCapturing {
+    func resetAudioContextIfIdle() {}
+
     func startCapture(
         onLive: @escaping @MainActor () -> Void,
         onLevel: @escaping @MainActor (Float) -> Void,
@@ -46,6 +49,14 @@ final class KeyboardWebCapture: NSObject, KeyboardAudioCapturing {
         let wavURL: URL
         let frames: Int64
         let durationSeconds: Double
+        let maxPeak: Float
+
+        init(wavURL: URL, frames: Int64, durationSeconds: Double, maxPeak: Float = 1) {
+            self.wavURL = wavURL
+            self.frames = frames
+            self.durationSeconds = durationSeconds
+            self.maxPeak = maxPeak
+        }
     }
 
     enum CaptureError: LocalizedError {
@@ -92,6 +103,8 @@ final class KeyboardWebCapture: NSObject, KeyboardAudioCapturing {
 
     private var isCapturing = false
     private var didNotifyLive = false
+    private var maxObservedPeak: Float = 0
+    private var consecutiveZeroAudioCaptures = 0
     private var captureGeneration: UInt64 = 0
     private var pendingWavURL: URL?
     private var wavWriter: AudioWAVWriter?
@@ -183,6 +196,7 @@ final class KeyboardWebCapture: NSObject, KeyboardAudioCapturing {
         pendingWavURL = wavURL
         wavWriter = nil
         didNotifyLive = false
+        maxObservedPeak = 0
         onLiveCallback = onLive
         onLevelCallback = onLevel
         onErrorCallback = onError
@@ -257,6 +271,7 @@ final class KeyboardWebCapture: NSObject, KeyboardAudioCapturing {
 
         let writer = wavWriter
         let pendingURL = pendingWavURL
+        let observedPeak = maxObservedPeak
         clearSessionReferences()
 
         if let writer {
@@ -264,16 +279,54 @@ final class KeyboardWebCapture: NSObject, KeyboardAudioCapturing {
             let stats = await Task.detached(priority: .userInitiated) {
                 writer.finish()
             }.value
+            if stats.frames > 0 {
+                if observedPeak > 0 {
+                    consecutiveZeroAudioCaptures = 0
+                } else {
+                    consecutiveZeroAudioCaptures += 1
+                    Self.logger.error(
+                        "stopCapture observed all-zero digital silence gen=\(generation, privacy: .public) frames=\(stats.frames, privacy: .public) consecutive=\(self.consecutiveZeroAudioCaptures, privacy: .public)"
+                    )
+                    if consecutiveZeroAudioCaptures >= 2 {
+                        // Escalate after back-to-back zero-audio captures: respawn WebContent so a
+                        // wedged WebKit CoreAudio capture session cannot persist across attempts.
+                        consecutiveZeroAudioCaptures = 0
+                        teardownAndPrewarmIfAttached()
+                    } else {
+                        resetAudioContextIfIdle()
+                    }
+                }
+            }
             return CaptureResult(
                 wavURL: writer.url,
                 frames: stats.frames,
-                durationSeconds: stats.durationSeconds
+                durationSeconds: stats.durationSeconds,
+                maxPeak: observedPeak
             )
         } else {
             if let pendingURL {
                 try? FileManager.default.removeItem(at: pendingURL)
             }
             return nil
+        }
+    }
+
+    /// Closes any suspended JS `AudioContext` while idle (e.g. on keyboard dismissal or after a
+    /// zero-audio capture) while keeping the `WKWebView` loaded so the next dictation starts fresh
+    /// without reusing a stale post-background CoreAudio graph.
+    func resetAudioContextIfIdle() {
+        guard !isBusy, let webView, isPageLoaded else { return }
+        webView.evaluateJavaScript("void window.clearDictationResetAudioContext(); true;", completionHandler: nil)
+    }
+
+    private func teardownAndPrewarmIfAttached() {
+        let attachedHost = hostView
+        teardown()
+        if let attachedHost {
+            hostView = attachedHost
+            if CohereNanoModelStore.hasKeyboardMemoryHeadroom() {
+                ensureWebViewLoaded()
+            }
         }
     }
 
@@ -332,6 +385,7 @@ final class KeyboardWebCapture: NSObject, KeyboardAudioCapturing {
         webView = nil
         isPageLoaded = false
         isLoadingPage = false
+        consecutiveZeroAudioCaptures = 0
     }
 
     // MARK: - Private WebView Setup
@@ -488,18 +542,13 @@ final class KeyboardWebCapture: NSObject, KeyboardAudioCapturing {
         liveFallbackTask?.cancel()
         liveFallbackTask = nil
         didNotifyLive = false
+        maxObservedPeak = 0
         wavWriter = nil
         pendingWavURL = nil
         onLiveCallback = nil
         onLevelCallback = nil
         onErrorCallback = nil
         onPCMChunkCallback = nil
-    }
-
-    private func stopJSFireAndForget() {
-        if let webView, isPageLoaded {
-            webView.evaluateJavaScript("void window.clearDictationStop(true); true;", completionHandler: nil)
-        }
     }
 
     private func notifyLiveIfNeeded() {
@@ -562,8 +611,9 @@ extension KeyboardWebCapture: WKScriptMessageHandler {
                     let errorCallback = self.onErrorCallback
                     let writer = self.wavWriter
                     self.clearSessionReferences()
-                    // Never `await` evaluateJavaScript on a potentially wedged WebContent process.
-                    self.stopJSFireAndForget()
+                    // Respawn the WKWebView so a wedged WebContent / CoreAudio process doesn't persist
+                    // across the user's immediate retry.
+                    self.teardownAndPrewarmIfAttached()
                     if let writer {
                         Task.detached(priority: .utility) { writer.discard() }
                     }
@@ -574,11 +624,26 @@ extension KeyboardWebCapture: WKScriptMessageHandler {
                 abortStart(with: CaptureError.writerCreationFailed(error.localizedDescription), stopJS: true)
             }
 
+        case "rate":
+            guard isCapturing, !didNotifyLive, let url = pendingWavURL else { return }
+            let newRate = (payload["rate"] as? Double) ?? Double(payload["rate"] as? Int ?? 16000)
+            if let existing = wavWriter, abs(existing.sampleRate - newRate) >= 1.0 {
+                if let replacement = try? AudioWAVWriter(url: url, sampleRate: newRate) {
+                    wavWriter = replacement
+                }
+            }
+
         case "live":
             notifyLiveIfNeeded()
 
         case "pcm":
             notifyLiveIfNeeded()
+            if let peak = payload["peak"] as? Double {
+                let clamped = Float(min(max(peak, 0), 1))
+                if clamped > maxObservedPeak {
+                    maxObservedPeak = clamped
+                }
+            }
             guard let writer = wavWriter else { return }
             if let base64 = payload["data"] as? String,
                let pcmData = Data(base64Encoded: base64),
@@ -591,7 +656,11 @@ extension KeyboardWebCapture: WKScriptMessageHandler {
 
         case "level":
             guard isCapturing, let peak = payload["peak"] as? Double else { return }
-            onLevelCallback?(Float(min(max(peak, 0), 1)))
+            let clampedPeak = Float(min(max(peak, 0), 1))
+            if clampedPeak > maxObservedPeak {
+                maxObservedPeak = clampedPeak
+            }
+            onLevelCallback?(clampedPeak)
 
         case "stopped":
             finishStop()
@@ -772,6 +841,7 @@ private extension KeyboardWebCapture {
               this.targetRate = opts.targetRate || 16000;
               this.ratio = this.inputRate / this.targetRate;
               this.chunkSize = opts.chunkSize || 1600;
+              this.allowSilentLive = Boolean(opts.allowSilentLive);
               this.outBuffer = new Int16Array(this.chunkSize);
               this.outIndex = 0;
               this.peak = 0;
@@ -779,6 +849,8 @@ private extension KeyboardWebCapture {
               this.weightRemaining = this.ratio;
               this.stopped = false;
               this.sentLive = false;
+              this.sentBlock = false;
+              this.hasNonZero = false;
               this.blockCount = 0;
 
               this.port.onmessage = (event) => {
@@ -809,7 +881,7 @@ private extension KeyboardWebCapture {
             }
 
             flushRemaining() {
-              if (this.outIndex > 0) {
+              if (this.sentLive && this.outIndex > 0) {
                 const payload = this.outBuffer.slice(0, this.outIndex);
                 const peak = this.peak;
                 this.outIndex = 0;
@@ -825,18 +897,38 @@ private extension KeyboardWebCapture {
               const channel = input[0];
               if (!channel || channel.length === 0) return true;
 
-              if (!this.sentLive) {
-                this.blockCount += 1;
-                let hasEnergy = false;
-                for (let i = 0; i < channel.length; i += 8) {
-                  if (channel[i] > 1e-6 || channel[i] < -1e-6) {
-                    hasEnergy = true;
+              this.blockCount += 1;
+              let blockHasEnergy = false;
+              if (!this.hasNonZero) {
+                for (let i = 0; i < channel.length; i++) {
+                  const v = channel[i];
+                  if (v > 1e-6 || v < -1e-6) {
+                    blockHasEnergy = true;
                     break;
                   }
                 }
-                if (hasEnergy || this.blockCount >= 2) {
+              }
+
+              if (blockHasEnergy && !this.hasNonZero) {
+                this.hasNonZero = true;
+                if (!this.sentLive) {
                   this.sentLive = true;
-                  this.port.postMessage({ type: 'live' });
+                  this.port.postMessage({ type: 'live', hasAudio: true });
+                } else {
+                  this.port.postMessage({ type: 'audio' });
+                }
+              } else if (!this.sentLive) {
+                if (this.allowSilentLive && this.blockCount >= 2) {
+                  this.sentLive = true;
+                  this.port.postMessage({ type: 'live', hasAudio: false });
+                } else {
+                  if (!this.sentBlock) {
+                    this.sentBlock = true;
+                    this.port.postMessage({ type: 'block' });
+                  }
+                  // Hold back pure digital-zero warm-up blocks so the 450 ms watchdog can detect
+                  // and self-heal a wedged/muted MediaStreamAudioSourceNode before going live.
+                  return true;
                 }
               }
 
@@ -903,11 +995,10 @@ private extension KeyboardWebCapture {
           const AudioCtx = window.AudioContext || window.webkitAudioContext;
           if (!audioCtx || audioCtx.state === 'closed') {
             workletModuleLoaded = false;
-            try {
-              audioCtx = new AudioCtx({ sampleRate: TARGET_RATE });
-            } catch (_) {
-              audioCtx = new AudioCtx();
-            }
+            // Use the device's native hardware sample rate so WebKit's MediaStreamAudioSourceNode
+            // avoids cross-rate software resampling glitches on iOS route changes; ClearDictationProcessor
+            // anti-aliases and downsamples cleanly to 16 kHz.
+            audioCtx = new AudioCtx();
             sinkNode = audioCtx.createGain();
             sinkNode.gain.value = 0;
             sinkNode.connect(audioCtx.destination);
@@ -1048,14 +1139,63 @@ private extension KeyboardWebCapture {
         } catch (_) {}
       }
 
+      async function acquireMicStream() {
+        return navigator.mediaDevices.getUserMedia({
+          audio: {
+            channelCount: 1,
+            echoCancellation: false,
+            noiseSuppression: false,
+            autoGainControl: false
+          }
+        });
+      }
+
+      function discardAudioContext(ctxToClose) {
+        const target = ctxToClose || audioCtx;
+        if (!target) return;
+        if (audioCtx === target) {
+          audioCtx = null;
+          sinkNode = null;
+          workletModuleLoaded = false;
+          pendingSuspendPromise = null;
+        }
+        try { target.onstatechange = null; } catch (_) {}
+        try { target.close().catch(() => {}); } catch (_) {}
+      }
+
+      async function settleOrResetPendingSuspend(sessionId) {
+        if (!pendingSuspendPromise) return;
+        const p = pendingSuspendPromise;
+        let settled = false;
+        await Promise.race([
+          p.then(() => { settled = true; }, () => { settled = true; }),
+          new Promise((resolve) => setTimeout(resolve, 150))
+        ]);
+        if (sessionId !== activeSessionId) return;
+        if (!settled && audioCtx) {
+          // A prior suspend() is still in flight; detach and close that AudioContext instead
+          // of racing getUserMedia() / resume() against an incomplete WebKit audio session teardown.
+          discardAudioContext(audioCtx);
+        }
+      }
+
+      window.clearDictationResetAudioContext = function () {
+        if (isRecording) return false;
+        activeSessionId += 1;
+        disconnectAndStopTracks();
+        discardAudioContext(audioCtx);
+        return true;
+      };
+
       async function startCaptureAsync(options) {
         const sessionId = ++activeSessionId;
         const generation = Number(options && options.generation) || 0;
         activeGeneration = generation;
         isRecording = false;
-        // Synchronously detach any prior nodes/tracks without waiting for a redundant suspend()
-        // right before we resume AudioContext; overlap any prior pendingSuspendPromise with getUserMedia.
+        // Synchronously detach any prior nodes/tracks, then let any in-flight suspend() settle
+        // (or detach the slow context) BEFORE getUserMedia activates iOS's CoreAudio input session.
         disconnectAndStopTracks();
+        await settleOrResetPendingSuspend(sessionId);
 
         if (sessionId !== activeSessionId) return;
 
@@ -1068,14 +1208,7 @@ private extension KeyboardWebCapture {
 
           // Obtain microphone stream FIRST so iOS activates the recording audio session before
           // creating/resuming AudioContext (prevents WebKit from parking AudioContext in 'suspended').
-          const stream = await navigator.mediaDevices.getUserMedia({
-            audio: {
-              channelCount: 1,
-              echoCancellation: false,
-              noiseSuppression: false,
-              autoGainControl: false
-            }
-          });
+          const stream = await acquireMicStream();
           acquiredStream = stream;
 
           if (sessionId !== activeSessionId) {
@@ -1085,13 +1218,14 @@ private extension KeyboardWebCapture {
 
           mediaStream = stream;
 
-          const audioTrack = stream.getAudioTracks()[0];
-          if (audioTrack) {
-            if (audioTrack.readyState === 'ended') {
+          const bindTrackHandlers = (targetStream) => {
+            const track = targetStream.getAudioTracks()[0];
+            if (!track) return null;
+            if (track.readyState === 'ended') {
               throw new Error('Microphone was interrupted.');
             }
-            audioTrack.onended = () => {
-              if (sessionId === activeSessionId) {
+            track.onended = () => {
+              if (sessionId === activeSessionId && mediaStream === targetStream) {
                 isRecording = false;
                 teardownSessionAudio(sessionId).then(() => {
                   if (sessionId === activeSessionId) {
@@ -1100,15 +1234,10 @@ private extension KeyboardWebCapture {
                 });
               }
             };
-          }
+            return track;
+          };
 
-          if (pendingSuspendPromise) {
-            try { await pendingSuspendPromise; } catch (_) {}
-          }
-          if (sessionId !== activeSessionId) {
-            cleanupStaleStream(acquiredStream);
-            return;
-          }
+          let activeTrack = bindTrackHandlers(stream);
 
           let ctx = await ensureAudioContext();
           if (sessionId !== activeSessionId) {
@@ -1170,20 +1299,25 @@ private extension KeyboardWebCapture {
             cleanupStaleStream(acquiredStream);
             return;
           }
-          if (audioTrack && audioTrack.readyState === 'ended') {
+          if (activeTrack && activeTrack.readyState === 'ended') {
             throw new Error('Microphone was interrupted.');
           }
 
-          let receivedFirstAudio = false;
-          const markFirstAudio = () => {
-            if (!receivedFirstAudio) {
-              receivedFirstAudio = true;
+          let receivedFirstBlock = false;
+          let receivedNonZeroAudio = false;
+          const markFirstBlock = () => {
+            receivedFirstBlock = true;
+          };
+          const markNonZeroAudio = () => {
+            receivedFirstBlock = true;
+            if (!receivedNonZeroAudio) {
+              receivedNonZeroAudio = true;
               clearFirstFrameWatchdog();
             }
           };
 
-          const attachProcessor = (targetCtx, outputRate, forceScriptProcessor) => {
-            sourceNode = targetCtx.createMediaStreamSource(stream);
+          const attachProcessor = (targetCtx, targetStream, outputRate, forceScriptProcessor, allowSilentLive) => {
+            sourceNode = targetCtx.createMediaStreamSource(targetStream);
             if (!sinkNode) {
               sinkNode = targetCtx.createGain();
               sinkNode.gain.value = 0;
@@ -1198,7 +1332,8 @@ private extension KeyboardWebCapture {
                 processorOptions: {
                   inputRate: targetCtx.sampleRate,
                   targetRate: outputRate,
-                  chunkSize: CHUNK_SAMPLES
+                  chunkSize: CHUNK_SAMPLES,
+                  allowSilentLive: Boolean(allowSilentLive)
                 }
               });
 
@@ -1206,13 +1341,28 @@ private extension KeyboardWebCapture {
                 if (sessionId !== activeSessionId) return;
                 const data = event.data;
                 if (!data) return;
-                if (data.type === 'live') {
-                  markFirstAudio();
+                if (data.type === 'block') {
+                  markFirstBlock();
+                } else if (data.type === 'audio') {
+                  markNonZeroAudio();
+                } else if (data.type === 'live') {
+                  if (data.hasAudio) {
+                    markNonZeroAudio();
+                  } else {
+                    markFirstBlock();
+                  }
                   post({ type: 'live' }, generation);
                 } else if (data.type === 'level') {
+                  if (data.peak > 1e-6) {
+                    markNonZeroAudio();
+                  }
                   post({ type: 'level', peak: data.peak }, generation);
                 } else if (data.type === 'chunk' && data.buffer) {
-                  markFirstAudio();
+                  if (data.peak > 1e-6) {
+                    markNonZeroAudio();
+                  } else {
+                    markFirstBlock();
+                  }
                   postPCM(new Int16Array(data.buffer), data.peak, generation);
                 } else if (data.type === 'flushed') {
                   if (flushResolver) {
@@ -1238,6 +1388,9 @@ private extension KeyboardWebCapture {
               let accum = 0;
               let weightRemaining = ratio;
               let sentLive = false;
+              let sentBlock = false;
+              let hasNonZero = false;
+              let blockCount = 0;
 
               const pushSample = (sample) => {
                 const abs = sample < 0 ? -sample : sample;
@@ -1261,10 +1414,36 @@ private extension KeyboardWebCapture {
                 if (sessionId !== activeSessionId) return;
                 const channel = event.inputBuffer.getChannelData(0);
                 if (!channel || channel.length === 0) return;
-                if (!sentLive) {
-                  sentLive = true;
-                  markFirstAudio();
-                  post({ type: 'live' }, generation);
+                blockCount += 1;
+                let blockHasEnergy = false;
+                if (!hasNonZero) {
+                  for (let i = 0; i < channel.length; i++) {
+                    const v = channel[i];
+                    if (v > 1e-6 || v < -1e-6) {
+                      blockHasEnergy = true;
+                      break;
+                    }
+                  }
+                }
+                if (blockHasEnergy && !hasNonZero) {
+                  hasNonZero = true;
+                  markNonZeroAudio();
+                  if (!sentLive) {
+                    sentLive = true;
+                    post({ type: 'live' }, generation);
+                  }
+                } else if (!sentLive) {
+                  if (allowSilentLive && blockCount >= 2) {
+                    sentLive = true;
+                    markFirstBlock();
+                    post({ type: 'live' }, generation);
+                  } else {
+                    if (!sentBlock) {
+                      sentBlock = true;
+                      markFirstBlock();
+                    }
+                    return;
+                  }
                 }
                 if (ratio <= 1.0 + 1e-6) {
                   for (let i = 0; i < channel.length; i++) {
@@ -1295,7 +1474,7 @@ private extension KeyboardWebCapture {
               processor.connect(sinkNode);
               scriptNode = processor;
               scriptFlushFn = () => {
-                if (outIndex > 0) {
+                if (sentLive && outIndex > 0) {
                   const payload = outBuffer.slice(0, outIndex);
                   const currentPeak = peak;
                   outIndex = 0;
@@ -1309,7 +1488,7 @@ private extension KeyboardWebCapture {
           };
 
           const outputRate = activeCtx.sampleRate > TARGET_RATE ? TARGET_RATE : activeCtx.sampleRate;
-          attachProcessor(activeCtx, outputRate, false);
+          attachProcessor(activeCtx, stream, outputRate, false, false);
 
           isRecording = true;
 
@@ -1351,15 +1530,23 @@ private extension KeyboardWebCapture {
             startRecoveryTimer();
           }
 
-          // Self-healing watchdog: if AudioWorklet hasn't produced its first audio block within 450 ms,
-          // rebuild a fresh AudioContext on the already-open MediaStream and fall back to ScriptProcessor.
+          // Self-healing watchdog: if AudioWorklet hasn't produced any non-zero audio within 450 ms
+          // (either stalled with 0 frames, or ticking pure digital zeros from a wedged iOS WebKit
+          // AudioContext / muted MediaStream), rebuild a fresh AudioContext (and fresh MediaStream
+          // when the current stream was silent/muted) and fall back to ScriptProcessorNode.
           firstFrameWatchdog = setTimeout(async () => {
             firstFrameWatchdog = null;
-            if (!isRecording || sessionId !== activeSessionId || receivedFirstAudio || !mediaStream) {
+            if (!isRecording || sessionId !== activeSessionId || receivedNonZeroAudio || !mediaStream) {
               return;
             }
             const stalledWorklet = Boolean(workletNode);
-            disconnectAudioNodes();
+            const trackMuted = Boolean(activeTrack && activeTrack.muted);
+            const needsFreshStream = receivedFirstBlock || trackMuted;
+            if (needsFreshStream) {
+              disconnectAndStopTracks();
+            } else {
+              disconnectAudioNodes();
+            }
             if (audioCtx) {
               const closingCtx = audioCtx;
               audioCtx = null;
@@ -1367,7 +1554,29 @@ private extension KeyboardWebCapture {
               workletModuleLoaded = false;
               try { await closingCtx.close(); } catch (_) {}
             }
-            if (!isRecording || sessionId !== activeSessionId || !mediaStream) return;
+            if (!isRecording || sessionId !== activeSessionId) return;
+            let recoveryStream = mediaStream;
+            if (needsFreshStream) {
+              let freshStream = null;
+              try {
+                freshStream = await acquireMicStream();
+              } catch (_) {
+                return;
+              }
+              if (!isRecording || sessionId !== activeSessionId) {
+                cleanupStaleStream(freshStream);
+                return;
+              }
+              mediaStream = freshStream;
+              recoveryStream = freshStream;
+              try {
+                activeTrack = bindTrackHandlers(freshStream);
+              } catch (_) {
+                cleanupStaleStream(freshStream);
+                return;
+              }
+            }
+            if (!recoveryStream) return;
             try {
               const recoveredCtx = await ensureAudioContext();
               await resumeWithTimeout(recoveredCtx, 350);
@@ -1378,8 +1587,11 @@ private extension KeyboardWebCapture {
                 return;
               }
               const recoveredRate = recoveredCtx.sampleRate > TARGET_RATE ? TARGET_RATE : recoveredCtx.sampleRate;
-              // Preserve the WAV writer's negotiated output rate by keeping TARGET_RATE when possible.
-              attachProcessor(recoveredCtx, outputRate <= recoveredCtx.sampleRate ? outputRate : recoveredRate, stalledWorklet);
+              const actualRate = outputRate <= recoveredCtx.sampleRate ? outputRate : recoveredRate;
+              if (actualRate !== outputRate) {
+                post({ type: 'rate', rate: actualRate }, generation);
+              }
+              attachProcessor(recoveredCtx, recoveryStream, actualRate, stalledWorklet || needsFreshStream, true);
               bindStateChange(recoveredCtx);
               if (recoveredCtx.state !== 'running') {
                 startRecoveryTimer();
@@ -1481,7 +1693,13 @@ private extension KeyboardWebCapture {
         return true;
       };
 
-      // Prewarm AudioContext + AudioWorklet immediately on HTML parse (eliminates Swift -> JS IPC round-trip).
+      document.addEventListener('visibilitychange', () => {
+        if (document.hidden && !isRecording) {
+          window.clearDictationResetAudioContext();
+        }
+      });
+
+      // Prewarm AudioWorklet blob URL immediately on HTML parse (eliminates Swift -> JS IPC round-trip).
       window.clearDictationPrewarm();
     })();
     </script>

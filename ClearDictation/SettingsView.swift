@@ -852,7 +852,18 @@ struct HistoryPage: View {
                 || item.rawTranscript.localizedCaseInsensitiveContains(query)
                 || item.model.localizedCaseInsensitiveContains(query)
                 || (item.transcriptionEngine?.shortName.localizedCaseInsensitiveContains(query) ?? false)
+                || (item.fallbackReason?.displayName.localizedCaseInsensitiveContains(query) ?? false)
+                || (item.fallbackDetail?.localizedCaseInsensitiveContains(query) ?? false)
         }
+    }
+
+    private func historyRowDetail(for item: DictationHistoryItem) -> String {
+        let timestamp = item.createdAt.formatted(.dateTime.month(.abbreviated).day().hour().minute())
+        guard let reason = item.fallbackReason else {
+            return timestamp
+        }
+        let mode = item.model == "Apple On-Device (Fallback)" ? "On-Device" : "Raw"
+        return "\(timestamp) · \(mode) · \(reason.displayName)"
     }
 
     var body: some View {
@@ -872,7 +883,7 @@ struct HistoryPage: View {
                         NavigationLink(value: AppRoute.historyDetail(item.id)) {
                             LibraryRowLabel(
                                 title: item.cleanedText,
-                                detail: item.createdAt.formatted(.dateTime.month(.abbreviated).day().hour().minute()),
+                                detail: historyRowDetail(for: item),
                                 showsChevron: false
                             )
                         }
@@ -1017,6 +1028,10 @@ private struct HistoryDetailView: View {
                 .padding(.bottom, 16)
 
             PlainCard {
+                if let fallbackReason = item.fallbackReason {
+                    fallbackSummarySection(reason: fallbackReason)
+                    PlainDivider()
+                }
                 if item.cleanedText != item.rawTranscript {
                     DisclosureGroup("Original Transcript") {
                         Text(item.rawTranscript)
@@ -1034,8 +1049,15 @@ private struct HistoryDetailView: View {
                             metricRow("Speech Model", engine.shortName)
                         }
                         metricRow("Cleanup Model", item.model)
+                        if let fallbackReason = item.fallbackReason {
+                            metricRow("Provider", item.provider.displayName)
+                            metricRow("Fallback Reason", fallbackReason.displayName)
+                        }
                         if item.transcriptionEngine != nil || item.transcriptionMs > 0 {
                             metricRow("Transcription", "\(item.transcriptionMs) ms")
+                            if let attemptedCloudMs = item.attemptedCloudMs {
+                                metricRow("Cloud Attempt", "\(attemptedCloudMs) ms")
+                            }
                             metricRow("Cleanup", "\(item.cleanupMs) ms")
                         } else {
                             metricRow("Processing", "\(item.cleanupMs) ms")
@@ -1161,6 +1183,32 @@ private struct HistoryDetailView: View {
         }
     }
 
+    private func fallbackSummarySection(reason: CleanupFallbackReason) -> some View {
+        let heading = item.model == "Apple On-Device (Fallback)"
+            ? "Used Apple On-Device · \(reason.displayName)"
+            : "Inserted Raw · \(reason.displayName)"
+        let detail = item.fallbackDetail ?? reason.defaultSummary
+        return VStack(alignment: .leading, spacing: 4) {
+            HStack(alignment: .firstTextBaseline, spacing: 7) {
+                Image(systemName: "exclamationmark.triangle")
+                    .font(.footnote.weight(.semibold))
+                    .foregroundStyle(AppTheme.warning)
+                    .accessibilityHidden(true)
+                Text(heading)
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(AppTheme.textBase)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Text(detail)
+                .font(.footnote)
+                .foregroundStyle(AppTheme.textMuted)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(16)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .accessibilityElement(children: .combine)
+    }
+
     @ViewBuilder
     private func metricRow(_ label: String, _ value: String) -> some View {
         if dynamicTypeSize.isAccessibilitySize {
@@ -1174,14 +1222,15 @@ private struct HistoryDetailView: View {
             }
             .frame(maxWidth: .infinity, alignment: .leading)
         } else {
-            HStack {
+            HStack(alignment: .firstTextBaseline, spacing: 12) {
                 Text(label)
                     .font(.subheadline)
                     .foregroundStyle(AppTheme.textMuted)
-                Spacer()
+                Spacer(minLength: 12)
                 Text(value)
                     .font(.system(.subheadline, design: .monospaced))
                     .foregroundStyle(AppTheme.textBase)
+                    .multilineTextAlignment(.trailing)
             }
         }
     }

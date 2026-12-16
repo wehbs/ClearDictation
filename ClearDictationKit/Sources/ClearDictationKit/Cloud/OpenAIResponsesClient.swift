@@ -55,6 +55,29 @@ public enum OpenAIClientError: LocalizedError, Equatable, Sendable {
         case .httpError, .networkError: .error
         }
     }
+
+    var fallbackDetail: String {
+        switch self {
+        case .missingAPIKey:
+            "OpenAI API key not set."
+        case .invalidAPIKey:
+            "OpenAI rejected your API key."
+        case .quotaExceeded:
+            "OpenAI API quota reached."
+        case .rateLimited:
+            "OpenAI rate limit reached."
+        case .offline:
+            "No internet connection."
+        case .timedOut:
+            "OpenAI request timed out."
+        case .emptyResponse:
+            "OpenAI returned empty text."
+        case .httpError(let code, let detail):
+            detail.isEmpty ? "OpenAI error (HTTP \(code))." : "OpenAI error (\(code)): \(detail)"
+        case .networkError(let detail):
+            detail.isEmpty ? "Network error reaching OpenAI." : detail
+        }
+    }
 }
 
 /// Optional BYOK OpenAI Responses API client supporting ClearDictation's two empirically verified modes:

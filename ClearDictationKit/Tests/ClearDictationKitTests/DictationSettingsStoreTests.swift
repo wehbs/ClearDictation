@@ -222,6 +222,28 @@ struct DictationSettingsStoreTests {
         """#.utf8)
         let futureItem = try JSONDecoder().decode(DictationHistoryItem.self, from: unknownEngineJSON)
         #expect(futureItem.transcriptionEngine == nil)
+        #expect(futureItem.fallbackReason == nil)
+        #expect(futureItem.fallbackDetail == nil)
+        #expect(futureItem.attemptedCloudMs == nil)
+
+        let unknownFallbackJSON = Data(#"""
+        {
+          "rawTranscript": "um fallback",
+          "cleanedText": "um fallback",
+          "transcriptionEngine": "cohereNano",
+          "provider": "applePrivateCloud",
+          "model": "Raw (On-Device)",
+          "transcriptionMs": 180,
+          "cleanupMs": 0,
+          "fallbackReason": "futureReasonV9",
+          "fallbackDetail": "   ",
+          "attemptedCloudMs": 3005
+        }
+        """#.utf8)
+        let unknownFallbackItem = try JSONDecoder().decode(DictationHistoryItem.self, from: unknownFallbackJSON)
+        #expect(unknownFallbackItem.fallbackReason == nil)
+        #expect(unknownFallbackItem.fallbackDetail == nil)
+        #expect(unknownFallbackItem.attemptedCloudMs == 3005)
     }
 
     @Test("Legacy cloud STT and BYOK provider rawValues migrate cleanly to Cohere Nano and Apple Private Cloud")
@@ -261,7 +283,10 @@ struct DictationSettingsStoreTests {
             model: "Apple On-Device",
             transcriptionMs: 390,
             cleanupMs: 1120,
-            cachedInputTokens: nil
+            cachedInputTokens: nil,
+            fallbackReason: .timeout,
+            fallbackDetail: "Private Cloud timed out waiting for first token.",
+            attemptedCloudMs: 3012
         )
 
         store.appendHistory(first)
@@ -271,8 +296,14 @@ struct DictationSettingsStoreTests {
         #expect(loaded.count == 2)
         #expect(loaded[0] == second)
         #expect(loaded[0].transcriptionEngine == .appleSpeech)
+        #expect(loaded[0].fallbackReason == .timeout)
+        #expect(loaded[0].fallbackDetail == "Private Cloud timed out waiting for first token.")
+        #expect(loaded[0].attemptedCloudMs == 3012)
         #expect(loaded[1] == first)
         #expect(loaded[1].transcriptionEngine == .cohereNano)
+        #expect(loaded[1].fallbackReason == nil)
+        #expect(loaded[1].fallbackDetail == nil)
+        #expect(loaded[1].attemptedCloudMs == nil)
 
         store.deleteHistoryItem(id: second.id)
         let afterDelete = store.loadHistory()

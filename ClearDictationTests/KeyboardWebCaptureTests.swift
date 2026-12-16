@@ -416,4 +416,197 @@ struct KeyboardWebCaptureTests {
         let energy = try AudioWAVWriter.analyzeEnergy(at: result.wavURL)
         #expect(energy.hasAudibleAudio == true)
     }
+
+    @Test("All-zero AudioWorklet stream self-heals via fresh getUserMedia and AudioContext before going live")
+    func silentZeroAudioStreamSelfHealsAndCapturesAudibleAudio() async throws {
+        let host = makeHostContainer()
+        defer { host.removeFromSuperview() }
+
+        // First getUserMedia call returns a live-ticking all-zero digital silence stream (simulating a
+        // wedged iOS WebKit MediaStreamAudioSourceNode / muted track); second call returns 440 Hz audio.
+        let silentThenAudibleScript = """
+        (function () {
+          window.__gumCalls = 0;
+          if (!navigator.mediaDevices) {
+            try { Object.defineProperty(navigator, 'mediaDevices', { value: {}, configurable: true }); } catch (_) {}
+          }
+          navigator.mediaDevices.getUserMedia = async function () {
+            window.__gumCalls += 1;
+            const callIndex = window.__gumCalls;
+            const Ctx = window.AudioContext || window.webkitAudioContext;
+            const srcCtx = new Ctx();
+            if (srcCtx.state === 'suspended') {
+              try { await srcCtx.resume(); } catch (_) {}
+            }
+            const osc = srcCtx.createOscillator();
+            osc.type = 'sine';
+            osc.frequency.value = 440;
+            const gain = srcCtx.createGain();
+            gain.gain.value = callIndex === 1 ? 0.0 : 0.25;
+            const dest = srcCtx.createMediaStreamDestination();
+            osc.connect(gain);
+            gain.connect(dest);
+            osc.start();
+            const stream = dest.stream;
+            stream.getTracks().forEach((t) => {
+              const origStop = t.stop.bind(t);
+              t.stop = function () {
+                try { osc.stop(); } catch (_) {}
+                try { srcCtx.close(); } catch (_) {}
+                origStop();
+              };
+            });
+            return stream;
+          };
+        })();
+        """
+
+        let capture = KeyboardWebCapture()
+        capture.debugAtDocumentStartScript = silentThenAudibleScript
+        defer { capture.teardown() }
+
+        capture.attach(to: host)
+        var loaded = false
+        capture.prewarmIfPermitted(hasFullAccess: true) { loaded = true }
+        #expect(await waitUntil(timeout: .seconds(6)) { loaded && capture.debugIsPageLoaded })
+
+        var didGoLive = false
+        var receivedError: String?
+        try await capture.startCapture(
+            onLive: { didGoLive = true },
+            onLevel: { _ in },
+            onError: { receivedError = $0 }
+        )
+
+        // Must NOT falsely go live on 2 blocks of digital zeros before the 450 ms watchdog recovers.
+        try? await Task.sleep(for: .milliseconds(250))
+        #expect(didGoLive == false)
+
+        // After the 450 ms watchdog re-acquires getUserMedia and rebuilds AudioContext, real audio flows.
+        #expect(await waitUntil(timeout: .seconds(3)) { didGoLive })
+        try? await Task.sleep(for: .milliseconds(350))
+        #expect(receivedError == nil)
+
+        let webView = try #require(capture.debugWebView)
+        let gumCalls = try await webView.evaluateJavaScript("window.__gumCalls") as? Int
+        #expect(gumCalls == 2)
+
+        let result = try #require(await capture.stopCapture())
+        defer { try? FileManager.default.removeItem(at: result.wavURL) }
+        #expect(result.frames > 1_600)
+        #expect(result.maxPeak > 0.1)
+        let energy = try AudioWAVWriter.analyzeEnergy(at: result.wavURL)
+        #expect(energy.hasAudibleAudio == true)
+    }
+
+    @Test("Persistent zero-audio captures still go live after recovery and escalate to WebView respawn on strike 2")
+    func persistentZeroAudioEscalatesToWebViewRespawn() async throws {
+        let host = makeHostContainer()
+        defer { host.removeFromSuperview() }
+
+        let alwaysZeroScript = """
+        (function () {
+          if (!navigator.mediaDevices) {
+            try { Object.defineProperty(navigator, 'mediaDevices', { value: {}, configurable: true }); } catch (_) {}
+          }
+          navigator.mediaDevices.getUserMedia = async function () {
+            const Ctx = window.AudioContext || window.webkitAudioContext;
+            const srcCtx = new Ctx();
+            if (srcCtx.state === 'suspended') {
+              try { await srcCtx.resume(); } catch (_) {}
+            }
+            const osc = srcCtx.createOscillator();
+            const gain = srcCtx.createGain();
+            gain.gain.value = 0.0;
+            const dest = srcCtx.createMediaStreamDestination();
+            osc.connect(gain);
+            gain.connect(dest);
+            osc.start();
+            const stream = dest.stream;
+            stream.getTracks().forEach((t) => {
+              const origStop = t.stop.bind(t);
+              t.stop = function () {
+                try { osc.stop(); } catch (_) {}
+                try { srcCtx.close(); } catch (_) {}
+                origStop();
+              };
+            });
+            return stream;
+          };
+        })();
+        """
+
+        let capture = KeyboardWebCapture()
+        capture.debugAtDocumentStartScript = alwaysZeroScript
+        defer { capture.teardown() }
+
+        capture.attach(to: host)
+        var loaded = false
+        capture.prewarmIfPermitted(hasFullAccess: true) { loaded = true }
+        #expect(await waitUntil(timeout: .seconds(6)) { loaded && capture.debugIsPageLoaded })
+        let initialWebView = try #require(capture.debugWebView)
+
+        // Strike 1: goes live via recovered allowSilentLive processor, ends with maxPeak == 0,
+        // resets AudioContext without respawning WKWebView yet.
+        var live1 = false
+        try await capture.startCapture(onLive: { live1 = true }, onLevel: { _ in }, onError: { _ in })
+        #expect(await waitUntil(timeout: .seconds(3)) { live1 })
+        try? await Task.sleep(for: .milliseconds(250))
+        let result1 = try #require(await capture.stopCapture())
+        defer { try? FileManager.default.removeItem(at: result1.wavURL) }
+        #expect(result1.frames > 0)
+        #expect(result1.maxPeak == 0)
+        #expect(capture.debugWebView === initialWebView)
+
+        // Strike 2: second consecutive all-zero capture escalates and respawns a fresh WKWebView.
+        var live2 = false
+        try await capture.startCapture(onLive: { live2 = true }, onLevel: { _ in }, onError: { _ in })
+        #expect(await waitUntil(timeout: .seconds(3)) { live2 })
+        try? await Task.sleep(for: .milliseconds(250))
+        let result2 = try #require(await capture.stopCapture())
+        defer { try? FileManager.default.removeItem(at: result2.wavURL) }
+        #expect(result2.frames > 0)
+        #expect(result2.maxPeak == 0)
+        #expect(capture.debugWebView !== initialWebView)
+    }
+
+    @Test("Idle AudioContext reset keeps WKWebView loaded and captures cleanly on next start")
+    func resetAudioContextIfIdleAllowsCleanRestart() async throws {
+        let host = makeHostContainer()
+        defer { host.removeFromSuperview() }
+
+        let capture = KeyboardWebCapture()
+        capture.debugAtDocumentStartScript = syntheticMicScript()
+        defer { capture.teardown() }
+
+        capture.attach(to: host)
+        var loaded = false
+        capture.prewarmIfPermitted(hasFullAccess: true) { loaded = true }
+        #expect(await waitUntil(timeout: .seconds(6)) { loaded && capture.debugIsPageLoaded })
+        let originalWebView = try #require(capture.debugWebView)
+
+        var live1 = false
+        try await capture.startCapture(onLive: { live1 = true }, onLevel: { _ in }, onError: { _ in })
+        #expect(await waitUntil(timeout: .seconds(3)) { live1 })
+        try? await Task.sleep(for: .milliseconds(250))
+        let result1 = try #require(await capture.stopCapture())
+        defer { try? FileManager.default.removeItem(at: result1.wavURL) }
+        #expect(result1.maxPeak > 0.1)
+
+        // Simulate keyboard dismissal resetting the AudioContext while keeping the page loaded.
+        capture.resetAudioContextIfIdle()
+        try? await Task.sleep(for: .milliseconds(100))
+        #expect(capture.debugIsPageLoaded == true)
+        #expect(capture.debugWebView === originalWebView)
+
+        var live2 = false
+        try await capture.startCapture(onLive: { live2 = true }, onLevel: { _ in }, onError: { _ in })
+        #expect(await waitUntil(timeout: .seconds(3)) { live2 })
+        try? await Task.sleep(for: .milliseconds(300))
+        let result2 = try #require(await capture.stopCapture())
+        defer { try? FileManager.default.removeItem(at: result2.wavURL) }
+        #expect(result2.maxPeak > 0.1)
+        let energy = try AudioWAVWriter.analyzeEnergy(at: result2.wavURL)
+        #expect(energy.hasAudibleAudio == true)
+    }
 }

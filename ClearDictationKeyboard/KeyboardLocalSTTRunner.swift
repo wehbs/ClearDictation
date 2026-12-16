@@ -552,8 +552,13 @@ final class KeyboardLocalSTTRunner {
                             priorTask?.cancel()
                             work.cancel()
                         }
+                        let trimmedText = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if trimmedText.isEmpty {
+                            Self.logger.warning("cohere-nano: live path returned empty transcript on audible audio; releasing runtime")
+                            releaseCachedRuntime()
+                        }
                         return LocalTranscriptionOutput(
-                            text: text.trimmingCharacters(in: .whitespacesAndNewlines),
+                            text: trimmedText,
                             engine: .cohereNano
                         )
                     } catch is CancellationError {
@@ -614,8 +619,13 @@ final class KeyboardLocalSTTRunner {
                 } onCancel: {
                     work.cancel()
                 }
+                let trimmedText = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                if trimmedText.isEmpty {
+                    Self.logger.warning("cohere-nano: batch WAV returned empty transcript on audible audio; releasing runtime")
+                    releaseCachedRuntime()
+                }
                 return LocalTranscriptionOutput(
-                    text: text.trimmingCharacters(in: .whitespacesAndNewlines),
+                    text: trimmedText,
                     engine: .cohereNano
                 )
             } catch is CancellationError {

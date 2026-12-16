@@ -55,8 +55,11 @@ struct KeyboardViewModelTests {
         var startError: Error?
         var autoFireLive = true
         var stopDurationSeconds: Double = 1.2
+        var stopSampleAmplitude: Double = 12_000.0
+        var stopMaxPeak: Float = 0.36
         var holdStartUntilResumed = false
         var lastWavURL: URL?
+        var resetAudioContextCalls = 0
 
         private var pendingStartResume: CheckedContinuation<Void, Error>?
         private var storedOnLive: (@MainActor () -> Void)?
@@ -119,11 +122,11 @@ struct KeyboardViewModelTests {
             guard let writer = try? AudioWAVWriter(url: url, sampleRate: 16_000) else {
                 return nil
             }
-            // Write non-silent 16 kHz sine wave so AudioWAVWriter.analyzeEnergy passes the silence gate.
+            // Write 16 kHz mono sine wave (or digital silence when stopSampleAmplitude == 0).
             let frames = max(1, Int(16_000 * stopDurationSeconds))
             var pcm = Data(capacity: frames * 2)
             for i in 0..<frames {
-                let sample = Int16(sin(Double(i) * 2.0 * .pi * 440.0 / 16_000.0) * 12_000.0)
+                let sample = Int16(sin(Double(i) * 2.0 * .pi * 440.0 / 16_000.0) * stopSampleAmplitude)
                 var le = sample.littleEndian
                 Swift.withUnsafeBytes(of: &le) { pcm.append(contentsOf: $0) }
             }
@@ -133,7 +136,8 @@ struct KeyboardViewModelTests {
             return KeyboardWebCapture.CaptureResult(
                 wavURL: url,
                 frames: stats.frames,
-                durationSeconds: stats.durationSeconds
+                durationSeconds: stats.durationSeconds,
+                maxPeak: stopMaxPeak
             )
         }
 
@@ -141,6 +145,10 @@ struct KeyboardViewModelTests {
             cancelCalls += 1
             isBusy = false
             resumePendingStart(with: .failure(KeyboardWebCapture.CaptureError.cancelled))
+        }
+
+        func resetAudioContextIfIdle() {
+            resetAudioContextCalls += 1
         }
 
         func teardown() {
@@ -814,6 +822,9 @@ struct KeyboardViewModelTests {
         #expect(saved[0].transcriptionEngine == .appleSpeech)
         #expect(saved[0].model == "Raw (On-Device)")
         #expect(saved[0].cleanupMs == 0)
+        #expect(saved[0].fallbackReason == .unavailable)
+        #expect(saved[0].fallbackDetail == "Not supported on this device")
+        #expect(saved[0].attemptedCloudMs != nil)
     }
 
     @Test("Private Cloud timeout falls back to raw transcript or Apple On-Device based on user toggle")
@@ -853,7 +864,11 @@ struct KeyboardViewModelTests {
             return false
         })
         #expect(rawProxy.insertedTexts == ["um checking weak cell fallback"])
-        #expect(store.loadHistory().first?.model == "Raw (On-Device)")
+        let rawHistory = store.loadHistory().first
+        #expect(rawHistory?.model == "Raw (On-Device)")
+        #expect(rawHistory?.fallbackReason == .timeout)
+        #expect(rawHistory?.fallbackDetail == "Private Cloud timed out waiting for first token.")
+        #expect(rawHistory?.attemptedCloudMs != nil)
 
         // 2. Toggle ON -> runs Apple On-Device fallback and reports .onDeviceFallback.
         cfg.fallbackToAppleOnDeviceCleanup = true
@@ -884,7 +899,11 @@ struct KeyboardViewModelTests {
             return false
         })
         #expect(onDeviceProxy.insertedTexts == ["Checking weak cell fallback."])
-        #expect(store.loadHistory().first?.model == "Apple On-Device (Fallback)")
+        let onDeviceHistory = store.loadHistory().first
+        #expect(onDeviceHistory?.model == "Apple On-Device (Fallback)")
+        #expect(onDeviceHistory?.fallbackReason == .timeout)
+        #expect(onDeviceHistory?.fallbackDetail == "Private Cloud timed out waiting for first token.")
+        #expect(onDeviceHistory?.attemptedCloudMs != nil)
     }
 
     @Test("Keyboard language switch updates config, persists to App Group store, and cancels auto-start")
@@ -1433,6 +1452,53 @@ struct KeyboardViewModelTests {
         store.saveConfig(cfg)
         vm.refreshEnvironment()
         #expect(vm.isBlockingForSpeechModelWarmup == false)
+        vm.teardown()
+    }
+
+    @Test("Disappearing while idle resets AudioContext, and digital-zero silence reports mic silence instead of No speech detected")
+    func idleDisappearResetsAudioContextAndDistinguishesDigitalSilence() async {
+        let (store, suite) = makeIsolatedStore()
+        defer { UserDefaults.standard.removePersistentDomain(forName: suite) }
+
+        let capture = MockAudioCapture()
+        let proxy = MockTextProxy()
+        let vm = KeyboardViewModel(
+            settingsStore: store,
+            webCapture: capture,
+            localTranscriber: { _, _ in "" },
+            privateCloudPrewarmer: { _ in }
+        )
+        vm.bind(proxyProvider: { proxy }, advanceInputMode: {}, handleInputModeList: { _, _ in }, openURL: { _ in })
+        vm.handleAppear(hostView: UIView(), hasFullAccess: true, needsInputModeSwitchKey: false)
+
+        // 1. Disappearing while idle closes any suspended AudioContext so backgrounding doesn't leave a stale graph.
+        vm.handleDisappear()
+        #expect(capture.resetAudioContextCalls == 1)
+
+        // Reappear for capture tests.
+        vm.handleAppear(hostView: UIView(), hasFullAccess: true, needsInputModeSwitchKey: false)
+
+        // 2. Digital-zero capture (maxPeak == 0) reports a microphone silence error rather than "No speech detected".
+        capture.stopSampleAmplitude = 0
+        capture.stopMaxPeak = 0
+        vm.toggleHandsFreeLock()
+        #expect(await waitUntil { vm.state.isRecording })
+        vm.finishRecording()
+        #expect(await waitUntil {
+            if case .error("Microphone received silence — try again") = vm.state { return true }
+            return false
+        })
+
+        // 3. Real room noise below audible speech threshold (maxPeak > 0) still reports "No speech detected".
+        capture.stopSampleAmplitude = 20 // ~0.0006 peak (non-zero noise floor, below speech gate)
+        capture.stopMaxPeak = 0.0006
+        vm.toggleHandsFreeLock()
+        #expect(await waitUntil { vm.state.isRecording })
+        vm.finishRecording()
+        #expect(await waitUntil {
+            if case .error("No speech detected") = vm.state { return true }
+            return false
+        })
         vm.teardown()
     }
 }
