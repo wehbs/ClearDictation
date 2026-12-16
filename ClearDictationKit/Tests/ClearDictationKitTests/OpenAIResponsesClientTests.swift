@@ -157,8 +157,26 @@ struct OpenAIResponsesClientTests {
             #"{"type":"response.failed","response":{"error":{"message":"Quota exceeded"}}}"#
         )
         #expect(failed.errorMessage == "Quota exceeded")
+        #expect(failed.error == .quotaExceeded)
+
+        let rateLimited = OpenAIResponsesClient.parseSSEEventData(
+            #"{"type":"error","error":{"code":"rate_limit_exceeded","type":"rate_limit_error","message":"Too many requests"}}"#
+        )
+        #expect(rateLimited.error == .rateLimited)
+
+        let authFailed = OpenAIResponsesClient.parseSSEEventData(
+            #"{"type":"error","error":{"code":"invalid_api_key","message":"Incorrect API key provided"}}"#
+        )
+        #expect(authFailed.error == .invalidAPIKey)
+
+        let genericStreamFailure = OpenAIResponsesClient.parseSSEEventData(
+            #"{"type":"response.failed","response":{"error":{"code":"server_error","message":"Upstream model overloaded"}}}"#
+        )
+        #expect(genericStreamFailure.error == .streamError("Upstream model overloaded"))
+        #expect(genericStreamFailure.error?.fallbackReason == .error)
+        #expect(genericStreamFailure.error?.fallbackDetail == "OpenAI error: Upstream model overloaded")
 
         let ignored = OpenAIResponsesClient.parseSSEEventData(#"{"type":"response.in_progress"}"#)
-        #expect(ignored.delta == nil && ignored.completedText == nil && ignored.errorMessage == nil)
+        #expect(ignored.delta == nil && ignored.completedText == nil && ignored.errorMessage == nil && ignored.error == nil)
     }
 }

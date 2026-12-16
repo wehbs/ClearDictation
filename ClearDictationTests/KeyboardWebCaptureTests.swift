@@ -67,6 +67,7 @@ struct KeyboardWebCaptureTests {
           navigator.mediaDevices.getUserMedia = async function () {
             const Ctx = window.AudioContext || window.webkitAudioContext;
             const srcCtx = new Ctx();
+            srcCtx.__isSyntheticMicCtx = true;
             if (srcCtx.state === 'suspended') {
               try { await srcCtx.resume(); } catch (_) {}
             }
@@ -427,6 +428,17 @@ struct KeyboardWebCaptureTests {
         let silentThenAudibleScript = """
         (function () {
           window.__gumCalls = 0;
+          window.__liveSeenBeforeRecovery = false;
+          const handler = window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.capture;
+          if (handler && handler.postMessage) {
+            const origPost = handler.postMessage.bind(handler);
+            handler.postMessage = function (msg) {
+              if (msg && msg.type === 'live' && window.__gumCalls < 2) {
+                window.__liveSeenBeforeRecovery = true;
+              }
+              return origPost(msg);
+            };
+          }
           if (!navigator.mediaDevices) {
             try { Object.defineProperty(navigator, 'mediaDevices', { value: {}, configurable: true }); } catch (_) {}
           }
@@ -435,6 +447,7 @@ struct KeyboardWebCaptureTests {
             const callIndex = window.__gumCalls;
             const Ctx = window.AudioContext || window.webkitAudioContext;
             const srcCtx = new Ctx();
+            srcCtx.__isSyntheticMicCtx = true;
             if (srcCtx.state === 'suspended') {
               try { await srcCtx.resume(); } catch (_) {}
             }
@@ -471,24 +484,23 @@ struct KeyboardWebCaptureTests {
         #expect(await waitUntil(timeout: .seconds(6)) { loaded && capture.debugIsPageLoaded })
 
         var didGoLive = false
+        var chunkCount = 0
         var receivedError: String?
         try await capture.startCapture(
             onLive: { didGoLive = true },
             onLevel: { _ in },
-            onError: { receivedError = $0 }
+            onError: { receivedError = $0 },
+            onPCMChunk: { _, _ in chunkCount += 1 }
         )
 
-        // Must NOT falsely go live on 2 blocks of digital zeros before the 450 ms watchdog recovers.
-        try? await Task.sleep(for: .milliseconds(250))
-        #expect(didGoLive == false)
-
         // After the 450 ms watchdog re-acquires getUserMedia and rebuilds AudioContext, real audio flows.
-        #expect(await waitUntil(timeout: .seconds(3)) { didGoLive })
-        try? await Task.sleep(for: .milliseconds(350))
+        #expect(await waitUntil(timeout: .seconds(3)) { didGoLive && chunkCount >= 2 })
         #expect(receivedError == nil)
 
         let webView = try #require(capture.debugWebView)
+        let liveBeforeRecovery = try await webView.evaluateJavaScript("window.__liveSeenBeforeRecovery") as? Bool
         let gumCalls = try await webView.evaluateJavaScript("window.__gumCalls") as? Int
+        #expect(liveBeforeRecovery == false)
         #expect(gumCalls == 2)
 
         let result = try #require(await capture.stopCapture())
@@ -512,6 +524,7 @@ struct KeyboardWebCaptureTests {
           navigator.mediaDevices.getUserMedia = async function () {
             const Ctx = window.AudioContext || window.webkitAudioContext;
             const srcCtx = new Ctx();
+            srcCtx.__isSyntheticMicCtx = true;
             if (srcCtx.state === 'suspended') {
               try { await srcCtx.resume(); } catch (_) {}
             }
@@ -607,6 +620,485 @@ struct KeyboardWebCaptureTests {
         defer { try? FileManager.default.removeItem(at: result2.wavURL) }
         #expect(result2.maxPeak > 0.1)
         let energy = try AudioWAVWriter.analyzeEnergy(at: result2.wavURL)
+        #expect(energy.hasAudibleAudio == true)
+    }
+
+    @Test("visibilitychange during stop drain does not truncate trailing flush and defers AudioContext close")
+    func visibilityChangeDuringDrainPreservesTrailingAudioAndDefersClose() async throws {
+        let host = makeHostContainer()
+        defer { host.removeFromSuperview() }
+
+        let drainVisibilityPatch = """
+        (function () {
+          window.__ctxCloseCount = 0;
+          window.__hiddenState = false;
+          window.__resetResultDuringDrain = null;
+          window.__closeCountBeforeStopped = -1;
+
+          Object.defineProperty(document, 'hidden', {
+            get: function () { return window.__hiddenState; },
+            configurable: true
+          });
+
+          const AC = window.AudioContext || window.webkitAudioContext;
+          if (AC && AC.prototype && AC.prototype.close) {
+            const origClose = AC.prototype.close;
+            AC.prototype.close = function () {
+              if (!this.__isSyntheticMicCtx) {
+                window.__ctxCloseCount += 1;
+              }
+              return origClose.call(this);
+            };
+          }
+
+          const handler = window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.capture;
+          if (handler && handler.postMessage) {
+            const origPost = handler.postMessage.bind(handler);
+            handler.postMessage = function (msg) {
+              if (msg && msg.type === 'stopped') {
+                window.__closeCountBeforeStopped = window.__ctxCloseCount;
+              }
+              return origPost(msg);
+            };
+          }
+
+          // Trigger hidden visibilitychange deterministically inside stopCaptureAsync's 20 ms drain.
+          const origSetTimeout = window.setTimeout;
+          window.setTimeout = function (fn, delay) {
+            if (delay === 20 && typeof window.clearDictationResetAudioContext === 'function') {
+              return origSetTimeout.call(window, function () {
+                window.__hiddenState = true;
+                window.__resetResultDuringDrain = window.clearDictationResetAudioContext();
+                document.dispatchEvent(new Event('visibilitychange'));
+                fn();
+              }, delay);
+            }
+            return origSetTimeout.apply(window, arguments);
+          };
+        })();
+        """
+
+        let capture = KeyboardWebCapture()
+        capture.debugAtDocumentStartScript = syntheticMicScript(disableAudioWorklet: false) + "\n" + drainVisibilityPatch
+        defer { capture.teardown() }
+
+        capture.attach(to: host)
+        var loaded = false
+        capture.prewarmIfPermitted(hasFullAccess: true) { loaded = true }
+        #expect(await waitUntil(timeout: .seconds(6)) { loaded && capture.debugIsPageLoaded })
+
+        var chunkCount = 0
+        var framesBeforeStop = 0
+        try await capture.startCapture(
+            onLive: {},
+            onLevel: { _ in },
+            onError: { _ in },
+            onPCMChunk: { data, _ in
+                chunkCount += 1
+                framesBeforeStop += data.count / MemoryLayout<Int16>.size
+            }
+        )
+        #expect(await waitUntil(timeout: .seconds(3)) { chunkCount >= 2 })
+        let snapshotFramesBeforeStop = framesBeforeStop
+
+        let result = try #require(await capture.stopCapture())
+        defer { try? FileManager.default.removeItem(at: result.wavURL) }
+
+        let webView = try #require(capture.debugWebView)
+        let resetDuringDrain = try await webView.evaluateJavaScript("window.__resetResultDuringDrain") as? Bool
+        let closeBeforeStopped = try await webView.evaluateJavaScript("window.__closeCountBeforeStopped") as? Int
+        let closeAfterStopped = try await webView.evaluateJavaScript("window.__ctxCloseCount") as? Int
+
+        #expect(resetDuringDrain == false)
+        #expect(closeBeforeStopped == 0)
+        #expect(closeAfterStopped == 1)
+        // Drain + worklet flush must deliver trailing frames beyond what arrived prior to stop.
+        #expect(Int(result.frames) > snapshotFramesBeforeStop)
+        let energy = try AudioWAVWriter.analyzeEnergy(at: result.wavURL)
+        #expect(energy.hasAudibleAudio == true)
+    }
+
+    @Test("Noise-gated silence followed by brief speech preserves pre-roll so short dictations pass the 200 ms gate",
+          arguments: [false, true])
+    func noiseGatedShortDictationPreservesPreRoll(disableAudioWorklet: Bool) async throws {
+        let host = makeHostContainer()
+        defer { host.removeFromSuperview() }
+
+        // Emits ~260 ms of pure 0.0 digital silence (gated mic) followed immediately by 440 Hz tone.
+        let gatedMicScript = """
+        (function () {
+          const disableWorklet = \(disableAudioWorklet ? "true" : "false");
+          window.__gumCalls = 0;
+          if (disableWorklet) {
+            try { window.AudioWorkletNode = undefined; } catch (_) {}
+            if (typeof AudioContext !== 'undefined') {
+              try {
+                Object.defineProperty(AudioContext.prototype, 'audioWorklet', {
+                  get: function () { return undefined; },
+                  configurable: true
+                });
+              } catch (_) {}
+            }
+          }
+          if (!navigator.mediaDevices) {
+            try { Object.defineProperty(navigator, 'mediaDevices', { value: {}, configurable: true }); } catch (_) {}
+          }
+          navigator.mediaDevices.getUserMedia = async function () {
+            window.__gumCalls += 1;
+            const Ctx = window.AudioContext || window.webkitAudioContext;
+            const srcCtx = new Ctx();
+            srcCtx.__isSyntheticMicCtx = true;
+            if (srcCtx.state === 'suspended') {
+              try { await srcCtx.resume(); } catch (_) {}
+            }
+            const osc = srcCtx.createOscillator();
+            osc.type = 'sine';
+            osc.frequency.value = 440;
+            const gain = srcCtx.createGain();
+            const t0 = srcCtx.currentTime;
+            gain.gain.setValueAtTime(0.0, t0);
+            gain.gain.setValueAtTime(0.25, t0 + 0.26);
+            const dest = srcCtx.createMediaStreamDestination();
+            osc.connect(gain);
+            gain.connect(dest);
+            osc.start();
+            const stream = dest.stream;
+            stream.getTracks().forEach((t) => {
+              const origStop = t.stop.bind(t);
+              t.stop = function () {
+                try { osc.stop(); } catch (_) {}
+                try { srcCtx.close(); } catch (_) {}
+                origStop();
+              };
+            });
+            return stream;
+          };
+        })();
+        """
+
+        let capture = KeyboardWebCapture()
+        capture.debugAtDocumentStartScript = gatedMicScript
+        defer { capture.teardown() }
+
+        capture.attach(to: host)
+        var loaded = false
+        capture.prewarmIfPermitted(hasFullAccess: true) { loaded = true }
+        #expect(await waitUntil(timeout: .seconds(6)) { loaded && capture.debugIsPageLoaded })
+
+        var didGoLive = false
+        var receivedFrames = 0
+        try await capture.startCapture(
+            onLive: { didGoLive = true },
+            onLevel: { _ in },
+            onError: { _ in },
+            onPCMChunk: { data, _ in receivedFrames += data.count / MemoryLayout<Int16>.size }
+        )
+
+        // Wait until speech breaks the noise gate and flushes pre-roll + audible chunk.
+        #expect(await waitUntil(timeout: .seconds(3)) { didGoLive && receivedFrames >= 4_800 })
+
+        let result = try #require(await capture.stopCapture())
+        defer { try? FileManager.default.removeItem(at: result.wavURL) }
+
+        let webView = try #require(capture.debugWebView)
+        let gumCalls = try await webView.evaluateJavaScript("window.__gumCalls") as? Int
+        #expect(gumCalls == 1)
+        #expect(result.durationSeconds >= 0.30)
+        #expect(result.maxPeak > 0.1)
+        let energy = try AudioWAVWriter.analyzeEnergy(at: result.wavURL)
+        #expect(energy.hasAudibleAudio == true)
+    }
+
+    @Test("Sub-quantization Float32 signal that rounds to zero PCM16 still triggers recovery instead of falsely going live")
+    func subQuantizationNoiseDoesNotSuppressRecovery() async throws {
+        let host = makeHostContainer()
+        defer { host.removeFromSuperview() }
+
+        // 5e-6 is above 1e-6 float threshold but rounds to Int16 0 (5e-6 * 32767 = 0.16 < 0.5).
+        let subLsbThenAudibleScript = """
+        (function () {
+          window.__gumCalls = 0;
+          window.__liveSeenBeforeRecovery = false;
+          const handler = window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.capture;
+          if (handler && handler.postMessage) {
+            const origPost = handler.postMessage.bind(handler);
+            handler.postMessage = function (msg) {
+              if (msg && msg.type === 'live' && window.__gumCalls < 2) {
+                window.__liveSeenBeforeRecovery = true;
+              }
+              return origPost(msg);
+            };
+          }
+          if (!navigator.mediaDevices) {
+            try { Object.defineProperty(navigator, 'mediaDevices', { value: {}, configurable: true }); } catch (_) {}
+          }
+          navigator.mediaDevices.getUserMedia = async function () {
+            window.__gumCalls += 1;
+            const callIndex = window.__gumCalls;
+            const Ctx = window.AudioContext || window.webkitAudioContext;
+            const srcCtx = new Ctx();
+            srcCtx.__isSyntheticMicCtx = true;
+            if (srcCtx.state === 'suspended') {
+              try { await srcCtx.resume(); } catch (_) {}
+            }
+            const osc = srcCtx.createOscillator();
+            osc.type = 'sine';
+            osc.frequency.value = 440;
+            const gain = srcCtx.createGain();
+            gain.gain.value = callIndex === 1 ? 5e-6 : 0.25;
+            const dest = srcCtx.createMediaStreamDestination();
+            osc.connect(gain);
+            gain.connect(dest);
+            osc.start();
+            const stream = dest.stream;
+            stream.getTracks().forEach((t) => {
+              const origStop = t.stop.bind(t);
+              t.stop = function () {
+                try { osc.stop(); } catch (_) {}
+                try { srcCtx.close(); } catch (_) {}
+                origStop();
+              };
+            });
+            return stream;
+          };
+        })();
+        """
+
+        let capture = KeyboardWebCapture()
+        capture.debugAtDocumentStartScript = subLsbThenAudibleScript
+        defer { capture.teardown() }
+
+        capture.attach(to: host)
+        var loaded = false
+        capture.prewarmIfPermitted(hasFullAccess: true) { loaded = true }
+        #expect(await waitUntil(timeout: .seconds(6)) { loaded && capture.debugIsPageLoaded })
+
+        var didGoLive = false
+        var chunkCount = 0
+        try await capture.startCapture(
+            onLive: { didGoLive = true },
+            onLevel: { _ in },
+            onError: { _ in },
+            onPCMChunk: { _, _ in chunkCount += 1 }
+        )
+
+        #expect(await waitUntil(timeout: .seconds(3)) { didGoLive && chunkCount >= 2 })
+
+        let webView = try #require(capture.debugWebView)
+        let liveBeforeRecovery = try await webView.evaluateJavaScript("window.__liveSeenBeforeRecovery") as? Bool
+        let gumCalls = try await webView.evaluateJavaScript("window.__gumCalls") as? Int
+        #expect(liveBeforeRecovery == false)
+        #expect(gumCalls == 2)
+
+        let result = try #require(await capture.stopCapture())
+        defer { try? FileManager.default.removeItem(at: result.wavURL) }
+        #expect(result.maxPeak > 0.1)
+        let energy = try AudioWAVWriter.analyzeEnergy(at: result.wavURL)
+        #expect(energy.hasAudibleAudio == true)
+    }
+
+    @Test("Muted recovery track suppresses live and PCM until onunmute fires")
+    func mutedRecoveryTrackWaitsForUnmuteBeforeGoingLive() async throws {
+        let host = makeHostContainer()
+        defer { host.removeFromSuperview() }
+
+        let mutedRecoveryScript = """
+        (function () {
+          window.__gumCalls = 0;
+          window.__recoveryTrackMuted = true;
+          window.__recoveryTrack = null;
+          window.__unmuteRecoveryTrack = function () {
+            window.__recoveryTrackMuted = false;
+            if (window.__recoveryTrack && typeof window.__recoveryTrack.onunmute === 'function') {
+              window.__recoveryTrack.onunmute();
+            }
+            return true;
+          };
+          if (!navigator.mediaDevices) {
+            try { Object.defineProperty(navigator, 'mediaDevices', { value: {}, configurable: true }); } catch (_) {}
+          }
+          navigator.mediaDevices.getUserMedia = async function () {
+            window.__gumCalls += 1;
+            const callIndex = window.__gumCalls;
+            const Ctx = window.AudioContext || window.webkitAudioContext;
+            const srcCtx = new Ctx();
+            srcCtx.__isSyntheticMicCtx = true;
+            if (srcCtx.state === 'suspended') {
+              try { await srcCtx.resume(); } catch (_) {}
+            }
+            const osc = srcCtx.createOscillator();
+            osc.type = 'sine';
+            osc.frequency.value = 440;
+            const gain = srcCtx.createGain();
+            gain.gain.value = 0.0;
+            const dest = srcCtx.createMediaStreamDestination();
+            osc.connect(gain);
+            gain.connect(dest);
+            osc.start();
+            const stream = dest.stream;
+            const track = stream.getAudioTracks()[0];
+            if (callIndex === 2 && track) {
+              window.__recoveryTrack = track;
+              Object.defineProperty(track, 'muted', {
+                get: function () { return window.__recoveryTrackMuted; },
+                configurable: true
+              });
+            }
+            stream.getTracks().forEach((t) => {
+              const origStop = t.stop.bind(t);
+              t.stop = function () {
+                try { osc.stop(); } catch (_) {}
+                try { srcCtx.close(); } catch (_) {}
+                origStop();
+              };
+            });
+            return stream;
+          };
+        })();
+        """
+
+        let capture = KeyboardWebCapture()
+        capture.debugAtDocumentStartScript = mutedRecoveryScript
+        defer { capture.teardown() }
+
+        capture.attach(to: host)
+        var loaded = false
+        capture.prewarmIfPermitted(hasFullAccess: true) { loaded = true }
+        #expect(await waitUntil(timeout: .seconds(6)) { loaded && capture.debugIsPageLoaded })
+
+        var didGoLive = false
+        var chunkCount = 0
+        var receivedError: String?
+        try await capture.startCapture(
+            onLive: { didGoLive = true },
+            onLevel: { _ in },
+            onError: { receivedError = $0 },
+            onPCMChunk: { _, _ in chunkCount += 1 }
+        )
+
+        let webView = try #require(capture.debugWebView)
+        // Wait until recovery stream #2 has been acquired with muted == true.
+        var recoveryAcquired = false
+        let deadline = ContinuousClock.now + .seconds(2.5)
+        while ContinuousClock.now < deadline {
+            if let calls = try? await webView.evaluateJavaScript("window.__gumCalls") as? Int, calls >= 2 {
+                recoveryAcquired = true
+                break
+            }
+            try? await Task.sleep(for: .milliseconds(25))
+        }
+        #expect(recoveryAcquired == true)
+
+        // Allow several audio blocks to process while still muted — neither live nor PCM may fire.
+        try? await Task.sleep(for: .milliseconds(250))
+        #expect(didGoLive == false)
+        #expect(chunkCount == 0)
+        #expect(receivedError == nil)
+
+        // Now unmute the recovery track — capture should transition live cleanly.
+        _ = try await webView.evaluateJavaScript("window.__unmuteRecoveryTrack()")
+        #expect(await waitUntil(timeout: .seconds(2)) { didGoLive && chunkCount >= 1 })
+        #expect(receivedError == nil)
+
+        let result = try #require(await capture.stopCapture())
+        defer { try? FileManager.default.removeItem(at: result.wavURL) }
+        #expect(result.frames > 0)
+    }
+
+    @Test("Recovery sample-rate change (16 kHz -> 8 kHz) replaces WAV writer cleanly with valid 8 kHz header")
+    func rateChangeDuringRecoveryWritesValidReplacementWAV() async throws {
+        let host = makeHostContainer()
+        defer { host.removeFromSuperview() }
+
+        let rateDropScript = """
+        (function () {
+          window.__gumCalls = 0;
+          window.__ctxCreated = 0;
+          const OrigAC = window.AudioContext || window.webkitAudioContext;
+          function WrappedAC() {
+            const ctx = new OrigAC();
+            window.__ctxCreated += 1;
+            // Capture's second AudioContext (after recovery closes the first) reports 8 kHz.
+            if (window.__gumCalls >= 2) {
+              Object.defineProperty(ctx, 'sampleRate', {
+                get: function () { return 8000; },
+                configurable: true
+              });
+            }
+            return ctx;
+          }
+          WrappedAC.prototype = OrigAC.prototype;
+          window.AudioContext = WrappedAC;
+          window.webkitAudioContext = WrappedAC;
+
+          if (!navigator.mediaDevices) {
+            try { Object.defineProperty(navigator, 'mediaDevices', { value: {}, configurable: true }); } catch (_) {}
+          }
+          navigator.mediaDevices.getUserMedia = async function () {
+            window.__gumCalls += 1;
+            const callIndex = window.__gumCalls;
+            const srcCtx = new OrigAC();
+            if (srcCtx.state === 'suspended') {
+              try { await srcCtx.resume(); } catch (_) {}
+            }
+            const osc = srcCtx.createOscillator();
+            osc.type = 'sine';
+            osc.frequency.value = 440;
+            const gain = srcCtx.createGain();
+            gain.gain.value = callIndex === 1 ? 0.0 : 0.25;
+            const dest = srcCtx.createMediaStreamDestination();
+            osc.connect(gain);
+            gain.connect(dest);
+            osc.start();
+            const stream = dest.stream;
+            stream.getTracks().forEach((t) => {
+              const origStop = t.stop.bind(t);
+              t.stop = function () {
+                try { osc.stop(); } catch (_) {}
+                try { srcCtx.close(); } catch (_) {}
+                origStop();
+              };
+            });
+            return stream;
+          };
+        })();
+        """
+
+        let capture = KeyboardWebCapture()
+        capture.debugAtDocumentStartScript = rateDropScript
+        defer { capture.teardown() }
+
+        capture.attach(to: host)
+        var loaded = false
+        capture.prewarmIfPermitted(hasFullAccess: true) { loaded = true }
+        #expect(await waitUntil(timeout: .seconds(6)) { loaded && capture.debugIsPageLoaded })
+
+        var didGoLive = false
+        var observedChunkRates: [Double] = []
+        var receivedError: String?
+        try await capture.startCapture(
+            onLive: { didGoLive = true },
+            onLevel: { _ in },
+            onError: { receivedError = $0 },
+            onPCMChunk: { _, rate in observedChunkRates.append(rate) }
+        )
+
+        #expect(await waitUntil(timeout: .seconds(3)) { didGoLive && observedChunkRates.count >= 2 })
+        #expect(receivedError == nil)
+        #expect(observedChunkRates.allSatisfy { abs($0 - 8_000) < 1.0 })
+
+        let result = try #require(await capture.stopCapture())
+        defer { try? FileManager.default.removeItem(at: result.wavURL) }
+        #expect(FileManager.default.fileExists(atPath: result.wavURL.path))
+        #expect(result.frames > 0)
+
+        let wavData = try Data(contentsOf: result.wavURL)
+        #expect(wavData.count > 44)
+        let headerRate = wavData.withUnsafeBytes { raw -> UInt32 in
+            raw.loadUnaligned(fromByteOffset: 24, as: UInt32.self).littleEndian
+        }
+        #expect(headerRate == 8_000)
+        let energy = try AudioWAVWriter.analyzeEnergy(at: result.wavURL)
         #expect(energy.hasAudibleAudio == true)
     }
 }

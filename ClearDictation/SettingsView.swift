@@ -884,7 +884,8 @@ struct HistoryPage: View {
                             LibraryRowLabel(
                                 title: item.cleanedText,
                                 detail: historyRowDetail(for: item),
-                                showsChevron: false
+                                showsChevron: false,
+                                detailLineLimit: item.fallbackReason == nil ? 1 : nil
                             )
                         }
                         .swipeToDelete {

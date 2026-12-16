@@ -1696,7 +1696,7 @@ final class KeyboardViewModel {
             switch openAIError {
             case .missingAPIKey, .invalidAPIKey, .quotaExceeded:
                 return false
-            case .rateLimited, .offline, .timedOut, .emptyResponse, .httpError, .networkError:
+            case .rateLimited, .offline, .timedOut, .emptyResponse, .streamError, .httpError, .networkError:
                 return true
             }
         }

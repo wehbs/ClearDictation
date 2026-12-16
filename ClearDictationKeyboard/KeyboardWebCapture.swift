@@ -279,7 +279,9 @@ final class KeyboardWebCapture: NSObject, KeyboardAudioCapturing {
             let stats = await Task.detached(priority: .userInitiated) {
                 writer.finish()
             }.value
-            if stats.frames > 0 {
+            // Recheck generation and busy state after the suspension point so an older capture's
+            // zero-audio strike can never reset or tear down a newer capture started concurrently.
+            if !Task.isCancelled, generation == captureGeneration, !isBusy, stats.frames > 0 {
                 if observedPeak > 0 {
                     consecutiveZeroAudioCaptures = 0
                 } else {
@@ -590,7 +592,8 @@ extension KeyboardWebCapture: WKScriptMessageHandler {
                 finishStart(with: .failure(CaptureError.cancelled))
                 return
             }
-            let sampleRate = (payload["rate"] as? Double) ?? Double(payload["rate"] as? Int ?? 16000)
+            let rawRate = (payload["rate"] as? Double) ?? Double(payload["rate"] as? Int ?? 16000)
+            let sampleRate = (rawRate.isFinite && rawRate > 0) ? rawRate : 16000
             do {
                 wavWriter = try AudioWAVWriter(url: url, sampleRate: sampleRate)
                 let generation = captureGeneration
@@ -625,18 +628,35 @@ extension KeyboardWebCapture: WKScriptMessageHandler {
             }
 
         case "rate":
-            guard isCapturing, !didNotifyLive, let url = pendingWavURL else { return }
+            guard isCapturing, !didNotifyLive else { return }
             let newRate = (payload["rate"] as? Double) ?? Double(payload["rate"] as? Int ?? 16000)
-            if let existing = wavWriter, abs(existing.sampleRate - newRate) >= 1.0 {
-                if let replacement = try? AudioWAVWriter(url: url, sampleRate: newRate) {
-                    wavWriter = replacement
+            guard newRate.isFinite, newRate > 0 else { return }
+            guard let existing = wavWriter, abs(existing.sampleRate - newRate) >= 1.0 else { return }
+            let replacementURL = FileManager.default.temporaryDirectory
+                .appendingPathComponent("cleardictation-\(UUID().uuidString).wav")
+            do {
+                let replacement = try AudioWAVWriter(url: replacementURL, sampleRate: newRate)
+                wavWriter = replacement
+                pendingWavURL = replacementURL
+                Task.detached(priority: .utility) { existing.discard() }
+            } catch {
+                // Never leave the previous writer attached to a wrong-rate or unlinked file.
+                captureGeneration &+= 1
+                isCapturing = false
+                let errorCallback = onErrorCallback
+                clearSessionReferences()
+                if let webView, isPageLoaded {
+                    webView.evaluateJavaScript("void window.clearDictationStop(true); true;", completionHandler: nil)
                 }
+                Task.detached(priority: .utility) { existing.discard() }
+                errorCallback?(CaptureError.writerCreationFailed(error.localizedDescription).localizedDescription)
             }
 
         case "live":
             notifyLiveIfNeeded()
 
         case "pcm":
+            guard isCapturing || stopContinuation != nil else { return }
             notifyLiveIfNeeded()
             if let peak = payload["peak"] as? Double {
                 let clamped = Float(min(max(peak, 0), 1))
@@ -655,11 +675,12 @@ extension KeyboardWebCapture: WKScriptMessageHandler {
             fallthrough
 
         case "level":
-            guard isCapturing, let peak = payload["peak"] as? Double else { return }
+            guard isCapturing || stopContinuation != nil, let peak = payload["peak"] as? Double else { return }
             let clampedPeak = Float(min(max(peak, 0), 1))
             if clampedPeak > maxObservedPeak {
                 maxObservedPeak = clampedPeak
             }
+            guard isCapturing else { return }
             onLevelCallback?(clampedPeak)
 
         case "stopped":
@@ -786,7 +807,8 @@ private extension KeyboardWebCapture {
 
       let activeSessionId = 0;
       let activeGeneration = 0;
-      let isRecording = false;
+      let capturePhase = 'idle'; // 'idle' | 'starting' | 'recording' | 'draining'
+      let pendingIdleReset = false;
       let mediaStream = null;
       let audioCtx = null;
       let audioCtxInitPromise = null;
@@ -842,6 +864,11 @@ private extension KeyboardWebCapture {
               this.ratio = this.inputRate / this.targetRate;
               this.chunkSize = opts.chunkSize || 1600;
               this.allowSilentLive = Boolean(opts.allowSilentLive);
+              this.trackMuted = Boolean(opts.trackMuted);
+              this.maxPreRollSamples = Math.max(this.chunkSize, Math.round(this.targetRate * 0.5));
+              this.preRoll = new Int16Array(this.maxPreRollSamples);
+              this.preRollHead = 0;
+              this.preRollCount = 0;
               this.outBuffer = new Int16Array(this.chunkSize);
               this.outIndex = 0;
               this.peak = 0;
@@ -851,10 +878,20 @@ private extension KeyboardWebCapture {
               this.sentLive = false;
               this.sentBlock = false;
               this.hasNonZero = false;
-              this.blockCount = 0;
+              this.unmutedBlockCount = 0;
 
               this.port.onmessage = (event) => {
-                if (event.data && event.data.type === 'flush') {
+                if (!event.data) return;
+                if (event.data.type === 'trackMuted') {
+                  this.trackMuted = Boolean(event.data.muted);
+                } else if (event.data.type === 'allowSilentLive') {
+                  this.allowSilentLive = true;
+                  if (!this.trackMuted && !this.sentLive && this.unmutedBlockCount >= 2) {
+                    this.sentLive = true;
+                    this.port.postMessage({ type: 'live', hasAudio: false });
+                    this.flushPreRoll();
+                  }
+                } else if (event.data.type === 'flush') {
                   this.flushRemaining();
                   this.stopped = true;
                   this.port.postMessage({ type: 'flushed' });
@@ -862,11 +899,9 @@ private extension KeyboardWebCapture {
               };
             }
 
-            pushSample(sample) {
-              const abs = sample < 0 ? -sample : sample;
-              if (abs > this.peak) this.peak = abs;
-              const clamped = Math.max(-1, Math.min(1, sample));
-              this.outBuffer[this.outIndex++] = clamped < 0 ? Math.round(clamped * 32768) : Math.round(clamped * 32767);
+            emitQuantizedSample(int16Val, qPeak) {
+              if (qPeak > this.peak) this.peak = qPeak;
+              this.outBuffer[this.outIndex++] = int16Val;
               // Meter each half independently. Only the second peak travels with PCM.
               if (this.outIndex === this.chunkSize / 2) {
                 this.port.postMessage({ type: 'level', peak: this.peak });
@@ -878,6 +913,56 @@ private extension KeyboardWebCapture {
                 this.peak = 0;
                 this.port.postMessage({ type: 'chunk', buffer: payload.buffer, peak }, [payload.buffer]);
               }
+            }
+
+            flushPreRoll() {
+              const count = this.preRollCount;
+              const start = this.preRollHead;
+              const cap = this.maxPreRollSamples;
+              this.preRollCount = 0;
+              this.preRollHead = 0;
+              for (let i = 0; i < count; i++) {
+                const s = this.preRoll[(start + i) % cap];
+                const p = s === -32768 ? 1.0 : Math.abs(s) / 32768;
+                this.emitQuantizedSample(s, p);
+              }
+            }
+
+            pushSample(sample) {
+              const clamped = Math.max(-1, Math.min(1, sample));
+              const int16Val = clamped < 0 ? Math.round(clamped * 32768) : Math.round(clamped * 32767);
+              const qPeak = int16Val === -32768 ? 1.0 : Math.abs(int16Val) / 32768;
+
+              if (int16Val !== 0) {
+                if (!this.hasNonZero) {
+                  this.hasNonZero = true;
+                  if (!this.sentLive) {
+                    this.sentLive = true;
+                    this.port.postMessage({ type: 'live', hasAudio: true });
+                    this.flushPreRoll();
+                  } else {
+                    this.port.postMessage({ type: 'audio' });
+                  }
+                }
+                this.emitQuantizedSample(int16Val, qPeak);
+                return;
+              }
+
+              if (!this.sentLive) {
+                // Buffer bounded pre-roll (up to 500 ms) so noise-gated microphones preserve full
+                // duration once speech starts, while holding back 'live' & PCM so the 450 ms watchdog
+                // still detects and recovers wedged/muted all-zero streams.
+                if (this.preRollCount < this.maxPreRollSamples) {
+                  this.preRoll[(this.preRollHead + this.preRollCount) % this.maxPreRollSamples] = 0;
+                  this.preRollCount += 1;
+                } else {
+                  this.preRoll[this.preRollHead] = 0;
+                  this.preRollHead = (this.preRollHead + 1) % this.maxPreRollSamples;
+                }
+                return;
+              }
+
+              this.emitQuantizedSample(0, 0);
             }
 
             flushRemaining() {
@@ -897,66 +982,45 @@ private extension KeyboardWebCapture {
               const channel = input[0];
               if (!channel || channel.length === 0) return true;
 
-              this.blockCount += 1;
-              let blockHasEnergy = false;
-              if (!this.hasNonZero) {
-                for (let i = 0; i < channel.length; i++) {
-                  const v = channel[i];
-                  if (v > 1e-6 || v < -1e-6) {
-                    blockHasEnergy = true;
-                    break;
-                  }
-                }
+              if (!this.sentBlock) {
+                this.sentBlock = true;
+                this.port.postMessage({ type: 'block' });
               }
-
-              if (blockHasEnergy && !this.hasNonZero) {
-                this.hasNonZero = true;
-                if (!this.sentLive) {
-                  this.sentLive = true;
-                  this.port.postMessage({ type: 'live', hasAudio: true });
-                } else {
-                  this.port.postMessage({ type: 'audio' });
-                }
-              } else if (!this.sentLive) {
-                if (this.allowSilentLive && this.blockCount >= 2) {
-                  this.sentLive = true;
-                  this.port.postMessage({ type: 'live', hasAudio: false });
-                } else {
-                  if (!this.sentBlock) {
-                    this.sentBlock = true;
-                    this.port.postMessage({ type: 'block' });
-                  }
-                  // Hold back pure digital-zero warm-up blocks so the 450 ms watchdog can detect
-                  // and self-heal a wedged/muted MediaStreamAudioSourceNode before going live.
-                  return true;
-                }
+              if (this.trackMuted && !this.sentLive) {
+                return true;
               }
+              this.unmutedBlockCount += 1;
 
               if (this.ratio <= 1.0 + 1e-6) {
                 for (let i = 0; i < channel.length; i++) {
                   this.pushSample(channel[i]);
                 }
-                return true;
-              }
-
-              // Boxcar anti-aliasing averaging downsampler with exact fractional boundary weighting.
-              const invRatio = 1.0 / this.ratio;
-              for (let i = 0; i < channel.length; i++) {
-                const sample = channel[i];
-                let sampleWeight = 1.0;
-                while (sampleWeight > 0) {
-                  if (sampleWeight >= this.weightRemaining) {
-                    this.accum += sample * this.weightRemaining;
-                    this.pushSample(this.accum * invRatio);
-                    sampleWeight -= this.weightRemaining;
-                    this.accum = 0;
-                    this.weightRemaining = this.ratio;
-                  } else {
-                    this.accum += sample * sampleWeight;
-                    this.weightRemaining -= sampleWeight;
-                    sampleWeight = 0;
+              } else {
+                // Boxcar anti-aliasing averaging downsampler with exact fractional boundary weighting.
+                const invRatio = 1.0 / this.ratio;
+                for (let i = 0; i < channel.length; i++) {
+                  const sample = channel[i];
+                  let sampleWeight = 1.0;
+                  while (sampleWeight > 0) {
+                    if (sampleWeight >= this.weightRemaining) {
+                      this.accum += sample * this.weightRemaining;
+                      this.pushSample(this.accum * invRatio);
+                      sampleWeight -= this.weightRemaining;
+                      this.accum = 0;
+                      this.weightRemaining = this.ratio;
+                    } else {
+                      this.accum += sample * sampleWeight;
+                      this.weightRemaining -= sampleWeight;
+                      sampleWeight = 0;
+                    }
                   }
                 }
+              }
+
+              if (!this.trackMuted && !this.sentLive && this.allowSilentLive && this.unmutedBlockCount >= 2) {
+                this.sentLive = true;
+                this.port.postMessage({ type: 'live', hasAudio: false });
+                this.flushPreRoll();
               }
               return true;
             }
@@ -1080,6 +1144,8 @@ private extension KeyboardWebCapture {
           try {
             mediaStream.getTracks().forEach((track) => {
               track.onended = null;
+              track.onmute = null;
+              track.onunmute = null;
               track.stop();
             });
           } catch (_) {}
@@ -1134,6 +1200,8 @@ private extension KeyboardWebCapture {
         try {
           stream.getTracks().forEach((t) => {
             t.onended = null;
+            t.onmute = null;
+            t.onunmute = null;
             t.stop();
           });
         } catch (_) {}
@@ -1179,8 +1247,19 @@ private extension KeyboardWebCapture {
         }
       }
 
+      function trackCanFlow(track) {
+        return Boolean(track && track.enabled !== false && !track.muted && track.readyState === 'live');
+      }
+
       window.clearDictationResetAudioContext = function () {
-        if (isRecording) return false;
+        if (capturePhase === 'draining') {
+          pendingIdleReset = true;
+          return false;
+        }
+        if (capturePhase !== 'idle') {
+          return false;
+        }
+        pendingIdleReset = false;
         activeSessionId += 1;
         disconnectAndStopTracks();
         discardAudioContext(audioCtx);
@@ -1191,7 +1270,8 @@ private extension KeyboardWebCapture {
         const sessionId = ++activeSessionId;
         const generation = Number(options && options.generation) || 0;
         activeGeneration = generation;
-        isRecording = false;
+        capturePhase = 'starting';
+        pendingIdleReset = false;
         // Synchronously detach any prior nodes/tracks, then let any in-flight suspend() settle
         // (or detach the slow context) BEFORE getUserMedia activates iOS's CoreAudio input session.
         disconnectAndStopTracks();
@@ -1225,8 +1305,8 @@ private extension KeyboardWebCapture {
               throw new Error('Microphone was interrupted.');
             }
             track.onended = () => {
-              if (sessionId === activeSessionId && mediaStream === targetStream) {
-                isRecording = false;
+              if ((capturePhase === 'starting' || capturePhase === 'recording') && sessionId === activeSessionId && mediaStream === targetStream) {
+                capturePhase = 'idle';
                 teardownSessionAudio(sessionId).then(() => {
                   if (sessionId === activeSessionId) {
                     post({ type: 'error', message: 'Microphone was interrupted.' }, generation);
@@ -1316,13 +1396,22 @@ private extension KeyboardWebCapture {
             }
           };
 
-          const attachProcessor = (targetCtx, targetStream, outputRate, forceScriptProcessor, allowSilentLive) => {
+          const disconnectTrackMuteHandlers = (track) => {
+            if (!track) return;
+            try {
+              track.onmute = null;
+              track.onunmute = null;
+            } catch (_) {}
+          };
+
+          const attachProcessor = (targetCtx, targetStream, targetTrack, outputRate, forceScriptProcessor, initialAllowSilentLive) => {
             sourceNode = targetCtx.createMediaStreamSource(targetStream);
             if (!sinkNode) {
               sinkNode = targetCtx.createGain();
               sinkNode.gain.value = 0;
               sinkNode.connect(targetCtx.destination);
             }
+            const isCurrentlyMuted = () => Boolean(targetTrack && (targetTrack.muted || targetTrack.enabled === false));
 
             if (workletModuleLoaded && !forceScriptProcessor) {
               const node = new AudioWorkletNode(targetCtx, 'cleardictation-processor', {
@@ -1333,7 +1422,8 @@ private extension KeyboardWebCapture {
                   inputRate: targetCtx.sampleRate,
                   targetRate: outputRate,
                   chunkSize: CHUNK_SAMPLES,
-                  allowSilentLive: Boolean(allowSilentLive)
+                  allowSilentLive: Boolean(initialAllowSilentLive),
+                  trackMuted: isCurrentlyMuted()
                 }
               });
 
@@ -1353,12 +1443,12 @@ private extension KeyboardWebCapture {
                   }
                   post({ type: 'live' }, generation);
                 } else if (data.type === 'level') {
-                  if (data.peak > 1e-6) {
+                  if (data.peak > 0) {
                     markNonZeroAudio();
                   }
                   post({ type: 'level', peak: data.peak }, generation);
                 } else if (data.type === 'chunk' && data.buffer) {
-                  if (data.peak > 1e-6) {
+                  if (data.peak > 0) {
                     markNonZeroAudio();
                   } else {
                     markFirstBlock();
@@ -1376,27 +1466,49 @@ private extension KeyboardWebCapture {
               sourceNode.connect(node);
               node.connect(sinkNode);
               workletNode = node;
+              const controller = {
+                setTrackMuted: (muted) => {
+                  try { node.port.postMessage({ type: 'trackMuted', muted: Boolean(muted) }); } catch (_) {}
+                },
+                enableSilentLive: () => {
+                  try { node.port.postMessage({ type: 'allowSilentLive' }); } catch (_) {}
+                }
+              };
+              if (targetTrack && targetTrack.readyState === 'live') {
+                targetTrack.onmute = () => {
+                  if ((capturePhase !== 'starting' && capturePhase !== 'recording') || sessionId !== activeSessionId || mediaStream !== targetStream) return;
+                  controller.setTrackMuted(true);
+                };
+                targetTrack.onunmute = () => {
+                  if ((capturePhase !== 'starting' && capturePhase !== 'recording') || sessionId !== activeSessionId || mediaStream !== targetStream) return;
+                  controller.setTrackMuted(false);
+                };
+              }
+              return controller;
             } else if (typeof targetCtx.createScriptProcessor === 'function') {
               // Fallback for WebKit contexts where blob AudioWorklet modules stall or are unavailable.
               const ratio = targetCtx.sampleRate / outputRate;
               const invRatio = 1.0 / ratio;
               // Keep fallback callbacks within a 50 ms meter interval at common rates.
               const bufferFrames = targetCtx.sampleRate >= 44100 ? 2048 : targetCtx.sampleRate >= 22050 ? 1024 : 512;
+              const maxPreRollSamples = Math.max(CHUNK_SAMPLES, Math.round(outputRate * 0.5));
+              const preRoll = new Int16Array(maxPreRollSamples);
+              let preRollHead = 0;
+              let preRollCount = 0;
               const outBuffer = new Int16Array(CHUNK_SAMPLES);
               let outIndex = 0;
               let peak = 0;
               let accum = 0;
               let weightRemaining = ratio;
+              let allowSilentLive = Boolean(initialAllowSilentLive);
               let sentLive = false;
               let sentBlock = false;
               let hasNonZero = false;
-              let blockCount = 0;
+              let unmutedBlockCount = 0;
 
-              const pushSample = (sample) => {
-                const abs = sample < 0 ? -sample : sample;
-                if (abs > peak) peak = abs;
-                const clamped = Math.max(-1, Math.min(1, sample));
-                outBuffer[outIndex++] = clamped < 0 ? Math.round(clamped * 32768) : Math.round(clamped * 32767);
+              const emitQuantizedSample = (int16Val, qPeak) => {
+                if (qPeak > peak) peak = qPeak;
+                outBuffer[outIndex++] = int16Val;
                 if (outIndex === CHUNK_SAMPLES / 2) {
                   post({ type: 'level', peak }, generation);
                   peak = 0;
@@ -1409,64 +1521,92 @@ private extension KeyboardWebCapture {
                 }
               };
 
+              const flushPreRoll = () => {
+                const count = preRollCount;
+                const start = preRollHead;
+                preRollCount = 0;
+                preRollHead = 0;
+                for (let i = 0; i < count; i++) {
+                  const s = preRoll[(start + i) % maxPreRollSamples];
+                  const p = s === -32768 ? 1.0 : Math.abs(s) / 32768;
+                  emitQuantizedSample(s, p);
+                }
+              };
+
+              const pushSample = (sample) => {
+                const clamped = Math.max(-1, Math.min(1, sample));
+                const int16Val = clamped < 0 ? Math.round(clamped * 32768) : Math.round(clamped * 32767);
+                const qPeak = int16Val === -32768 ? 1.0 : Math.abs(int16Val) / 32768;
+
+                if (int16Val !== 0) {
+                  if (!hasNonZero) {
+                    hasNonZero = true;
+                    markNonZeroAudio();
+                    if (!sentLive) {
+                      sentLive = true;
+                      post({ type: 'live' }, generation);
+                      flushPreRoll();
+                    }
+                  }
+                  emitQuantizedSample(int16Val, qPeak);
+                  return;
+                }
+
+                if (!sentLive) {
+                  if (preRollCount < maxPreRollSamples) {
+                    preRoll[(preRollHead + preRollCount) % maxPreRollSamples] = 0;
+                    preRollCount += 1;
+                  } else {
+                    preRoll[preRollHead] = 0;
+                    preRollHead = (preRollHead + 1) % maxPreRollSamples;
+                  }
+                  return;
+                }
+
+                emitQuantizedSample(0, 0);
+              };
+
               const processor = targetCtx.createScriptProcessor(bufferFrames, 1, 1);
               processor.onaudioprocess = (event) => {
                 if (sessionId !== activeSessionId) return;
                 const channel = event.inputBuffer.getChannelData(0);
                 if (!channel || channel.length === 0) return;
-                blockCount += 1;
-                let blockHasEnergy = false;
-                if (!hasNonZero) {
-                  for (let i = 0; i < channel.length; i++) {
-                    const v = channel[i];
-                    if (v > 1e-6 || v < -1e-6) {
-                      blockHasEnergy = true;
-                      break;
-                    }
-                  }
+                if (!sentBlock) {
+                  sentBlock = true;
+                  markFirstBlock();
                 }
-                if (blockHasEnergy && !hasNonZero) {
-                  hasNonZero = true;
-                  markNonZeroAudio();
-                  if (!sentLive) {
-                    sentLive = true;
-                    post({ type: 'live' }, generation);
-                  }
-                } else if (!sentLive) {
-                  if (allowSilentLive && blockCount >= 2) {
-                    sentLive = true;
-                    markFirstBlock();
-                    post({ type: 'live' }, generation);
-                  } else {
-                    if (!sentBlock) {
-                      sentBlock = true;
-                      markFirstBlock();
-                    }
-                    return;
-                  }
+                if (isCurrentlyMuted() && !sentLive) {
+                  return;
                 }
+                unmutedBlockCount += 1;
                 if (ratio <= 1.0 + 1e-6) {
                   for (let i = 0; i < channel.length; i++) {
                     pushSample(channel[i]);
                   }
-                  return;
-                }
-                for (let i = 0; i < channel.length; i++) {
-                  const sample = channel[i];
-                  let sampleWeight = 1.0;
-                  while (sampleWeight > 0) {
-                    if (sampleWeight >= weightRemaining) {
-                      accum += sample * weightRemaining;
-                      pushSample(accum * invRatio);
-                      sampleWeight -= weightRemaining;
-                      accum = 0;
-                      weightRemaining = ratio;
-                    } else {
-                      accum += sample * sampleWeight;
-                      weightRemaining -= sampleWeight;
-                      sampleWeight = 0;
+                } else {
+                  for (let i = 0; i < channel.length; i++) {
+                    const sample = channel[i];
+                    let sampleWeight = 1.0;
+                    while (sampleWeight > 0) {
+                      if (sampleWeight >= weightRemaining) {
+                        accum += sample * weightRemaining;
+                        pushSample(accum * invRatio);
+                        sampleWeight -= weightRemaining;
+                        accum = 0;
+                        weightRemaining = ratio;
+                      } else {
+                        accum += sample * sampleWeight;
+                        weightRemaining -= sampleWeight;
+                        sampleWeight = 0;
+                      }
                     }
                   }
+                }
+                if (!isCurrentlyMuted() && !sentLive && allowSilentLive && unmutedBlockCount >= 2) {
+                  sentLive = true;
+                  markFirstBlock();
+                  post({ type: 'live' }, generation);
+                  flushPreRoll();
                 }
               };
 
@@ -1482,20 +1622,32 @@ private extension KeyboardWebCapture {
                   postPCM(payload, currentPeak, generation);
                 }
               };
+              return {
+                setTrackMuted: () => {},
+                enableSilentLive: () => {
+                  allowSilentLive = true;
+                  if (!isCurrentlyMuted() && !sentLive && unmutedBlockCount >= 2 && sessionId === activeSessionId) {
+                    sentLive = true;
+                    markFirstBlock();
+                    post({ type: 'live' }, generation);
+                    flushPreRoll();
+                  }
+                }
+              };
             } else {
               throw new Error('Audio capture processor is unavailable.');
             }
           };
 
           const outputRate = activeCtx.sampleRate > TARGET_RATE ? TARGET_RATE : activeCtx.sampleRate;
-          attachProcessor(activeCtx, stream, outputRate, false, false);
+          attachProcessor(activeCtx, stream, activeTrack, outputRate, false, false);
 
-          isRecording = true;
+          capturePhase = 'recording';
 
           const startRecoveryTimer = () => {
             if (interruptionTimer) return;
             interruptionTimer = setInterval(() => {
-              if (!isRecording || sessionId !== activeSessionId || !audioCtx) {
+              if (capturePhase !== 'recording' || sessionId !== activeSessionId || !audioCtx) {
                 clearInterruptionTimer();
                 return;
               }
@@ -1511,7 +1663,7 @@ private extension KeyboardWebCapture {
 
           const bindStateChange = (targetCtx) => {
             targetCtx.onstatechange = () => {
-              if (!isRecording || sessionId !== activeSessionId || !audioCtx) {
+              if (capturePhase !== 'recording' || sessionId !== activeSessionId || !audioCtx) {
                 clearInterruptionTimer();
                 return;
               }
@@ -1536,11 +1688,11 @@ private extension KeyboardWebCapture {
           // when the current stream was silent/muted) and fall back to ScriptProcessorNode.
           firstFrameWatchdog = setTimeout(async () => {
             firstFrameWatchdog = null;
-            if (!isRecording || sessionId !== activeSessionId || receivedNonZeroAudio || !mediaStream) {
+            if (capturePhase !== 'recording' || sessionId !== activeSessionId || receivedNonZeroAudio || !mediaStream) {
               return;
             }
             const stalledWorklet = Boolean(workletNode);
-            const trackMuted = Boolean(activeTrack && activeTrack.muted);
+            const trackMuted = Boolean(activeTrack && (activeTrack.muted || activeTrack.enabled === false));
             const needsFreshStream = receivedFirstBlock || trackMuted;
             if (needsFreshStream) {
               disconnectAndStopTracks();
@@ -1554,7 +1706,7 @@ private extension KeyboardWebCapture {
               workletModuleLoaded = false;
               try { await closingCtx.close(); } catch (_) {}
             }
-            if (!isRecording || sessionId !== activeSessionId) return;
+            if (capturePhase !== 'recording' || sessionId !== activeSessionId) return;
             let recoveryStream = mediaStream;
             if (needsFreshStream) {
               let freshStream = null;
@@ -1563,7 +1715,7 @@ private extension KeyboardWebCapture {
               } catch (_) {
                 return;
               }
-              if (!isRecording || sessionId !== activeSessionId) {
+              if (capturePhase !== 'recording' || sessionId !== activeSessionId) {
                 cleanupStaleStream(freshStream);
                 return;
               }
@@ -1580,8 +1732,8 @@ private extension KeyboardWebCapture {
             try {
               const recoveredCtx = await ensureAudioContext();
               await resumeWithTimeout(recoveredCtx, 350);
-              if (!isRecording || sessionId !== activeSessionId || !mediaStream) {
-                if (audioCtx === recoveredCtx && !isRecording) {
+              if (capturePhase !== 'recording' || sessionId !== activeSessionId || !mediaStream) {
+                if (audioCtx === recoveredCtx && capturePhase === 'idle') {
                   suspendAudioContextAsync();
                 }
                 return;
@@ -1591,7 +1743,30 @@ private extension KeyboardWebCapture {
               if (actualRate !== outputRate) {
                 post({ type: 'rate', rate: actualRate }, generation);
               }
-              attachProcessor(recoveredCtx, recoveryStream, actualRate, stalledWorklet || needsFreshStream, true);
+              // Only allow silent live transition when the track is actually enabled and unmuted;
+              // a muted track cannot deliver live samples, so wait for 'unmute' within Swift's watchdog.
+              const canAllowSilentLive = trackCanFlow(activeTrack);
+              disconnectTrackMuteHandlers(activeTrack);
+              const controller = attachProcessor(
+                recoveredCtx,
+                recoveryStream,
+                activeTrack,
+                actualRate,
+                stalledWorklet || needsFreshStream,
+                canAllowSilentLive
+              );
+              if (activeTrack && !canAllowSilentLive && activeTrack.readyState === 'live') {
+                const watchedTrack = activeTrack;
+                watchedTrack.onunmute = () => {
+                  if (capturePhase !== 'recording' || sessionId !== activeSessionId || mediaStream !== recoveryStream) {
+                    return;
+                  }
+                  controller.setTrackMuted(false);
+                  if (trackCanFlow(watchedTrack)) {
+                    controller.enableSilentLive();
+                  }
+                };
+              }
               bindStateChange(recoveredCtx);
               if (recoveredCtx.state !== 'running') {
                 startRecoveryTimer();
@@ -1605,7 +1780,7 @@ private extension KeyboardWebCapture {
             cleanupStaleStream(acquiredStream);
             return;
           }
-          isRecording = false;
+          capturePhase = 'idle';
           await teardownSessionAudio(sessionId);
           const msg = (err && err.name === 'NotAllowedError')
             ? 'Microphone denied — allow mic in Settings → Clear Dictation.'
@@ -1625,14 +1800,15 @@ private extension KeyboardWebCapture {
 
       async function stopCaptureAsync(immediate, generation) {
         const effectiveGen = generation !== undefined ? generation : activeGeneration;
-        const wasRecording = isRecording;
+        const wasRecording = (capturePhase === 'recording');
         if (immediate || !wasRecording) {
           // Invalidate any in-flight startCaptureAsync immediately so getUserMedia/resume aborts cleanly.
           activeSessionId += 1;
         }
         const sessionId = activeSessionId;
-        isRecording = false;
+        capturePhase = (wasRecording && !immediate) ? 'draining' : 'idle';
         clearInterruptionTimer();
+        clearFirstFrameWatchdog();
 
         if (wasRecording && !immediate) {
           // Brief drain so the final syllable in hardware audio buffers (~8–16 ms) is captured before flush.
@@ -1672,14 +1848,20 @@ private extension KeyboardWebCapture {
 
         if (sessionId === activeSessionId) {
           // Synchronously disconnect audio nodes and release mic tracks before notifying Swift,
-          // then suspend AudioContext asynchronously so STT starts immediately.
+          // then suspend (or close if an idle reset was deferred) asynchronously so STT starts immediately.
           disconnectAndStopTracks();
+          capturePhase = 'idle';
         }
         if (!immediate) {
           post({ type: 'stopped' }, effectiveGen);
         }
         if (sessionId === activeSessionId) {
-          suspendAudioContextAsync(sessionId);
+          if (pendingIdleReset || (typeof document !== 'undefined' && document.hidden)) {
+            pendingIdleReset = false;
+            discardAudioContext(audioCtx);
+          } else {
+            suspendAudioContextAsync(sessionId);
+          }
         }
       }
 
@@ -1694,7 +1876,7 @@ private extension KeyboardWebCapture {
       };
 
       document.addEventListener('visibilitychange', () => {
-        if (document.hidden && !isRecording) {
+        if (document.hidden) {
           window.clearDictationResetAudioContext();
         }
       });

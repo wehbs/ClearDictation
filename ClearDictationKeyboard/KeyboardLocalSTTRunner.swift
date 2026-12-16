@@ -526,12 +526,15 @@ final class KeyboardLocalSTTRunner {
                     let transcriptMode = CohereNanoTranscriptMode.recommended(for: config)
                     let priorTask = session.inFlightTask
                     let priorRuntimeWork = lastRuntimeWorkTask
-                    let work = Task.detached(priority: .userInitiated) { () async throws -> String in
+                    let emittedEarlierChunk = session.emittedAnyChunk
+                    let work = Task.detached(priority: .userInitiated) { () async throws -> (text: String, ranInference: Bool) in
                         await priorRuntimeWork?.value
                         var parts = try await (priorTask?.value ?? [])
+                        var ranInference = emittedEarlierChunk
                         try Task.checkCancellation()
                         if !tailSamples.isEmpty,
                            !CohereNanoFrontend.isSilent(tailSamples[...]) {
+                            ranInference = true
                             let tailText = try runtime.transcribe(
                                 samples: tailSamples,
                                 languageTokenID: tokenID,
@@ -542,19 +545,19 @@ final class KeyboardLocalSTTRunner {
                                 parts.append(trimmedTail)
                             }
                         }
-                        return CohereNanoFrontend.joinTranscripts(parts)
+                        return (CohereNanoFrontend.joinTranscripts(parts), ranInference)
                     }
                     lastRuntimeWorkTask = Task { _ = try? await work.value }
                     do {
-                        let text = try await withTaskCancellationHandler {
+                        let output = try await withTaskCancellationHandler {
                             try await work.value
                         } onCancel: {
                             priorTask?.cancel()
                             work.cancel()
                         }
-                        let trimmedText = text.trimmingCharacters(in: .whitespacesAndNewlines)
-                        if trimmedText.isEmpty {
-                            Self.logger.warning("cohere-nano: live path returned empty transcript on audible audio; releasing runtime")
+                        let trimmedText = output.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if trimmedText.isEmpty && output.ranInference {
+                            Self.logger.warning("cohere-nano: live path returned empty transcript after inference; releasing runtime")
                             releaseCachedRuntime()
                         }
                         return LocalTranscriptionOutput(
@@ -603,25 +606,30 @@ final class KeyboardLocalSTTRunner {
             let tokenID = CohereNanoModelStore.tokenID(for: languageCode)
             let transcriptMode = CohereNanoTranscriptMode.recommended(for: config)
             let priorRuntimeWork = lastRuntimeWorkTask
-            let work = Task.detached(priority: .userInitiated) {
+            let work = Task.detached(priority: .userInitiated) { () async throws -> (text: String, ranInference: Bool) in
                 await priorRuntimeWork?.value
                 try Task.checkCancellation()
-                return try runtime.transcribe(
-                    audioURL: wavURL,
+                let samples = try CohereNanoFrontend.loadAudio16kMono(from: wavURL)
+                guard !CohereNanoFrontend.isSilent(samples[...]) else {
+                    return ("", false)
+                }
+                let text = try runtime.transcribe(
+                    samples: samples,
                     languageTokenID: tokenID,
                     transcriptMode: transcriptMode
                 )
+                return (text, true)
             }
             lastRuntimeWorkTask = Task { _ = try? await work.value }
             do {
-                let text = try await withTaskCancellationHandler {
+                let output = try await withTaskCancellationHandler {
                     try await work.value
                 } onCancel: {
                     work.cancel()
                 }
-                let trimmedText = text.trimmingCharacters(in: .whitespacesAndNewlines)
-                if trimmedText.isEmpty {
-                    Self.logger.warning("cohere-nano: batch WAV returned empty transcript on audible audio; releasing runtime")
+                let trimmedText = output.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                if trimmedText.isEmpty && output.ranInference {
+                    Self.logger.warning("cohere-nano: batch WAV returned empty transcript after inference; releasing runtime")
                     releaseCachedRuntime()
                 }
                 return LocalTranscriptionOutput(
