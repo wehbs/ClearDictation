@@ -176,6 +176,32 @@ struct OpenAIResponsesClientTests {
         #expect(genericStreamFailure.error?.fallbackReason == .error)
         #expect(genericStreamFailure.error?.fallbackDetail == "OpenAI error: Upstream model overloaded")
 
+        // Documented Responses API standalone `error` events place `code` and `message` at top level.
+        let standaloneQuota = OpenAIResponsesClient.parseSSEEventData(
+            #"{"type":"error","code":"insufficient_quota","message":"You exceeded your current quota","param":null,"sequence_number":2}"#
+        )
+        #expect(standaloneQuota.errorMessage == "You exceeded your current quota")
+        #expect(standaloneQuota.error == .quotaExceeded)
+
+        let standaloneAuth = OpenAIResponsesClient.parseSSEEventData(
+            #"{"type":"error","code":"invalid_api_key","message":"Incorrect API key provided","param":null,"sequence_number":2}"#
+        )
+        #expect(standaloneAuth.errorMessage == "Incorrect API key provided")
+        #expect(standaloneAuth.error == .invalidAPIKey)
+
+        let standaloneRateLimit = OpenAIResponsesClient.parseSSEEventData(
+            #"{"type":"error","code":"rate_limit_exceeded","message":"Rate limit reached","param":null,"sequence_number":2}"#
+        )
+        #expect(standaloneRateLimit.errorMessage == "Rate limit reached")
+        #expect(standaloneRateLimit.error == .rateLimited)
+
+        // Recognized structured error codes take priority over message keyword heuristics.
+        let standaloneServer = OpenAIResponsesClient.parseSSEEventData(
+            #"{"type":"error","code":"server_error","message":"Upstream quota service temporarily unavailable","param":null,"sequence_number":2}"#
+        )
+        #expect(standaloneServer.errorMessage == "Upstream quota service temporarily unavailable")
+        #expect(standaloneServer.error == .streamError("Upstream quota service temporarily unavailable"))
+
         let ignored = OpenAIResponsesClient.parseSSEEventData(#"{"type":"response.in_progress"}"#)
         #expect(ignored.delta == nil && ignored.completedText == nil && ignored.errorMessage == nil && ignored.error == nil)
     }

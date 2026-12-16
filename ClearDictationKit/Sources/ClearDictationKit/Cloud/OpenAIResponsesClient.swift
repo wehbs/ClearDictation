@@ -432,13 +432,16 @@ public enum OpenAIResponsesClient {
             )
 
         case "error", "response.failed":
-            let errorDict: [String: Any]? =
+            let nestedError: [String: Any]? =
                 (event["error"] as? [String: Any])
                 ?? ((event["response"] as? [String: Any])?["error"] as? [String: Any])
-            let message = (errorDict?["message"] as? String)?
-                .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            let code = (errorDict?["code"] as? String) ?? ""
-            let errorType = (errorDict?["type"] as? String) ?? ""
+            let message = ((nestedError?["message"] as? String) ?? (event["message"] as? String) ?? "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let code = ((nestedError?["code"] as? String) ?? (event["code"] as? String) ?? "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            // Read `type` only from a nested error object; top-level `event["type"]` is the SSE event name.
+            let errorType = ((nestedError?["type"] as? String) ?? "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
             let displayMessage = message.isEmpty ? "OpenAI failed to complete the request." : message
             let classified = classifyAPIError(
                 statusCode: nil,
@@ -613,34 +616,67 @@ public enum OpenAIResponsesClient {
         type: String,
         message: String
     ) -> OpenAIClientError {
-        let lowerCode = code.lowercased()
-        let lowerType = type.lowercased()
-        let lowered = (message + " " + code + " " + type).lowercased()
+        let lowerCode = code.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let lowerType = type.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let trimmed = message.trimmingCharacters(in: .whitespacesAndNewlines)
+        let lowerMessage = trimmed.lowercased()
+        let sanitized = trimmed.count > 160 ? String(trimmed.prefix(160)) + "…" : trimmed
 
+        // 1. Prioritize explicit structured API error codes/types over free-text message heuristics.
+        if !lowerCode.isEmpty {
+            switch lowerCode {
+            case "invalid_api_key", "incorrect_api_key", "authentication_error":
+                return .invalidAPIKey
+            case "insufficient_quota", "billing_hard_limit_reached", "quota_exceeded":
+                return .quotaExceeded
+            case "rate_limit_exceeded", "too_many_requests":
+                return .rateLimited
+            case "server_error", "internal_error", "model_error", "invalid_request_error":
+                if let statusCode {
+                    return .httpError(statusCode, sanitized)
+                }
+                return .streamError(sanitized)
+            default:
+                break
+            }
+        }
+
+        if !lowerType.isEmpty {
+            switch lowerType {
+            case "authentication_error":
+                return .invalidAPIKey
+            case "insufficient_quota":
+                return .quotaExceeded
+            case "rate_limit_error":
+                if lowerMessage.contains("quota") || lowerMessage.contains("billing") {
+                    return .quotaExceeded
+                }
+                return .rateLimited
+            default:
+                break
+            }
+        }
+
+        // 2. Fall back to HTTP status code and message heuristics when no recognized structured code exists.
         if statusCode == 401
-            || lowerCode == "invalid_api_key"
-            || lowerType == "authentication_error"
-            || lowered.contains("invalid api key")
-            || lowered.contains("incorrect api key")
+            || lowerMessage.contains("invalid api key")
+            || lowerMessage.contains("incorrect api key")
         {
             return .invalidAPIKey
         }
-        if lowerCode == "insufficient_quota"
-            || ((statusCode == nil || statusCode == 429)
-                && (lowered.contains("insufficient_quota") || lowered.contains("quota") || lowered.contains("billing")))
+        if (statusCode == nil || statusCode == 429)
+            && (lowerMessage.contains("insufficient_quota")
+                || lowerMessage.contains("quota")
+                || lowerMessage.contains("billing"))
         {
             return .quotaExceeded
         }
         if statusCode == 429
-            || lowerCode == "rate_limit_exceeded"
-            || lowerType == "rate_limit_error"
-            || ((statusCode == nil) && lowered.contains("rate limit"))
+            || (statusCode == nil && lowerMessage.contains("rate limit"))
         {
             return .rateLimited
         }
 
-        let trimmed = message.trimmingCharacters(in: .whitespacesAndNewlines)
-        let sanitized = trimmed.count > 160 ? String(trimmed.prefix(160)) + "…" : trimmed
         if let statusCode {
             return .httpError(statusCode, sanitized)
         }

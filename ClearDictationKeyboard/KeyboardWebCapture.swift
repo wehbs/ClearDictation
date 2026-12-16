@@ -868,7 +868,12 @@ private extension KeyboardWebCapture {
               this.maxPreRollSamples = Math.max(this.chunkSize, Math.round(this.targetRate * 0.5));
               this.preRoll = new Int16Array(this.maxPreRollSamples);
               this.preRollHead = 0;
-              this.preRollCount = 0;
+              this.preRollCount = Math.min(
+                this.maxPreRollSamples,
+                Math.max(0, Math.round(Number(opts.initialPreRollSamples) || 0))
+              );
+              this.preRollReportStep = Math.max(1, Math.round(this.targetRate * 0.016));
+              this.lastReportedPreRoll = this.preRollCount;
               this.outBuffer = new Int16Array(this.chunkSize);
               this.outIndex = 0;
               this.peak = 0;
@@ -1017,6 +1022,13 @@ private extension KeyboardWebCapture {
                 }
               }
 
+              if (!this.trackMuted && !this.sentLive && this.preRollCount > this.lastReportedPreRoll) {
+                if (this.preRollCount - this.lastReportedPreRoll >= this.preRollReportStep || this.preRollCount >= this.maxPreRollSamples) {
+                  this.lastReportedPreRoll = this.preRollCount;
+                  this.port.postMessage({ type: 'preRoll', seconds: this.preRollCount / this.targetRate });
+                }
+              }
+
               if (!this.trackMuted && !this.sentLive && this.allowSilentLive && this.unmutedBlockCount >= 2) {
                 this.sentLive = true;
                 this.port.postMessage({ type: 'live', hasAudio: false });
@@ -1055,7 +1067,7 @@ private extension KeyboardWebCapture {
         if (audioCtxInitPromise) {
           return audioCtxInitPromise;
         }
-        audioCtxInitPromise = (async () => {
+        const initPromise = (async () => {
           const AudioCtx = window.AudioContext || window.webkitAudioContext;
           if (!audioCtx || audioCtx.state === 'closed') {
             workletModuleLoaded = false;
@@ -1067,25 +1079,33 @@ private extension KeyboardWebCapture {
             sinkNode.gain.value = 0;
             sinkNode.connect(audioCtx.destination);
           }
+          const targetCtx = audioCtx;
 
-          if (!workletModuleLoaded && audioCtx.audioWorklet && typeof AudioWorkletNode !== 'undefined') {
+          if (!workletModuleLoaded && targetCtx.audioWorklet && typeof AudioWorkletNode !== 'undefined') {
             try {
               const url = ensureWorkletBlobURL();
               if (url) {
-                await audioCtx.audioWorklet.addModule(url);
-                workletModuleLoaded = true;
+                await targetCtx.audioWorklet.addModule(url);
+                if (audioCtx === targetCtx) {
+                  workletModuleLoaded = true;
+                }
               }
             } catch (_) {
-              workletModuleLoaded = false;
+              if (audioCtx === targetCtx) {
+                workletModuleLoaded = false;
+              }
             }
           }
 
-          return audioCtx;
+          return targetCtx;
         })();
-        audioCtxInitPromise.finally(() => {
-          audioCtxInitPromise = null;
+        audioCtxInitPromise = initPromise;
+        initPromise.finally(() => {
+          if (audioCtxInitPromise === initPromise) {
+            audioCtxInitPromise = null;
+          }
         });
-        return audioCtxInitPromise;
+        return initPromise;
       }
 
       window.clearDictationPrewarm = function () {
@@ -1220,11 +1240,15 @@ private extension KeyboardWebCapture {
 
       function discardAudioContext(ctxToClose) {
         const target = ctxToClose || audioCtx;
-        if (!target) return;
+        if (!target) {
+          audioCtxInitPromise = null;
+          return;
+        }
         if (audioCtx === target) {
           audioCtx = null;
           sinkNode = null;
           workletModuleLoaded = false;
+          audioCtxInitPromise = null;
           pendingSuspendPromise = null;
         }
         try { target.onstatechange = null; } catch (_) {}
@@ -1272,9 +1296,12 @@ private extension KeyboardWebCapture {
         activeGeneration = generation;
         capturePhase = 'starting';
         pendingIdleReset = false;
-        // Synchronously detach any prior nodes/tracks, then let any in-flight suspend() settle
-        // (or detach the slow context) BEFORE getUserMedia activates iOS's CoreAudio input session.
+        // Synchronously detach any prior nodes/tracks, discard any stalled AudioContext init from a
+        // superseded session, then let any in-flight suspend() settle before getUserMedia activates audio.
         disconnectAndStopTracks();
+        if (audioCtxInitPromise) {
+          discardAudioContext(audioCtx);
+        }
         await settleOrResetPendingSuspend(sessionId);
 
         if (sessionId !== activeSessionId) return;
@@ -1338,6 +1365,8 @@ private extension KeyboardWebCapture {
               audioCtx = null;
               sinkNode = null;
               workletModuleLoaded = false;
+              audioCtxInitPromise = null;
+              pendingSuspendPromise = null;
             }
             try { await closingCtx.close(); } catch (_) {}
             if (sessionId !== activeSessionId) {
@@ -1385,6 +1414,7 @@ private extension KeyboardWebCapture {
 
           let receivedFirstBlock = false;
           let receivedNonZeroAudio = false;
+          let carriedPreRollSeconds = 0;
           const markFirstBlock = () => {
             receivedFirstBlock = true;
           };
@@ -1404,7 +1434,7 @@ private extension KeyboardWebCapture {
             } catch (_) {}
           };
 
-          const attachProcessor = (targetCtx, targetStream, targetTrack, outputRate, forceScriptProcessor, initialAllowSilentLive) => {
+          const attachProcessor = (targetCtx, targetStream, targetTrack, outputRate, forceScriptProcessor, initialAllowSilentLive, initialPreRollSamples) => {
             sourceNode = targetCtx.createMediaStreamSource(targetStream);
             if (!sinkNode) {
               sinkNode = targetCtx.createGain();
@@ -1423,7 +1453,8 @@ private extension KeyboardWebCapture {
                   targetRate: outputRate,
                   chunkSize: CHUNK_SAMPLES,
                   allowSilentLive: Boolean(initialAllowSilentLive),
-                  trackMuted: isCurrentlyMuted()
+                  trackMuted: isCurrentlyMuted(),
+                  initialPreRollSamples: Number(initialPreRollSamples) || 0
                 }
               });
 
@@ -1433,6 +1464,8 @@ private extension KeyboardWebCapture {
                 if (!data) return;
                 if (data.type === 'block') {
                   markFirstBlock();
+                } else if (data.type === 'preRoll' && typeof data.seconds === 'number' && Number.isFinite(data.seconds)) {
+                  carriedPreRollSeconds = Math.max(carriedPreRollSeconds, Math.min(0.5, Math.max(0, data.seconds)));
                 } else if (data.type === 'audio') {
                   markNonZeroAudio();
                 } else if (data.type === 'live') {
@@ -1494,7 +1527,10 @@ private extension KeyboardWebCapture {
               const maxPreRollSamples = Math.max(CHUNK_SAMPLES, Math.round(outputRate * 0.5));
               const preRoll = new Int16Array(maxPreRollSamples);
               let preRollHead = 0;
-              let preRollCount = 0;
+              let preRollCount = Math.min(
+                maxPreRollSamples,
+                Math.max(0, Math.round(Number(initialPreRollSamples) || 0))
+              );
               const outBuffer = new Int16Array(CHUNK_SAMPLES);
               let outIndex = 0;
               let peak = 0;
@@ -1602,6 +1638,9 @@ private extension KeyboardWebCapture {
                     }
                   }
                 }
+                if (!isCurrentlyMuted() && !sentLive && preRollCount > 0) {
+                  carriedPreRollSeconds = Math.max(carriedPreRollSeconds, Math.min(0.5, preRollCount / outputRate));
+                }
                 if (!isCurrentlyMuted() && !sentLive && allowSilentLive && unmutedBlockCount >= 2) {
                   sentLive = true;
                   markFirstBlock();
@@ -1640,7 +1679,7 @@ private extension KeyboardWebCapture {
           };
 
           const outputRate = activeCtx.sampleRate > TARGET_RATE ? TARGET_RATE : activeCtx.sampleRate;
-          attachProcessor(activeCtx, stream, activeTrack, outputRate, false, false);
+          attachProcessor(activeCtx, stream, activeTrack, outputRate, false, false, 0);
 
           capturePhase = 'recording';
 
@@ -1704,6 +1743,8 @@ private extension KeyboardWebCapture {
               audioCtx = null;
               sinkNode = null;
               workletModuleLoaded = false;
+              audioCtxInitPromise = null;
+              pendingSuspendPromise = null;
               try { await closingCtx.close(); } catch (_) {}
             }
             if (capturePhase !== 'recording' || sessionId !== activeSessionId) return;
@@ -1746,6 +1787,10 @@ private extension KeyboardWebCapture {
               // Only allow silent live transition when the track is actually enabled and unmuted;
               // a muted track cannot deliver live samples, so wait for 'unmute' within Swift's watchdog.
               const canAllowSilentLive = trackCanFlow(activeTrack);
+              // Preserve bounded startup pre-roll across watchdog recovery (scaled to actualRate) so
+              // short noise-gated dictations don't fail the 200 ms minimum duration check.
+              const initialPreRollSamples = Math.round(carriedPreRollSeconds * actualRate);
+              carriedPreRollSeconds = 0;
               disconnectTrackMuteHandlers(activeTrack);
               const controller = attachProcessor(
                 recoveredCtx,
@@ -1753,7 +1798,8 @@ private extension KeyboardWebCapture {
                 activeTrack,
                 actualRate,
                 stalledWorklet || needsFreshStream,
-                canAllowSilentLive
+                canAllowSilentLive,
+                initialPreRollSamples
               );
               if (activeTrack && !canAllowSilentLive && activeTrack.readyState === 'live') {
                 const watchedTrack = activeTrack;
@@ -1856,7 +1902,7 @@ private extension KeyboardWebCapture {
           post({ type: 'stopped' }, effectiveGen);
         }
         if (sessionId === activeSessionId) {
-          if (pendingIdleReset || (typeof document !== 'undefined' && document.hidden)) {
+          if (pendingIdleReset || (immediate && audioCtxInitPromise) || (typeof document !== 'undefined' && document.hidden)) {
             pendingIdleReset = false;
             discardAudioContext(audioCtx);
           } else {
