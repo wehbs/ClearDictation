@@ -237,7 +237,8 @@ xcodebuild -project ClearDictation.xcodeproj -scheme ClearDictation -destination
 - **Workflows (mirrors Span):**
   - **`Default`** (`main` pushes/merges, auto-cancel, clean build, Latest Release Xcode & macOS): runs `ClearDictation - iOS` (`ClearDictation` test plan on `iPhone 18 Pro`, required to pass) → `Archive - iOS` (`APP_STORE_ELIGIBLE`, required to pass) → **TestFlight Internal Testing** (`Internal Testers`).
   - **`Pull Requests`** (PRs into `main`, auto-cancel, clean build): runs `ClearDictation - iOS` (`ClearDictation` test plan, required to pass) only — no archive or TestFlight upload.
+- **Version Train Guard (mirrors Cow Money):** `ci_scripts/ci_post_clone.sh` runs `python3 Scripts/check-marketing-version.py --check-app-store` right after cloning on both workflows to verify `MARKETING_VERSION` matches across `project.yml` and all `ClearDictation.xcodeproj` targets (`ITMS-90362`) and is strictly greater than the live App Store version (`ITMS-90186` / `ITMS-90062`). Whenever an App Store version is approved or released, bump `MARKETING_VERSION` in `project.yml`, run `xcodegen generate`, and commit `ClearDictation.xcodeproj` before merging follow-up PRs.
 - **Release Notes Script:** `ci_scripts/ci_post_xcodebuild.sh` writes the last 3 non-merge commit subjects into `TestFlight/WhatToTest.en-US.txt` on App Store-signed archive runs.
 - **Build Numbers:** Managed automatically by Xcode Cloud (resumed at `23` after manual Build `22`).
-- **Generated Project:** Because Xcode Cloud builds `ClearDictation.xcodeproj` directly (no `ci_post_clone.sh` / XcodeGen install), regenerate and commit `ClearDictation.xcodeproj` whenever `project.yml` changes.
+- **Generated Project:** Because Xcode Cloud builds `ClearDictation.xcodeproj` directly (no XcodeGen install in `ci_post_clone.sh`), regenerate and commit `ClearDictation.xcodeproj` whenever `project.yml` changes.
 
