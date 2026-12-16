@@ -755,12 +755,15 @@ struct KeyboardWebCaptureTests {
         let host = makeHostContainer()
         defer { host.removeFromSuperview() }
 
-        // Emits 280 ms of pure 0.0 digital silence followed by a finite 130 ms 440 Hz tone burst.
+        // Emits 200 ms of pure 0.0 digital silence followed by a finite 130 ms 440 Hz tone burst,
+        // scheduled when createMediaStreamSource attaches so slow AudioContext/addModule warmup on
+        // loaded CI cannot consume the silence window or race the 450 ms watchdog.
         let gatedMicScript = """
         (function () {
           const disableWorklet = \(disableAudioWorklet ? "true" : "false");
           window.__gumCalls = 0;
           window.__burstDone = false;
+          window.__scheduleBurst = null;
           if (disableWorklet) {
             try { window.AudioWorkletNode = undefined; } catch (_) {}
             if (typeof AudioContext !== 'undefined') {
@@ -771,6 +774,19 @@ struct KeyboardWebCaptureTests {
                 });
               } catch (_) {}
             }
+          }
+          const AC = window.AudioContext || window.webkitAudioContext;
+          if (AC && AC.prototype && AC.prototype.createMediaStreamSource) {
+            const origCreateSource = AC.prototype.createMediaStreamSource;
+            AC.prototype.createMediaStreamSource = function (stream) {
+              const node = origCreateSource.call(this, stream);
+              if (typeof window.__scheduleBurst === 'function') {
+                const fn = window.__scheduleBurst;
+                window.__scheduleBurst = null;
+                fn();
+              }
+              return node;
+            };
           }
           if (!navigator.mediaDevices) {
             try { Object.defineProperty(navigator, 'mediaDevices', { value: {}, configurable: true }); } catch (_) {}
@@ -787,15 +803,18 @@ struct KeyboardWebCaptureTests {
             osc.type = 'sine';
             osc.frequency.value = 440;
             const gain = srcCtx.createGain();
-            const t0 = srcCtx.currentTime;
-            gain.gain.setValueAtTime(0.0, t0);
-            gain.gain.setValueAtTime(0.25, t0 + 0.28);
+            gain.gain.setValueAtTime(0.0, srcCtx.currentTime);
             const dest = srcCtx.createMediaStreamDestination();
             osc.connect(gain);
             gain.connect(dest);
             osc.onended = function () { window.__burstDone = true; };
-            osc.start(t0);
-            osc.stop(t0 + 0.28 + 0.13);
+            osc.start();
+            window.__scheduleBurst = function () {
+              const t = srcCtx.currentTime;
+              gain.gain.setValueAtTime(0.0, t);
+              gain.gain.setValueAtTime(0.25, t + 0.20);
+              osc.stop(t + 0.20 + 0.13);
+            };
             const stream = dest.stream;
             stream.getTracks().forEach((t) => {
               const origStop = t.stop.bind(t);
@@ -846,8 +865,8 @@ struct KeyboardWebCaptureTests {
         let gumCalls = try await webView.evaluateJavaScript("window.__gumCalls") as? Int
         #expect(gumCalls == 1)
         let leadingZeros = try countLeadingZeroPCM16Frames(at: result.wavURL)
-        #expect(leadingZeros >= 3_200)
-        #expect(result.durationSeconds >= 0.35)
+        #expect(leadingZeros >= 2_200)
+        #expect(result.durationSeconds >= 0.28)
         #expect(result.maxPeak > 0.1)
         let energy = try AudioWAVWriter.analyzeEnergy(at: result.wavURL)
         #expect(energy.hasAudibleAudio == true)
@@ -860,12 +879,13 @@ struct KeyboardWebCaptureTests {
         defer { host.removeFromSuperview() }
 
         // First stream delivers pure 0.0 gated silence until the 450 ms watchdog triggers recovery;
-        // recovery stream delivers only a finite 130 ms burst of audible 440 Hz tone.
+        // recovery stream delivers only a finite 130 ms burst of audible 440 Hz tone once attached.
         let crossRecoveryGatedScript = """
         (function () {
           const disableWorklet = \(disableAudioWorklet ? "true" : "false");
           window.__gumCalls = 0;
           window.__burstDone = false;
+          window.__scheduleRecoveryBurst = null;
           if (disableWorklet) {
             try { window.AudioWorkletNode = undefined; } catch (_) {}
             if (typeof AudioContext !== 'undefined') {
@@ -876,6 +896,19 @@ struct KeyboardWebCaptureTests {
                 });
               } catch (_) {}
             }
+          }
+          const AC = window.AudioContext || window.webkitAudioContext;
+          if (AC && AC.prototype && AC.prototype.createMediaStreamSource) {
+            const origCreateSource = AC.prototype.createMediaStreamSource;
+            AC.prototype.createMediaStreamSource = function (stream) {
+              const node = origCreateSource.call(this, stream);
+              if (typeof window.__scheduleRecoveryBurst === 'function') {
+                const fn = window.__scheduleRecoveryBurst;
+                window.__scheduleRecoveryBurst = null;
+                fn();
+              }
+              return node;
+            };
           }
           if (!navigator.mediaDevices) {
             try { Object.defineProperty(navigator, 'mediaDevices', { value: {}, configurable: true }); } catch (_) {}
@@ -893,17 +926,18 @@ struct KeyboardWebCaptureTests {
             osc.type = 'sine';
             osc.frequency.value = 440;
             const gain = srcCtx.createGain();
-            const t0 = srcCtx.currentTime;
-            gain.gain.setValueAtTime(callIndex === 1 ? 0.0 : 0.25, t0);
+            gain.gain.setValueAtTime(0.0, srcCtx.currentTime);
             const dest = srcCtx.createMediaStreamDestination();
             osc.connect(gain);
             gain.connect(dest);
+            osc.start();
             if (callIndex === 2) {
               osc.onended = function () { window.__burstDone = true; };
-              osc.start(t0);
-              osc.stop(t0 + 0.13);
-            } else {
-              osc.start(t0);
+              window.__scheduleRecoveryBurst = function () {
+                const t = srcCtx.currentTime;
+                gain.gain.setValueAtTime(0.25, t);
+                osc.stop(t + 0.13);
+              };
             }
             const stream = dest.stream;
             stream.getTracks().forEach((t) => {

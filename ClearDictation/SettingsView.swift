@@ -1187,7 +1187,7 @@ private struct HistoryDetailView: View {
     private func fallbackSummarySection(reason: CleanupFallbackReason) -> some View {
         let heading = item.model == "Apple On-Device (Fallback)"
             ? "Used Apple On-Device · \(reason.displayName)"
-            : "Inserted Raw · \(reason.displayName)"
+            : "Used Raw Transcript · \(reason.displayName)"
         let detail = item.fallbackDetail ?? reason.defaultSummary
         return VStack(alignment: .leading, spacing: 4) {
             HStack(alignment: .firstTextBaseline, spacing: 7) {
