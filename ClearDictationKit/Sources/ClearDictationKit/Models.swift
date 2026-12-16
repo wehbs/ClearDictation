@@ -374,6 +374,9 @@ public struct DictationHistoryItem: Codable, Identifiable, Equatable, Sendable {
     public let transcriptionMs: Int
     public let cleanupMs: Int
     public let cachedInputTokens: Int?
+    public let fallbackReason: CleanupFallbackReason?
+    public let fallbackDetail: String?
+    public let attemptedCloudMs: Int?
 
     public init(
         id: UUID = UUID(),
@@ -385,7 +388,10 @@ public struct DictationHistoryItem: Codable, Identifiable, Equatable, Sendable {
         model: String,
         transcriptionMs: Int,
         cleanupMs: Int,
-        cachedInputTokens: Int? = nil
+        cachedInputTokens: Int? = nil,
+        fallbackReason: CleanupFallbackReason? = nil,
+        fallbackDetail: String? = nil,
+        attemptedCloudMs: Int? = nil
     ) {
         self.id = id
         self.createdAt = createdAt
@@ -397,6 +403,10 @@ public struct DictationHistoryItem: Codable, Identifiable, Equatable, Sendable {
         self.transcriptionMs = transcriptionMs
         self.cleanupMs = cleanupMs
         self.cachedInputTokens = cachedInputTokens
+        self.fallbackReason = fallbackReason
+        let trimmedDetail = fallbackDetail?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.fallbackDetail = (trimmedDetail?.isEmpty == false) ? trimmedDetail : nil
+        self.attemptedCloudMs = attemptedCloudMs
     }
 
     public init(from decoder: Decoder) throws {
@@ -415,6 +425,15 @@ public struct DictationHistoryItem: Codable, Identifiable, Equatable, Sendable {
         self.transcriptionMs = (try? container.decodeIfPresent(Int.self, forKey: .transcriptionMs)) ?? 0
         self.cleanupMs = (try? container.decodeIfPresent(Int.self, forKey: .cleanupMs)) ?? 0
         self.cachedInputTokens = try? container.decodeIfPresent(Int.self, forKey: .cachedInputTokens)
+        if let rawReason = try? container.decodeIfPresent(String.self, forKey: .fallbackReason) {
+            self.fallbackReason = CleanupFallbackReason(rawValue: rawReason)
+        } else {
+            self.fallbackReason = nil
+        }
+        let rawDetail = try? container.decodeIfPresent(String.self, forKey: .fallbackDetail)
+        let trimmedDetail = rawDetail?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.fallbackDetail = (trimmedDetail?.isEmpty == false) ? trimmedDetail : nil
+        self.attemptedCloudMs = try? container.decodeIfPresent(Int.self, forKey: .attemptedCloudMs)
     }
 }
 
@@ -548,6 +567,44 @@ public enum CleanupFallbackReason: String, Codable, Equatable, Sendable {
     case timeout
     case emptyResponse
     case error
+
+    public var displayName: String {
+        switch self {
+        case .offline:
+            "Offline"
+        case .quotaLimitReached:
+            "Limit reached"
+        case .unavailable:
+            "Unavailable"
+        case .guardrailRefusal:
+            "Safety filter"
+        case .timeout:
+            "Timed out"
+        case .emptyResponse:
+            "Empty response"
+        case .error:
+            "Cleanup error"
+        }
+    }
+
+    public var defaultSummary: String {
+        switch self {
+        case .offline:
+            "No internet connection."
+        case .quotaLimitReached:
+            "Cleanup limit reached."
+        case .unavailable:
+            "Cleanup service was unavailable."
+        case .guardrailRefusal:
+            "Safety filter refused this transcript."
+        case .timeout:
+            "Cleanup timed out before responding."
+        case .emptyResponse:
+            "Cleanup returned empty text."
+        case .error:
+            "Cleanup encountered an unexpected error."
+        }
+    }
 }
 
 public struct DictationResult: Sendable, Equatable {
@@ -560,6 +617,7 @@ public struct DictationResult: Sendable, Equatable {
     public let usedOfflineFallback: Bool
     public let cleanupOutcome: CleanupOutcome
     public let fallbackReason: CleanupFallbackReason?
+    public let fallbackDetail: String?
     public let attemptedCloudMs: Int?
 
     public init(
@@ -572,6 +630,7 @@ public struct DictationResult: Sendable, Equatable {
         usedOfflineFallback: Bool = false,
         cleanupOutcome: CleanupOutcome? = nil,
         fallbackReason: CleanupFallbackReason? = nil,
+        fallbackDetail: String? = nil,
         attemptedCloudMs: Int? = nil
     ) {
         self.rawTranscript = rawTranscript
@@ -589,6 +648,8 @@ public struct DictationResult: Sendable, Equatable {
             self.cleanupOutcome = .cleaned
         }
         self.fallbackReason = fallbackReason
+        let trimmedDetail = fallbackDetail?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.fallbackDetail = (trimmedDetail?.isEmpty == false) ? trimmedDetail : nil
         self.attemptedCloudMs = attemptedCloudMs
     }
 }

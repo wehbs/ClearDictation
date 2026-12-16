@@ -57,6 +57,41 @@ public enum AppleOnDeviceCleanupError: LocalizedError, Equatable, Sendable {
     case unavailable(AppleOnDeviceAvailability)
     case recoverableFallback(String)
 
+    public var fallbackReason: CleanupFallbackReason {
+        switch self {
+        case .unavailable:
+            return .unavailable
+        case .recoverableFallback(let reason):
+            if reason.localizedCaseInsensitiveContains("guardrail")
+                || reason.localizedCaseInsensitiveContains("refus")
+                || reason.localizedCaseInsensitiveContains("safety")
+            {
+                return .guardrailRefusal
+            }
+            if reason.localizedCaseInsensitiveContains("timed out")
+                || reason.localizedCaseInsensitiveContains("timeout")
+            {
+                return .timeout
+            }
+            if reason.localizedCaseInsensitiveContains("empty") {
+                return .emptyResponse
+            }
+            if reason.localizedCaseInsensitiveContains("unavailable") {
+                return .unavailable
+            }
+            return .error
+        }
+    }
+
+    public var fallbackDetail: String {
+        switch self {
+        case .unavailable(let status):
+            status.shortStatus
+        case .recoverableFallback(let reason):
+            reason
+        }
+    }
+
     public var errorDescription: String? {
         switch self {
         case .unavailable(let status):

@@ -361,6 +361,7 @@ struct LibraryRowLabel: View {
     let title: String
     let detail: String
     var showsChevron = true
+    var detailLineLimit: Int? = 1
 
     @ScaledMetric(relativeTo: .body) private var minimumHeight: CGFloat = 44
 
@@ -372,6 +373,8 @@ struct LibraryRowLabel: View {
         preview(title)
             .font(.body.weight(.medium))
             .foregroundStyle(AppTheme.textBase)
+            .lineLimit(1)
+            .truncationMode(.tail)
     }
 
     private func twoLines(_ subtitle: String) -> some View {
@@ -380,6 +383,9 @@ struct LibraryRowLabel: View {
             preview(subtitle)
                 .font(.footnote)
                 .foregroundStyle(AppTheme.textMuted)
+                .lineLimit(detailLineLimit)
+                .truncationMode(.tail)
+                .fixedSize(horizontal: false, vertical: detailLineLimit != 1)
         }
     }
 
@@ -395,8 +401,6 @@ struct LibraryRowLabel: View {
                     twoLines(detail)
                 }
             }
-            .lineLimit(1)
-            .truncationMode(.tail)
             .frame(maxWidth: .infinity, alignment: .leading)
 
             if showsChevron {

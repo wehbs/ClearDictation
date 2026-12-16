@@ -757,6 +757,11 @@ final class KeyboardViewModel {
             _ = streamSession.rollbackOnDisappear(on: proxyProvider?())
             hasStreamedPartialText = false
         }
+        // Close any suspended JS AudioContext while idle so app switches / screen locks never leave
+        // a stale CoreAudio graph that feeds digital zeros on the next appearance.
+        if !state.isActiveCapture && !webCapture.isBusy {
+            webCapture.resetAudioContextIfIdle()
+        }
         // Delete any failed retryable WAV as soon as the user leaves this keyboard session so
         // temporary audio is never retained across apps or retried into a different field.
         if !state.isActiveCapture && !state.isProcessing {
@@ -1391,7 +1396,8 @@ final class KeyboardViewModel {
             self.runPipeline(
                 wavURL: captureResult.wavURL,
                 config: activeConfig,
-                sessionID: currentSession
+                sessionID: currentSession,
+                captureMaxPeak: captureResult.maxPeak
             )
         }
     }
@@ -1399,7 +1405,8 @@ final class KeyboardViewModel {
     private func runPipeline(
         wavURL: URL,
         config activeConfig: DictationConfig,
-        sessionID currentSession: UInt64
+        sessionID currentSession: UInt64,
+        captureMaxPeak: Float = 1
     ) {
         pipelineTask?.cancel()
         activeStreamingSession?.rollback(on: proxyProvider?())
@@ -1535,7 +1542,10 @@ final class KeyboardViewModel {
                         model: Self.modelLabel(for: activeConfig, result: result),
                         transcriptionMs: result.transcriptionMs,
                         cleanupMs: result.cleanupMs,
-                        cachedInputTokens: result.cachedInputTokens
+                        cachedInputTokens: result.cachedInputTokens,
+                        fallbackReason: result.usedOfflineFallback ? result.fallbackReason : nil,
+                        fallbackDetail: result.usedOfflineFallback ? result.fallbackDetail : nil,
+                        attemptedCloudMs: result.usedOfflineFallback ? result.attemptedCloudMs : nil
                     )
                     self.settingsStore.appendHistory(historyItem)
                 }
@@ -1571,8 +1581,16 @@ final class KeyboardViewModel {
                 } else {
                     self.clearRetryableAudio()
                 }
+                let errorMessage: String
+                if let pipelineError = error as? DictationPipelineError,
+                   pipelineError == .emptyTranscript,
+                   captureMaxPeak == 0 {
+                    errorMessage = "Microphone received silence — try again"
+                } else {
+                    errorMessage = Self.userFriendlyError(error)
+                }
                 self.showTransientError(
-                    Self.userFriendlyError(error),
+                    errorMessage,
                     duration: isRetryable ? nil : 4.5
                 )
             }
@@ -1678,7 +1696,7 @@ final class KeyboardViewModel {
             switch openAIError {
             case .missingAPIKey, .invalidAPIKey, .quotaExceeded:
                 return false
-            case .rateLimited, .offline, .timedOut, .emptyResponse, .httpError, .networkError:
+            case .rateLimited, .offline, .timedOut, .emptyResponse, .streamError, .httpError, .networkError:
                 return true
             }
         }

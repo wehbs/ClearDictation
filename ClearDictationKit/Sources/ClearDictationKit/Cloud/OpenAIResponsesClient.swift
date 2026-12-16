@@ -10,6 +10,7 @@ public enum OpenAIClientError: LocalizedError, Equatable, Sendable {
     case offline
     case timedOut
     case emptyResponse
+    case streamError(String)
     case httpError(Int, String)
     case networkError(String)
 
@@ -29,6 +30,8 @@ public enum OpenAIClientError: LocalizedError, Equatable, Sendable {
             "OpenAI request timed out — tap Retry."
         case .emptyResponse:
             "OpenAI returned empty text."
+        case .streamError(let detail):
+            detail.isEmpty ? "OpenAI failed to complete the request." : "OpenAI error: \(detail)"
         case .httpError(let code, let detail):
             detail.isEmpty ? "OpenAI error (HTTP \(code))." : "OpenAI error (\(code)): \(detail)"
         case .networkError(let detail):
@@ -40,7 +43,7 @@ public enum OpenAIClientError: LocalizedError, Equatable, Sendable {
         switch self {
         case .missingAPIKey, .invalidAPIKey, .quotaExceeded:
             true
-        case .rateLimited, .offline, .timedOut, .emptyResponse, .httpError, .networkError:
+        case .rateLimited, .offline, .timedOut, .emptyResponse, .streamError, .httpError, .networkError:
             false
         }
     }
@@ -52,7 +55,32 @@ public enum OpenAIClientError: LocalizedError, Equatable, Sendable {
         case .timedOut: .timeout
         case .emptyResponse: .emptyResponse
         case .missingAPIKey, .invalidAPIKey: .unavailable
-        case .httpError, .networkError: .error
+        case .streamError, .httpError, .networkError: .error
+        }
+    }
+
+    var fallbackDetail: String {
+        switch self {
+        case .missingAPIKey:
+            "OpenAI API key not set."
+        case .invalidAPIKey:
+            "OpenAI rejected your API key."
+        case .quotaExceeded:
+            "OpenAI API quota reached."
+        case .rateLimited:
+            "OpenAI rate limit reached."
+        case .offline:
+            "No internet connection."
+        case .timedOut:
+            "OpenAI request timed out."
+        case .emptyResponse:
+            "OpenAI returned empty text."
+        case .streamError(let detail):
+            detail.isEmpty ? "OpenAI failed to complete the request." : "OpenAI error: \(detail)"
+        case .httpError(let code, let detail):
+            detail.isEmpty ? "OpenAI error (HTTP \(code))." : "OpenAI error (\(code)): \(detail)"
+        case .networkError(let detail):
+            detail.isEmpty ? "Network error reaching OpenAI." : detail
         }
     }
 }
@@ -341,16 +369,38 @@ public enum OpenAIResponsesClient {
 
     // MARK: - SSE Streaming Engine
 
-    static func parseSSEEventData(_ dataString: String) -> (delta: String?, completedText: String?, cachedTokens: Int?, errorMessage: String?) {
+    struct SSEEvent: Sendable, Equatable {
+        let delta: String?
+        let completedText: String?
+        let cachedTokens: Int?
+        let errorMessage: String?
+        let error: OpenAIClientError?
+
+        static let empty = SSEEvent(
+            delta: nil,
+            completedText: nil,
+            cachedTokens: nil,
+            errorMessage: nil,
+            error: nil
+        )
+    }
+
+    static func parseSSEEventData(_ dataString: String) -> SSEEvent {
         guard let jsonData = dataString.data(using: .utf8),
               let event = try? JSONSerialization.jsonObject(with: jsonData) as? [String: Any],
               let type = event["type"] as? String else {
-            return (nil, nil, nil, nil)
+            return .empty
         }
 
         switch type {
         case "response.output_text.delta":
-            return (event["delta"] as? String, nil, nil, nil)
+            return SSEEvent(
+                delta: event["delta"] as? String,
+                completedText: nil,
+                cachedTokens: nil,
+                errorMessage: nil,
+                error: nil
+            )
 
         case "response.completed":
             var text = ""
@@ -373,22 +423,42 @@ public enum OpenAIResponsesClient {
                     }
                 }
             }
-            return (nil, text.isEmpty ? nil : text, cachedTokens, nil)
+            return SSEEvent(
+                delta: nil,
+                completedText: text.isEmpty ? nil : text,
+                cachedTokens: cachedTokens,
+                errorMessage: nil,
+                error: nil
+            )
 
         case "error", "response.failed":
-            if let err = event["error"] as? [String: Any],
-               let msg = err["message"] as? String {
-                return (nil, nil, nil, msg)
-            }
-            if let resp = event["response"] as? [String: Any],
-               let err = resp["error"] as? [String: Any],
-               let msg = err["message"] as? String {
-                return (nil, nil, nil, msg)
-            }
-            return (nil, nil, nil, "OpenAI failed to complete the request.")
+            let nestedError: [String: Any]? =
+                (event["error"] as? [String: Any])
+                ?? ((event["response"] as? [String: Any])?["error"] as? [String: Any])
+            let message = ((nestedError?["message"] as? String) ?? (event["message"] as? String) ?? "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let code = ((nestedError?["code"] as? String) ?? (event["code"] as? String) ?? "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            // Read `type` only from a nested error object; top-level `event["type"]` is the SSE event name.
+            let errorType = ((nestedError?["type"] as? String) ?? "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let displayMessage = message.isEmpty ? "OpenAI failed to complete the request." : message
+            let classified = classifyAPIError(
+                statusCode: nil,
+                code: code,
+                type: errorType,
+                message: message
+            )
+            return SSEEvent(
+                delta: nil,
+                completedText: nil,
+                cachedTokens: nil,
+                errorMessage: displayMessage,
+                error: classified
+            )
 
         default:
-            return (nil, nil, nil, nil)
+            return .empty
         }
     }
 
@@ -461,8 +531,8 @@ public enum OpenAIResponsesClient {
                 if payloadStr.isEmpty || payloadStr == "[DONE]" { continue }
 
                 let parsed = parseSSEEventData(payloadStr)
-                if let errMsg = parsed.errorMessage {
-                    throw OpenAIClientError.httpError(500, errMsg)
+                if let sseError = parsed.error {
+                    throw sseError
                 }
                 if let delta = parsed.delta, !delta.isEmpty {
                     accumulated += delta
@@ -530,23 +600,86 @@ public enum OpenAIResponsesClient {
     private static func parseHTTPError(statusCode: Int, body: Data) -> OpenAIClientError {
         var message = ""
         var code = ""
+        var type = ""
         if let json = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
            let err = json["error"] as? [String: Any] {
             message = (err["message"] as? String) ?? ""
             code = (err["code"] as? String) ?? ""
+            type = (err["type"] as? String) ?? ""
         }
-        let lowered = (message + " " + code).lowercased()
-        switch statusCode {
-        case 401:
-            return .invalidAPIKey
-        case 429:
-            if lowered.contains("insufficient_quota") || lowered.contains("quota") || lowered.contains("billing") {
+        return classifyAPIError(statusCode: statusCode, code: code, type: type, message: message)
+    }
+
+    private static func classifyAPIError(
+        statusCode: Int?,
+        code: String,
+        type: String,
+        message: String
+    ) -> OpenAIClientError {
+        let lowerCode = code.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let lowerType = type.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let trimmed = message.trimmingCharacters(in: .whitespacesAndNewlines)
+        let lowerMessage = trimmed.lowercased()
+        let sanitized = trimmed.count > 160 ? String(trimmed.prefix(160)) + "…" : trimmed
+
+        // 1. Prioritize explicit structured API error codes/types over free-text message heuristics.
+        if !lowerCode.isEmpty {
+            switch lowerCode {
+            case "invalid_api_key", "incorrect_api_key", "authentication_error":
+                return .invalidAPIKey
+            case "insufficient_quota", "billing_hard_limit_reached", "quota_exceeded":
                 return .quotaExceeded
+            case "rate_limit_exceeded", "too_many_requests":
+                return .rateLimited
+            case "server_error", "internal_error", "model_error", "invalid_request_error":
+                if let statusCode {
+                    return .httpError(statusCode, sanitized)
+                }
+                return .streamError(sanitized)
+            default:
+                break
             }
+        }
+
+        if !lowerType.isEmpty {
+            switch lowerType {
+            case "authentication_error":
+                return .invalidAPIKey
+            case "insufficient_quota":
+                return .quotaExceeded
+            case "rate_limit_error":
+                if lowerMessage.contains("quota") || lowerMessage.contains("billing") {
+                    return .quotaExceeded
+                }
+                return .rateLimited
+            default:
+                break
+            }
+        }
+
+        // 2. Fall back to HTTP status code and message heuristics when no recognized structured code exists.
+        if statusCode == 401
+            || lowerMessage.contains("invalid api key")
+            || lowerMessage.contains("incorrect api key")
+        {
+            return .invalidAPIKey
+        }
+        if (statusCode == nil || statusCode == 429)
+            && (lowerMessage.contains("insufficient_quota")
+                || lowerMessage.contains("quota")
+                || lowerMessage.contains("billing"))
+        {
+            return .quotaExceeded
+        }
+        if statusCode == 429
+            || (statusCode == nil && lowerMessage.contains("rate limit"))
+        {
             return .rateLimited
-        default:
-            let sanitized = message.count > 160 ? String(message.prefix(160)) + "…" : message
+        }
+
+        if let statusCode {
             return .httpError(statusCode, sanitized)
         }
+        return .streamError(sanitized)
     }
 }

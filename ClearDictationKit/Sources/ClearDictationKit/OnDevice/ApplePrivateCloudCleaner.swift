@@ -93,10 +93,14 @@ public enum ApplePrivateCloudCleanupError: LocalizedError, Equatable, Sendable {
             if reason.localizedCaseInsensitiveContains("internet") || reason.localizedCaseInsensitiveContains("offline") {
                 return .offline
             }
-            if reason.localizedCaseInsensitiveContains("daily limit") || reason.localizedCaseInsensitiveContains("quota") {
+            if reason.localizedCaseInsensitiveContains("daily limit")
+                || reason.localizedCaseInsensitiveContains("quota")
+                || reason.localizedCaseInsensitiveContains("rate limit")
+            {
                 return .quotaLimitReached
             }
             if reason.localizedCaseInsensitiveContains("timed out")
+                || reason.localizedCaseInsensitiveContains("timeout")
                 || reason.localizedCaseInsensitiveContains("stalled")
                 || reason.localizedCaseInsensitiveContains("time limit")
             {
@@ -109,6 +113,15 @@ public enum ApplePrivateCloudCleanupError: LocalizedError, Equatable, Sendable {
                 return .unavailable
             }
             return .error
+        }
+    }
+
+    public var fallbackDetail: String {
+        switch self {
+        case .unavailable(let status):
+            status.shortStatus
+        case .recoverableFallback(let reason):
+            reason
         }
     }
 

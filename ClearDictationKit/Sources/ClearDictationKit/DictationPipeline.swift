@@ -23,6 +23,8 @@ public struct DictationPipeline: Sendable {
     public typealias OpenAICleaner = @Sendable (String, DictationConfig) async throws -> (text: String, cachedTokens: Int?)
     public typealias OpenAIAudioTranscriber = @Sendable (URL, DictationConfig) async throws -> (text: String, cachedTokens: Int?)
 
+    private static let logger = Logger(subsystem: "wehbellc.ClearDictation", category: "Pipeline")
+
     public init() {}
 
     public func cleanupTranscript(
@@ -145,11 +147,20 @@ public struct DictationPipeline: Sendable {
                         onStage: onStage,
                         localCleaner: localCleaner,
                         fallbackReason: .offline,
+                        fallbackDetail: "No internet connection.",
                         attemptedCloudMs: nil
                     )
                 }
-                switch ApplePrivateCloudCleaner.availability() {
-                case .quotaLimitReached:
+                let pccAvailability = ApplePrivateCloudCleaner.availability()
+                switch pccAvailability {
+                case .quotaLimitReached(let resetDate):
+                    let detail: String
+                    if let resetDate {
+                        let formatted = resetDate.formatted(date: .omitted, time: .shortened)
+                        detail = "Private Cloud daily limit reached (resets around \(formatted))."
+                    } else {
+                        detail = "Private Cloud daily limit reached."
+                    }
                     return try await offlineCleanupFallback(
                         rawTranscript: trimmedRaw,
                         config: config,
@@ -159,6 +170,7 @@ public struct DictationPipeline: Sendable {
                         onStage: onStage,
                         localCleaner: localCleaner,
                         fallbackReason: .quotaLimitReached,
+                        fallbackDetail: detail,
                         attemptedCloudMs: nil
                     )
                 case .deviceNotEligible, .requiresIOS27:
@@ -171,6 +183,7 @@ public struct DictationPipeline: Sendable {
                         onStage: onStage,
                         localCleaner: localCleaner,
                         fallbackReason: .unavailable,
+                        fallbackDetail: pccAvailability.shortStatus,
                         attemptedCloudMs: nil
                     )
                 case .systemNotReady:
@@ -184,6 +197,7 @@ public struct DictationPipeline: Sendable {
                             onStage: onStage,
                             localCleaner: localCleaner,
                             fallbackReason: .unavailable,
+                            fallbackDetail: AppleOnDeviceAvailability.appleIntelligenceNotEnabled.shortStatus,
                             attemptedCloudMs: nil
                         )
                     }
@@ -250,6 +264,7 @@ public struct DictationPipeline: Sendable {
                         onStage: onStage,
                         localCleaner: localCleaner,
                         fallbackReason: .emptyResponse,
+                        fallbackDetail: "Private Cloud returned empty text.",
                         attemptedCloudMs: cloudElapsedMs
                     )
                 }
@@ -289,24 +304,29 @@ public struct DictationPipeline: Sendable {
                     localCleaner: localCleaner,
                     allowOnDeviceForGuardrail: error.isGuardrailRefusal,
                     fallbackReason: error.fallbackReason,
+                    fallbackDetail: error.fallbackDetail,
                     attemptedCloudMs: cloudElapsedMs
                 )
             }
 
         case .appleIntelligence:
-            if localCleaner == nil, !AppleOnDeviceCleaner.availability().isAvailable {
-                return DictationResult(
-                    rawTranscript: trimmedRaw,
-                    cleanedText: trimmedRaw,
-                    transcriptionEngine: actualEngine,
-                    transcriptionMs: transcriptionMs,
-                    cleanupMs: 0,
-                    cachedInputTokens: nil,
-                    usedOfflineFallback: true,
-                    cleanupOutcome: .rawFallback,
-                    fallbackReason: .unavailable,
-                    attemptedCloudMs: nil
-                )
+            if localCleaner == nil {
+                let onDeviceAvailability = AppleOnDeviceCleaner.availability()
+                if !onDeviceAvailability.isAvailable {
+                    return DictationResult(
+                        rawTranscript: trimmedRaw,
+                        cleanedText: trimmedRaw,
+                        transcriptionEngine: actualEngine,
+                        transcriptionMs: transcriptionMs,
+                        cleanupMs: 0,
+                        cachedInputTokens: nil,
+                        usedOfflineFallback: true,
+                        cleanupOutcome: .rawFallback,
+                        fallbackReason: .unavailable,
+                        fallbackDetail: Self.normalizedFallbackDetail(onDeviceAvailability.shortStatus),
+                        attemptedCloudMs: nil
+                    )
+                }
             }
             onStage?(.cleaningUp)
             let cleanupStart = ContinuousClock.now
@@ -334,6 +354,7 @@ public struct DictationPipeline: Sendable {
                     usedOfflineFallback: isEmpty,
                     cleanupOutcome: isEmpty ? .rawFallback : .cleaned,
                     fallbackReason: isEmpty ? .emptyResponse : nil,
+                    fallbackDetail: isEmpty ? "On-device model returned empty text." : nil,
                     attemptedCloudMs: nil
                 )
             } catch let error as AppleOnDeviceCleanupError {
@@ -349,7 +370,8 @@ public struct DictationPipeline: Sendable {
                         cachedInputTokens: nil,
                         usedOfflineFallback: true,
                         cleanupOutcome: .rawFallback,
-                        fallbackReason: .error,
+                        fallbackReason: error.fallbackReason,
+                        fallbackDetail: Self.normalizedFallbackDetail(error.fallbackDetail),
                         attemptedCloudMs: nil
                     )
                 case .unavailable:
@@ -365,6 +387,7 @@ public struct DictationPipeline: Sendable {
                         usedOfflineFallback: true,
                         cleanupOutcome: .rawFallback,
                         fallbackReason: .unavailable,
+                        fallbackDetail: Self.normalizedFallbackDetail(error.fallbackDetail),
                         attemptedCloudMs: nil
                     )
                 }
@@ -385,6 +408,7 @@ public struct DictationPipeline: Sendable {
                         onStage: onStage,
                         localCleaner: localCleaner,
                         fallbackReason: .offline,
+                        fallbackDetail: "No internet connection.",
                         attemptedCloudMs: nil
                     )
                 }
@@ -446,6 +470,7 @@ public struct DictationPipeline: Sendable {
                         onStage: onStage,
                         localCleaner: localCleaner,
                         fallbackReason: .emptyResponse,
+                        fallbackDetail: "OpenAI returned empty text.",
                         attemptedCloudMs: cloudElapsedMs
                     )
                 }
@@ -490,6 +515,7 @@ public struct DictationPipeline: Sendable {
                     onStage: onStage,
                     localCleaner: localCleaner,
                     fallbackReason: openAIError.fallbackReason,
+                    fallbackDetail: openAIError.fallbackDetail,
                     attemptedCloudMs: cloudElapsedMs
                 )
             } catch {
@@ -510,6 +536,7 @@ public struct DictationPipeline: Sendable {
                     onStage: onStage,
                     localCleaner: localCleaner,
                     fallbackReason: .error,
+                    fallbackDetail: error.localizedDescription,
                     attemptedCloudMs: cloudElapsedMs
                 )
             }
@@ -544,20 +571,27 @@ public struct DictationPipeline: Sendable {
         localCleaner: LocalCleaner?,
         allowOnDeviceForGuardrail: Bool = false,
         fallbackReason: CleanupFallbackReason,
+        fallbackDetail: String? = nil,
         attemptedCloudMs: Int?
     ) async throws -> DictationResult {
         try Task.checkCancellation()
+
+        var secondaryFailureNote: String?
 
         if config.fallbackToAppleOnDeviceCleanup || allowOnDeviceForGuardrail {
             let cleanerClosure: LocalCleaner?
             if let localCleaner {
                 cleanerClosure = localCleaner
-            } else if AppleOnDeviceCleaner.availability().isAvailable {
-                cleanerClosure = { transcript, cfg in
-                    try await AppleOnDeviceCleaner.clean(transcript, config: cfg, cursorContext: cursorContext)
-                }
             } else {
-                cleanerClosure = nil
+                let localAvailability = AppleOnDeviceCleaner.availability()
+                if localAvailability.isAvailable {
+                    cleanerClosure = { transcript, cfg in
+                        try await AppleOnDeviceCleaner.clean(transcript, config: cfg, cursorContext: cursorContext)
+                    }
+                } else {
+                    cleanerClosure = nil
+                    secondaryFailureNote = "On-device fallback unavailable (\(localAvailability.shortStatus))."
+                }
             }
 
             if let cleanerClosure {
@@ -577,13 +611,17 @@ public struct DictationPipeline: Sendable {
                             usedOfflineFallback: true,
                             cleanupOutcome: .onDeviceFallback,
                             fallbackReason: fallbackReason,
+                            fallbackDetail: Self.normalizedFallbackDetail(fallbackDetail),
                             attemptedCloudMs: attemptedCloudMs
                         )
                     }
+                    secondaryFailureNote = "On-device fallback returned empty text."
                 } catch is CancellationError {
                     throw CancellationError()
+                } catch let onDeviceError as AppleOnDeviceCleanupError {
+                    secondaryFailureNote = "On-device fallback failed (\(onDeviceError.fallbackDetail))."
                 } catch {
-                    // Fall through to raw local transcript.
+                    secondaryFailureNote = "On-device fallback failed (\(error.localizedDescription))."
                 }
             }
         }
@@ -599,8 +637,40 @@ public struct DictationPipeline: Sendable {
             usedOfflineFallback: true,
             cleanupOutcome: .rawFallback,
             fallbackReason: fallbackReason,
+            fallbackDetail: Self.combineFallbackDetail(primary: fallbackDetail, secondary: secondaryFailureNote),
             attemptedCloudMs: attemptedCloudMs
         )
+    }
+
+    private static let maxFallbackDetailCharacters = 240
+
+    private static func normalizedFallbackDetail(_ raw: String?) -> String? {
+        guard let raw else { return nil }
+        let collapsed = raw
+            .components(separatedBy: .whitespacesAndNewlines)
+            .filter { !$0.isEmpty }
+            .joined(separator: " ")
+        guard !collapsed.isEmpty else { return nil }
+        guard collapsed.count > maxFallbackDetailCharacters else {
+            return collapsed
+        }
+        return String(collapsed.prefix(maxFallbackDetailCharacters - 1)) + "…"
+    }
+
+    private static func combineFallbackDetail(primary: String?, secondary: String?) -> String? {
+        let cleanPrimary = normalizedFallbackDetail(primary)
+        let cleanSecondary = normalizedFallbackDetail(secondary)
+        switch (cleanPrimary, cleanSecondary) {
+        case (let first?, let second?):
+            let separator = first.hasSuffix(".") || first.hasSuffix("!") || first.hasSuffix("?") ? " " : ". "
+            return normalizedFallbackDetail(first + separator + second)
+        case (let first?, nil):
+            return first
+        case (nil, let second?):
+            return second
+        case (nil, nil):
+            return nil
+        }
     }
 
     /// Releases any cached batch `CohereNanoRuntime` held by `DictationPipeline.defaultLocalTranscribe`
@@ -726,6 +796,9 @@ public struct DictationPipeline: Sendable {
             throw DictationPipelineError.emptyAudio
         }
         guard energy.hasAudibleAudio else {
+            Self.logger.notice(
+                "validateAudibleWAV rejected clip: samples=\(energy.sampleCount, privacy: .public) peak=\(energy.peak, format: .fixed(precision: 5), privacy: .public) maxRMS=\(energy.maxWindowRMS, format: .fixed(precision: 5), privacy: .public)"
+            )
             throw DictationPipelineError.emptyTranscript
         }
     }
