@@ -348,6 +348,7 @@ nav [aria-current="page"] {color: white; text-decoration: underline; text-underl
     padding: 8px 21px 26px; gap: 0; background: var(--black); border-bottom: 1px solid #FFFFFF21;
     box-shadow: 0 22px 36px #0003;
   }
+  [data-release="live"] .menu[hidden] + nav,
   .menu:not([hidden])[aria-expanded="false"] + nav {display: none}
   .menu:not([hidden]) + nav a {font-size: 1.05rem; display: block; padding: 13px 0}
   [data-release="live"] .menu {font-size: 0; gap: 0; padding-left: 15px; margin-left: 0; width: 34px}
