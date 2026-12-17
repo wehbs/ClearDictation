@@ -398,19 +398,28 @@ final class AppViewModel {
 
     // MARK: - Persistence
 
-    func saveConfig() {
+    func saveConfig(explicitlyChangedCleanup: Bool = false) {
         configSaveTask?.cancel()
         configSaveTask = nil
-        guard config != lastPersistedConfig else { return }
-        // 3-way merge keyboard-mutable preferences (style & language) against disk so editing
-        // Dictionary/History/Settings in-app never clobbers changes made in the keyboard extension.
+        guard explicitlyChangedCleanup || config != lastPersistedConfig else { return }
+        // 3-way merge keyboard-mutable preferences (style, language, & cleanup provider pair) against disk
+        // so editing Dictionary/History/Settings in-app never clobbers changes made in the keyboard extension.
         var merged = config
         let diskConfig = settingsStore.loadConfig()
+        let appEditedCleanup = explicitlyChangedCleanup
+            || merged.provider != lastPersistedConfig.provider
+            || merged.lastActiveProvider != lastPersistedConfig.lastActiveProvider
+        let diskEditedCleanup = diskConfig.provider != lastPersistedConfig.provider
+            || diskConfig.lastActiveProvider != lastPersistedConfig.lastActiveProvider
         if merged.style == lastPersistedConfig.style && diskConfig.style != lastPersistedConfig.style {
             merged.style = diskConfig.style
         }
         if merged.language == lastPersistedConfig.language && diskConfig.language != lastPersistedConfig.language {
             merged.language = diskConfig.language
+        }
+        if !appEditedCleanup && diskEditedCleanup {
+            merged.provider = diskConfig.provider
+            merged.lastActiveProvider = diskConfig.lastActiveProvider
         }
         lastPersistedConfig = merged
         if config != merged {
@@ -443,20 +452,69 @@ final class AppViewModel {
         announce("Speech: \(engine.shortName)")
     }
 
+    private func syncCleanupFromDiskIfUnedited() {
+        let disk = settingsStore.loadConfig()
+        let appEditedCleanup = config.provider != lastPersistedConfig.provider
+            || config.lastActiveProvider != lastPersistedConfig.lastActiveProvider
+        if !appEditedCleanup {
+            if disk.provider != config.provider || disk.lastActiveProvider != config.lastActiveProvider {
+                config.provider = disk.provider
+                config.lastActiveProvider = disk.lastActiveProvider
+                lastPersistedConfig.provider = disk.provider
+                lastPersistedConfig.lastActiveProvider = disk.lastActiveProvider
+            }
+        }
+    }
+
     func selectProvider(_ newProvider: CleanupProvider) {
+        syncCleanupFromDiskIfUnedited()
         guard config.provider != newProvider else { return }
         config.provider = newProvider
-        saveConfig()
+        saveConfig(explicitlyChangedCleanup: true)
         triggerLightHaptic()
         announce("Cleanup: \(newProvider.displayName)")
     }
 
-    func selectStyle(_ style: DictationStyle) {
-        guard config.style != style else { return }
-        config.style = style
-        saveConfig()
+    /// Updates the remembered active cleanup provider from Settings. When cleanup is currently enabled,
+    /// switches immediately; when cleanup is off, updates `lastActiveProvider` without turning cleanup on.
+    func selectActiveProvider(_ newProvider: CleanupProvider) {
+        guard newProvider != .off else {
+            setCleanupEnabled(false)
+            return
+        }
+        syncCleanupFromDiskIfUnedited()
+        if config.isCleanupEnabled {
+            guard config.provider != newProvider else { return }
+            config.provider = newProvider
+        } else {
+            guard config.lastActiveProvider != newProvider else { return }
+            config.lastActiveProvider = newProvider
+        }
+        saveConfig(explicitlyChangedCleanup: true)
         triggerLightHaptic()
-        announce("Style: \(style.displayName)")
+        announce("Cleanup provider: \(newProvider.displayName)")
+    }
+
+    func selectStyle(_ style: DictationStyle) {
+        syncCleanupFromDiskIfUnedited()
+        let wasOff = !config.isCleanupEnabled
+        guard wasOff || config.style != style else { return }
+        if wasOff {
+            config.setCleanupEnabled(true)
+        }
+        config.style = style
+        saveConfig(explicitlyChangedCleanup: wasOff)
+        triggerLightHaptic()
+        announce(wasOff ? "Cleanup on, Style: \(style.displayName)" : "Style: \(style.displayName)")
+    }
+
+    func setCleanupEnabled(_ enabled: Bool) {
+        syncCleanupFromDiskIfUnedited()
+        guard config.isCleanupEnabled != enabled else { return }
+        config.setCleanupEnabled(enabled)
+        saveConfig(explicitlyChangedCleanup: true)
+        triggerLightHaptic()
+        announce(enabled ? "Cleanup: \(config.provider.displayName)" : "Cleanup: Off")
     }
 
     private func triggerLightHaptic() {

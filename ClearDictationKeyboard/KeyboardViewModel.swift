@@ -147,16 +147,103 @@ final class KeyboardViewModel {
         DictationLanguage.resolved(from: config.language)
     }
 
+    var isCleanupEnabled: Bool {
+        config.isCleanupEnabled
+    }
+
+    func cancelPendingAutoStart() {
+        cancelAutoStart()
+    }
+
+    func toggleCleanup() {
+        setCleanupEnabled(!config.isCleanupEnabled)
+    }
+
+    func setCleanupEnabled(_ enabled: Bool) {
+        cancelAutoStart()
+        guard setupIssue == nil, !state.isActiveCapture, !state.isProcessing else { return }
+        var updated = settingsStore.loadConfig()
+        let priorProvider = updated.provider
+
+        if enabled {
+            let targetProvider = updated.resolvedActiveProvider
+            if targetProvider.isOpenAI && shouldCheckOpenAIKey && !openAIKeyChecker() {
+                triggerNotification(.warning)
+                showTransientError("Add an OpenAI API key in Clear Dictation Settings", duration: 4.0)
+                return
+            }
+        }
+
+        updated.setCleanupEnabled(enabled)
+        guard updated.provider != config.provider
+                || updated.lastActiveProvider != config.lastActiveProvider
+                || updated.provider != priorProvider else {
+            return
+        }
+        let wasDirectAudio = config.provider.usesDirectAudio
+        let hadPCC = config.provider == .applePrivateCloud || priorProvider == .applePrivateCloud
+        settingsStore.saveConfig(updated)
+        config = updated
+        if hadPCC || updated.provider == .applePrivateCloud {
+            privateCloudCacheClearer()
+        }
+        if wasDirectAudio && !updated.provider.usesDirectAudio {
+            prewarmCaptureAndLocalSTT(hasFullAccess: hasFullAccess, requireVisible: true)
+        }
+        syncSharedWarmupInProgress()
+
+        if !updated.provider.usesDirectAudio,
+           updated.transcriptionEngine == .cohereNano,
+           shouldCheckLocalSpeechModelInstalled,
+           !cohereModelInstalledChecker() {
+            triggerNotification(.warning)
+            showTransientError("Download Cohere Nano or switch to Apple Speech in Settings", duration: 4.5)
+            return
+        }
+
+        triggerImpact(.light)
+        UIAccessibility.post(
+            notification: .announcement,
+            argument: updated.isCleanupEnabled
+                ? "Cleanup on, \(updated.provider.displayName), \(updated.style.displayName)"
+                : "Cleanup off"
+        )
+    }
+
     func selectStyle(_ style: DictationStyle) {
         cancelAutoStart()
         guard setupIssue == nil, !state.isActiveCapture, !state.isProcessing else { return }
-        guard config.style != style else { return }
         var updated = settingsStore.loadConfig()
+        let wasOff = !updated.isCleanupEnabled
+        let priorEnabled = config.isCleanupEnabled
+        guard wasOff || !priorEnabled || config.style != style || updated.style != style else { return }
+
+        if wasOff {
+            let targetProvider = updated.resolvedActiveProvider
+            if targetProvider.isOpenAI && shouldCheckOpenAIKey && !openAIKeyChecker() {
+                triggerNotification(.warning)
+                showTransientError("Add an OpenAI API key in Clear Dictation Settings", duration: 4.0)
+                return
+            }
+            updated.setCleanupEnabled(true)
+        }
+
+        let wasDirectAudio = config.provider.usesDirectAudio
         updated.style = style
         settingsStore.saveConfig(updated)
         config = updated
         privateCloudCacheClearer()
+        if wasDirectAudio && !updated.provider.usesDirectAudio {
+            prewarmCaptureAndLocalSTT(hasFullAccess: hasFullAccess, requireVisible: true)
+        }
+        syncSharedWarmupInProgress()
         triggerImpact(.light)
+        if wasOff || !priorEnabled {
+            UIAccessibility.post(
+                notification: .announcement,
+                argument: "Cleanup on, \(updated.provider.displayName), \(style.displayName)"
+            )
+        }
     }
 
     func selectLanguage(_ language: DictationLanguage) {
@@ -182,6 +269,11 @@ final class KeyboardViewModel {
     private let openAIAudioTranscriber: DictationPipeline.OpenAIAudioTranscriber?
     private let privateCloudPrewarmer: @Sendable (DictationConfig) -> Void
     private let privateCloudCacheClearer: @Sendable () -> Void
+    private let openAIKeyChecker: @Sendable () -> Bool
+    private let shouldCheckOpenAIKey: Bool
+    private let cohereModelInstalledChecker: @Sendable () -> Bool
+    private let shouldCheckLocalSpeechModelInstalled: Bool
+    private let localSTTWarmupHandler: (@MainActor (TranscriptionEngine) -> Void)?
     private let autoStartDelay: Duration
 
     @ObservationIgnored private var proxyProvider: (() -> UITextDocumentProxy?)?
@@ -413,6 +505,9 @@ final class KeyboardViewModel {
         privateCloudCacheClearer: @escaping @Sendable () -> Void = {
             ApplePrivateCloudCleaner.clearPrewarmedSession()
         },
+        openAIKeyChecker: (@Sendable () -> Bool)? = nil,
+        cohereModelInstalledChecker: (@Sendable () -> Bool)? = nil,
+        localSTTWarmupHandler: (@MainActor (TranscriptionEngine) -> Void)? = nil,
         autoStartDelay: Duration = .zero,
         retryableAudioTTL: Duration = .seconds(30),
         idleWarmupHintDelay: Duration = .milliseconds(1500)
@@ -441,6 +536,11 @@ final class KeyboardViewModel {
         self.openAIAudioTranscriber = openAIAudioTranscriber
         self.privateCloudPrewarmer = privateCloudPrewarmer
         self.privateCloudCacheClearer = privateCloudCacheClearer
+        self.openAIKeyChecker = openAIKeyChecker ?? { SharedKeychain.shared.hasOpenAIAPIKey() }
+        self.shouldCheckOpenAIKey = openAIKeyChecker != nil || (openAICleaner == nil && openAIAudioTranscriber == nil)
+        self.cohereModelInstalledChecker = cohereModelInstalledChecker ?? { CohereNanoModelStore.installed() != nil }
+        self.shouldCheckLocalSpeechModelInstalled = cohereModelInstalledChecker != nil || self.usesDefaultLocalSTTRunner
+        self.localSTTWarmupHandler = localSTTWarmupHandler
         self.autoStartDelay = autoStartDelay
         self.config = settingsStore.loadConfig()
         self.heldDictation = settingsStore.loadHeldDictation()
@@ -607,24 +707,34 @@ final class KeyboardViewModel {
         syncSharedWarmupInProgress()
     }
 
+    private func invokeLocalSTTWarmup(for engine: TranscriptionEngine) {
+        if let localSTTWarmupHandler {
+            localSTTWarmupHandler(engine)
+        } else {
+            KeyboardLocalSTTRunner.shared.warmUpIfNeeded(for: engine)
+        }
+    }
+
     private func prewarmCaptureAndLocalSTT(
         hasFullAccess: Bool,
         requireVisible: Bool
     ) {
         let engine = config.transcriptionEngine
-        let shouldWarmLocalSTT = usesDefaultLocalSTTRunner && !config.provider.usesDirectAudio
+        let shouldWarmLocalSTT = (usesDefaultLocalSTTRunner || localSTTWarmupHandler != nil)
+            && !config.provider.usesDirectAudio
         guard shouldWarmLocalSTT else {
             isPendingColdWarmup = false
             webCapture.prewarmIfPermitted(hasFullAccess: hasFullAccess, onReady: nil)
             return
         }
-        if hasFullAccess,
+        if localSTTWarmupHandler == nil,
+           hasFullAccess,
            engine == .cohereNano,
            KeyboardLocalSTTRunner.shared.willPerformColdCohereWarmup() {
             // Cold E5RT compilation spikes temporary compiler RAM; defer WKWebView prewarm
             // until the compile completes so the two never overlap peak memory.
             isPendingColdWarmup = false
-            KeyboardLocalSTTRunner.shared.warmUpIfNeeded(for: engine)
+            invokeLocalSTTWarmup(for: engine)
             if !KeyboardLocalSTTRunner.shared.isLoadingCohereNano {
                 webCapture.prewarmIfPermitted(hasFullAccess: hasFullAccess, onReady: nil)
             }
@@ -632,11 +742,11 @@ final class KeyboardViewModel {
         }
         if hasFullAccess,
            engine == .cohereNano,
-           CohereNanoModelStore.allowsParallelKeyboardWarmup() {
+           (localSTTWarmupHandler != nil || CohereNanoModelStore.allowsParallelKeyboardWarmup()) {
             isPendingColdWarmup = false
             // Ample Jetsam headroom (>= 72 MB free): start routine warm load immediately
             // alongside WKWebView boot instead of waiting for page load.
-            KeyboardLocalSTTRunner.shared.warmUpIfNeeded(for: engine)
+            invokeLocalSTTWarmup(for: engine)
             webCapture.prewarmIfPermitted(hasFullAccess: hasFullAccess, onReady: nil)
             return
         }
@@ -649,7 +759,7 @@ final class KeyboardViewModel {
                       self.hasFullAccess,
                       (!requireVisible || self.isKeyboardVisible),
                       !self.config.provider.usesDirectAudio else { return }
-                KeyboardLocalSTTRunner.shared.warmUpIfNeeded(for: engine)
+                self.invokeLocalSTTWarmup(for: engine)
             }
         }
     }
@@ -697,6 +807,7 @@ final class KeyboardViewModel {
             switch self.state {
             case .idle, .inserted:
                 self.hasAutoStartedThisAppearance = true
+                guard self.ensureReadyForDictation() else { return }
                 self.startRecording(locked: true)
             default:
                 break
@@ -1218,10 +1329,25 @@ final class KeyboardViewModel {
     // MARK: - Private Recording & Pipeline Flow
 
     private func ensureReadyForDictation() -> Bool {
-        guard let issue = setupIssue else { return true }
-        triggerNotification(.warning)
-        showTransientError(issue.badgeText, duration: 3.0)
-        return false
+        if let issue = setupIssue {
+            triggerNotification(.warning)
+            showTransientError(issue.badgeText, duration: 3.0)
+            return false
+        }
+        if config.provider.isOpenAI && shouldCheckOpenAIKey && !openAIKeyChecker() {
+            triggerNotification(.warning)
+            showTransientError("Add an OpenAI API key in Clear Dictation Settings", duration: 4.0)
+            return false
+        }
+        if !config.provider.usesDirectAudio,
+           config.transcriptionEngine == .cohereNano,
+           shouldCheckLocalSpeechModelInstalled,
+           !cohereModelInstalledChecker() {
+            triggerNotification(.warning)
+            showTransientError("Download Cohere Nano or switch to Apple Speech in Settings", duration: 4.5)
+            return false
+        }
+        return true
     }
 
     // Display only. Expand soft syllables above 0.5% of full scale while keeping
