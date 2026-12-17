@@ -97,7 +97,7 @@ struct DictationKeyboardView: View {
 
     private func topBar(horizontalInset: CGFloat) -> some View {
         let p = palette
-        let trayVisible = showStyleTray && viewModel.config.provider != .off
+        let trayVisible = showStyleTray && viewModel.setupIssue == nil
         return ZStack {
             if trayVisible {
                 styleTrayBar(palette: p, horizontalInset: horizontalInset)
@@ -151,8 +151,10 @@ struct DictationKeyboardView: View {
                     .font(.footnote.weight(.medium))
                     .foregroundStyle(p.textMuted)
                     .lineLimit(1)
+                    .minimumScaleFactor(0.8)
             } else {
                 languageSegmentedSwitch(palette: p, closesStyleTray: false)
+                    .layoutPriority(2)
             }
 
         case .connecting:
@@ -228,10 +230,22 @@ struct DictationKeyboardView: View {
         }
     }
 
+    private var activeStageBadgeText: String {
+        let language = viewModel.activeLanguage.displayName
+        if !viewModel.isCleanupEnabled {
+            return "\(language) · Cleanup Off"
+        }
+        if viewModel.config.provider == .openAIAudio {
+            return "\(language) · OpenAI Audio"
+        }
+        return language
+    }
+
     @ViewBuilder
     private func trailingActions(palette p: KeyboardChromePalette) -> some View {
-        let compactStyleControl = isAccessibilityText
-            && (viewModel.heldDictation != nil || viewModel.canUndoLastDictation)
+        let showsTopBarUndo = !viewModel.needsInputModeSwitchKey && viewModel.canUndoLastDictation && !isStageActive
+        let compactIconOnly = isAccessibilityText && (viewModel.heldDictation != nil || showsTopBarUndo)
+        let compactShortOffLabel = viewModel.heldDictation != nil || showsTopBarUndo || isAccessibilityText
         if case .error = viewModel.state {
             HStack(spacing: 4) {
                 if viewModel.canRetryLastCapture {
@@ -267,9 +281,11 @@ struct DictationKeyboardView: View {
                 .accessibilityLabel("Dismiss error")
             }
         } else if isStageActive {
-            Text(viewModel.activeLanguage.displayName)
+            Text(activeStageBadgeText)
                 .font(.footnote)
                 .foregroundStyle(p.textMuted)
+                .lineLimit(1)
+                .minimumScaleFactor(0.85)
         } else {
             HStack(spacing: 4) {
                 if viewModel.heldDictation != nil && !isStageActive {
@@ -304,7 +320,7 @@ struct DictationKeyboardView: View {
                         .buttonStyle(KeyboardPillButtonStyle())
                         .accessibilityLabel("Dismiss held dictation")
                     }
-                } else if !viewModel.needsInputModeSwitchKey && viewModel.canUndoLastDictation && !isStageActive {
+                } else if showsTopBarUndo {
                     Button {
                         viewModel.undoLastDictation()
                     } label: {
@@ -322,27 +338,43 @@ struct DictationKeyboardView: View {
                     .buttonStyle(KeyboardPillButtonStyle())
                 }
 
-                if viewModel.config.provider != .off && viewModel.setupIssue == nil {
+                if viewModel.setupIssue == nil {
+                    let cleanupOn = viewModel.isCleanupEnabled
+                    let styleLabelText = cleanupOn
+                        ? viewModel.config.style.displayName
+                        : (compactShortOffLabel ? "Off" : "Cleanup Off")
                     Button {
+                        viewModel.cancelPendingAutoStart()
                         showStyleTray = true
                     } label: {
-                        HStack(spacing: 6) {
-                            Image(systemName: "pencil.and.scribble")
-                            if !compactStyleControl {
-                                Text(viewModel.config.style.displayName)
+                        HStack(spacing: 5) {
+                            Image(systemName: cleanupOn ? "pencil.and.scribble" : "pencil.slash")
+                            if !compactIconOnly {
+                                Text(styleLabelText)
                                     .lineLimit(1)
-                                Image(systemName: "chevron.down").font(.caption2.weight(.semibold))
+                                    .minimumScaleFactor(0.75)
+                                Image(systemName: "chevron.down")
+                                    .font(.caption2.weight(.semibold))
                             }
                         }
                         .font(.subheadline.weight(.medium))
-                        .foregroundStyle(p.textBase)
+                        .foregroundStyle(cleanupOn ? p.textBase : p.textMuted)
                         .frame(minWidth: 44, minHeight: topBarHeight)
                         .padding(.horizontal, 4)
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(KeyboardPillButtonStyle())
                     .accessibilityLabel("Writing style")
-                    .accessibilityValue(viewModel.config.style.displayName)
+                    .accessibilityValue(
+                        cleanupOn
+                            ? viewModel.config.style.displayName
+                            : "Cleanup off, speech only"
+                    )
+                    .accessibilityHint(
+                        cleanupOn
+                            ? "Opens writing styles and cleanup off"
+                            : "Choose a style to turn on cleanup using \(viewModel.config.resolvedActiveProvider.displayName)"
+                    )
                 }
             }
         }
@@ -358,11 +390,11 @@ struct DictationKeyboardView: View {
             .lineLimit(1)
             .fixedSize()
             .foregroundStyle(active ? p.textBase : p.textMuted)
-            .padding(.horizontal, 8)
-            .frame(minWidth: 32)
-            .frame(height: 24)
+            .padding(.horizontal, isAccessibilityText ? 6 : 8)
+            .frame(minWidth: isAccessibilityText ? 28 : 32)
+            .frame(height: isAccessibilityText ? 30 : 24)
             .background(active ? p.chipActiveFill : Color.clear, in: Capsule())
-            .frame(minWidth: 34, minHeight: topBarHeight)
+            .frame(minWidth: isAccessibilityText ? 32 : 34, minHeight: topBarHeight)
             .contentShape(Rectangle())
     }
 
@@ -390,61 +422,93 @@ struct DictationKeyboardView: View {
         .background {
             Capsule()
                 .fill(p.chipIdleFill)
-                .frame(height: 28)
+                .frame(height: isAccessibilityText ? 34 : 28)
         }
+        .fixedSize(horizontal: true, vertical: false)
     }
 
     private func styleTrayBar(palette p: KeyboardChromePalette, horizontalInset: CGFloat) -> some View {
-        HStack(spacing: 6) {
-            // Compact pinned EN / ES segmented switch so bilingual users can flip language in one tap
-            // without scrolling past style presets or leaving the host app.
-            languageSegmentedSwitch(palette: p, closesStyleTray: true)
-                .padding(.leading, horizontalInset)
+        let isOffActive = !viewModel.isCleanupEnabled
+        let chipHorizontalPadding: CGFloat = isAccessibilityText ? 10 : 8
+        return HStack(spacing: 4) {
+            ScrollViewReader { scrollProxy in
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 4) {
+                        ForEach(DictationStyle.allCases) { style in
+                            let active = viewModel.isCleanupEnabled && viewModel.config.style == style
+                            Button {
+                                viewModel.selectStyle(style)
+                                showStyleTray = false
+                            } label: {
+                                Text(style.displayName)
+                                    .font(.footnote.weight(.medium))
+                                    .lineLimit(1)
+                                    .fixedSize()
+                                    .foregroundStyle(active ? p.textBase : p.textMuted)
+                                    .padding(.horizontal, chipHorizontalPadding)
+                                    .frame(height: isAccessibilityText ? 34 : 28)
+                                    .background(active ? p.chipActiveFill : p.chipIdleFill, in: Capsule())
+                                    .frame(minHeight: topBarHeight)
+                                    .contentShape(Rectangle())
+                            }
+                            .id(style)
+                            .buttonStyle(KeyboardPillButtonStyle())
+                            .accessibilityAddTraits(active ? .isSelected : [])
+                        }
+                    }
+                    .padding(.leading, horizontalInset)
+                    .padding(.trailing, 1)
+                }
+                .scrollEdgeEffectHidden(true, for: .all)
+                .onAppear {
+                    if viewModel.isCleanupEnabled {
+                        scrollProxy.scrollTo(viewModel.config.style, anchor: .center)
+                    }
+                }
+            }
 
             Rectangle()
                 .fill(p.wellBorder)
                 .frame(width: 1, height: 16)
+                .accessibilityHidden(true)
 
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 6) {
-                    ForEach(DictationStyle.allCases) { style in
-                        let active = viewModel.config.style == style
-                        Button {
-                            viewModel.selectStyle(style)
-                            showStyleTray = false
-                        } label: {
-                            Text(style.displayName)
-                                .font(.footnote.weight(.medium))
-                                .foregroundStyle(active ? p.textBase : p.textMuted)
-                                .padding(.horizontal, 11)
-                                .frame(height: isAccessibilityText ? 34 : 28)
-                                .background(active ? p.chipActiveFill : p.chipIdleFill, in: Capsule())
-                                .frame(minHeight: topBarHeight)
-                                .contentShape(Rectangle())
-                        }
-                        .buttonStyle(KeyboardPillButtonStyle())
-                        .accessibilityAddTraits(active ? .isSelected : [])
-                    }
+            HStack(spacing: 0) {
+                Button {
+                    viewModel.setCleanupEnabled(false)
+                    showStyleTray = false
+                } label: {
+                    Text("Off")
+                        .font(.footnote.weight(.medium))
+                        .lineLimit(1)
+                        .fixedSize()
+                        .foregroundStyle(isOffActive ? p.textBase : p.textMuted)
+                        .padding(.horizontal, chipHorizontalPadding)
+                        .frame(height: isAccessibilityText ? 34 : 28)
+                        .background(isOffActive ? p.chipActiveFill : p.chipIdleFill, in: Capsule())
+                        .frame(minWidth: isAccessibilityText ? 44 : 40, minHeight: topBarHeight)
+                        .contentShape(Rectangle())
                 }
-                .padding(.leading, 2)
-                .padding(.trailing, 4)
-            }
-            .scrollEdgeEffectHidden(true, for: .all)
+                .buttonStyle(KeyboardPillButtonStyle())
+                .accessibilityLabel("Cleanup off")
+                .accessibilityValue(isOffActive ? "Selected" : "")
+                .accessibilityHint("Turns off AI cleanup for faster speech-to-text")
+                .accessibilityAddTraits(isOffActive ? .isSelected : [])
 
-            Button {
-                showStyleTray = false
-            } label: {
-                Image(systemName: "xmark")
-                    .font(.caption2.weight(.semibold))
-                    .foregroundStyle(p.textMuted)
-                    .frame(width: isAccessibilityText ? 34 : 28, height: isAccessibilityText ? 34 : 28)
-                    .background(p.chipIdleFill, in: Circle())
-                    .frame(width: isAccessibilityText ? 44 : 36, height: topBarHeight)
-                    .contentShape(Rectangle())
+                Button {
+                    showStyleTray = false
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(p.textMuted)
+                        .frame(width: isAccessibilityText ? 34 : 28, height: isAccessibilityText ? 34 : 28)
+                        .background(p.chipIdleFill, in: Circle())
+                        .frame(width: isAccessibilityText ? 44 : 36, height: topBarHeight)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(KeyboardPillButtonStyle())
+                .accessibilityLabel("Close writing styles")
             }
-            .buttonStyle(KeyboardPillButtonStyle())
             .padding(.trailing, max(0, horizontalInset - 4))
-            .accessibilityLabel("Close styles and language")
         }
         .frame(height: topBarHeight)
     }

@@ -190,23 +190,32 @@ private struct WritingOptions: View {
         .accessibilityLabel("Language")
         .accessibilityValue(currentLanguage.displayName)
 
-        if viewModel.config.provider != .off {
-            Menu {
-                ForEach(DictationStyle.allCases) { style in
-                    Toggle(isOn: Binding(
-                        get: { viewModel.config.style == style },
-                        set: { _ in viewModel.selectStyle(style) }
-                    )) {
-                        Text(style.displayName)
-                        Text(style.subtitle)
-                    }
+        Menu {
+            ForEach(DictationStyle.allCases) { style in
+                Toggle(isOn: Binding(
+                    get: { viewModel.config.isCleanupEnabled && viewModel.config.style == style },
+                    set: { _ in viewModel.selectStyle(style) }
+                )) {
+                    Text(style.displayName)
+                    Text(style.subtitle)
                 }
-            } label: {
-                optionLabel(viewModel.config.style.displayName, icon: "pencil.and.scribble")
             }
-            .accessibilityLabel("Writing style")
-            .accessibilityValue(viewModel.config.style.displayName)
+            Divider()
+            Toggle(isOn: Binding(
+                get: { !viewModel.config.isCleanupEnabled },
+                set: { _ in viewModel.setCleanupEnabled(false) }
+            )) {
+                Text("Off")
+                Text("Speech only, no AI cleanup")
+            }
+        } label: {
+            optionLabel(
+                viewModel.config.isCleanupEnabled ? viewModel.config.style.displayName : "Off",
+                icon: viewModel.config.isCleanupEnabled ? "pencil.and.scribble" : "pencil.slash"
+            )
         }
+        .accessibilityLabel("Writing style")
+        .accessibilityValue(viewModel.config.isCleanupEnabled ? viewModel.config.style.displayName : "Off")
     }
 
     private var currentLanguage: DictationLanguage {

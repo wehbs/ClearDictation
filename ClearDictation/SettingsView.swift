@@ -83,29 +83,40 @@ struct SettingsPage: View {
             PlainSectionHeader(title: "Cleanup")
 
             PlainCard {
+                settingsToggle(
+                    "AI Cleanup",
+                    isOn: Binding(
+                        get: { viewModel.config.isCleanupEnabled },
+                        set: { viewModel.setCleanupEnabled($0) }
+                    )
+                )
+
+                PlainDivider()
+
                 adaptivePickerRow(title: "Provider") {
                     Menu {
-                        Picker("Cleanup", selection: Binding(
-                            get: { viewModel.config.provider },
-                            set: { viewModel.selectProvider($0) }
+                        Picker("Cleanup Provider", selection: Binding(
+                            get: { viewModel.config.resolvedActiveProvider },
+                            set: { viewModel.selectActiveProvider($0) }
                         )) {
-                            ForEach(CleanupProvider.allCases) { provider in
+                            ForEach(CleanupProvider.activeProviders) { provider in
                                 Text(provider.displayName).tag(provider)
                             }
                         }
                     } label: {
-                        menuPickerLabel(viewModel.config.provider.displayName)
+                        menuPickerLabel(viewModel.config.resolvedActiveProvider.displayName)
                     }
-                    .accessibilityLabel("Cleanup")
-                    .accessibilityValue(viewModel.config.provider.displayName)
+                    .accessibilityLabel("Cleanup Provider")
+                    .accessibilityValue(viewModel.config.resolvedActiveProvider.displayName)
                 }
 
-                if viewModel.config.provider.isOpenAI {
+                if viewModel.config.resolvedActiveProvider.isOpenAI {
                     PlainDivider()
                     openAIKeySection
                 }
 
-                if (viewModel.config.provider == .applePrivateCloud || viewModel.config.provider == .openAIFast)
+                if viewModel.config.isCleanupEnabled
+                    && (viewModel.config.provider == .applePrivateCloud || viewModel.config.provider == .openAIFast)
                     && viewModel.isAppleCleanupSupported
                     && viewModel.appleAvailability != .deviceNotEligible
                     && viewModel.appleAvailability != .unsupportedPlatform

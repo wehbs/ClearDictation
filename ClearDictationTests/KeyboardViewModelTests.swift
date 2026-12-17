@@ -1501,6 +1501,238 @@ struct KeyboardViewModelTests {
         })
         vm.teardown()
     }
+
+    @Test("Keyboard tray Off remembers active provider, selecting any style restores cleanup, and cancels auto-start")
+    func keyboardCleanupOffAndStyleSelectionBehavior() async {
+        let (store, suite) = makeIsolatedStore()
+        defer { UserDefaults.standard.removePersistentDomain(forName: suite) }
+
+        var cfg = store.loadConfig()
+        cfg.provider = .openAIFast
+        cfg.style = .polishedEmail
+        cfg.autoStartOnOpen = true
+        store.saveConfig(cfg)
+
+        final class ClearCounter: @unchecked Sendable {
+            var clears = 0
+        }
+        let clearCounter = ClearCounter()
+        let capture = MockAudioCapture()
+        let vm = KeyboardViewModel(
+            settingsStore: store,
+            webCapture: capture,
+            localTranscriber: { _, _ in "quick reply" },
+            privateCloudPrewarmer: { _ in },
+            privateCloudCacheClearer: { clearCounter.clears += 1 },
+            openAIKeyChecker: { true },
+            autoStartDelay: .milliseconds(80)
+        )
+        vm.bind(proxyProvider: { nil }, advanceInputMode: {}, handleInputModeList: { _, _ in })
+        vm.handleAppear(hostView: UIView(), hasFullAccess: true, needsInputModeSwitchKey: true)
+        vm.handleDidAppear()
+
+        // Selecting Off turns cleanup off, persists .off, preserves .openAIFast, and cancels auto-start.
+        vm.setCleanupEnabled(false)
+        #expect(vm.isCleanupEnabled == false)
+        #expect(vm.config.provider == .off)
+        #expect(vm.config.lastActiveProvider == .openAIFast)
+        #expect(store.loadConfig().provider == .off)
+        #expect(store.loadConfig().lastActiveProvider == .openAIFast)
+
+        try? await Task.sleep(for: .milliseconds(120))
+        #expect(vm.state == .idle)
+
+        // Re-selecting the SAME style while Off restores the remembered provider (no early-return no-op).
+        vm.selectStyle(.polishedEmail)
+        #expect(vm.isCleanupEnabled == true)
+        #expect(vm.config.provider == .openAIFast)
+        #expect(vm.config.style == .polishedEmail)
+        #expect(store.loadConfig().provider == .openAIFast)
+        #expect(store.loadConfig().style == .polishedEmail)
+
+        // Turning Off again and picking a DIFFERENT style atomically restores cleanup and updates style.
+        vm.setCleanupEnabled(false)
+        #expect(vm.isCleanupEnabled == false)
+        vm.selectStyle(.conciseChat)
+        #expect(vm.isCleanupEnabled == true)
+        #expect(vm.config.provider == .openAIFast)
+        #expect(vm.config.style == .conciseChat)
+        #expect(store.loadConfig().provider == .openAIFast)
+        #expect(store.loadConfig().style == .conciseChat)
+
+        // Opening the style tray cancels any pending auto-start before capture begins.
+        vm.handleDisappear()
+        vm.handleAppear(hostView: UIView(), hasFullAccess: true, needsInputModeSwitchKey: true)
+        vm.handleDidAppear()
+        vm.cancelPendingAutoStart()
+        try? await Task.sleep(for: .milliseconds(120))
+        #expect(vm.state == .idle)
+
+        // Switching Off from Apple Private Cloud clears any cached PCC session.
+        var pccCfg = store.loadConfig()
+        pccCfg.provider = .applePrivateCloud
+        store.saveConfig(pccCfg)
+        vm.refreshEnvironment()
+        let clearsBefore = clearCounter.clears
+        vm.setCleanupEnabled(false)
+        #expect(vm.config.provider == .off)
+        #expect(vm.config.lastActiveProvider == .applePrivateCloud)
+        #expect(clearCounter.clears == clearsBefore + 1)
+    }
+
+    @Test("Keyboard cleanup guards Full Access, recording, missing OpenAI key on restore/style, uninstalled Cohere Nano, and warms local STT")
+    func keyboardCleanupToggleGuardsAndOpenAIAudioEdgeCases() async {
+        let (store, suite) = makeIsolatedStore()
+        defer { UserDefaults.standard.removePersistentDomain(forName: suite) }
+
+        var cfg = store.loadConfig()
+        cfg.provider = .openAIAudio
+        cfg.style = .polishedEmail
+        cfg.transcriptionEngine = .cohereNano
+        store.saveConfig(cfg)
+
+        final class Flags: @unchecked Sendable {
+            var hasOpenAIKey = true
+            var isCohereInstalled = true
+        }
+        let flags = Flags()
+        var warmedEngines: [TranscriptionEngine] = []
+        let capture = MockAudioCapture()
+        let vm = KeyboardViewModel(
+            settingsStore: store,
+            webCapture: capture,
+            localTranscriber: { _, _ in "hello" },
+            privateCloudPrewarmer: { _ in },
+            privateCloudCacheClearer: {},
+            openAIKeyChecker: { flags.hasOpenAIKey },
+            cohereModelInstalledChecker: { flags.isCohereInstalled },
+            localSTTWarmupHandler: { engine in warmedEngines.append(engine) }
+        )
+        vm.bind(proxyProvider: { nil }, advanceInputMode: {}, handleInputModeList: { _, _ in })
+
+        // Blocked without Full Access.
+        vm.handleAppear(hostView: UIView(), hasFullAccess: false, needsInputModeSwitchKey: true)
+        vm.setCleanupEnabled(false)
+        #expect(vm.config.provider == .openAIAudio)
+
+        // While OpenAI Audio is active, local STT is NOT warmed on appear.
+        vm.handleAppear(hostView: UIView(), hasFullAccess: true, needsInputModeSwitchKey: true)
+        #expect(warmedEngines.isEmpty)
+
+        // Switching Off from OpenAI Audio warms the real local STT engine (.cohereNano).
+        vm.setCleanupEnabled(false)
+        #expect(vm.config.provider == .off)
+        #expect(vm.config.lastActiveProvider == .openAIAudio)
+        #expect(warmedEngines == [.cohereNano])
+
+        // Blocked during active recording.
+        vm.toggleHandsFreeLock()
+        #expect(await waitUntil { vm.state.isRecording })
+        vm.setCleanupEnabled(true)
+        #expect(vm.config.provider == .off)
+        vm.cancelActiveOperation()
+
+        // Selecting a style while Off when OpenAI key is missing fails early, stays Off, and preserves prior style.
+        flags.hasOpenAIKey = false
+        vm.selectStyle(.naturalClean)
+        #expect(vm.config.provider == .off)
+        #expect(vm.config.style == .polishedEmail)
+        if case .error(let msg) = vm.state {
+            #expect(msg.contains("OpenAI API key"))
+        } else {
+            Issue.record("Expected missing OpenAI API key error on selectStyle, got \(vm.state)")
+        }
+        vm.dismissError()
+
+        // Restoring via selectStyle once key exists succeeds cleanly and updates style.
+        flags.hasOpenAIKey = true
+        vm.selectStyle(.naturalClean)
+        #expect(vm.config.provider == .openAIAudio)
+        #expect(vm.config.style == .naturalClean)
+
+        // Switching from OpenAI Audio to Off when Cohere Nano is uninstalled surfaces setup error immediately
+        // and blocks starting a doomed recording.
+        flags.isCohereInstalled = false
+        vm.setCleanupEnabled(false)
+        #expect(vm.config.provider == .off)
+        if case .error(let msg) = vm.state {
+            #expect(msg.contains("Cohere Nano"))
+        } else {
+            Issue.record("Expected missing Cohere Nano error, got \(vm.state)")
+        }
+        vm.dismissError()
+        vm.toggleHandsFreeLock()
+        #expect(vm.state.isRecording == false)
+        if case .error(let msg) = vm.state {
+            #expect(msg.contains("Cohere Nano"))
+        } else {
+            Issue.record("Expected missing Cohere Nano error before recording, got \(vm.state)")
+        }
+    }
+
+    @Test("Auto-start on keyboard open enforces OpenAI key and Cohere Nano readiness checks before capture")
+    func autoStartRespectsReadinessChecks() async {
+        // 1. Missing OpenAI API key blocks auto-start.
+        do {
+            let (store, suite) = makeIsolatedStore()
+            defer { UserDefaults.standard.removePersistentDomain(forName: suite) }
+
+            var cfg = store.loadConfig()
+            cfg.provider = .openAIAudio
+            cfg.autoStartOnOpen = true
+            store.saveConfig(cfg)
+
+            let capture = MockAudioCapture()
+            let vm = KeyboardViewModel(
+                settingsStore: store,
+                webCapture: capture,
+                openAIKeyChecker: { false },
+                autoStartDelay: .milliseconds(20)
+            )
+            vm.bind(proxyProvider: { nil }, advanceInputMode: {}, handleInputModeList: { _, _ in })
+            vm.handleAppear(hostView: UIView(), hasFullAccess: true, needsInputModeSwitchKey: true)
+            vm.handleDidAppear()
+
+            #expect(await waitUntil {
+                if case .error(let msg) = vm.state { return msg.contains("OpenAI API key") }
+                return false
+            })
+            #expect(vm.state.isRecording == false)
+            #expect(capture.startCalls == 0)
+            vm.teardown()
+        }
+
+        // 2. Uninstalled Cohere Nano blocks auto-start when local STT is required.
+        do {
+            let (store, suite) = makeIsolatedStore()
+            defer { UserDefaults.standard.removePersistentDomain(forName: suite) }
+
+            var cfg = store.loadConfig()
+            cfg.provider = .off
+            cfg.transcriptionEngine = .cohereNano
+            cfg.autoStartOnOpen = true
+            store.saveConfig(cfg)
+
+            let capture = MockAudioCapture()
+            let vm = KeyboardViewModel(
+                settingsStore: store,
+                webCapture: capture,
+                cohereModelInstalledChecker: { false },
+                autoStartDelay: .milliseconds(20)
+            )
+            vm.bind(proxyProvider: { nil }, advanceInputMode: {}, handleInputModeList: { _, _ in })
+            vm.handleAppear(hostView: UIView(), hasFullAccess: true, needsInputModeSwitchKey: true)
+            vm.handleDidAppear()
+
+            #expect(await waitUntil {
+                if case .error(let msg) = vm.state { return msg.contains("Cohere Nano") }
+                return false
+            })
+            #expect(vm.state.isRecording == false)
+            #expect(capture.startCalls == 0)
+            vm.teardown()
+        }
+    }
 }
 
 @Suite("AppViewModel")
@@ -1938,5 +2170,73 @@ struct AppViewModelCompatibilityTests {
         #expect(keychain.loadOpenAIAPIKey() == nil)
         try keychain.deleteOpenAIAPIKey()
         #expect(keychain.hasOpenAIAPIKey() == false)
+    }
+
+    @Test("AppViewModel 3-way merge preserves keyboard cleanup toggle, resolves stale Home style picks, and supports Settings active provider selection")
+    func appViewModelThreeWayMergeAndSettingsControls() {
+        let suite = "test.cleardictation.cleanup.merge.\(UUID().uuidString)"
+        let store = DictationSettingsStore(suiteName: suite)
+        defer { UserDefaults.standard.removePersistentDomain(forName: suite) }
+
+        var initial = DictationConfig.default
+        initial.provider = .openAIFast
+        initial.style = .naturalClean
+        initial.hapticsEnabled = false
+        store.saveConfig(initial)
+
+        let appVM = AppViewModel(
+            settingsStore: store,
+            micPermission: .granted,
+            isKeyboardEnabled: true,
+            appleAvailability: .available,
+            pccAvailability: .available(approachingLimit: false)
+        )
+
+        // 1. Keyboard flips cleanup Off on disk while companion app edits Dictionary -> preserves (.off, .openAIFast).
+        var diskConfig = store.loadConfig()
+        diskConfig.setCleanupEnabled(false)
+        store.saveConfig(diskConfig)
+
+        appVM.upsertVocabularyTerm(in: .general, term: "Cohere", rule: "AI company")
+        let afterDictSave = store.loadConfig()
+        #expect(afterDictSave.provider == .off)
+        #expect(afterDictSave.lastActiveProvider == .openAIFast)
+        #expect(afterDictSave.vocabulary["Cohere"] == "AI company")
+
+        // 2. Stale in-memory AppViewModel case: keyboard flips cleanup Off on disk while app still thinks it's On,
+        //    then user picks Concise on Home -> must enable cleanup with OpenAI Fast instead of merging .off back in!
+        appVM.setCleanupEnabled(true)
+        #expect(appVM.config.provider == .openAIFast)
+        var keyboardTurnedOff = store.loadConfig()
+        keyboardTurnedOff.setCleanupEnabled(false)
+        store.saveConfig(keyboardTurnedOff)
+
+        appVM.selectStyle(.conciseChat)
+        #expect(appVM.config.provider == .openAIFast)
+        #expect(appVM.config.style == .conciseChat)
+        #expect(store.loadConfig().provider == .openAIFast)
+        #expect(store.loadConfig().style == .conciseChat)
+
+        // 3. Settings Cleanup switch off + changing Provider updates lastActiveProvider without flipping switch back on.
+        appVM.setCleanupEnabled(false)
+        #expect(appVM.config.provider == .off)
+        #expect(appVM.config.lastActiveProvider == .openAIFast)
+
+        appVM.selectActiveProvider(.appleIntelligence)
+        #expect(appVM.config.provider == .off)
+        #expect(appVM.config.lastActiveProvider == .appleIntelligence)
+        #expect(store.loadConfig().provider == .off)
+        #expect(store.loadConfig().lastActiveProvider == .appleIntelligence)
+
+        // Turning Settings Cleanup switch back on restores the updated remembered provider (.appleIntelligence).
+        appVM.setCleanupEnabled(true)
+        #expect(appVM.config.provider == .appleIntelligence)
+        #expect(store.loadConfig().provider == .appleIntelligence)
+
+        // Changing Provider while Cleanup is On updates provider immediately.
+        appVM.selectActiveProvider(.applePrivateCloud)
+        #expect(appVM.config.provider == .applePrivateCloud)
+        #expect(appVM.config.lastActiveProvider == .applePrivateCloud)
+        #expect(store.loadConfig().provider == .applePrivateCloud)
     }
 }

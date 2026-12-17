@@ -9,6 +9,14 @@ public enum CleanupProvider: String, Codable, CaseIterable, Sendable, Identifiab
 
     public var id: String { rawValue }
 
+    /// Cleanup providers that perform AI rewriting (excludes `.off`).
+    public static let activeProviders: [CleanupProvider] = [
+        .applePrivateCloud,
+        .appleIntelligence,
+        .openAIFast,
+        .openAIAudio,
+    ]
+
     public var isOpenAI: Bool {
         self == .openAIFast || self == .openAIAudio
     }
@@ -243,7 +251,26 @@ public struct DictationSnippet: Codable, Identifiable, Equatable, Sendable {
 
 public struct DictationConfig: Codable, Equatable, Sendable {
     public var transcriptionEngine: TranscriptionEngine
-    public var provider: CleanupProvider
+    public var provider: CleanupProvider {
+        didSet {
+            if provider != .off {
+                if lastActiveProvider != provider {
+                    lastActiveProvider = provider
+                }
+            } else if oldValue != .off {
+                if lastActiveProvider != oldValue {
+                    lastActiveProvider = oldValue
+                }
+            }
+        }
+    }
+    public var lastActiveProvider: CleanupProvider {
+        didSet {
+            if lastActiveProvider == .off {
+                lastActiveProvider = provider != .off ? provider : .applePrivateCloud
+            }
+        }
+    }
     public var language: String
     public var vocabulary: [String: String]
     public var customDictionaries: [CustomDictionary]
@@ -258,6 +285,7 @@ public struct DictationConfig: Codable, Equatable, Sendable {
     public init(
         transcriptionEngine: TranscriptionEngine = .cohereNano,
         provider: CleanupProvider = .applePrivateCloud,
+        lastActiveProvider: CleanupProvider? = nil,
         language: String = "en",
         vocabulary: [String: String] = ClearDictationConstants.defaultVocabulary,
         customDictionaries: [CustomDictionary] = [.defaultWork],
@@ -271,6 +299,13 @@ public struct DictationConfig: Codable, Equatable, Sendable {
     ) {
         self.transcriptionEngine = transcriptionEngine
         self.provider = provider
+        if provider != .off {
+            self.lastActiveProvider = provider
+        } else if let lastActiveProvider, lastActiveProvider != .off {
+            self.lastActiveProvider = lastActiveProvider
+        } else {
+            self.lastActiveProvider = .applePrivateCloud
+        }
         self.language = language
         self.vocabulary = vocabulary
         self.customDictionaries = customDictionaries
@@ -285,11 +320,42 @@ public struct DictationConfig: Codable, Equatable, Sendable {
 
     public static let `default` = DictationConfig()
 
+    public var isCleanupEnabled: Bool {
+        provider != .off
+    }
+
+    /// The non-`.off` cleanup provider to restore when re-enabling cleanup from the keyboard or Home.
+    public var resolvedActiveProvider: CleanupProvider {
+        if provider != .off {
+            return provider
+        }
+        return lastActiveProvider != .off ? lastActiveProvider : .applePrivateCloud
+    }
+
+    public mutating func setCleanupEnabled(_ enabled: Bool) {
+        if enabled {
+            if provider == .off {
+                provider = resolvedActiveProvider
+            }
+        } else if provider != .off {
+            provider = .off
+        }
+    }
+
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         let defaults = DictationConfig.default
         self.transcriptionEngine = (try? container.decodeIfPresent(TranscriptionEngine.self, forKey: .transcriptionEngine)) ?? defaults.transcriptionEngine
-        self.provider = (try? container.decodeIfPresent(CleanupProvider.self, forKey: .provider)) ?? defaults.provider
+        let decodedProvider = (try? container.decodeIfPresent(CleanupProvider.self, forKey: .provider)) ?? defaults.provider
+        self.provider = decodedProvider
+        if decodedProvider != .off {
+            self.lastActiveProvider = decodedProvider
+        } else if let decodedLastActive = try? container.decodeIfPresent(CleanupProvider.self, forKey: .lastActiveProvider),
+                  decodedLastActive != .off {
+            self.lastActiveProvider = decodedLastActive
+        } else {
+            self.lastActiveProvider = .applePrivateCloud
+        }
         self.language = (try? container.decodeIfPresent(String.self, forKey: .language)) ?? defaults.language
         self.vocabulary = (try? container.decodeIfPresent([String: String].self, forKey: .vocabulary)) ?? defaults.vocabulary
         self.customDictionaries = (try? container.decodeIfPresent(LossyCodableArray<CustomDictionary>.self, forKey: .customDictionaries))?.elements ?? defaults.customDictionaries

@@ -508,4 +508,57 @@ struct DictationSettingsStoreTests {
         ineligibleStore.saveConfig(explicit)
         #expect(ineligibleStore.loadConfig().transcriptionEngine == .cohereNano)
     }
+
+    @Test("Cleanup toggle remembers last active provider across persistence and legacy decode")
+    func cleanupToggleRemembersLastActiveProvider() throws {
+        let (store, suiteName) = makeIsolatedStore()
+        defer { cleanupSuite(suiteName) }
+
+        for activeProvider in [
+            CleanupProvider.applePrivateCloud,
+            .appleIntelligence,
+            .openAIFast,
+            .openAIAudio,
+        ] {
+            var cfg = DictationConfig.default
+            cfg.provider = activeProvider
+            #expect(cfg.isCleanupEnabled == true)
+            #expect(cfg.lastActiveProvider == activeProvider)
+
+            cfg.setCleanupEnabled(false)
+            #expect(cfg.provider == .off)
+            #expect(cfg.isCleanupEnabled == false)
+            #expect(cfg.lastActiveProvider == activeProvider)
+
+            store.saveConfig(cfg)
+            var loaded = store.loadConfig()
+            #expect(loaded.provider == .off)
+            #expect(loaded.lastActiveProvider == activeProvider)
+
+            loaded.setCleanupEnabled(true)
+            #expect(loaded.provider == activeProvider)
+            #expect(loaded.isCleanupEnabled == true)
+            #expect(loaded.lastActiveProvider == activeProvider)
+        }
+
+        // Legacy v1.0.0 JSON with provider="off" and no lastActiveProvider defaults restoration to Apple Private Cloud.
+        let legacyOffJSON = Data(#"{"provider":"off","style":"polishedEmail"}"#.utf8)
+        var decodedOff = try JSONDecoder().decode(DictationConfig.self, from: legacyOffJSON)
+        #expect(decodedOff.provider == .off)
+        #expect(decodedOff.lastActiveProvider == .applePrivateCloud)
+        decodedOff.setCleanupEnabled(true)
+        #expect(decodedOff.provider == .applePrivateCloud)
+
+        // Legacy JSON with an active provider seeds lastActiveProvider from provider.
+        let legacyOpenAIJSON = Data(#"{"provider":"openAIFast"}"#.utf8)
+        let decodedOpenAI = try JSONDecoder().decode(DictationConfig.self, from: legacyOpenAIJSON)
+        #expect(decodedOpenAI.provider == .openAIFast)
+        #expect(decodedOpenAI.lastActiveProvider == .openAIFast)
+
+        // lastActiveProvider can never remain .off.
+        var normalized = DictationConfig(provider: .off, lastActiveProvider: .off)
+        #expect(normalized.lastActiveProvider == .applePrivateCloud)
+        normalized.lastActiveProvider = .off
+        #expect(normalized.lastActiveProvider == .applePrivateCloud)
+    }
 }
