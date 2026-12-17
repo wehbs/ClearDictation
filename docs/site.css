@@ -89,7 +89,7 @@ nav a:hover {color: white}
 .get:active, .watch:active {transform: scale(.98)}
 .get svg {width: 1.24em; height: 1.24em; margin-top: -.1em}
 .mast .get {font-size: .92rem; min-height: 42px; padding: 0 19px; gap: 7px}
-[data-release="pending"] .released, [data-release="live"] .pending {display: none}
+[data-release="pending"] .released {display: none}
 
 /* The waveform and the keyboard share a centerline through the Dictate key. */
 .hero {
@@ -328,6 +328,7 @@ nav [aria-current="page"] {color: white; text-decoration: underline; text-underl
 @media (max-width: 650px) {
   :root {--measure: calc(100% - 42px); --bar: 72px}
   .mast .wordmark {font-size: 1.36rem}
+  [data-release="live"] .mast .wordmark {font-size: clamp(1rem, 8vw - .6rem, 1.36rem)}
   .mast nav {gap: 17px}
   .mast nav a {font-size: .875rem}
   .mast .get {margin-left: auto}
@@ -349,7 +350,7 @@ nav [aria-current="page"] {color: white; text-decoration: underline; text-underl
   }
   .menu:not([hidden])[aria-expanded="false"] + nav {display: none}
   .menu:not([hidden]) + nav a {font-size: 1.05rem; display: block; padding: 13px 0}
-  [data-release="live"] .menu {font-size: 0; gap: 0; padding-left: 15px; margin-left: 5px; width: 34px}
+  [data-release="live"] .menu {font-size: 0; gap: 0; padding-left: 15px; margin-left: 0; width: 34px}
   .menu[hidden] + nav a:is([href$="#dictionary"], [href$="#examples"]) {display: none}
   .mast .get {min-height: 36px; font-size: .78rem; padding-inline: 13px}
   .hero {--phone: min(82vw, 366px); padding-top: clamp(59px, 10svh, 104px)}
@@ -357,7 +358,7 @@ nav [aria-current="page"] {color: white; text-decoration: underline; text-underl
   .intro {padding: 0}
   h1 {font-size: 9.9vw; line-height: 1.09; letter-spacing: -.053em}
   h1 i {font-size: 1.19em; letter-spacing: -.034em}
-  .intro p {font-size: clamp(1rem, 4.3vw, 1.23rem); margin-top: 22px}
+  .intro p {font-size: clamp(1rem, 4.3vw, 1.23rem); max-width: var(--measure); margin: 22px auto 0; text-wrap: balance}
   .watch {min-height: 46px; font-size: .93rem; margin-top: 24px}
   .stage {margin-top: clamp(85px, 12svh, 134px)}
   .wave {top: 1%; height: 72%}
