@@ -980,17 +980,8 @@ struct HistoryDetailDestination: View {
         if let item = viewModel.historyItem(for: itemID) {
             HistoryDetailView(
                 item: item,
-                customDictionaries: viewModel.config.customDictionaries,
                 onCopyCleaned: { UIPasteboard.general.string = item.cleanedText },
                 onCopyRaw: { UIPasteboard.general.string = item.rawTranscript },
-                onAddToDictionary: { destination, term, rule in
-                    viewModel.upsertVocabularyTerm(
-                        in: destination,
-                        originalTerm: nil,
-                        term: term,
-                        rule: rule
-                    )
-                },
                 onDelete: {
                     viewModel.deleteHistoryItem(item)
                     dismiss()
@@ -1013,19 +1004,15 @@ private struct HistoryDetailView: View {
     private enum CopiedKind: Equatable {
         case cleaned
         case raw
-        case addedToDictionary
     }
 
     let item: DictationHistoryItem
-    let customDictionaries: [CustomDictionary]
     let onCopyCleaned: () -> Void
     let onCopyRaw: () -> Void
-    let onAddToDictionary: (DictionarySelection, String, String) -> Void
     let onDelete: () -> Void
 
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @State private var copiedKind: CopiedKind?
-    @State private var isAddingToDictionary = false
     @State private var resetTask: Task<Void, Never>?
 
     var body: some View {
@@ -1092,27 +1079,6 @@ private struct HistoryDetailView: View {
             .buttonStyle(PlainActionButtonStyle())
             .padding(.top, 4)
 
-            Button {
-                isAddingToDictionary = true
-            } label: {
-                HStack(spacing: 6) {
-                    Image(systemName: copiedKind == .addedToDictionary ? "checkmark" : "text.book.closed")
-                        .font(.subheadline.weight(.semibold))
-                    Text(copiedKind == .addedToDictionary ? "Added to Dictionary" : "Add to Dictionary")
-                        .multilineTextAlignment(.center)
-                }
-                .font(.subheadline.weight(.medium))
-                .foregroundStyle(AppTheme.textBase)
-                .padding(.horizontal, 14)
-                .padding(.vertical, 12)
-                .frame(maxWidth: .infinity, minHeight: 46)
-                .background(
-                    AppTheme.layer01,
-                    in: RoundedRectangle(cornerRadius: AppTheme.controlRadius, style: .continuous)
-                )
-            }
-            .buttonStyle(PlainActionButtonStyle())
-
             let secondaryButtons = Group {
                 if item.cleanedText != item.rawTranscript {
                     Button {
@@ -1163,17 +1129,6 @@ private struct HistoryDetailView: View {
                 HStack(spacing: 12) { secondaryButtons }
             }
         }
-        .sheet(isPresented: $isAddingToDictionary) {
-            HistoryQuickAddDictionarySheet(
-                rawTranscript: item.rawTranscript,
-                customDictionaries: customDictionaries,
-                onSave: { destination, term, rule in
-                    onAddToDictionary(destination, term, rule)
-                    flashCopied(.addedToDictionary)
-                }
-            )
-            .tint(AppTheme.accent)
-        }
         .onDisappear {
             resetTask?.cancel()
             resetTask = nil
@@ -1183,11 +1138,8 @@ private struct HistoryDetailView: View {
     private func flashCopied(_ kind: CopiedKind) {
         resetTask?.cancel()
         copiedKind = kind
-        // Adding a term is already announced by upsertVocabularyTerm.
-        if kind != .addedToDictionary {
-            let announcement = kind == .cleaned ? "Copied cleaned text" : "Copied raw transcript"
-            AccessibilityNotification.Announcement(announcement).post()
-        }
+        let announcement = kind == .cleaned ? "Copied cleaned text" : "Copied raw transcript"
+        AccessibilityNotification.Announcement(announcement).post()
         resetTask = Task { @MainActor in
             try? await Task.sleep(for: .seconds(1.5))
             guard !Task.isCancelled else { return }
@@ -1243,89 +1195,6 @@ private struct HistoryDetailView: View {
                     .font(.system(.subheadline, design: .monospaced))
                     .foregroundStyle(AppTheme.textBase)
                     .multilineTextAlignment(.trailing)
-            }
-        }
-    }
-}
-
-private struct HistoryQuickAddDictionarySheet: View {
-    private enum Field {
-        case term, rule
-    }
-
-    let rawTranscript: String
-    let customDictionaries: [CustomDictionary]
-    let onSave: (DictionarySelection, String, String) -> Void
-
-    @FocusState private var focusedField: Field?
-    @State private var destination: DictionarySelection = .general
-    @State private var term = ""
-    @State private var rule = ""
-
-    private var canSave: Bool {
-        !term.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-    }
-
-    private var hasUnsavedChanges: Bool {
-        !term.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            || !rule.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-    }
-
-    var body: some View {
-        EditorPage(
-            title: "Add to Dictionary",
-            canSave: canSave,
-            hasUnsavedChanges: hasUnsavedChanges,
-            onSave: { onSave(destination, term, rule) }
-        ) {
-            if !rawTranscript.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                PlainSectionHeader(title: "From Raw Transcript")
-                PlainCard {
-                    Text(rawTranscript)
-                        .font(.footnote)
-                        .foregroundStyle(AppTheme.textMuted)
-                        .textSelection(.enabled)
-                        .lineLimit(4)
-                        .padding(14)
-                }
-            }
-
-            PlainSectionHeader(title: "Spelling")
-            PlainCard {
-                TextField(
-                    "",
-                    text: $term,
-                    prompt: Text("Kirsten").foregroundStyle(AppTheme.textFaint)
-                )
-                .font(.body)
-                .foregroundStyle(AppTheme.textBase)
-                .autocorrectionDisabled()
-                .submitLabel(.next)
-                .focused($focusedField, equals: .term)
-                .onSubmit { focusedField = .rule }
-                .padding(16)
-                .accessibilityLabel("Target spelling")
-            }
-
-            PlainSectionHeader(title: "Context")
-            PlainCard {
-                TextField(
-                    "",
-                    text: $rule,
-                    prompt: Text("Optional pronunciation or rule").foregroundStyle(AppTheme.textFaint),
-                    axis: .vertical
-                )
-                .font(.subheadline)
-                .foregroundStyle(AppTheme.textBase)
-                .lineLimit(2...4)
-                .focused($focusedField, equals: .rule)
-                .padding(16)
-                .accessibilityLabel("Context or rule")
-            }
-
-            if !customDictionaries.isEmpty {
-                PlainSectionHeader(title: "Save To")
-                DictionaryPills(dictionaries: customDictionaries, selection: $destination)
             }
         }
     }
