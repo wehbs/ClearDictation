@@ -10,9 +10,14 @@ enum ChatGPTIdentity {
             let alg, use: String?
         }
     }
-    static let invalid = TrialFailure("Couldn’t verify the identity returned by OpenAI.")
+    static let invalid = ChatGPTSignInError("Couldn’t verify the identity returned by OpenAI.")
 
-    static func verify(_ jwt: String, keys: KeySet, clientID: String, nonce: String) throws -> String {
+    struct Identity {
+        let subject: String
+        let email: String?
+    }
+
+    static func verify(_ jwt: String, keys: KeySet, clientID: String, nonce: String) throws -> Identity {
         let parts = jwt.components(separatedBy: ".")
         guard parts.count == 3,
               let header = try JSONSerialization.jsonObject(with: decode(parts[0])) as? [String: Any],
@@ -35,7 +40,7 @@ enum ChatGPTIdentity {
         let audience = claims["aud"] as? [String] ?? [claims["aud"] as? String ?? ""]
         guard audience.contains(clientID),
               audience.count == 1 && claims["azp"] == nil || claims["azp"] as? String == clientID else { throw invalid }
-        return subject
+        return Identity(subject: subject, email: claims["email"] as? String)
     }
 
     private static func decode(_ value: String) throws -> Data {

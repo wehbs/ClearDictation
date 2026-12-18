@@ -2,7 +2,7 @@ import AuthenticationServices
 import CryptoKit
 import Network
 
-struct TrialFailure: LocalizedError {
+struct ChatGPTSignInError: LocalizedError {
     let message: String
     init(_ message: String) { self.message = message }
     var errorDescription: String? { message }
@@ -53,12 +53,12 @@ struct ChatGPTAuthorization {
         func value(_ key: String) -> String? { items.first { $0.name == key }?.value }
         guard value("state") == state else { return nil }
         if items.contains(where: { $0.name == "error" }) {
-            throw TrialFailure("OpenAI didn’t authorize this test. Check your plan permissions and try again.")
+            throw ChatGPTSignInError("ChatGPT didn’t authorize cleanup. Check your plan permissions and try again.")
         }
         guard let code = value("code"), !code.isEmpty,
               let issued = value("client_id") ?? clientID, !issued.isEmpty, issued != Self.registration,
               clientID == nil || issued == clientID else {
-            throw TrialFailure("The sign-in callback was missing a valid registration or code.")
+            throw ChatGPTSignInError("The sign-in callback was missing a valid registration or code.")
         }
         return Grant(code: code, clientID: issued, redirect: "http://\(address)/auth/callback")
     }
@@ -99,7 +99,7 @@ final class ChatGPTBrowser: NSObject, ASWebAuthenticationPresentationContextProv
             }
             browser.presentationContextProvider = self
             self.session = browser
-            if !browser.start() { self.finish(.failure(TrialFailure("Couldn’t open the sign-in sheet."))) }
+            if !browser.start() { self.finish(.failure(ChatGPTSignInError("Couldn’t open the sign-in sheet."))) }
         }
     }
 
@@ -118,7 +118,7 @@ final class ChatGPTBrowser: NSObject, ASWebAuthenticationPresentationContextProv
                             let url = auth.url(redirect: "http://127.0.0.1:\(port)/auth/callback")
                             present(url)
                         case .failed:
-                            self.finish(.failure(TrialFailure("Couldn’t start the local callback listener.")))
+                            self.finish(.failure(ChatGPTSignInError("Couldn’t start the local callback listener.")))
                         default: break
                         }
                     }
@@ -136,7 +136,7 @@ final class ChatGPTBrowser: NSObject, ASWebAuthenticationPresentationContextProv
                 listener.start(queue: .main)
                 timeout = Task { [weak self] in
                     do { try await Task.sleep(for: .seconds(300)) } catch { return }
-                    self?.finish(.failure(TrialFailure("No sign-in callback arrived within five minutes.")))
+                    self?.finish(.failure(ChatGPTSignInError("No sign-in callback arrived within five minutes.")))
                 }
             }
         } onCancel: {

@@ -550,6 +550,39 @@ struct KeyboardViewModelTests {
         #expect(saved[0].model == "Apple Private Cloud")
     }
 
+    @Test("ChatGPT inserts local speech cleanup and saves its provider without checking an API key")
+    func chatGPTKeyboard() async throws {
+        let (store, suite) = makeIsolatedStore()
+        defer { UserDefaults.standard.removePersistentDomain(forName: suite) }
+        var cfg = store.loadConfig()
+        cfg.provider = .chatGPT
+        cfg.transcriptionEngine = .appleSpeech
+        cfg.saveHistory = true
+        store.saveConfig(cfg)
+        let proxy = MockTextProxy()
+        let vm = KeyboardViewModel(
+            settingsStore: store,
+            webCapture: MockAudioCapture(),
+            localTranscriber: { _, _ in "hey um alex" },
+            openAICleaner: { raw, config in
+                #expect(raw == "hey um alex")
+                #expect(config.provider == .chatGPT)
+                return ("Hey Alex.", nil)
+            },
+            openAIKeyChecker: { Issue.record("Unexpected API key check"); return false }
+        )
+        vm.bind(proxyProvider: { proxy }, advanceInputMode: {}, handleInputModeList: { _, _ in })
+        vm.handleAppear(hostView: UIView(), hasFullAccess: true, needsInputModeSwitchKey: true)
+        vm.toggleHandsFreeLock()
+        try #require(await waitUntil { vm.state.isRecording })
+        vm.finishRecording()
+        try #require(await waitUntil { proxy.insertedTexts == ["Hey Alex."] })
+        let item = try #require(store.loadHistory().first)
+        #expect(item.provider == .chatGPT)
+        #expect(item.transcriptionEngine == .appleSpeech)
+        #expect(item.model == "ChatGPT (gpt-6.2-sol)")
+    }
+
     @Test("Soft microphone peaks move the wave while silence and very low noise stay flat")
     func waveformSensitivity() {
         let energy = KeyboardViewModel.waveformEnergy(for:)

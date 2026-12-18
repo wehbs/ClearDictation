@@ -91,11 +91,13 @@ struct OnboardingSheetView: View {
             if viewModel.isAppleCleanupSupported {
                 PlainDivider(leading: 36)
                 SetupStep(title: "Text Cleanup", complete: viewModel.isCleanupReady) {
-                    Text(
-                        viewModel.config.provider.isOpenAI
-                            ? "Add your OpenAI API key in Settings, or switch to Apple cleanup."
-                            : "\(viewModel.config.provider.displayName) is unavailable. You can still dictate without cleanup."
-                    )
+                    if viewModel.config.provider == .chatGPT {
+                        Text("Connect your ChatGPT plan in Settings, or choose another provider.")
+                    } else if viewModel.config.provider.requiresOpenAIAPIKey {
+                        Text("Add your OpenAI API key in Settings, or switch to Apple cleanup.")
+                    } else {
+                        Text("\(viewModel.config.provider.displayName) is unavailable. You can still dictate without cleanup.")
+                    }
                     Button("Review Cleanup") { onOpenSettings() }
                 }
             }
