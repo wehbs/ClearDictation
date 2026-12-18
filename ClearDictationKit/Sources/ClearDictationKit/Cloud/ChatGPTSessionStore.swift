@@ -81,7 +81,9 @@ public struct ChatGPTSessionStore: Sendable {
         let fd = open(lockURL.path, O_CREAT | O_RDWR | O_CLOEXEC, 0o600)
         guard fd >= 0 else { throw OpenAIClientError.chatGPT(.signIn) }
         defer { close(fd) }
-        guard flock(fd, LOCK_EX) == 0 else { throw OpenAIClientError.timedOut }
+        while flock(fd, LOCK_EX) != 0 {
+            guard errno == EINTR else { throw OpenAIClientError.timedOut }
+        }
         defer { flock(fd, LOCK_UN) }
         return try operation()
     }
@@ -112,6 +114,14 @@ public struct ChatGPTSessionStore: Sendable {
     }
 
     func accessToken() async throws -> String {
+        try await resolveAccessToken(replacing: nil)
+    }
+
+    func refreshAccessToken(replacing staleToken: String) async throws -> String {
+        try await resolveAccessToken(replacing: staleToken)
+    }
+
+    private func resolveAccessToken(replacing staleToken: String?) async throws -> String {
         let deadline = ContinuousClock.now + .seconds(10)
         while ContinuousClock.now < deadline {
             try Task.checkCancellation()
@@ -119,7 +129,8 @@ public struct ChatGPTSessionStore: Sendable {
                 guard var record = read() else { throw OpenAIClientError.chatGPT(.signIn) }
                 if let issue = record.issue { throw OpenAIClientError.chatGPT(issue) }
                 if let until = record.refreshingUntil, until > Date() { return nil }
-                if record.expiry.timeIntervalSinceNow > 60 {
+                let mustRefresh = staleToken.map { record.tokens.access_token == $0 } ?? false
+                if !mustRefresh, record.expiry.timeIntervalSinceNow > 60 {
                     record.refreshingUntil = nil
                     return record
                 }
@@ -142,14 +153,23 @@ public struct ChatGPTSessionStore: Sendable {
         throw OpenAIClientError.timedOut
     }
 
+    private struct RefreshResponse: Decodable {
+        let access_token: String
+        let refresh_token: String?
+        let expires_in: Int
+        let scope: String?
+        let id_token: String?
+    }
+
     private func renew(_ claim: Record) async throws -> String {
         do {
             let data = try await post("token", fields: [
                 "client_id": claim.clientID, "grant_type": "refresh_token",
                 "refresh_token": claim.tokens.refresh_token, "resource": "https://api.openai.com/v1"
             ])
-            let updated = try JSONDecoder().decode(Tokens.self, from: data)
-            let tokens = Tokens(access_token: updated.access_token, refresh_token: updated.refresh_token,
+            let updated = try JSONDecoder().decode(RefreshResponse.self, from: data)
+            let tokens = Tokens(access_token: updated.access_token,
+                                refresh_token: updated.refresh_token ?? claim.tokens.refresh_token,
                                 expires_in: updated.expires_in, scope: updated.scope ?? claim.tokens.scope,
                                 id_token: updated.id_token ?? claim.tokens.id_token)
             guard tokens.permitsCleanup, !tokens.access_token.isEmpty, !tokens.refresh_token.isEmpty,
@@ -236,8 +256,9 @@ public struct ChatGPTSessionStore: Sendable {
             let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
             let code = json?["error"] as? String ?? (json?["error"] as? [String: Any])?["code"] as? String
                 ?? json?["code"] as? String
-            let terminal = ["invalid_grant", "invalid_refresh_token", "token_expired", "refresh_token_expired",
-                            "refresh_token_invalidated", "refresh_token_reused", "invalid_client"]
+            let terminal = ["invalid_grant", "invalid_refresh_token", "invalid_token", "token_expired",
+                            "refresh_token_expired", "refresh_token_invalidated", "refresh_token_reused",
+                            "invalid_client", "unauthorized_client"]
             if let code, terminal.contains(code) { throw OpenAIClientError.chatGPT(.signIn) }
             throw OpenAIClientError.networkError("Couldn’t reach ChatGPT. Try again.")
         }

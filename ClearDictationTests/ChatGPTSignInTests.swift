@@ -61,6 +61,16 @@ struct ChatGPTSignInTests {
     }
 
     @Test @MainActor
+    func firstPlanConfirmationShowsOnlyOnce() throws {
+        let suite = "test.confirm.\(UUID())"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        #expect(ChatGPTSignIn.consumeFirstPlanConfirmation(defaults: defaults))
+        #expect(!ChatGPTSignIn.consumeFirstPlanConfirmation(defaults: defaults))
+        #expect(!ChatGPTSignIn.consumeFirstPlanConfirmation(defaults: defaults))
+    }
+
+    @Test @MainActor
     func requiresVisibleSol() throws {
         try ChatGPTSignIn.checkCatalog(Data(#"{"models":[{"slug":"gpt-6.2-sol","visibility":"list"}]}"#.utf8))
         #expect(throws: ChatGPTSignInError.self) {

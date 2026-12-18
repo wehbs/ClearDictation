@@ -8,8 +8,17 @@ enum ChatGPTSignIn {
     private static let defaults = UserDefaults.standard
     private static let hostKey = "trial.host"
     private static let registrationKey = "trial.registration"
+    private static let planConfirmationKey = "chatgpt.planConfirmationShown"
 
     typealias Account = ChatGPTAccounts.Account
+
+    /// Returns `true` once after the user's very first ChatGPT sign-in so Settings can
+    /// show OpenAI's one-time "You're using your ChatGPT plan" confirmation sheet.
+    static func consumeFirstPlanConfirmation(defaults: UserDefaults = defaults) -> Bool {
+        guard !defaults.bool(forKey: planConfirmationKey) else { return false }
+        defaults.set(true, forKey: planConfirmationKey)
+        return true
+    }
 
     private static var host: String {
         if let host = defaults.string(forKey: hostKey) { return host }

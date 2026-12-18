@@ -338,10 +338,10 @@ public enum OpenAIResponsesClient {
             stream: true
         )
         let extraSeconds = min(8.0, Double(rawTranscript.count) / 400.0)
-        do {
-            return try await streamResponses(
+        func runStream(bearer: String) async throws -> ResponseResult {
+            try await streamResponses(
                 body: body,
-                bearer: resolvedKey, plan: plan,
+                bearer: bearer, plan: plan,
                 rawTranscriptForNormalization: rawTranscript,
                 cursorContext: cursorContext,
                 style: config.style,
@@ -351,6 +351,18 @@ public enum OpenAIResponsesClient {
                 session: session,
                 onPartialText: onPartialText
             )
+        }
+        do {
+            return try await runStream(bearer: resolvedKey)
+        } catch OpenAIClientError.chatGPT(.signIn) where plan {
+            // If an access token was rejected early (e.g. clock skew), rotate once before pausing.
+            let refreshedKey = try await chatGPTStore.refreshAccessToken(replacing: resolvedKey)
+            do {
+                return try await runStream(bearer: refreshedKey)
+            } catch OpenAIClientError.chatGPT(let issue) {
+                try? chatGPTStore.pause(issue, for: refreshedKey)
+                throw OpenAIClientError.chatGPT(issue)
+            }
         } catch OpenAIClientError.chatGPT(let issue) {
             try? chatGPTStore.pause(issue, for: resolvedKey)
             throw OpenAIClientError.chatGPT(issue)
