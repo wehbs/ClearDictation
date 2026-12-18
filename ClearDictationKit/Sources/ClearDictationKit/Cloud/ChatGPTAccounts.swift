@@ -28,10 +28,13 @@ public struct ChatGPTAccounts: Sendable {
         let label = address?.isEmpty == false ? address : nil
         if let index = accounts.firstIndex(where: { $0.id == clientID }) {
             guard accounts[index].subjectHash == subjectHash else { throw OpenAIClientError.chatGPT(.signIn) }
-            guard let label, label != accounts[index].email else { return }
-            accounts[index].email = label
+            var account = accounts[index]
+            if let label { account.email = label }
+            if index == 0, account.email == accounts[0].email { return }
+            accounts.remove(at: index)
+            accounts.insert(account, at: 0)
         } else {
-            accounts.append(Account(id: clientID, subjectHash: subjectHash, email: label))
+            accounts.insert(Account(id: clientID, subjectHash: subjectHash, email: label), at: 0)
         }
         try keychain.saveValue(String(decoding: JSONEncoder().encode(accounts), as: UTF8.self))
     }

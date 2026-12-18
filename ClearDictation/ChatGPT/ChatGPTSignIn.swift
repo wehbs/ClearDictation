@@ -75,7 +75,7 @@ enum ChatGPTSignIn {
             let identity = try ChatGPTIdentity.verify(jwt, keys: keys, clientID: grant.clientID, nonce: auth.nonce)
             let subject = Data(SHA256.hash(data: Data(identity.subject.utf8))).base64URL
             if case .saved(let selected) = choice, selected.subjectHash != subject {
-                throw ChatGPTSignInError("That sign-in belongs to a different account. Choose Use Another Account to connect it.")
+                throw ChatGPTSignInError("That sign-in belongs to a different account. Tap Use a different ChatGPT account to connect it.")
             }
             guard tokens.permitsCleanup else {
                 throw ChatGPTSignInError("Allow Clear Dictation to use your ChatGPT plan to enable cleanup.")

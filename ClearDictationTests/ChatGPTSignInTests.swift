@@ -33,16 +33,20 @@ struct ChatGPTSignInTests {
         defaults.set(["client": "second", "subject": "other"], forKey: "trial.registration")
         let active = ChatGPTSessionStore.Status(clientID: "second", account: email, issue: nil)
         let multiple = try ChatGPTSignIn.savedAccounts(defaults: defaults, accounts: accounts, status: active)
+        #expect(multiple.map(\.id) == ["second", "first"])
         #expect(multiple.map(\.email) == [email, email])
         #expect(multiple.map { ChatGPTSignIn.label(for: $0, in: multiple) } == ["\(email) (1)", "\(email) (2)"])
-        let saved = try #require(multiple.last)
-        let returning = ChatGPTSignIn.Choice.saved(saved).authorization(host: host)
+        let recent = try #require(multiple.first)
+        let returning = ChatGPTSignIn.Choice.saved(recent).authorization(host: host)
         #expect(returning.clientID == "second")
         #expect(returning.url(redirect: "http://127.0.0.1:5555/auth/callback").absoluteString.contains("login_hint=test%2Bwork"))
         #expect(throws: OpenAIClientError.chatGPT(.signIn)) {
             try accounts.remember(clientID: "second", subjectHash: "wrong", email: "changed@example.com")
         }
-        #expect(try ChatGPTAccounts(host: host).saved() == multiple)
+        try accounts.remember(clientID: "first", subjectHash: "hash", email: nil)
+        let reordered = try ChatGPTAccounts(host: host).saved()
+        #expect(reordered.map(\.id) == ["first", "second"])
+        #expect(reordered.first?.email == email)
     }
 
     @Test @MainActor

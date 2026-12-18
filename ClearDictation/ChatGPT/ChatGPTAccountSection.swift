@@ -8,7 +8,6 @@ struct ChatGPTAccountSection: View {
     @State private var signingIn: Task<Void, Never>?
     @State private var confirmSignOut = false
     @State private var savedAccounts: [ChatGPTSignIn.Account] = []
-    @State private var choosingAccount = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -52,16 +51,46 @@ struct ChatGPTAccountSection: View {
                 }
                 .buttonStyle(.borderedProminent)
                 .tint(.white)
-                .confirmationDialog("Choose an account", isPresented: $choosingAccount, titleVisibility: .visible) {
-                    ForEach(savedAccounts) { account in
-                        Button {
-                            connect(.saved(account))
-                        } label: {
-                            Text(verbatim: ChatGPTSignIn.label(for: account, in: savedAccounts))
+                if let recent = savedAccounts.first {
+                    let others = Array(savedAccounts.dropFirst())
+                    VStack(spacing: 2) {
+                        if let email = recent.email {
+                            Text("Reconnects \(Text(verbatim: email))")
+                                .font(.footnote)
+                                .foregroundStyle(AppTheme.textMuted)
+                                .multilineTextAlignment(.center)
+                        }
+                        if others.isEmpty {
+                            Button {
+                                connect(.another)
+                            } label: {
+                                Text("Use a different ChatGPT account")
+                                    .underline()
+                                    .frame(maxWidth: .infinity, minHeight: 36)
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .foregroundStyle(AppTheme.textBase)
+                        } else {
+                            Menu {
+                                ForEach(others) { account in
+                                    Button {
+                                        connect(.saved(account))
+                                    } label: {
+                                        Text(verbatim: ChatGPTSignIn.label(for: account, in: savedAccounts))
+                                    }
+                                }
+                                Button("Sign in with a new account") { connect(.another) }
+                            } label: {
+                                Text("Use a different ChatGPT account")
+                                    .underline()
+                                    .frame(maxWidth: .infinity, minHeight: 36)
+                                    .contentShape(Rectangle())
+                            }
+                            .foregroundStyle(AppTheme.textBase)
                         }
                     }
-                    Button("Use Another Account") { connect(.another) }
-                    Button("Cancel", role: .cancel) {}
+                    .frame(maxWidth: .infinity)
                 }
             }
             if let activity {
@@ -76,27 +105,28 @@ struct ChatGPTAccountSection: View {
         .disabled(activity != nil)
         .onAppear {
             viewModel.refreshChatGPTStatus()
-            if viewModel.chatGPTStatus.account != nil {
-                // Capture an older build’s account label before sign-out clears the session.
-                _ = try? ChatGPTSignIn.savedAccounts()
-            }
+            refreshSavedAccounts()
         }
         .onDisappear { signingIn?.cancel() }
         .confirmationDialog("Sign out of ChatGPT?", isPresented: $confirmSignOut, titleVisibility: .visible) {
             Button("Sign Out", role: .destructive) { signOut() }
         } message: {
-            Text("This turns off ChatGPT cleanup. Your account stays in the picker for next time. Your OpenAI API key stays unchanged.")
+            Text("This turns off ChatGPT cleanup on this iPhone. Your OpenAI API key stays unchanged.")
         }
+    }
+
+    private func refreshSavedAccounts() {
+        savedAccounts = (try? ChatGPTSignIn.savedAccounts()) ?? []
     }
 
     private func continueWithChatGPT() {
         message = nil
         do {
             savedAccounts = try ChatGPTSignIn.savedAccounts()
-            if savedAccounts.isEmpty {
-                connect(.first)
+            if let recent = savedAccounts.first {
+                connect(.saved(recent))
             } else {
-                choosingAccount = true
+                connect(.first)
             }
         } catch {
             message = "Couldn’t load saved ChatGPT accounts. Please try again."
@@ -111,6 +141,7 @@ struct ChatGPTAccountSection: View {
             do {
                 try await ChatGPTSignIn.connect(choice)
                 viewModel.refreshChatGPTStatus()
+                refreshSavedAccounts()
             } catch is CancellationError {
                 return
             } catch let error as ChatGPTSignInError {
@@ -127,7 +158,11 @@ struct ChatGPTAccountSection: View {
         activity = "Signing out…"
         message = nil
         Task {
-            defer { activity = nil; viewModel.refreshChatGPTStatus() }
+            defer {
+                activity = nil
+                viewModel.refreshChatGPTStatus()
+                refreshSavedAccounts()
+            }
             do {
                 let confirmed = try await ChatGPTSessionStore.shared.signOut()
                 if viewModel.config.provider == .chatGPT { viewModel.setCleanupEnabled(false) }
