@@ -16,12 +16,12 @@ public enum SharedKeychainError: LocalizedError, Equatable, Sendable {
     }
 }
 
-/// Shared on-device Keychain storage for optional BYOK OpenAI API keys across
+/// Shared on-device Keychain storage for credentials across
 /// `ClearDictation` and `ClearDictationKeyboard`.
 public final class SharedKeychain: Sendable {
     public static let shared = SharedKeychain()
 
-    private static let openAIAccount = "openai"
+    private let account: String
 
     private struct LockState {
         var useAccessGroup: Bool
@@ -33,15 +33,25 @@ public final class SharedKeychain: Sendable {
     /// is observed so unsigned simulator/SwiftPM test builds avoid doubled Keychain IPCs.
     private let stateLock: OSAllocatedUnfairLock<LockState>
 
-    public init(service: String = ClearDictationConstants.keychainService, accessGroup: String? = nil) {
+    public convenience init(service: String = ClearDictationConstants.keychainService, accessGroup: String? = nil) {
+        self.init(service: service, accessGroup: accessGroup, account: "openai")
+    }
+
+    init(service: String, accessGroup: String? = nil, account: String) {
+        self.account = account
         self.service = service
         let resolved = Self.resolveAccessGroup(explicit: accessGroup)
         self.accessGroup = resolved
         self.stateLock = OSAllocatedUnfairLock(initialState: LockState(useAccessGroup: resolved != nil))
     }
 
-    public func loadOpenAIAPIKey() -> String? {
-        stateLock.withLock { state in
+    public func loadOpenAIAPIKey() -> String? { loadValue() }
+
+    func loadValue() -> String? { try? readValue() }
+
+    // Preserve read errors for callers that will write back a modified collection.
+    func readValue() throws -> String? {
+        try stateLock.withLock { state in
             if state.useAccessGroup {
                 let (value, status) = copyMatching(includeAccessGroup: true)
                 if status == errSecSuccess {
@@ -53,11 +63,13 @@ public final class SharedKeychain: Sendable {
                 if status == errSecMissingEntitlement {
                     state.useAccessGroup = false
                 } else {
-                    return nil
+                    throw SharedKeychainError.unexpectedStatus(status)
                 }
             }
             let (fallbackValue, fallbackStatus) = copyMatching(includeAccessGroup: false)
-            return fallbackStatus == errSecSuccess ? fallbackValue : nil
+            if fallbackStatus == errSecItemNotFound { return nil }
+            guard fallbackStatus == errSecSuccess else { throw SharedKeychainError.unexpectedStatus(fallbackStatus) }
+            return fallbackValue
         }
     }
 
@@ -66,7 +78,9 @@ public final class SharedKeychain: Sendable {
         return !key.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
-    public func saveOpenAIAPIKey(_ rawValue: String) throws {
+    public func saveOpenAIAPIKey(_ rawValue: String) throws { try saveValue(rawValue) }
+
+    func saveValue(_ rawValue: String) throws {
         try stateLock.withLock { state in
             let trimmed = rawValue.trimmingCharacters(in: .whitespacesAndNewlines)
             if trimmed.isEmpty {
@@ -94,7 +108,9 @@ public final class SharedKeychain: Sendable {
         }
     }
 
-    public func deleteOpenAIAPIKey() throws {
+    public func deleteOpenAIAPIKey() throws { try deleteValue() }
+
+    func deleteValue() throws {
         try stateLock.withLock { state in
             try deleteUnlocked(useAccessGroup: &state.useAccessGroup)
         }
@@ -118,7 +134,7 @@ public final class SharedKeychain: Sendable {
         var query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
-            kSecAttrAccount as String: Self.openAIAccount,
+            kSecAttrAccount as String: account,
         ]
         if includeAccessGroup, let accessGroup {
             query[kSecAttrAccessGroup as String] = accessGroup

@@ -3,6 +3,7 @@ import Foundation
 public enum CleanupProvider: String, Codable, CaseIterable, Sendable, Identifiable {
     case applePrivateCloud
     case appleIntelligence
+    case chatGPT
     case openAIFast
     case openAIAudio
     case off
@@ -13,11 +14,18 @@ public enum CleanupProvider: String, Codable, CaseIterable, Sendable, Identifiab
     public static let activeProviders: [CleanupProvider] = [
         .applePrivateCloud,
         .appleIntelligence,
+        .chatGPT,
         .openAIFast,
         .openAIAudio,
     ]
 
-    public var isOpenAI: Bool {
+    public var isOpenAI: Bool { self == .chatGPT || requiresOpenAIAPIKey }
+
+    public var supportsOfflineFallback: Bool {
+        self == .applePrivateCloud || self == .chatGPT || self == .openAIFast
+    }
+
+    public var requiresOpenAIAPIKey: Bool {
         self == .openAIFast || self == .openAIAudio
     }
 
@@ -31,6 +39,7 @@ public enum CleanupProvider: String, Codable, CaseIterable, Sendable, Identifiab
         switch self {
         case .applePrivateCloud: "Apple Private Cloud"
         case .appleIntelligence: "Apple On-Device"
+        case .chatGPT: "ChatGPT"
         case .openAIFast: "OpenAI Fast"
         case .openAIAudio: "OpenAI Audio"
         case .off: "Off"
@@ -43,6 +52,8 @@ public enum CleanupProvider: String, Codable, CaseIterable, Sendable, Identifiab
             "Best accuracy via Apple Private Cloud Compute · private, zero accounts"
         case .appleIntelligence:
             "Runs 100% offline on your device using Apple Intelligence"
+        case .chatGPT:
+            "GPT-6.2 Sol with your ChatGPT plan · audio stays on your iPhone"
         case .openAIFast:
             "Fastest zero-refusal cleanup via your OpenAI API key (gpt-6.2-sol) · audio stays on-device"
         case .openAIAudio:

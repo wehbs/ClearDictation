@@ -117,7 +117,7 @@ final class KeyboardViewModel {
         result: DictationResult
     ) -> Bool {
         guard result.usedOfflineFallback,
-              config.provider == .applePrivateCloud || config.provider == .openAIFast else {
+              config.provider.supportsOfflineFallback else {
             return false
         }
         return result.cleanupOutcome == .onDeviceFallback
@@ -134,6 +134,8 @@ final class KeyboardViewModel {
             return "Apple Private Cloud"
         case .appleIntelligence:
             return "Apple On-Device"
+        case .chatGPT:
+            return "ChatGPT (gpt-6.2-sol)"
         case .openAIFast:
             return "OpenAI Fast (gpt-6.2-sol)"
         case .openAIAudio:
@@ -159,6 +161,20 @@ final class KeyboardViewModel {
         setCleanupEnabled(!config.isCleanupEnabled)
     }
 
+    private func providerReady(_ provider: CleanupProvider) -> Bool {
+        let message: String
+        if provider == .chatGPT, openAICleaner == nil, let issue = ChatGPTSessionStore.shared.status.issue {
+            message = issue.message
+        } else if provider.requiresOpenAIAPIKey && shouldCheckOpenAIKey && !openAIKeyChecker() {
+            message = "Add an OpenAI API key in Clear Dictation Settings"
+        } else {
+            return true
+        }
+        triggerNotification(.warning)
+        showTransientError(message, duration: 4.0)
+        return false
+    }
+
     func setCleanupEnabled(_ enabled: Bool) {
         cancelAutoStart()
         guard setupIssue == nil, !state.isActiveCapture, !state.isProcessing else { return }
@@ -166,12 +182,7 @@ final class KeyboardViewModel {
         let priorProvider = updated.provider
 
         if enabled {
-            let targetProvider = updated.resolvedActiveProvider
-            if targetProvider.isOpenAI && shouldCheckOpenAIKey && !openAIKeyChecker() {
-                triggerNotification(.warning)
-                showTransientError("Add an OpenAI API key in Clear Dictation Settings", duration: 4.0)
-                return
-            }
+            guard providerReady(updated.resolvedActiveProvider) else { return }
         }
 
         updated.setCleanupEnabled(enabled)
@@ -219,12 +230,7 @@ final class KeyboardViewModel {
         guard wasOff || !priorEnabled || config.style != style || updated.style != style else { return }
 
         if wasOff {
-            let targetProvider = updated.resolvedActiveProvider
-            if targetProvider.isOpenAI && shouldCheckOpenAIKey && !openAIKeyChecker() {
-                triggerNotification(.warning)
-                showTransientError("Add an OpenAI API key in Clear Dictation Settings", duration: 4.0)
-                return
-            }
+            guard providerReady(updated.resolvedActiveProvider) else { return }
             updated.setCleanupEnabled(true)
         }
 
@@ -1334,11 +1340,7 @@ final class KeyboardViewModel {
             showTransientError(issue.badgeText, duration: 3.0)
             return false
         }
-        if config.provider.isOpenAI && shouldCheckOpenAIKey && !openAIKeyChecker() {
-            triggerNotification(.warning)
-            showTransientError("Add an OpenAI API key in Clear Dictation Settings", duration: 4.0)
-            return false
-        }
+        guard providerReady(config.provider) else { return false }
         if !config.provider.usesDirectAudio,
            config.transcriptionEngine == .cohereNano,
            shouldCheckLocalSpeechModelInstalled,
@@ -1820,7 +1822,7 @@ final class KeyboardViewModel {
         }
         if let openAIError = error as? OpenAIClientError {
             switch openAIError {
-            case .missingAPIKey, .invalidAPIKey, .quotaExceeded:
+            case .chatGPT, .missingAPIKey, .invalidAPIKey, .quotaExceeded:
                 return false
             case .rateLimited, .offline, .timedOut, .emptyResponse, .streamError, .httpError, .networkError:
                 return true

@@ -3,6 +3,7 @@ import Foundation
 import os
 
 public enum OpenAIClientError: LocalizedError, Equatable, Sendable {
+    case chatGPT(ChatGPTIssue)
     case missingAPIKey
     case invalidAPIKey
     case quotaExceeded
@@ -16,6 +17,7 @@ public enum OpenAIClientError: LocalizedError, Equatable, Sendable {
 
     public var errorDescription: String? {
         switch self {
+        case .chatGPT(let issue): issue.message
         case .missingAPIKey:
             "Add your OpenAI API key in Clear Dictation Settings."
         case .invalidAPIKey:
@@ -41,7 +43,7 @@ public enum OpenAIClientError: LocalizedError, Equatable, Sendable {
 
     var isConfigurationError: Bool {
         switch self {
-        case .missingAPIKey, .invalidAPIKey, .quotaExceeded:
+        case .chatGPT, .missingAPIKey, .invalidAPIKey, .quotaExceeded:
             true
         case .rateLimited, .offline, .timedOut, .emptyResponse, .streamError, .httpError, .networkError:
             false
@@ -54,13 +56,14 @@ public enum OpenAIClientError: LocalizedError, Equatable, Sendable {
         case .quotaExceeded, .rateLimited: .quotaLimitReached
         case .timedOut: .timeout
         case .emptyResponse: .emptyResponse
-        case .missingAPIKey, .invalidAPIKey: .unavailable
+        case .chatGPT, .missingAPIKey, .invalidAPIKey: .unavailable
         case .streamError, .httpError, .networkError: .error
         }
     }
 
     var fallbackDetail: String {
         switch self {
+        case .chatGPT(let issue): issue.message
         case .missingAPIKey:
             "OpenAI API key not set."
         case .invalidAPIKey:
@@ -85,11 +88,12 @@ public enum OpenAIClientError: LocalizedError, Equatable, Sendable {
     }
 }
 
-/// Optional BYOK OpenAI Responses API client supporting ClearDictation's two empirically verified modes:
+/// Direct Responses API client. ChatGPT plan credentials never use the BYOK resolver.
+/// - **ChatGPT**: GPT-6.2 Sol Standard with on-device speech recognition.
 /// - **OpenAI Fast (`gpt-6.2-sol`, `fast` tier, `effort: low`)**: streaming text cleanup after on-device STT.
 /// - **OpenAI Audio (`gpt-6.3-astra`, Standard tier, `effort: low`)**: single-pass 32 kbps M4A native audio.
 ///
-/// Uses explicit developer-block prompt caching (`>= 1,024` tokens, `ttl: 30m`) and `store: false`.
+/// API-key modes use explicit developer-block prompt caching (`>= 1,024` tokens, `ttl: 30m`) and `store: false`.
 public enum OpenAIResponsesClient {
     public static let fastCleanupModel = "gpt-6.2-sol"
     public static let nativeAudioModel = "gpt-6.3-astra"
@@ -177,7 +181,7 @@ public enum OpenAIResponsesClient {
         return sections.joined(separator: "\n\n")
     }
 
-    /// Builds the exact Responses API JSON body for OpenAI Fast text cleanup (`gpt-6.2-sol`, Fast tier).
+    /// Builds the request for ChatGPT Standard or OpenAI Fast (`gpt-6.2-sol`, Fast tier).
     static func buildTextCleanupBody(
         transcript: String,
         config: DictationConfig,
@@ -189,6 +193,14 @@ public enum OpenAIResponsesClient {
             transcript: transcript,
             cursorContext: cursorContext
         )
+        if config.provider == .chatGPT {
+            return try JSONSerialization.data(withJSONObject: [
+                "model": fastCleanupModel, "service_tier": "default",
+                "reasoning": ["effort": "low"], "store": false, "stream": true,
+                "instructions": developerPrompt,
+                "input": [["role": "user", "content": userPrompt]]
+            ] as [String: Any])
+        }
         let payload: [String: Any] = [
             "model": fastCleanupModel,
             "service_tier": "fast",
@@ -298,16 +310,24 @@ public enum OpenAIResponsesClient {
         return try JSONSerialization.data(withJSONObject: payload, options: [])
     }
 
-    /// Streams text cleanup through `gpt-6.2-sol` (Fast tier).
+    /// Streams Standard or Fast text cleanup through `gpt-6.2-sol`.
     public static func cleanTextStreaming(
         _ rawTranscript: String,
         config: DictationConfig,
         cursorContext: CursorContext? = nil,
         apiKey: String? = nil,
         session: URLSession = .shared,
+        chatGPTStore: ChatGPTSessionStore = .shared,
         onPartialText: (@Sendable (String) -> Void)? = nil
     ) async throws -> ResponseResult {
-        let resolvedKey = try resolveAPIKey(apiKey)
+        let plan = config.provider == .chatGPT
+        let resolvedKey: String
+        if plan {
+            guard !ApplePrivateCloudCleaner.isDefinitelyOffline else { throw OpenAIClientError.offline }
+            resolvedKey = try await chatGPTStore.accessToken()
+        } else {
+            resolvedKey = try resolveAPIKey(apiKey)
+        }
         guard !ApplePrivateCloudCleaner.isDefinitelyOffline else {
             throw OpenAIClientError.offline
         }
@@ -318,18 +338,35 @@ public enum OpenAIResponsesClient {
             stream: true
         )
         let extraSeconds = min(8.0, Double(rawTranscript.count) / 400.0)
-        return try await streamResponses(
-            body: body,
-            apiKey: resolvedKey,
-            rawTranscriptForNormalization: rawTranscript,
-            cursorContext: cursorContext,
-            style: config.style,
-            firstTokenTimeout: .seconds(6.0 + min(3.0, extraSeconds / 2.0)),
-            stallTimeout: .seconds(4.0),
-            totalTimeout: .seconds(15.0 + extraSeconds),
-            session: session,
-            onPartialText: onPartialText
-        )
+        func runStream(bearer: String) async throws -> ResponseResult {
+            try await streamResponses(
+                body: body,
+                bearer: bearer, plan: plan,
+                rawTranscriptForNormalization: rawTranscript,
+                cursorContext: cursorContext,
+                style: config.style,
+                firstTokenTimeout: .seconds(6.0 + min(3.0, extraSeconds / 2.0)),
+                stallTimeout: .seconds(4.0),
+                totalTimeout: .seconds(15.0 + extraSeconds),
+                session: session,
+                onPartialText: onPartialText
+            )
+        }
+        do {
+            return try await runStream(bearer: resolvedKey)
+        } catch OpenAIClientError.chatGPT(.signIn) where plan {
+            // If an access token was rejected early (e.g. clock skew), rotate once before pausing.
+            let refreshedKey = try await chatGPTStore.refreshAccessToken(replacing: resolvedKey)
+            do {
+                return try await runStream(bearer: refreshedKey)
+            } catch OpenAIClientError.chatGPT(let issue) {
+                try? chatGPTStore.pause(issue, for: refreshedKey)
+                throw OpenAIClientError.chatGPT(issue)
+            }
+        } catch OpenAIClientError.chatGPT(let issue) {
+            try? chatGPTStore.pause(issue, for: resolvedKey)
+            throw OpenAIClientError.chatGPT(issue)
+        }
     }
 
     /// Compresses `wavURL` to 32 kbps AAC `.m4a` and streams single-pass native audio through `gpt-6.3-astra`.
@@ -355,7 +392,7 @@ public enum OpenAIResponsesClient {
         let extraSeconds = min(15.0, Double(encoded.data.count) / 24_000.0)
         return try await streamResponses(
             body: body,
-            apiKey: resolvedKey,
+            bearer: resolvedKey, plan: false,
             rawTranscriptForNormalization: "",
             cursorContext: cursorContext,
             style: config.style,
@@ -375,6 +412,7 @@ public enum OpenAIResponsesClient {
         let cachedTokens: Int?
         let errorMessage: String?
         let error: OpenAIClientError?
+        var completed = false
 
         static let empty = SSEEvent(
             delta: nil,
@@ -385,7 +423,7 @@ public enum OpenAIResponsesClient {
         )
     }
 
-    static func parseSSEEventData(_ dataString: String) -> SSEEvent {
+    static func parseSSEEventData(_ dataString: String, plan: Bool = false) -> SSEEvent {
         guard let jsonData = dataString.data(using: .utf8),
               let event = try? JSONSerialization.jsonObject(with: jsonData) as? [String: Any],
               let type = event["type"] as? String else {
@@ -428,10 +466,15 @@ public enum OpenAIResponsesClient {
                 completedText: text.isEmpty ? nil : text,
                 cachedTokens: cachedTokens,
                 errorMessage: nil,
-                error: nil
+                error: nil,
+                completed: true
             )
 
-        case "error", "response.failed":
+        case "error", "response.failed", "response.incomplete":
+            if plan {
+                return SSEEvent(delta: nil, completedText: nil, cachedTokens: nil, errorMessage: nil,
+                                error: planError(status: nil, body: jsonData))
+            }
             let nestedError: [String: Any]? =
                 (event["error"] as? [String: Any])
                 ?? ((event["response"] as? [String: Any])?["error"] as? [String: Any])
@@ -464,7 +507,8 @@ public enum OpenAIResponsesClient {
 
     private static func streamResponses(
         body: Data,
-        apiKey: String,
+        bearer: String,
+        plan: Bool,
         rawTranscriptForNormalization: String,
         cursorContext: CursorContext?,
         style: DictationStyle,
@@ -478,7 +522,7 @@ public enum OpenAIResponsesClient {
         mutableRequest.httpMethod = "POST"
         mutableRequest.httpBody = body
         mutableRequest.timeoutInterval = 45
-        mutableRequest.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
+        mutableRequest.setValue("Bearer \(bearer)", forHTTPHeaderField: "Authorization")
         mutableRequest.setValue("application/json", forHTTPHeaderField: "Content-Type")
         mutableRequest.setValue("text/event-stream", forHTTPHeaderField: "Accept")
         let request = mutableRequest
@@ -514,6 +558,7 @@ public enum OpenAIResponsesClient {
                     errorData.append(byte)
                     if errorData.count >= 4096 { break }
                 }
+                if plan { throw planError(status: http.statusCode, body: errorData) }
                 throw parseHTTPError(statusCode: http.statusCode, body: errorData)
             }
 
@@ -521,6 +566,7 @@ public enum OpenAIResponsesClient {
             var completedFallbackText: String?
             var cachedTokens: Int?
             var lastEmittedPrefix = ""
+            var didComplete = false
 
             for try await rawLine in bytes.lines {
                 try Task.checkCancellation()
@@ -530,7 +576,7 @@ public enum OpenAIResponsesClient {
                 let payloadStr = line.dropFirst(5).trimmingCharacters(in: .whitespaces)
                 if payloadStr.isEmpty || payloadStr == "[DONE]" { continue }
 
-                let parsed = parseSSEEventData(payloadStr)
+                let parsed = parseSSEEventData(payloadStr, plan: plan)
                 if let sseError = parsed.error {
                     throw sseError
                 }
@@ -556,8 +602,10 @@ public enum OpenAIResponsesClient {
                 if let cached = parsed.cachedTokens {
                     cachedTokens = cached
                 }
+                if parsed.completed { didComplete = true; break }
             }
 
+            if plan && !didComplete { throw OpenAIClientError.streamError("ChatGPT stream interrupted.") }
             let rawFinal = accumulated.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                 ? (completedFallbackText ?? "")
                 : accumulated
@@ -594,6 +642,30 @@ public enum OpenAIResponsesClient {
             return .timedOut
         default:
             return .networkError(error.localizedDescription)
+        }
+    }
+
+    static func planError(status: Int?, body: Data) -> OpenAIClientError {
+        let json = try? JSONSerialization.jsonObject(with: body) as? [String: Any]
+        let response = json?["response"] as? [String: Any]
+        let detail = json?["error"] as? [String: Any] ?? response?["error"] as? [String: Any]
+        let code = detail?["code"] as? String ?? json?["code"] as? String
+        switch code {
+        case "subscription_sharing_usage_limit_exceeded", "insufficient_quota": return .chatGPT(.usageLimit)
+        case "subscription_sharing_invalid_user", "authentication_error", "invalid_token": return .chatGPT(.signIn)
+        case "subscription_sharing_unsupported_capability", "subscription_sharing_user_not_eligible",
+             "subscription_sharing_route_not_supported", "chatpass_v2_scope_not_authorized",
+             "chatpass_v2_invalid_authorization_context", "model_not_found": return .chatGPT(.unavailable)
+        case "subscription_sharing_usage_unavailable", "subscription_sharing_user_unavailable":
+            return .networkError("ChatGPT is temporarily unavailable.")
+        case "rate_limit_exceeded": return .rateLimited
+        default: break
+        }
+        switch status {
+        case 401: return .chatGPT(.signIn)
+        case 400, 403, 404: return .chatGPT(.unavailable)
+        case 429: return .chatGPT(.usageLimit)
+        default: return .networkError("ChatGPT couldn’t complete cleanup.")
         }
     }
 
