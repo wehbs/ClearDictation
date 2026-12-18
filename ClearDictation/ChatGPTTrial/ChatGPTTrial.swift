@@ -71,9 +71,8 @@ struct ChatGPTTrial {
     }
 
     enum Speed: String, CaseIterable, Identifiable {
-        case standard = "default", fast, ultrafast
+        case priority, fast
         var id: Self { self }
-        var name: String { self == .standard ? "Standard" : rawValue.capitalized }
     }
 
     struct Measurement {
@@ -85,9 +84,14 @@ struct ChatGPTTrial {
         var servedName: String {
             switch served {
             case "default": "Standard (default)"
-            case "priority": "Fast (priority)"
-            case let value?: value
+            case "priority": "priority"
+            case "fast": "fast"
+            case "ultrafast": "ultrafast"
+            case "auto": "auto"
+            case "flex": "flex"
+            case "scale": "scale"
             case nil: "Unreported"
+            default: "Unknown"
             }
         }
 
@@ -124,7 +128,7 @@ struct ChatGPTTrial {
         guard status == 200 else {
             var data = Data()
             for try await byte in bytes.prefix(8192) { data.append(byte) }
-            throw Self.failure(data, status: status)
+            throw Self.sampleFailure(data, status: status)
         }
         for try await line in bytes.lines {
             try Task.checkCancellation()
@@ -161,7 +165,7 @@ struct ChatGPTTrial {
                 return Measurement(text: result, served: response?["service_tier"] as? String,
                                    firstText: firstText, total: elapsed)
             case "response.failed", "response.incomplete", "error":
-                throw ChatGPTTrial.failure(payload, status: nil)
+                throw ChatGPTTrial.sampleFailure(payload, status: nil)
             default: break
             }
             return nil
@@ -175,31 +179,87 @@ struct ChatGPTTrial {
         return data
     }
 
-    static func failure(_ data: Data, status: Int?) -> TrialFailure {
-        // Keep auth codes, account details and server messages out of diagnostics.
+    // Sign-in, token exchange and account errors never enter the copied benchmark.
+    private static func failure(_ data: Data, status: Int?) -> TrialFailure {
         let body = String(decoding: data, as: UTF8.self)
-        if body.contains("subscription_sharing_usage_limit_exceeded") || status == 429 {
+        if body.contains("invalid_grant") { return TrialFailure("The sign-in code expired or was rejected. Try again.") }
+        if status == 429 || body.contains("subscription_sharing_usage_limit_exceeded") {
             return TrialFailure("Usage limit reached. Check your limits in ChatGPT.")
         }
         if body.contains("subscription_sharing_usage_unavailable") {
             return TrialFailure("ChatGPT plan usage is unavailable for this account.")
         }
-        if let event = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
-            let response = event["response"] as? [String: Any]
-            let error = event["error"] as? [String: Any] ?? response?["error"] as? [String: Any] ?? event
-            let code = error["code"] as? String
-            let parameter = error["param"] as? String
-            if parameter == "service_tier" {
-                return TrialFailure("OpenAI rejected this speed for this model and plan.")
-            }
-            if parameter == "reasoning" || parameter == "reasoning.effort" {
-                return TrialFailure("OpenAI rejected low reasoning effort.")
-            }
-            if code == "subscription_sharing_unsupported_capability" {
-                return TrialFailure("Your ChatGPT plan rejected a requested feature. OpenAI didn’t specify which.")
-            }
+        return TrialFailure(status.map { "OpenAI returned HTTP \($0)." } ?? "OpenAI couldn’t complete the request.")
+    }
+
+    static func sampleFailure(_ data: Data, status: Int?) -> TrialFailure {
+        let event = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] ?? [:]
+        let response = event["response"] as? [String: Any]
+        let detail = event["detail"]
+        let error = event["error"] as? [String: Any] ?? response?["error"] as? [String: Any]
+            ?? detail as? [String: Any] ?? (detail as? [[String: Any]])?.first ?? event
+        let code = error["code"] as? String
+        let type = error["type"] as? String
+        let parameter = error["param"] as? String ?? (error["loc"] as? [String])?.last
+        let message = error["message"] as? String ?? error["msg"] as? String
+            ?? error["detail"] as? String ?? event["error"] as? String
+        var fields = [status.map { "HTTP \($0)" } ?? "Stream error"]
+        // Only copy known identifiers. Arbitrary server fields can contain user data.
+        let identifiers: Set<String> = [
+            "subscription_sharing_unsupported_capability", "subscription_sharing_usage_limit_exceeded",
+            "subscription_sharing_usage_unavailable", "invalid_request_error", "invalid_value",
+            "unsupported_value", "unsupported_parameter", "unknown_parameter", "invalid_parameter",
+            "invalid_service_tier", "unsupported_service_tier", "invalid_enum_value", "literal_error",
+            "model_not_found", "permission_denied", "rate_limit_exceeded", "insufficient_quota",
+            "server_error", "invalid_type", "invalid_request", "bad_request", "value_error"
+        ]
+        if let code, identifiers.contains(code) { fields.append(code) }
+        if let type, type != code, identifiers.contains(type) { fields.append(type) }
+        if let parameter, ["service_tier", "reasoning.effort", "reasoning", "model", "input", "stream", "store"].contains(parameter) {
+            fields.append(parameter)
         }
-        if body.contains("invalid_grant") { return TrialFailure("The sign-in code expired or was rejected. Try again.") }
-        return TrialFailure(status.map { "OpenAI returned HTTP \($0)." } ?? "OpenAI couldn’t complete the sample.")
+        let reason: String
+        if status == 429 || code == "subscription_sharing_usage_limit_exceeded" {
+            reason = "Usage limit reached. Check your limits in ChatGPT."
+        } else if code == "subscription_sharing_usage_unavailable" {
+            reason = "ChatGPT plan usage is unavailable for this account."
+        } else if let summary = diagnosticWords(message ?? (event.isEmpty ? String(decoding: data, as: UTF8.self) : "")) {
+            reason = summary
+        } else if parameter == "service_tier" {
+            reason = "OpenAI rejected this speed for this model and plan."
+        } else if parameter == "reasoning" || parameter == "reasoning.effort" {
+            reason = "OpenAI rejected low reasoning effort."
+        } else if code == "subscription_sharing_unsupported_capability" {
+            reason = "Your ChatGPT plan rejected a requested feature."
+        } else {
+            reason = "No shareable error detail."
+        }
+        return TrialFailure(fields.joined(separator: " · ") + "\n" + reason)
+    }
+
+    // Reconstruct a bounded explanation from diagnostic vocabulary, never the raw body.
+    // This also handles plain-text and detail-only 400s with no code or parameter.
+    private static func diagnosticWords(_ message: String) -> String? {
+        let vocabulary = Set("""
+        a an and are as at be by can cannot could do does for from in is it may must no not of on one only or
+        please should the this to use using was with you your allowed available enabled supported expected
+        supports unsupported unavailable disabled invalid unknown rejected required valid permitted provided
+        accepted unrecognized missing extra forbidden input value values option options parameter parameters
+        request requests error field argument type literal string enum include includes instead got received
+        model models gpt-6.2-sol reasoning effort low tier tiers service service_tier speed default standard fast
+        priority ultrafast flex scale auto plan account subscription sharing usage api key chatgpt oauth access
+        mode codex responses endpoint token limit reached feature capability currently when try again
+        """.split(whereSeparator: \.isWhitespace).map(String.init))
+        let separators = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "_-.@")).inverted
+        var words: [String] = []
+        for part in message.lowercased().components(separatedBy: separators) where !part.isEmpty {
+            let word = part.trimmingCharacters(in: CharacterSet(charactersIn: "."))
+            guard !word.isEmpty else { continue }
+            if vocabulary.contains(word) { words.append(word) }
+            else if words.last != "…" { words.append("…") }
+            if words.count == 40 { break }
+        }
+        guard words.contains(where: { $0 != "…" }) else { return nil }
+        return words.joined(separator: " ")
     }
 }

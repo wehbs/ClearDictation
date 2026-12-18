@@ -9,7 +9,7 @@ struct ChatGPTTrialPage: View {
             PlainCard {
                 Text(ChatGPTTrial.sample).padding(16)
             }
-            Text("Sign in to test Standard, Fast and Ultrafast. Each sends this sample and the same editing instructions to OpenAI once. Faster speeds may use more of your ChatGPT allowance or credits.")
+            Text("Test two ways to request Fast mode. One sign-in sends this sample and the same editing instructions to OpenAI twice, first with “priority” and then with “fast”. Both may use your ChatGPT allowance or credits.")
                 .font(.subheadline)
                 .foregroundStyle(AppTheme.textMuted)
                 .fixedSize(horizontal: false, vertical: true)
@@ -66,9 +66,9 @@ struct SpeedResult: Identifiable {
     var summary: String {
         switch outcome {
         case .success(let value):
-            "\(speed.name) · Served: \(value.servedName)\n\(value.timing)\n\(value.text)"
+            "Requested: \(speed.rawValue) · Served: \(value.servedName)\n\(value.timing)\n\(value.text)"
         case .failure(let failure):
-            "\(speed.name) · \(failure.message)"
+            "Requested: \(speed.rawValue) · \(failure.message)"
         }
     }
 }
@@ -89,22 +89,16 @@ private struct BenchmarkResults: View {
                     .font(.subheadline)
                     .frame(minHeight: 44)
             }
+            .disabled(results.count < ChatGPTTrial.Speed.allCases.count)
             .onChange(of: results.count) { copied = false }
         }
         PlainCard {
             ForEach(results) { result in
                 VStack(alignment: .leading, spacing: 6) {
-                    HStack(alignment: .firstTextBaseline) {
-                        Text(result.speed.name).font(.headline)
-                        Spacer()
-                        if case .success(let value) = result.outcome {
-                            Text("Served: \(value.servedName)")
-                                .font(.subheadline)
-                                .foregroundStyle(AppTheme.textMuted)
-                        }
-                    }
+                    Text("Requested: \(result.speed.rawValue)").font(.headline)
                     switch result.outcome {
                     case .success(let value):
+                        Text("Served: \(value.servedName)").font(.subheadline)
                         Text(value.timing).font(.subheadline.monospacedDigit())
                         Text(value.text).font(.footnote).foregroundStyle(AppTheme.textMuted)
                     case .failure(let failure):
@@ -117,7 +111,7 @@ private struct BenchmarkResults: View {
                 }
             }
         }
-        PlainSectionFooter(text: "Served shows the tier OpenAI reported. Timing starts when the request leaves the app and excludes sign-in.")
+        PlainSectionFooter(text: "Served shows the tier OpenAI reported. Times exclude sign-in. An ellipsis marks omitted error details.")
     }
 }
 
@@ -190,7 +184,7 @@ final class TrialState {
     func compare(clean: (ChatGPTTrial.Speed) async throws -> ChatGPTTrial.Measurement) async throws {
         for speed in ChatGPTTrial.Speed.allCases {
             try Task.checkCancellation()
-            step = "Testing \(speed.name)…"
+            step = "Testing \(speed.rawValue)…"
             let outcome: Result<ChatGPTTrial.Measurement, TrialFailure>
             do {
                 outcome = .success(try await clean(speed))

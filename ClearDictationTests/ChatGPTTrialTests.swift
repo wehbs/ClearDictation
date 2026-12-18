@@ -48,7 +48,7 @@ struct ChatGPTTrialTests {
 
     @Test func comparesIdenticalRequestsExceptForSpeed() throws {
         var baseline: NSDictionary?
-        #expect(ChatGPTTrial.Speed.allCases.map(\.rawValue) == ["default", "fast", "ultrafast"])
+        #expect(ChatGPTTrial.Speed.allCases.map(\.rawValue) == ["priority", "fast"])
         for speed in ChatGPTTrial.Speed.allCases {
             let data = try ChatGPTTrial.body(speed: speed)
             var body = try #require(try JSONSerialization.jsonObject(with: data) as? [String: Any])
@@ -83,7 +83,7 @@ struct ChatGPTTrialTests {
         #expect(measurement.total == .milliseconds(1500))
         #expect(measurement.served == "default")
         let result = SpeedResult(speed: .fast, outcome: .success(measurement))
-        #expect(result.summary.contains("Fast · Served: Standard (default)"))
+        #expect(result.summary.contains("Requested: fast · Served: Standard (default)"))
         #expect(result.summary.contains("First text 200 ms  ·  Total 1500 ms"))
     }
 
@@ -111,17 +111,54 @@ struct ChatGPTTrialTests {
         var requests: [ChatGPTTrial.Speed] = []
         try await state.compare { speed in
             requests.append(speed)
-            if speed == .fast {
+            if speed == .priority {
                 let data = Data(#"{"error":{"code":"subscription_sharing_unsupported_capability","param":"service_tier","message":"private"}}"#.utf8)
-                throw ChatGPTTrial.failure(data, status: 400)
+                throw ChatGPTTrial.sampleFailure(data, status: 400)
             }
             return .init(text: "Friday.", served: speed.rawValue, firstText: .milliseconds(100), total: .milliseconds(200))
         }
-        #expect(requests == [.standard, .fast, .ultrafast])
+        #expect(requests == [.priority, .fast])
         #expect(state.results.map(\.speed) == requests)
-        #expect(state.results[1].summary.contains("rejected this speed"))
-        #expect(!state.results[1].summary.contains("private"))
-        #expect(state.results[2].summary.contains("Served: ultrafast"))
+        #expect(state.results[0].summary.contains("rejected this speed"))
+        #expect(!state.results[0].summary.contains("private"))
+        #expect(state.results[1].summary.contains("Requested: fast · Served: fast"))
+    }
+
+    @Test func priorityAndFastReportTheActualResponseTier() throws {
+        var stream = ChatGPTTrial.SampleStream()
+        let completed = #"data: {"type":"response.completed","response":{"service_tier":"priority","output":[{"content":[{"type":"output_text","text":"Friday."}]}]}}"#
+        let measurement = try #require(try stream.consume(completed, elapsed: .milliseconds(500)))
+        for speed in ChatGPTTrial.Speed.allCases {
+            let result = SpeedResult(speed: speed, outcome: .success(measurement))
+            #expect(result.summary.hasPrefix("Requested: \(speed.rawValue) · Served: priority"))
+        }
+    }
+
+    @Test func copiedErrorsPreserveTierDiagnosticsAndOmitPrivateFields() {
+        let data = Data(#"{"error":{"type":"invalid_request_error","param":"service_tier","code":"invalid_value","message":"Invalid value: 'fast'. Supported values are 'default' and 'priority'. user@example.com Bearer abc123","request_id":"never-copy"}} "#.utf8)
+        let failure = ChatGPTTrial.sampleFailure(data, status: 400)
+        let result = SpeedResult(speed: .fast, outcome: .failure(failure))
+        #expect(result.summary.contains("Requested: fast · HTTP 400"))
+        #expect(result.summary.contains("invalid_value · invalid_request_error · service_tier"))
+        #expect(result.summary.contains("invalid value fast supported values are default and priority"))
+        for value in ["user", "example.com", "abc123", "never-copy", "Bearer"] {
+            #expect(!result.summary.lowercased().contains(value.lowercased()))
+        }
+    }
+
+    @Test func diagnosticSupportsDetailOnlyAndPlainFailures() {
+        for body in [
+            #"{"detail":"Unsupported service_tier: fast"}"#,
+            #"{"detail":[{"loc":["body","service_tier"],"msg":"Unsupported service_tier: fast","type":"literal_error"}]}"#,
+            #"Unsupported service_tier: fast"#,
+            #"{"response":{"error":{"message":"Unsupported service_tier: fast"}}}"#
+        ] {
+            let failure = ChatGPTTrial.sampleFailure(Data(body.utf8), status: 400)
+            #expect(failure.message.contains("unsupported service_tier fast"))
+        }
+        let privateBody = #"{"error":{"code":"org-example","type":"account-123","param":"user@example.com","message":"sk-fake-example"}} "#
+        let failure = ChatGPTTrial.sampleFailure(Data(privateBody.utf8), status: 400)
+        #expect(failure.message == "HTTP 400\nNo shareable error detail.")
     }
 
     @Test func signedIdentity() throws {
