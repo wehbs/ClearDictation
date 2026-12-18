@@ -46,20 +46,82 @@ struct ChatGPTTrialTests {
         #expect(throws: TrialFailure.self) { try parse(query + "&error=access_denied") }
     }
 
-    @Test func onlyCompletedSamplesAreDisplayed() throws {
-        let delta = "data: {\"type\":\"response.output_text.delta\",\"delta\":\"Friday.\"}\n"
-        #expect(throws: TrialFailure.self) { try ChatGPTTrial.completedText(Data(delta.utf8)) }
-        for type in ["response.failed", "response.incomplete", "error"] {
-            let failed = delta + "data: {\"type\":\"\(type)\"}\n"
-            #expect(throws: TrialFailure.self) { try ChatGPTTrial.completedText(Data(failed.utf8)) }
+    @Test func comparesIdenticalRequestsExceptForSpeed() throws {
+        var baseline: NSDictionary?
+        #expect(ChatGPTTrial.Speed.allCases.map(\.rawValue) == ["default", "fast", "ultrafast"])
+        for speed in ChatGPTTrial.Speed.allCases {
+            let data = try ChatGPTTrial.body(speed: speed)
+            var body = try #require(try JSONSerialization.jsonObject(with: data) as? [String: Any])
+            #expect(body["model"] as? String == "gpt-6.2-sol")
+            #expect(body["store"] as? Bool == false)
+            #expect(body["stream"] as? Bool == true)
+            #expect(body["reasoning"] as? [String: String] == ["effort": "low"])
+            let tier = body.removeValue(forKey: "service_tier") as? String
+            #expect(tier == speed.rawValue)
+            if let baseline { #expect(baseline.isEqual(to: body)) }
+            else { baseline = body as NSDictionary }
         }
-        let completed = delta + "data: {\"type\":\"response.completed\"}\n"
-        #expect(try ChatGPTTrial.completedText(Data(completed.utf8)) == "Friday.")
-        let body = try #require(try JSONSerialization.jsonObject(with: ChatGPTTrial.body(model: "sol")) as? [String: Any])
-        #expect(body["store"] as? Bool == false)
-        #expect(body["stream"] as? Bool == true)
-        #expect(body["service_tier"] == nil)
         #expect(String(decoding: ChatGPTTrial.form(["code": "a+b&="]), as: UTF8.self) == "code=a%2Bb%26%3D")
+    }
+
+    @Test func firstTextAndTierComeFromTheStream() throws {
+        var stream = ChatGPTTrial.SampleStream()
+        let events = [
+            #"data: {"type":"response.created","response":{"service_tier":"fast"}}"#,
+            #"data: {"type":"response.output_text.delta","delta":""}"#,
+            #"data: {"type":"response.output_text.delta","delta":"Fri"}"#,
+            #"data: {"type":"response.output_text.delta","delta":"day."}"#
+        ]
+        for (i, event) in events.enumerated() {
+            let partial = try stream.consume(event, elapsed: .milliseconds(i * 100))
+            #expect(partial == nil)
+        }
+        let completed = #"data: {"type":"response.completed","response":{"service_tier":"default"}}"#
+        let measurement = try #require(try stream.consume(completed, elapsed: .milliseconds(1500)))
+        #expect(measurement.text == "Friday.")
+        #expect(measurement.firstText == .milliseconds(200))
+        #expect(measurement.total == .milliseconds(1500))
+        #expect(measurement.served == "default")
+        let result = SpeedResult(speed: .fast, outcome: .success(measurement))
+        #expect(result.summary.contains("Fast · Served: Standard (default)"))
+        #expect(result.summary.contains("First text 200 ms  ·  Total 1500 ms"))
+    }
+
+    @Test func noTierOrDeltaIsNotGuessed() throws {
+        var stream = ChatGPTTrial.SampleStream()
+        let completed = #"data: {"type":"response.completed","response":{"output":[{"content":[{"type":"output_text","text":"Friday."}]}]}}"#
+        let measurement = try #require(try stream.consume(completed, elapsed: .seconds(1)))
+        #expect(measurement.servedName == "Unreported")
+        #expect(measurement.firstText == nil)
+        #expect(measurement.text == "Friday.")
+    }
+
+    @Test func terminalFailureDiscardsPartialText() throws {
+        for type in ["response.failed", "response.incomplete", "error"] {
+            var stream = ChatGPTTrial.SampleStream()
+            _ = try stream.consume(#"data: {"type":"response.output_text.delta","delta":"partial"}"#, elapsed: .seconds(1))
+            #expect(throws: TrialFailure.self) {
+                try stream.consume("data: {\"type\":\"\(type)\"}", elapsed: .seconds(2))
+            }
+        }
+    }
+
+    @Test @MainActor func rejectedTierDoesNotStopComparisonOrTriggerRetries() async throws {
+        let state = TrialState()
+        var requests: [ChatGPTTrial.Speed] = []
+        try await state.compare { speed in
+            requests.append(speed)
+            if speed == .fast {
+                let data = Data(#"{"error":{"code":"subscription_sharing_unsupported_capability","param":"service_tier","message":"private"}}"#.utf8)
+                throw ChatGPTTrial.failure(data, status: 400)
+            }
+            return .init(text: "Friday.", served: speed.rawValue, firstText: .milliseconds(100), total: .milliseconds(200))
+        }
+        #expect(requests == [.standard, .fast, .ultrafast])
+        #expect(state.results.map(\.speed) == requests)
+        #expect(state.results[1].summary.contains("rejected this speed"))
+        #expect(!state.results[1].summary.contains("private"))
+        #expect(state.results[2].summary.contains("Served: ultrafast"))
     }
 
     @Test func signedIdentity() throws {

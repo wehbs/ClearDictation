@@ -1,4 +1,3 @@
-import ClearDictationKit
 import SwiftUI
 
 struct ChatGPTTrialPage: View {
@@ -6,11 +5,11 @@ struct ChatGPTTrialPage: View {
 
     var body: some View {
         PlainPageScaffold(title: "Test ChatGPT Cleanup") {
-            PlainSectionHeader(title: "Sample transcript")
+            PlainSectionHeader(title: "GPT-6.2 Sol · Low reasoning")
             PlainCard {
                 Text(ChatGPTTrial.sample).padding(16)
             }
-            Text("Sign in to send this sample and Clear Dictation’s editing instructions to OpenAI once using your ChatGPT plan. Your recordings, dictionary, API key and keyboard settings stay untouched.")
+            Text("Sign in to test Standard, Fast and Ultrafast. Each sends this sample and the same editing instructions to OpenAI once. Faster speeds may use more of your ChatGPT allowance or credits.")
                 .font(.subheadline)
                 .foregroundStyle(AppTheme.textMuted)
                 .fixedSize(horizontal: false, vertical: true)
@@ -32,10 +31,8 @@ struct ChatGPTTrialPage: View {
                 .buttonStyle(.borderedProminent)
                 .tint(.white)
             }
-            if let result = trial.output {
-                PlainSectionHeader(title: "Cleaned text")
-                PlainCard { Text(result).padding(16) }
-                Text(trial.timing).font(.footnote.monospacedDigit()).foregroundStyle(AppTheme.textMuted)
+            if !trial.results.isEmpty {
+                BenchmarkResults(results: trial.results)
             }
             if let error = trial.error {
                 Label(error, systemImage: "exclamationmark.triangle")
@@ -53,7 +50,7 @@ struct ChatGPTTrialPage: View {
             }
             Link("Manage usage in ChatGPT", destination: URL(string: "https://chatgpt.com/settings/usage")!)
                 .underline()
-            Text("This test uses your plan allowance or available credits. The app discards sign-in tokens after each test.")
+            Text("Your API key and keyboard settings stay untouched. Sign-in tokens are discarded after the comparison.")
                 .font(.footnote)
                 .foregroundStyle(AppTheme.textMuted)
         }
@@ -61,12 +58,74 @@ struct ChatGPTTrialPage: View {
     }
 }
 
+struct SpeedResult: Identifiable {
+    let speed: ChatGPTTrial.Speed
+    let outcome: Result<ChatGPTTrial.Measurement, TrialFailure>
+    var id: ChatGPTTrial.Speed { speed }
+
+    var summary: String {
+        switch outcome {
+        case .success(let value):
+            "\(speed.name) · Served: \(value.servedName)\n\(value.timing)\n\(value.text)"
+        case .failure(let failure):
+            "\(speed.name) · \(failure.message)"
+        }
+    }
+}
+
+private struct BenchmarkResults: View {
+    let results: [SpeedResult]
+    @State private var copied = false
+
+    var body: some View {
+        HStack {
+            PlainSectionHeader(title: "Results")
+            Spacer()
+            Button {
+                UIPasteboard.general.string = (["GPT-6.2 Sol · Low reasoning"] + results.map(\.summary)).joined(separator: "\n\n")
+                copied = true
+            } label: {
+                Label(copied ? "Copied" : "Copy Results", systemImage: copied ? "checkmark" : "doc.on.doc")
+                    .font(.subheadline)
+                    .frame(minHeight: 44)
+            }
+            .onChange(of: results.count) { copied = false }
+        }
+        PlainCard {
+            ForEach(results) { result in
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(alignment: .firstTextBaseline) {
+                        Text(result.speed.name).font(.headline)
+                        Spacer()
+                        if case .success(let value) = result.outcome {
+                            Text("Served: \(value.servedName)")
+                                .font(.subheadline)
+                                .foregroundStyle(AppTheme.textMuted)
+                        }
+                    }
+                    switch result.outcome {
+                    case .success(let value):
+                        Text(value.timing).font(.subheadline.monospacedDigit())
+                        Text(value.text).font(.footnote).foregroundStyle(AppTheme.textMuted)
+                    case .failure(let failure):
+                        Text(failure.message).font(.subheadline).foregroundStyle(AppTheme.warning)
+                    }
+                }
+                .padding(16)
+                .overlay(alignment: .top) {
+                    if result.id != results.first?.id { PlainDivider() }
+                }
+            }
+        }
+        PlainSectionFooter(text: "Served shows the tier OpenAI reported. Timing starts when the request leaves the app and excludes sign-in.")
+    }
+}
+
 @MainActor @Observable
-private final class TrialState {
+final class TrialState {
     var step = ""
     var running = false
-    var output: String?
-    var timing = ""
+    var results: [SpeedResult] = []
     var error: String?
     var models: [ChatGPTTrial.Model] = []
     private var task: Task<Void, Never>?
@@ -74,7 +133,7 @@ private final class TrialState {
     func start() {
         guard !running else { return }
         running = true
-        output = nil
+        results = []
         error = nil
         models = []
         step = "Opening ChatGPT…"
@@ -113,13 +172,10 @@ private final class TrialState {
             step = "Checking available models…"
             models = try await client.models(tokens)
             try Task.checkCancellation()
-            let model = models.first { $0.slug == OpenAIResponsesClient.fastCleanupModel } ?? models[0]
-            step = "Cleaning with \(model.display_name)…"
-            let start = ContinuousClock.now
-            let text = try await client.clean(tokens, model: model.slug)
-            let elapsed = start.duration(to: .now).components
-            timing = "\(model.slug) · \(elapsed.seconds * 1000 + elapsed.attoseconds / 1_000_000_000_000_000) ms"
-            output = text
+            guard models.contains(where: { $0.slug == ChatGPTTrial.model }) else {
+                throw TrialFailure("GPT-6.2 Sol is unavailable for this account.")
+            }
+            try await compare { speed in try await client.clean(tokens, speed: speed) }
         } catch {
             _ = await client.end(tokens, clientID: grant.clientID)
             throw error
@@ -127,6 +183,28 @@ private final class TrialState {
         step = "Ending test session…"
         if !(await client.end(tokens, clientID: grant.clientID)) {
             error = "Couldn’t confirm sign-out. Disconnect Clear Dictation in ChatGPT settings."
+        }
+    }
+
+    // Use one session, with no retries or fallback to the user’s API key.
+    func compare(clean: (ChatGPTTrial.Speed) async throws -> ChatGPTTrial.Measurement) async throws {
+        for speed in ChatGPTTrial.Speed.allCases {
+            try Task.checkCancellation()
+            step = "Testing \(speed.name)…"
+            let outcome: Result<ChatGPTTrial.Measurement, TrialFailure>
+            do {
+                outcome = .success(try await clean(speed))
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch let failure as TrialFailure {
+                outcome = .failure(failure)
+            } catch let problem as URLError {
+                outcome = .failure(TrialFailure("Network error \(problem.code.rawValue)."))
+            } catch {
+                outcome = .failure(TrialFailure("Unexpected response from OpenAI."))
+            }
+            try Task.checkCancellation()
+            results.append(SpeedResult(speed: speed, outcome: outcome))
         }
     }
 }

@@ -70,46 +70,102 @@ struct ChatGPTTrial {
         return models
     }
 
-    static func body(model: String) throws -> Data {
-        try JSONSerialization.data(withJSONObject: [
-            "model": model, "store": false, "stream": true,
-            "instructions": ClearDictationConstants.openAISystemPrompt,
-            "input": [["role": "user", "content": "<transcript>\n\(sample)\n</transcript>"]]
-        ] as [String: Any])
+    enum Speed: String, CaseIterable, Identifiable {
+        case standard = "default", fast, ultrafast
+        var id: Self { self }
+        var name: String { self == .standard ? "Standard" : rawValue.capitalized }
     }
 
-    func clean(_ tokens: Tokens, model: String) async throws -> String {
+    struct Measurement {
+        let text: String
+        let served: String?
+        let firstText: Duration?
+        let total: Duration
+
+        var servedName: String {
+            switch served {
+            case "default": "Standard (default)"
+            case "priority": "Fast (priority)"
+            case let value?: value
+            case nil: "Unreported"
+            }
+        }
+
+        var timing: String {
+            func milliseconds(_ duration: Duration) -> String {
+                let parts = duration.components
+                return "\(parts.seconds * 1000 + parts.attoseconds / 1_000_000_000_000_000) ms"
+            }
+            return "First text \(firstText.map(milliseconds) ?? "—")  ·  Total \(milliseconds(total))"
+        }
+    }
+
+    static let model = "gpt-6.2-sol"
+
+    static func body(speed: Speed) throws -> Data {
+        try JSONSerialization.data(withJSONObject: [
+            "model": model, "store": false, "stream": true,
+            "service_tier": speed.rawValue, "reasoning": ["effort": "low"],
+            "instructions": ClearDictationConstants.openAISystemPrompt,
+            "input": [["role": "user", "content": "<transcript>\n\(sample)\n</transcript>"]]
+        ] as [String: Any], options: .sortedKeys)
+    }
+
+    func clean(_ tokens: Tokens, speed: Speed) async throws -> Measurement {
         var request = api("responses", token: tokens.access_token)
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.httpBody = try Self.body(model: model)
-        return try await Self.completedText(send(request))
+        request.setValue("text/event-stream", forHTTPHeaderField: "Accept")
+        request.httpBody = try Self.body(speed: speed)
+        var stream = SampleStream()
+        let start = ContinuousClock.now
+        let (bytes, response) = try await session.bytes(for: request)
+        let status = (response as? HTTPURLResponse)?.statusCode
+        guard status == 200 else {
+            var data = Data()
+            for try await byte in bytes.prefix(8192) { data.append(byte) }
+            throw Self.failure(data, status: status)
+        }
+        for try await line in bytes.lines {
+            try Task.checkCancellation()
+            if let sample = try stream.consume(line, elapsed: start.duration(to: .now)) {
+                return sample
+            }
+        }
+        throw TrialFailure("The stream ended before OpenAI confirmed completion.")
     }
 
-    // A plan limit can arrive after the first text. Only display a completed sample.
-    static func completedText(_ data: Data) throws -> String {
-        var text = ""
-        for line in String(decoding: data, as: UTF8.self).split(whereSeparator: \.isNewline) where line.hasPrefix("data:") {
+    // Time the first nonempty text delta, but only accept a terminal success.
+    struct SampleStream {
+        private var text = ""
+        private var firstText: Duration?
+
+        mutating func consume(_ line: String, elapsed: Duration) throws -> Measurement? {
+            guard line.hasPrefix("data:") else { return nil }
             let payload = Data(line.dropFirst(5).utf8)
-            guard let event = try? JSONSerialization.jsonObject(with: payload) as? [String: Any] else { continue }
+            guard let event = try? JSONSerialization.jsonObject(with: payload) as? [String: Any] else { return nil }
             switch event["type"] as? String {
             case "response.output_text.delta":
-                text += event["delta"] as? String ?? ""
+                if let delta = event["delta"] as? String, !delta.isEmpty {
+                    if firstText == nil { firstText = elapsed }
+                    text += delta
+                }
             case "response.completed":
-                if text.isEmpty, let response = event["response"] as? [String: Any],
-                   let output = response["output"] as? [[String: Any]] {
+                let response = event["response"] as? [String: Any]
+                if text.isEmpty, let output = response?["output"] as? [[String: Any]] {
                     text = output.flatMap { $0["content"] as? [[String: Any]] ?? [] }
                         .filter { $0["type"] as? String == "output_text" }.compactMap { $0["text"] as? String }.joined()
                 }
                 let result = text.trimmingCharacters(in: .whitespacesAndNewlines)
                 guard !result.isEmpty else { throw TrialFailure("OpenAI returned an empty response.") }
-                return result
+                return Measurement(text: result, served: response?["service_tier"] as? String,
+                                   firstText: firstText, total: elapsed)
             case "response.failed", "response.incomplete", "error":
-                throw failure(payload, status: nil)
-            default: continue
+                throw ChatGPTTrial.failure(payload, status: nil)
+            default: break
             }
+            return nil
         }
-        throw TrialFailure("The stream ended before OpenAI confirmed completion.")
     }
 
     private func send(_ request: URLRequest) async throws -> Data {
@@ -119,7 +175,7 @@ struct ChatGPTTrial {
         return data
     }
 
-    private static func failure(_ data: Data, status: Int?) -> TrialFailure {
+    static func failure(_ data: Data, status: Int?) -> TrialFailure {
         // Keep auth codes, account details and server messages out of diagnostics.
         let body = String(decoding: data, as: UTF8.self)
         if body.contains("subscription_sharing_usage_limit_exceeded") || status == 429 {
@@ -127,6 +183,21 @@ struct ChatGPTTrial {
         }
         if body.contains("subscription_sharing_usage_unavailable") {
             return TrialFailure("ChatGPT plan usage is unavailable for this account.")
+        }
+        if let event = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+            let response = event["response"] as? [String: Any]
+            let error = event["error"] as? [String: Any] ?? response?["error"] as? [String: Any] ?? event
+            let code = error["code"] as? String
+            let parameter = error["param"] as? String
+            if parameter == "service_tier" {
+                return TrialFailure("OpenAI rejected this speed for this model and plan.")
+            }
+            if parameter == "reasoning" || parameter == "reasoning.effort" {
+                return TrialFailure("OpenAI rejected low reasoning effort.")
+            }
+            if code == "subscription_sharing_unsupported_capability" {
+                return TrialFailure("Your ChatGPT plan rejected a requested feature. OpenAI didn’t specify which.")
+            }
         }
         if body.contains("invalid_grant") { return TrialFailure("The sign-in code expired or was rejected. Try again.") }
         return TrialFailure(status.map { "OpenAI returned HTTP \($0)." } ?? "OpenAI couldn’t complete the sample.")
