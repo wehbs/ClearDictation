@@ -47,8 +47,11 @@ public final class SharedKeychain: Sendable {
 
     public func loadOpenAIAPIKey() -> String? { loadValue() }
 
-    func loadValue() -> String? {
-        stateLock.withLock { state in
+    func loadValue() -> String? { try? readValue() }
+
+    // Preserve read errors for callers that will write back a modified collection.
+    func readValue() throws -> String? {
+        try stateLock.withLock { state in
             if state.useAccessGroup {
                 let (value, status) = copyMatching(includeAccessGroup: true)
                 if status == errSecSuccess {
@@ -60,11 +63,13 @@ public final class SharedKeychain: Sendable {
                 if status == errSecMissingEntitlement {
                     state.useAccessGroup = false
                 } else {
-                    return nil
+                    throw SharedKeychainError.unexpectedStatus(status)
                 }
             }
             let (fallbackValue, fallbackStatus) = copyMatching(includeAccessGroup: false)
-            return fallbackStatus == errSecSuccess ? fallbackValue : nil
+            if fallbackStatus == errSecItemNotFound { return nil }
+            guard fallbackStatus == errSecSuccess else { throw SharedKeychainError.unexpectedStatus(fallbackStatus) }
+            return fallbackValue
         }
     }
 

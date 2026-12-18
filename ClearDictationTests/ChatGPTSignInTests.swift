@@ -4,8 +4,58 @@ import Security
 import Testing
 import UIKit
 @testable import ClearDictation
+@testable import ClearDictationKit
 
 struct ChatGPTSignInTests {
+    @Test @MainActor
+    func migrateAndReconnect() throws {
+        let host = "test.\(UUID())"
+        let defaults = try #require(UserDefaults(suiteName: host))
+        let accounts = ChatGPTAccounts(host: host)
+        defer {
+            defaults.removePersistentDomain(forName: host)
+            try? SharedKeychain(service: ClearDictationConstants.keychainService, account: "chatgpt.accounts.\(host)").deleteValue()
+        }
+        let signedOut = ChatGPTSessionStore.Status(clientID: nil, account: nil, issue: .signIn)
+        #expect(try ChatGPTSignIn.savedAccounts(defaults: defaults, accounts: accounts, status: signedOut).isEmpty)
+        defaults.set(["client": "first", "subject": "hash"], forKey: "trial.registration")
+        let old = try ChatGPTSignIn.savedAccounts(defaults: defaults, accounts: accounts, status: signedOut)
+        let previous = try #require(old.first)
+        #expect(ChatGPTSignIn.label(for: previous, in: old) == "Previously used account")
+        #expect(defaults.dictionary(forKey: "trial.registration") == nil)
+        let auth = ChatGPTSignIn.Choice.saved(previous).authorization(host: host)
+        #expect(auth.clientID == "first")
+        #expect(auth.loginHint == nil)
+        #expect(!auth.usePrivateSession)
+
+        let email = "test+work@example.com"
+        try accounts.remember(clientID: "first", subjectHash: "hash", email: email)
+        defaults.set(["client": "second", "subject": "other"], forKey: "trial.registration")
+        let active = ChatGPTSessionStore.Status(clientID: "second", account: email, issue: nil)
+        let multiple = try ChatGPTSignIn.savedAccounts(defaults: defaults, accounts: accounts, status: active)
+        #expect(multiple.map(\.email) == [email, email])
+        #expect(multiple.map { ChatGPTSignIn.label(for: $0, in: multiple) } == ["\(email) (1)", "\(email) (2)"])
+        let saved = try #require(multiple.last)
+        let returning = ChatGPTSignIn.Choice.saved(saved).authorization(host: host)
+        #expect(returning.clientID == "second")
+        #expect(returning.url(redirect: "http://127.0.0.1:5555/auth/callback").absoluteString.contains("login_hint=test%2Bwork"))
+        #expect(throws: OpenAIClientError.chatGPT(.signIn)) {
+            try accounts.remember(clientID: "second", subjectHash: "wrong", email: "changed@example.com")
+        }
+        #expect(try ChatGPTAccounts(host: host).saved() == multiple)
+    }
+
+    @Test @MainActor
+    func newAccountUsesPrivateSignIn() {
+        let first = ChatGPTSignIn.Choice.first.authorization(host: "host")
+        let another = ChatGPTSignIn.Choice.another.authorization(host: "host")
+        #expect(first.clientID == nil && !first.usePrivateSession)
+        #expect(another.clientID == nil && another.usePrivateSession)
+        #expect(another.loginHint == nil)
+        #expect(another.state != first.state)
+        #expect(another.host == first.host)
+    }
+
     @Test @MainActor
     func requiresVisibleSol() throws {
         try ChatGPTSignIn.checkCatalog(Data(#"{"models":[{"slug":"gpt-6.2-sol","visibility":"list"}]}"#.utf8))

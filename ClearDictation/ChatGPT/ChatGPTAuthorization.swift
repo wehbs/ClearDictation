@@ -13,6 +13,8 @@ struct ChatGPTAuthorization {
     static let registration = "dynamic_agent_client"
     let clientID: String?
     let host: String
+    var loginHint: String? = nil
+    var usePrivateSession = false
     let state = random()
     let nonce = random()
     let verifier = random()
@@ -31,7 +33,10 @@ struct ChatGPTAuthorization {
             "code_challenge": Data(SHA256.hash(data: Data(verifier.utf8))).base64URL
         ]
         if clientID == nil { fields["agent_name_hint"] = "Clear Dictation" }
+        if clientID != nil, let loginHint { fields["login_hint"] = loginHint }
         parts.queryItems = fields.map { URLQueryItem(name: $0.key, value: $0.value) }
+        // A literal plus in an email must survive form-style query decoding.
+        parts.percentEncodedQuery = parts.percentEncodedQuery?.replacingOccurrences(of: "+", with: "%2B")
         return parts.url!
     }
 
@@ -97,6 +102,7 @@ final class ChatGPTBrowser: NSObject, ASWebAuthenticationPresentationContextProv
             let browser = ASWebAuthenticationSession(url: url, callback: .customScheme("cleardictation")) { [weak self] _, _ in
                 Task { @MainActor in self?.finish(.failure(CancellationError())) }
             }
+            browser.prefersEphemeralWebBrowserSession = auth.usePrivateSession
             browser.presentationContextProvider = self
             self.session = browser
             if !browser.start() { self.finish(.failure(ChatGPTSignInError("Couldn’t open the sign-in sheet."))) }

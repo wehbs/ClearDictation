@@ -17,6 +17,7 @@ public enum ChatGPTIssue: String, Codable, Sendable {
 /// Keychain item, separate from the API key. The lock file never contains secrets.
 public struct ChatGPTSessionStore: Sendable {
     public struct Status: Equatable, Sendable {
+        public let clientID: String?
         public let account: String?
         public let issue: ChatGPTIssue?
     }
@@ -70,8 +71,8 @@ public struct ChatGPTSessionStore: Sendable {
     }
 
     public var status: Status {
-        guard let record = read() else { return Status(account: nil, issue: .signIn) }
-        return Status(account: record.account, issue: record.issue)
+        guard let record = read() else { return Status(clientID: nil, account: nil, issue: .signIn) }
+        return Status(clientID: record.clientID, account: record.account, issue: record.issue)
     }
 
     // Hold the OS lock only for the read/modify/write, never across suspension.
