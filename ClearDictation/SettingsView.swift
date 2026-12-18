@@ -144,6 +144,15 @@ struct SettingsPage: View {
 
             PlainSectionFooter(text: cleanupFooterText)
 
+            PlainCard {
+                NavigationLink {
+                    ChatGPTTrialPage()
+                } label: {
+                    PlainLinkRow(title: "Test ChatGPT Cleanup", icon: "text.bubble")
+                }
+                .buttonStyle(PlainRowButtonStyle())
+            }
+
             if viewModel.config.provider != .off {
                 PlainSectionHeader(title: "Writing")
                 PlainCard {
