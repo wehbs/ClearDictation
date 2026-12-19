@@ -525,6 +525,59 @@ struct LocalCleanupTests {
         #expect(fm.fileExists(atPath: v3Dir.appendingPathComponent("meta.json").path))
     }
 
+    @Test("DictationHistoryExport encodes full telemetry, summary percentiles, and active settings as ISO-8601 JSON")
+    func historyExportEncodingAndStats() throws {
+        var cfg = DictationConfig.default
+        cfg.provider = .localCleanup
+        cfg.style = .veryCasual
+        cfg.vocabulary = ["Oso": "my dog (sounds like 'also')", "Conor": "my son"]
+
+        let items = [
+            DictationHistoryItem(
+                rawTranscript: "Should we bring also with us?",
+                cleanedText: "should we bring Oso with us?",
+                transcriptionEngine: .cohereNano,
+                provider: .localCleanup,
+                model: "Clear Local (LFM3-1.7B)",
+                style: .veryCasual,
+                language: "en",
+                transcriptionMs: 140,
+                cleanupMs: 420
+            ),
+            DictationHistoryItem(
+                rawTranscript: "Connor is ready.",
+                cleanedText: "Conor is ready",
+                transcriptionEngine: .cohereNano,
+                provider: .localCleanup,
+                model: "Clear Local (LFM3-1.7B)",
+                style: .veryCasual,
+                language: "en",
+                transcriptionMs: 120,
+                cleanupMs: 680
+            ),
+        ]
+
+        let export = DictationHistoryExport(items: items, config: cfg, appVersion: "1.0.2", buildNumber: "119.10")
+        #expect(export.itemCount == 2)
+        #expect(export.summary.changedCount == 2)
+        #expect(export.summary.averageTranscriptionMs == 130)
+        #expect(export.summary.averageCleanupMs == 550)
+        #expect(export.summary.p50CleanupMs == 420)
+        #expect(export.summary.p95CleanupMs == 680)
+        #expect(export.summary.byModel.count == 1)
+        #expect(export.currentSettings?.effectiveVocabulary["Oso"] == "my dog (sounds like 'also')")
+        #expect(export.items.first?.totalMs == 560)
+        #expect(export.items.first?.style == DictationStyle.veryCasual.displayName)
+
+        let jsonStr = try export.encodePrettyJSONString()
+        #expect(jsonStr.contains("\"localCleanupRelease\" : \"clear-local-v3\""))
+        #expect(jsonStr.contains("\"cleanupMs\" : 420"))
+        #expect(jsonStr.contains("\"rawTranscript\" : \"Should we bring also with us?\""))
+        #expect(jsonStr.contains("\"cleanedText\" : \"should we bring Oso with us?\""))
+        #expect(export.suggestedFileName.hasPrefix("ClearDictation-History-"))
+        #expect(export.suggestedFileName.hasSuffix(".json"))
+    }
+
     // MARK: - Live Bit-for-Bit Tokenizer & Real-ANE Model Verification (macOS local ML checkout)
 
     @Test("LocalCleanupTokenizer matches Python AutoTokenizer bit-for-bit across JSON and mmap binary cache")

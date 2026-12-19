@@ -1687,6 +1687,8 @@ final class KeyboardViewModel {
                         transcriptionEngine: result.transcriptionEngine,
                         provider: activeConfig.provider,
                         model: Self.modelLabel(for: activeConfig, result: result),
+                        style: activeConfig.style,
+                        language: activeConfig.language,
                         transcriptionMs: result.transcriptionMs,
                         cleanupMs: result.cleanupMs,
                         cachedInputTokens: result.cachedInputTokens,

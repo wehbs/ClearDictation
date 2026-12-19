@@ -1,5 +1,6 @@
 import ClearDictationKit
 import SwiftUI
+import UniformTypeIdentifiers
 
 // MARK: - Unified Settings Page (Speech, Cleanup, Style, Keyboard)
 
@@ -1063,10 +1064,30 @@ struct SettingsPage: View {
 
 // MARK: - History Page
 
+private struct ShareableHistoryExport: Transferable {
+    let payload: DictationHistoryExport
+
+    static var transferRepresentation: some TransferRepresentation {
+        FileRepresentation(exportedContentType: .json) { item in
+            let data = try item.payload.encodePrettyJSON()
+            let dir = FileManager.default.temporaryDirectory
+                .appendingPathComponent("ClearDictationHistoryExport", isDirectory: true)
+                .appendingPathComponent(UUID().uuidString, isDirectory: true)
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            let url = dir.appendingPathComponent(item.payload.suggestedFileName)
+            try data.write(to: url, options: .atomic)
+            return SentTransferredFile(url)
+        }
+        .suggestedFileName { $0.payload.suggestedFileName }
+    }
+}
+
 struct HistoryPage: View {
     @Bindable var viewModel: AppViewModel
     @State private var searchText = ""
     @State private var confirmDeleteHistory = false
+    @State private var copiedExportBanner = false
+    @State private var copiedBannerResetTask: Task<Void, Never>?
 
     private var filteredHistory: [DictationHistoryItem] {
         let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1142,15 +1163,60 @@ struct HistoryPage: View {
             .listRowSeparatorTint(AppTheme.borderWeak)
         }
         .toolbar {
-            if searchText.isEmpty && !viewModel.history.isEmpty {
+            if !viewModel.history.isEmpty {
                 ToolbarItem(placement: .primaryAction) {
+                    let exportPayload = DictationHistoryExport(
+                        items: recordings,
+                        config: viewModel.config
+                    )
+                    let exportLabel = searchText.isEmpty ? "Export History JSON" : "Export Filtered JSON (\(recordings.count))"
+                    let copyLabel = searchText.isEmpty ? "Copy History JSON" : "Copy Filtered JSON (\(recordings.count))"
                     Menu("History Options", systemImage: "ellipsis") {
-                        Button("Delete All History…", role: .destructive) {
-                            confirmDeleteHistory = true
+                        if !recordings.isEmpty {
+                            ShareLink(
+                                item: ShareableHistoryExport(payload: exportPayload),
+                                preview: SharePreview(
+                                    exportPayload.suggestedFileName,
+                                    image: Image(systemName: "doc.text")
+                                )
+                            ) {
+                                Label(exportLabel, systemImage: "square.and.arrow.up")
+                            }
+                            Button {
+                                if let json = try? exportPayload.encodePrettyJSONString() {
+                                    viewModel.copyToClipboard(json, announcement: "Copied history JSON")
+                                    flashCopiedExport()
+                                }
+                            } label: {
+                                Label(copyLabel, systemImage: "doc.on.doc")
+                            }
+                        }
+                        if searchText.isEmpty {
+                            Divider()
+                            Button("Delete All History…", role: .destructive) {
+                                confirmDeleteHistory = true
+                            }
                         }
                     }
                 }
             }
+        }
+        .overlay(alignment: .bottom) {
+            if copiedExportBanner {
+                Label("Copied History JSON", systemImage: "checkmark")
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(AppTheme.textContrast)
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 10)
+                    .background(AppTheme.accent, in: Capsule())
+                    .padding(.bottom, 20)
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
+        }
+        .animation(.easeInOut(duration: 0.2), value: copiedExportBanner)
+        .onDisappear {
+            copiedBannerResetTask?.cancel()
+            copiedBannerResetTask = nil
         }
         .alert("Delete All History?", isPresented: $confirmDeleteHistory) {
             Button("Delete All History", role: .destructive, action: viewModel.clearHistory)
@@ -1164,6 +1230,16 @@ struct HistoryPage: View {
         }
         .onAppear {
             viewModel.refreshLiveState()
+        }
+    }
+
+    private func flashCopiedExport() {
+        copiedBannerResetTask?.cancel()
+        copiedExportBanner = true
+        copiedBannerResetTask = Task { @MainActor in
+            try? await Task.sleep(for: .seconds(1.8))
+            guard !Task.isCancelled else { return }
+            copiedExportBanner = false
         }
     }
 
@@ -1193,8 +1269,10 @@ struct HistoryDetailDestination: View {
         if let item = viewModel.historyItem(for: itemID) {
             HistoryDetailView(
                 item: item,
+                exportPayload: DictationHistoryExport(items: [item], config: viewModel.config),
                 onCopyCleaned: { UIPasteboard.general.string = item.cleanedText },
                 onCopyRaw: { UIPasteboard.general.string = item.rawTranscript },
+                onCopyJSON: { json in viewModel.copyToClipboard(json, announcement: "Copied dictation details JSON") },
                 onDelete: {
                     viewModel.deleteHistoryItem(item)
                     dismiss()
@@ -1217,11 +1295,14 @@ private struct HistoryDetailView: View {
     private enum CopiedKind: Equatable {
         case cleaned
         case raw
+        case json
     }
 
     let item: DictationHistoryItem
+    let exportPayload: DictationHistoryExport
     let onCopyCleaned: () -> Void
     let onCopyRaw: () -> Void
+    let onCopyJSON: (String) -> Void
     let onDelete: () -> Void
 
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
@@ -1261,6 +1342,9 @@ private struct HistoryDetailView: View {
                             metricRow("Speech Model", engine.shortName)
                         }
                         metricRow("Cleanup Model", item.model)
+                        if let style = item.style {
+                            metricRow("Style", style.displayName)
+                        }
                         if let fallbackReason = item.fallbackReason {
                             metricRow("Provider", item.provider.displayName)
                             metricRow("Fallback Reason", fallbackReason.displayName)
@@ -1342,6 +1426,29 @@ private struct HistoryDetailView: View {
                 HStack(spacing: 12) { secondaryButtons }
             }
         }
+        .toolbar {
+            ToolbarItem(placement: .primaryAction) {
+                Menu("Dictation Options", systemImage: "ellipsis") {
+                    ShareLink(
+                        item: ShareableHistoryExport(payload: exportPayload),
+                        preview: SharePreview(
+                            exportPayload.suggestedFileName,
+                            image: Image(systemName: "doc.text")
+                        )
+                    ) {
+                        Label("Export Details JSON", systemImage: "square.and.arrow.up")
+                    }
+                    Button {
+                        if let json = try? exportPayload.encodePrettyJSONString() {
+                            onCopyJSON(json)
+                            flashCopied(.json)
+                        }
+                    } label: {
+                        Label(copiedKind == .json ? "Copied Details JSON" : "Copy Details JSON", systemImage: copiedKind == .json ? "checkmark" : "doc.on.doc")
+                    }
+                }
+            }
+        }
         .onDisappear {
             resetTask?.cancel()
             resetTask = nil
@@ -1351,7 +1458,11 @@ private struct HistoryDetailView: View {
     private func flashCopied(_ kind: CopiedKind) {
         resetTask?.cancel()
         copiedKind = kind
-        let announcement = kind == .cleaned ? "Copied cleaned text" : "Copied raw transcript"
+        let announcement: String = switch kind {
+        case .cleaned: "Copied cleaned text"
+        case .raw: "Copied raw transcript"
+        case .json: "Copied dictation details JSON"
+        }
         AccessibilityNotification.Announcement(announcement).post()
         resetTask = Task { @MainActor in
             try? await Task.sleep(for: .seconds(1.5))

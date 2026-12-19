@@ -442,6 +442,8 @@ public struct DictationHistoryItem: Codable, Identifiable, Equatable, Sendable {
     public let transcriptionEngine: TranscriptionEngine?
     public let provider: CleanupProvider
     public let model: String
+    public let style: DictationStyle?
+    public let language: String?
     public let transcriptionMs: Int
     public let cleanupMs: Int
     public let cachedInputTokens: Int?
@@ -457,6 +459,8 @@ public struct DictationHistoryItem: Codable, Identifiable, Equatable, Sendable {
         transcriptionEngine: TranscriptionEngine? = nil,
         provider: CleanupProvider,
         model: String,
+        style: DictationStyle? = nil,
+        language: String? = nil,
         transcriptionMs: Int,
         cleanupMs: Int,
         cachedInputTokens: Int? = nil,
@@ -471,6 +475,8 @@ public struct DictationHistoryItem: Codable, Identifiable, Equatable, Sendable {
         self.transcriptionEngine = transcriptionEngine
         self.provider = provider
         self.model = model
+        self.style = style
+        self.language = language
         self.transcriptionMs = transcriptionMs
         self.cleanupMs = cleanupMs
         self.cachedInputTokens = cachedInputTokens
@@ -493,6 +499,12 @@ public struct DictationHistoryItem: Codable, Identifiable, Equatable, Sendable {
         }
         self.provider = (try? container.decodeIfPresent(CleanupProvider.self, forKey: .provider)) ?? .applePrivateCloud
         self.model = (try? container.decodeIfPresent(String.self, forKey: .model)) ?? ""
+        if let rawStyle = try? container.decodeIfPresent(String.self, forKey: .style) {
+            self.style = DictationStyle(rawValue: rawStyle)
+        } else {
+            self.style = nil
+        }
+        self.language = try? container.decodeIfPresent(String.self, forKey: .language)
         self.transcriptionMs = (try? container.decodeIfPresent(Int.self, forKey: .transcriptionMs)) ?? 0
         self.cleanupMs = (try? container.decodeIfPresent(Int.self, forKey: .cleanupMs)) ?? 0
         self.cachedInputTokens = try? container.decodeIfPresent(Int.self, forKey: .cachedInputTokens)
@@ -505,6 +517,182 @@ public struct DictationHistoryItem: Codable, Identifiable, Equatable, Sendable {
         let trimmedDetail = rawDetail?.trimmingCharacters(in: .whitespacesAndNewlines)
         self.fallbackDetail = (trimmedDetail?.isEmpty == false) ? trimmedDetail : nil
         self.attemptedCloudMs = try? container.decodeIfPresent(Int.self, forKey: .attemptedCloudMs)
+    }
+}
+
+/// Structured, human-readable JSON export bundle for inspecting on-device dictation history,
+/// latency telemetry, model metadata, and active dictionary/style settings.
+public struct DictationHistoryExport: Codable, Equatable, Sendable {
+    public struct ModelStats: Codable, Equatable, Sendable {
+        public let model: String
+        public let count: Int
+        public let averageTranscriptionMs: Int
+        public let averageCleanupMs: Int
+        public let p50CleanupMs: Int
+        public let p95CleanupMs: Int
+        public let fallbackCount: Int
+    }
+
+    public struct Summary: Codable, Equatable, Sendable {
+        public let totalItems: Int
+        public let changedCount: Int
+        public let fallbackCount: Int
+        public let averageTranscriptionMs: Int
+        public let averageCleanupMs: Int
+        public let p50CleanupMs: Int
+        public let p95CleanupMs: Int
+        public let byModel: [ModelStats]
+    }
+
+    public struct SettingsSnapshot: Codable, Equatable, Sendable {
+        public let provider: String
+        public let transcriptionEngine: String
+        public let style: String
+        public let language: String
+        public let customInstructions: String
+        public let effectiveVocabulary: [String: String]
+        public let snippets: [String: String]
+    }
+
+    public struct Item: Codable, Equatable, Sendable {
+        public let id: UUID
+        public let createdAt: Date
+        public let rawTranscript: String
+        public let cleanedText: String
+        public let changed: Bool
+        public let transcriptionEngine: String?
+        public let provider: String
+        public let model: String
+        public let style: String?
+        public let language: String?
+        public let transcriptionMs: Int
+        public let cleanupMs: Int
+        public let totalMs: Int
+        public let cachedInputTokens: Int?
+        public let fallbackReason: String?
+        public let fallbackDetail: String?
+        public let attemptedCloudMs: Int?
+    }
+
+    public let formatVersion: Int
+    public let exportedAt: Date
+    public let appVersion: String?
+    public let buildNumber: String?
+    public let localCleanupRelease: String
+    public let itemCount: Int
+    public let summary: Summary
+    public let currentSettings: SettingsSnapshot?
+    public let items: [Item]
+
+    public init(
+        items historyItems: [DictationHistoryItem],
+        config: DictationConfig? = nil,
+        exportedAt: Date = Date(),
+        appVersion: String? = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String,
+        buildNumber: String? = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String,
+        localCleanupRelease: String = LocalCleanupModelStore.release.tag
+    ) {
+        self.formatVersion = 1
+        self.exportedAt = exportedAt
+        self.appVersion = appVersion
+        self.buildNumber = buildNumber
+        self.localCleanupRelease = localCleanupRelease
+        self.itemCount = historyItems.count
+
+        let mapped: [Item] = historyItems.map { item in
+            Item(
+                id: item.id,
+                createdAt: item.createdAt,
+                rawTranscript: item.rawTranscript,
+                cleanedText: item.cleanedText,
+                changed: item.cleanedText != item.rawTranscript,
+                transcriptionEngine: item.transcriptionEngine?.shortName,
+                provider: item.provider.rawValue,
+                model: item.model,
+                style: item.style?.displayName,
+                language: item.language,
+                transcriptionMs: item.transcriptionMs,
+                cleanupMs: item.cleanupMs,
+                totalMs: item.transcriptionMs + item.cleanupMs,
+                cachedInputTokens: item.cachedInputTokens,
+                fallbackReason: item.fallbackReason?.rawValue,
+                fallbackDetail: item.fallbackDetail,
+                attemptedCloudMs: item.attemptedCloudMs
+            )
+        }
+        self.items = mapped
+
+        let grouped = Dictionary(grouping: historyItems, by: \.model)
+        let byModel: [ModelStats] = grouped.keys.sorted().map { modelName in
+            let group = grouped[modelName] ?? []
+            let sttValues = group.map(\.transcriptionMs)
+            let cleanValues = group.map(\.cleanupMs).sorted()
+            return ModelStats(
+                model: modelName,
+                count: group.count,
+                averageTranscriptionMs: Self.mean(sttValues),
+                averageCleanupMs: Self.mean(cleanValues),
+                p50CleanupMs: Self.percentile(cleanValues, 0.50),
+                p95CleanupMs: Self.percentile(cleanValues, 0.95),
+                fallbackCount: group.filter { $0.fallbackReason != nil }.count
+            )
+        }
+
+        let allSTT = historyItems.map(\.transcriptionMs)
+        let allClean = historyItems.map(\.cleanupMs).sorted()
+        self.summary = Summary(
+            totalItems: historyItems.count,
+            changedCount: historyItems.filter { $0.cleanedText != $0.rawTranscript }.count,
+            fallbackCount: historyItems.filter { $0.fallbackReason != nil }.count,
+            averageTranscriptionMs: Self.mean(allSTT),
+            averageCleanupMs: Self.mean(allClean),
+            p50CleanupMs: Self.percentile(allClean, 0.50),
+            p95CleanupMs: Self.percentile(allClean, 0.95),
+            byModel: byModel
+        )
+
+        if let config {
+            self.currentSettings = SettingsSnapshot(
+                provider: config.provider.rawValue,
+                transcriptionEngine: config.transcriptionEngine.shortName,
+                style: config.style.displayName,
+                language: config.language,
+                customInstructions: config.customInstructions,
+                effectiveVocabulary: config.effectiveVocabulary,
+                snippets: config.effectiveSnippets
+            )
+        } else {
+            self.currentSettings = nil
+        }
+    }
+
+    public var suggestedFileName: String {
+        let fmt = DateFormatter()
+        fmt.locale = Locale(identifier: "en_US_POSIX")
+        fmt.dateFormat = "yyyy-MM-dd-HHmm"
+        return "ClearDictation-History-\(fmt.string(from: exportedAt)).json"
+    }
+
+    public func encodePrettyJSON() throws -> Data {
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
+        return try encoder.encode(self)
+    }
+
+    public func encodePrettyJSONString() throws -> String {
+        String(decoding: try encodePrettyJSON(), as: UTF8.self)
+    }
+
+    private static func mean(_ values: [Int]) -> Int {
+        guard !values.isEmpty else { return 0 }
+        return values.reduce(0, +) / values.count
+    }
+
+    private static func percentile(_ sorted: [Int], _ p: Double) -> Int {
+        guard !sorted.isEmpty else { return 0 }
+        let idx = min(sorted.count - 1, max(0, Int(ceil(Double(sorted.count) * p)) - 1))
+        return sorted[idx]
     }
 }
 
