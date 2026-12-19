@@ -5,6 +5,7 @@ public enum CleanupProvider: String, Codable, CaseIterable, Sendable, Identifiab
     case appleIntelligence
     case openAIFast
     case openAIAudio
+    case geminiAudio
     case off
 
     public var id: String { rawValue }
@@ -15,16 +16,25 @@ public enum CleanupProvider: String, Codable, CaseIterable, Sendable, Identifiab
         .appleIntelligence,
         .openAIFast,
         .openAIAudio,
+        .geminiAudio,
     ]
 
     public var isOpenAI: Bool {
         self == .openAIFast || self == .openAIAudio
     }
 
+    public var isGemini: Bool {
+        self == .geminiAudio
+    }
+
+    public var requiresBYOKAPIKey: Bool {
+        isOpenAI || isGemini
+    }
+
     /// True when the cloud model handles speech-to-text and cleanup directly from compressed audio
     /// in a single pass, bypassing local speech recognition.
     public var usesDirectAudio: Bool {
-        self == .openAIAudio
+        self == .openAIAudio || self == .geminiAudio
     }
 
     public var displayName: String {
@@ -33,6 +43,7 @@ public enum CleanupProvider: String, Codable, CaseIterable, Sendable, Identifiab
         case .appleIntelligence: "Apple On-Device"
         case .openAIFast: "OpenAI Fast"
         case .openAIAudio: "OpenAI Audio"
+        case .geminiAudio: "Gemini Audio"
         case .off: "Off"
         }
     }
@@ -47,6 +58,8 @@ public enum CleanupProvider: String, Codable, CaseIterable, Sendable, Identifiab
             "Fastest zero-refusal cleanup via your OpenAI API key (gpt-6.2-sol) · audio stays on-device"
         case .openAIAudio:
             "Highest accuracy via your OpenAI API key (gpt-6.3-astra native audio) · single-pass 32 kbps upload"
+        case .geminiAudio:
+            "Fast single-pass native audio via your Gemini API key (gemini-helium) · 32 kbps upload"
         case .off:
             "Instant speech-to-text with no AI rewrite · Cohere Nano strips fillers natively"
         }

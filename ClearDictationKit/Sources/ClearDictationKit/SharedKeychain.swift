@@ -16,12 +16,13 @@ public enum SharedKeychainError: LocalizedError, Equatable, Sendable {
     }
 }
 
-/// Shared on-device Keychain storage for optional BYOK OpenAI API keys across
-/// `ClearDictation` and `ClearDictationKeyboard`.
+/// Shared on-device Keychain storage for optional BYOK API keys (OpenAI and Gemini)
+/// across `ClearDictation` and `ClearDictationKeyboard`.
 public final class SharedKeychain: Sendable {
     public static let shared = SharedKeychain()
 
     private static let openAIAccount = "openai"
+    private static let geminiAccount = "gemini"
 
     private struct LockState {
         var useAccessGroup: Bool
@@ -41,9 +42,43 @@ public final class SharedKeychain: Sendable {
     }
 
     public func loadOpenAIAPIKey() -> String? {
+        loadKey(forAccount: Self.openAIAccount)
+    }
+
+    public func hasOpenAIAPIKey() -> Bool {
+        hasKey(forAccount: Self.openAIAccount)
+    }
+
+    public func saveOpenAIAPIKey(_ rawValue: String) throws {
+        try saveKey(rawValue, forAccount: Self.openAIAccount)
+    }
+
+    public func deleteOpenAIAPIKey() throws {
+        try deleteKey(forAccount: Self.openAIAccount)
+    }
+
+    public func loadGeminiAPIKey() -> String? {
+        loadKey(forAccount: Self.geminiAccount)
+    }
+
+    public func hasGeminiAPIKey() -> Bool {
+        hasKey(forAccount: Self.geminiAccount)
+    }
+
+    public func saveGeminiAPIKey(_ rawValue: String) throws {
+        try saveKey(rawValue, forAccount: Self.geminiAccount)
+    }
+
+    public func deleteGeminiAPIKey() throws {
+        try deleteKey(forAccount: Self.geminiAccount)
+    }
+
+    // MARK: - Private
+
+    private func loadKey(forAccount account: String) -> String? {
         stateLock.withLock { state in
             if state.useAccessGroup {
-                let (value, status) = copyMatching(includeAccessGroup: true)
+                let (value, status) = copyMatching(account: account, includeAccessGroup: true)
                 if status == errSecSuccess {
                     return value
                 }
@@ -56,27 +91,27 @@ public final class SharedKeychain: Sendable {
                     return nil
                 }
             }
-            let (fallbackValue, fallbackStatus) = copyMatching(includeAccessGroup: false)
+            let (fallbackValue, fallbackStatus) = copyMatching(account: account, includeAccessGroup: false)
             return fallbackStatus == errSecSuccess ? fallbackValue : nil
         }
     }
 
-    public func hasOpenAIAPIKey() -> Bool {
-        guard let key = loadOpenAIAPIKey() else { return false }
+    private func hasKey(forAccount account: String) -> Bool {
+        guard let key = loadKey(forAccount: account) else { return false }
         return !key.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
-    public func saveOpenAIAPIKey(_ rawValue: String) throws {
+    private func saveKey(_ rawValue: String, forAccount account: String) throws {
         try stateLock.withLock { state in
             let trimmed = rawValue.trimmingCharacters(in: .whitespacesAndNewlines)
             if trimmed.isEmpty {
-                try deleteUnlocked(useAccessGroup: &state.useAccessGroup)
+                try deleteUnlocked(account: account, useAccessGroup: &state.useAccessGroup)
                 return
             }
 
             let data = Data(trimmed.utf8)
             if state.useAccessGroup {
-                let status = upsert(data: data, includeAccessGroup: true)
+                let status = upsert(data: data, account: account, includeAccessGroup: true)
                 if status == errSecSuccess {
                     return
                 }
@@ -87,20 +122,18 @@ public final class SharedKeychain: Sendable {
                 }
             }
 
-            let fallbackStatus = upsert(data: data, includeAccessGroup: false)
+            let fallbackStatus = upsert(data: data, account: account, includeAccessGroup: false)
             guard fallbackStatus == errSecSuccess else {
                 throw SharedKeychainError.unexpectedStatus(fallbackStatus)
             }
         }
     }
 
-    public func deleteOpenAIAPIKey() throws {
+    private func deleteKey(forAccount account: String) throws {
         try stateLock.withLock { state in
-            try deleteUnlocked(useAccessGroup: &state.useAccessGroup)
+            try deleteUnlocked(account: account, useAccessGroup: &state.useAccessGroup)
         }
     }
-
-    // MARK: - Private
 
     private static func resolveAccessGroup(explicit: String?) -> String? {
         if let explicit = explicit?.trimmingCharacters(in: .whitespacesAndNewlines), !explicit.isEmpty {
@@ -114,11 +147,11 @@ public final class SharedKeychain: Sendable {
         return "\(cleaned)\(ClearDictationConstants.keychainAccessGroupSuffix)"
     }
 
-    private func baseQuery(includeAccessGroup: Bool) -> [String: Any] {
+    private func baseQuery(account: String, includeAccessGroup: Bool) -> [String: Any] {
         var query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
-            kSecAttrAccount as String: Self.openAIAccount,
+            kSecAttrAccount as String: account,
         ]
         if includeAccessGroup, let accessGroup {
             query[kSecAttrAccessGroup as String] = accessGroup
@@ -126,8 +159,8 @@ public final class SharedKeychain: Sendable {
         return query
     }
 
-    private func copyMatching(includeAccessGroup: Bool) -> (String?, OSStatus) {
-        var query = baseQuery(includeAccessGroup: includeAccessGroup)
+    private func copyMatching(account: String, includeAccessGroup: Bool) -> (String?, OSStatus) {
+        var query = baseQuery(account: account, includeAccessGroup: includeAccessGroup)
         query[kSecReturnData as String] = true
         query[kSecMatchLimit as String] = kSecMatchLimitOne
 
@@ -139,8 +172,8 @@ public final class SharedKeychain: Sendable {
         return (String(data: data, encoding: .utf8), status)
     }
 
-    private func upsert(data: Data, includeAccessGroup: Bool) -> OSStatus {
-        let searchQuery = baseQuery(includeAccessGroup: includeAccessGroup)
+    private func upsert(data: Data, account: String, includeAccessGroup: Bool) -> OSStatus {
+        let searchQuery = baseQuery(account: account, includeAccessGroup: includeAccessGroup)
         var updateAttributes: [String: Any] = [
             kSecValueData as String: data,
         ]
@@ -169,9 +202,9 @@ public final class SharedKeychain: Sendable {
         return addStatus
     }
 
-    private func deleteUnlocked(useAccessGroup: inout Bool) throws {
+    private func deleteUnlocked(account: String, useAccessGroup: inout Bool) throws {
         if useAccessGroup {
-            let status = SecItemDelete(baseQuery(includeAccessGroup: true) as CFDictionary)
+            let status = SecItemDelete(baseQuery(account: account, includeAccessGroup: true) as CFDictionary)
             if status == errSecSuccess || status == errSecItemNotFound {
                 return
             }
@@ -182,7 +215,7 @@ public final class SharedKeychain: Sendable {
             }
         }
 
-        let fallbackStatus = SecItemDelete(baseQuery(includeAccessGroup: false) as CFDictionary)
+        let fallbackStatus = SecItemDelete(baseQuery(account: account, includeAccessGroup: false) as CFDictionary)
         guard fallbackStatus == errSecSuccess || fallbackStatus == errSecItemNotFound else {
             throw SharedKeychainError.unexpectedStatus(fallbackStatus)
         }

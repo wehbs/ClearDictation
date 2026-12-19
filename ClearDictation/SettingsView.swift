@@ -8,10 +8,17 @@ struct SettingsPage: View {
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @State private var localModels = CohereNanoDownloadManager.shared
     @Environment(\.openURL) private var openURL
+    private enum APIKeyField: Hashable {
+        case openAI
+        case gemini
+    }
+
     @State private var showRemoveModelConfirmation = false
     @State private var showRemoveOpenAIKeyConfirmation = false
+    @State private var showRemoveGeminiKeyConfirmation = false
     @State private var openAIKeyDraft = ""
-    @FocusState private var isOpenAIKeyFieldFocused: Bool
+    @State private var geminiKeyDraft = ""
+    @FocusState private var focusedKeyField: APIKeyField?
 
     private var speechEngineBinding: Binding<TranscriptionEngine> {
         Binding(
@@ -68,7 +75,7 @@ struct SettingsPage: View {
                 PlainDivider()
 
                 if viewModel.config.provider.usesDirectAudio {
-                    Text("Handled directly by OpenAI Audio (gpt-6.3-astra). On-device speech models are skipped.")
+                    Text(directAudioSpeechNote)
                         .font(.footnote)
                         .foregroundStyle(AppTheme.textMuted)
                         .frame(maxWidth: .infinity, alignment: .leading)
@@ -113,6 +120,9 @@ struct SettingsPage: View {
                 if viewModel.config.resolvedActiveProvider.isOpenAI {
                     PlainDivider()
                     openAIKeySection
+                } else if viewModel.config.resolvedActiveProvider.isGemini {
+                    PlainDivider()
+                    geminiKeySection
                 }
 
                 if viewModel.config.isCleanupEnabled
@@ -261,6 +271,7 @@ struct SettingsPage: View {
         }
         .onDisappear {
             openAIKeyDraft = ""
+            geminiKeyDraft = ""
             viewModel.flushPendingConfigSave()
         }
         .alert(
@@ -285,6 +296,18 @@ struct SettingsPage: View {
             Button("Cancel", role: .cancel) {}
         } message: {
             Text("Deletes your saved OpenAI API key from this device's Keychain.")
+        }
+        .alert(
+            "Remove Gemini API Key?",
+            isPresented: $showRemoveGeminiKeyConfirmation
+        ) {
+            Button("Remove Key", role: .destructive) {
+                geminiKeyDraft = ""
+                viewModel.removeGeminiAPIKey()
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("Deletes your saved Gemini API key from this device's Keychain.")
         }
     }
 
@@ -630,23 +653,76 @@ struct SettingsPage: View {
         .padding(16)
     }
 
+    private var directAudioSpeechNote: String {
+        switch viewModel.config.provider {
+        case .geminiAudio:
+            "Handled directly by Gemini Audio (gemini-helium). On-device speech models are skipped."
+        default:
+            "Handled directly by OpenAI Audio (gpt-6.3-astra). On-device speech models are skipped."
+        }
+    }
+
     private var openAIKeySection: some View {
-        let trimmedDraft = openAIKeyDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-        let isValidating = viewModel.openAIKeyValidationState == .validating
+        apiKeySection(
+            title: "OpenAI API Key",
+            accessibilityLabel: "OpenAI API key",
+            placeholderPrefix: "sk-…",
+            connectedLabel: "Connected to OpenAI",
+            draft: $openAIKeyDraft,
+            field: .openAI,
+            hasKey: viewModel.hasOpenAIAPIKey,
+            validationState: viewModel.openAIKeyValidationState,
+            onSave: { draft in viewModel.saveOpenAIAPIKey(draft) },
+            onValidate: { draft in await viewModel.validateOpenAIAPIKey(draft: draft) },
+            onRequestRemove: { showRemoveOpenAIKeyConfirmation = true }
+        )
+    }
+
+    private var geminiKeySection: some View {
+        apiKeySection(
+            title: "Gemini API Key",
+            accessibilityLabel: "Gemini API key",
+            placeholderPrefix: "AIza…",
+            connectedLabel: "Connected to Gemini",
+            draft: $geminiKeyDraft,
+            field: .gemini,
+            hasKey: viewModel.hasGeminiAPIKey,
+            validationState: viewModel.geminiKeyValidationState,
+            onSave: { draft in viewModel.saveGeminiAPIKey(draft) },
+            onValidate: { draft in await viewModel.validateGeminiAPIKey(draft: draft) },
+            onRequestRemove: { showRemoveGeminiKeyConfirmation = true }
+        )
+    }
+
+    private func apiKeySection(
+        title: String,
+        accessibilityLabel: String,
+        placeholderPrefix: String,
+        connectedLabel: String,
+        draft: Binding<String>,
+        field: APIKeyField,
+        hasKey: Bool,
+        validationState: AppViewModel.APIKeyValidationState,
+        onSave: @escaping (String) -> Bool,
+        onValidate: @escaping (String) async -> Bool,
+        onRequestRemove: @escaping () -> Void
+    ) -> some View {
+        let trimmedDraft = draft.wrappedValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        let isValidating = validationState == .validating
 
         return VStack(alignment: .leading, spacing: 12) {
             HStack(spacing: 8) {
-                Text("OpenAI API Key")
+                Text(title)
                     .font(.subheadline.weight(.medium))
                     .foregroundStyle(AppTheme.textBase)
                 Spacer(minLength: 8)
-                openAIKeyStatusBadge
+                apiKeyStatusBadge(hasKey: hasKey, validationState: validationState)
             }
 
             SecureField(
                 "",
-                text: $openAIKeyDraft,
-                prompt: Text(viewModel.hasOpenAIAPIKey ? "Replace saved key (sk-…)" : "sk-…")
+                text: draft,
+                prompt: Text(hasKey ? "Replace saved key (\(placeholderPrefix))" : placeholderPrefix)
                     .foregroundStyle(AppTheme.textFaint)
             )
             .font(.system(.subheadline, design: .monospaced))
@@ -654,10 +730,10 @@ struct SettingsPage: View {
             .textInputAutocapitalization(.never)
             .autocorrectionDisabled()
             .submitLabel(.done)
-            .focused($isOpenAIKeyFieldFocused)
+            .focused($focusedKeyField, equals: field)
             .onSubmit {
-                if !trimmedDraft.isEmpty, viewModel.saveOpenAIAPIKey(trimmedDraft) {
-                    openAIKeyDraft = ""
+                if !trimmedDraft.isEmpty, onSave(trimmedDraft) {
+                    draft.wrappedValue = ""
                 }
             }
             .padding(.horizontal, 12)
@@ -670,11 +746,19 @@ struct SettingsPage: View {
                 RoundedRectangle(cornerRadius: 10, style: .continuous)
                     .strokeBorder(AppTheme.borderWeak, lineWidth: 1)
             )
-            .accessibilityLabel("OpenAI API key")
+            .accessibilityLabel(accessibilityLabel)
 
-            openAIKeyActions(trimmedDraft: trimmedDraft, isValidating: isValidating)
+            apiKeyActions(
+                trimmedDraft: trimmedDraft,
+                hasKey: hasKey,
+                isValidating: isValidating,
+                clearDraft: { draft.wrappedValue = "" },
+                onSave: onSave,
+                onValidate: onValidate,
+                onRequestRemove: onRequestRemove
+            )
 
-            switch viewModel.openAIKeyValidationState {
+            switch validationState {
             case .idle, .validating:
                 EmptyView()
             case .valid:
@@ -683,7 +767,7 @@ struct SettingsPage: View {
                         .font(.footnote)
                         .foregroundStyle(AppTheme.success)
                         .accessibilityHidden(true)
-                    Text("Connected to OpenAI")
+                    Text(connectedLabel)
                         .font(.footnote)
                         .foregroundStyle(AppTheme.textMuted)
                 }
@@ -704,8 +788,11 @@ struct SettingsPage: View {
     }
 
     @ViewBuilder
-    private var openAIKeyStatusBadge: some View {
-        if viewModel.openAIKeyValidationState == .validating {
+    private func apiKeyStatusBadge(
+        hasKey: Bool,
+        validationState: AppViewModel.APIKeyValidationState
+    ) -> some View {
+        if validationState == .validating {
             HStack(spacing: 6) {
                 ProgressView()
                     .controlSize(.mini)
@@ -713,13 +800,13 @@ struct SettingsPage: View {
                     .font(.footnote)
                     .foregroundStyle(AppTheme.textMuted)
             }
-        } else if viewModel.hasOpenAIAPIKey {
+        } else if hasKey {
             HStack(spacing: 4) {
                 Image(systemName: "checkmark")
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(AppTheme.success)
                     .accessibilityHidden(true)
-                Text(viewModel.openAIKeyValidationState == .valid ? "Verified" : "Saved")
+                Text(validationState == .valid ? "Verified" : "Saved")
                     .font(.footnote)
                     .foregroundStyle(AppTheme.textMuted)
             }
@@ -731,13 +818,21 @@ struct SettingsPage: View {
     }
 
     @ViewBuilder
-    private func openAIKeyActions(trimmedDraft: String, isValidating: Bool) -> some View {
+    private func apiKeyActions(
+        trimmedDraft: String,
+        hasKey: Bool,
+        isValidating: Bool,
+        clearDraft: @escaping () -> Void,
+        onSave: @escaping (String) -> Bool,
+        onValidate: @escaping (String) async -> Bool,
+        onRequestRemove: @escaping () -> Void
+    ) -> some View {
         let buttons = Group {
             if !trimmedDraft.isEmpty {
                 Button {
-                    isOpenAIKeyFieldFocused = false
-                    if viewModel.saveOpenAIAPIKey(trimmedDraft) {
-                        openAIKeyDraft = ""
+                    focusedKeyField = nil
+                    if onSave(trimmedDraft) {
+                        clearDraft()
                     }
                 } label: {
                     Text("Save")
@@ -753,10 +848,10 @@ struct SettingsPage: View {
                 .disabled(isValidating)
 
                 Button {
-                    isOpenAIKeyFieldFocused = false
+                    focusedKeyField = nil
                     Task {
-                        if await viewModel.validateOpenAIAPIKey(draft: trimmedDraft) {
-                            openAIKeyDraft = ""
+                        if await onValidate(trimmedDraft) {
+                            clearDraft()
                         }
                     }
                 } label: {
@@ -771,11 +866,11 @@ struct SettingsPage: View {
                 }
                 .buttonStyle(PlainActionButtonStyle())
                 .disabled(isValidating)
-            } else if viewModel.hasOpenAIAPIKey {
+            } else if hasKey {
                 Button {
-                    isOpenAIKeyFieldFocused = false
+                    focusedKeyField = nil
                     Task {
-                        _ = await viewModel.validateOpenAIAPIKey()
+                        _ = await onValidate("")
                     }
                 } label: {
                     Text("Test Key")
@@ -791,8 +886,8 @@ struct SettingsPage: View {
                 .disabled(isValidating)
 
                 Button(role: .destructive) {
-                    isOpenAIKeyFieldFocused = false
-                    showRemoveOpenAIKeyConfirmation = true
+                    focusedKeyField = nil
+                    onRequestRemove()
                 } label: {
                     Text("Remove")
                         .font(.footnote.weight(.medium))
@@ -808,7 +903,7 @@ struct SettingsPage: View {
             }
         }
 
-        if !trimmedDraft.isEmpty || viewModel.hasOpenAIAPIKey {
+        if !trimmedDraft.isEmpty || hasKey {
             if dynamicTypeSize.isAccessibilitySize {
                 VStack(alignment: .leading, spacing: 8) { buttons }
             } else {
@@ -842,6 +937,8 @@ struct SettingsPage: View {
             return "Audio stays on your iPhone. Transcripts are cleaned with OpenAI (gpt-6.2-sol) using your API key, stored in this device's Keychain. \(contextNote)"
         case .openAIAudio:
             return "Compressed 32 kbps audio is transcribed and cleaned in one pass with OpenAI (gpt-6.3-astra) using your API key, stored in this device's Keychain. \(contextNote)"
+        case .geminiAudio:
+            return "Compressed 32 kbps audio is transcribed and cleaned in one pass with Google Gemini (gemini-helium) using your API key, stored in this device's Keychain. Paid Google AI Studio keys don’t train on your audio; free-tier keys may. \(contextNote)"
         case .off:
             return "Styles, snippets and custom instructions are off. Cohere Nano skips dictionary corrections."
         }

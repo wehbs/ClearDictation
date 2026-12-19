@@ -101,7 +101,7 @@ public enum CohereNanoTranscriptMode: String, Equatable, Sendable {
             let onDeviceFallbackWillRun = config.fallbackToAppleOnDeviceCleanup && onDeviceAvailability.isAvailable
             return onDeviceFallbackWillRun ? .verbatim : .clean
 
-        case .openAIAudio:
+        case .openAIAudio, .geminiAudio:
             return .verbatim
 
         case .off:
