@@ -273,16 +273,83 @@ final class DictionaryPronunciationRecorder {
     private(set) var feedbackIsError = false
 
     @ObservationIgnored private var recorder: AVAudioRecorder?
+    @ObservationIgnored private var standbyRecorder: AVAudioRecorder?
+    @ObservationIgnored private var standbyFileURL: URL?
     @ObservationIgnored private var activeFileURL: URL?
     @ObservationIgnored private var recordingStartedAt: Date?
+    @ObservationIgnored private var isAudioSessionPrimed = false
     @ObservationIgnored private var activeCapture: (targetTerm: String, engine: TranscriptionEngine, languageCode: String, onCapturedAlias: @MainActor (String) -> Void)?
     @ObservationIgnored private var autoStopTask: Task<Void, Never>?
     @ObservationIgnored private var transcribeTask: Task<Void, Never>?
+    @ObservationIgnored private var prepareTask: Task<Void, Never>?
+    @ObservationIgnored private var startTask: Task<Void, Never>?
+    @ObservationIgnored private var pendingReleaseBeforeStart = false
+    @ObservationIgnored private var startHaptic = UIImpactFeedbackGenerator(style: .light)
+    @ObservationIgnored private var stopHaptic = UIImpactFeedbackGenerator(style: .soft)
 
-    private static let minimumHoldDuration: TimeInterval = 0.25
+    private static let minimumHoldDuration: TimeInterval = 0.18
+
+    nonisolated private static func makeRecorderSettings() -> [String: Any] {
+        [
+            AVFormatIDKey: Int(kAudioFormatLinearPCM),
+            AVSampleRateKey: 16_000.0,
+            AVNumberOfChannelsKey: 1,
+            AVLinearPCMBitDepthKey: 16,
+            AVLinearPCMIsFloatKey: false,
+            AVLinearPCMIsBigEndianKey: false,
+        ]
+    }
 
     var isBusy: Bool {
         phase != .idle
+    }
+
+    /// Pre-warms haptics, `AVAudioSession` (when no other media is playing), and a standby
+    /// `AVAudioRecorder` off the main thread so press-and-hold starts recording instantaneously.
+    func prepareForInstantHold() {
+        startHaptic.prepare()
+        stopHaptic.prepare()
+        guard AVAudioApplication.shared.recordPermission == .granted else { return }
+        guard standbyRecorder == nil, prepareTask == nil else { return }
+        let shouldActivateNow = !AVAudioSession.sharedInstance().isOtherAudioPlaying
+        prepareTask = Task { @MainActor [weak self] in
+            defer { self?.prepareTask = nil }
+            let prepared = await Task.detached(priority: .userInitiated) { () -> (AVAudioRecorder, URL, Bool)? in
+                let session = AVAudioSession.sharedInstance()
+                do {
+                    try session.setCategory(
+                        .playAndRecord,
+                        mode: .measurement,
+                        options: [.defaultToSpeaker, .allowBluetoothHFP]
+                    )
+                    if shouldActivateNow {
+                        try session.setActive(true)
+                    }
+                    let wavURL = FileManager.default.temporaryDirectory
+                        .appendingPathComponent("dict-pronunciation-\(UUID().uuidString).wav")
+                    let rec = try AVAudioRecorder(url: wavURL, settings: Self.makeRecorderSettings())
+                    rec.prepareToRecord()
+                    return (rec, wavURL, shouldActivateNow)
+                } catch {
+                    return nil
+                }
+            }.value
+            guard let self, !Task.isCancelled, let (rec, url, activated) = prepared else {
+                if let (_, url, _) = prepared {
+                    try? FileManager.default.removeItem(at: url)
+                }
+                return
+            }
+            if self.phase == .idle && self.standbyRecorder == nil {
+                self.standbyRecorder = rec
+                self.standbyFileURL = url
+                if activated {
+                    self.isAudioSessionPrimed = true
+                }
+            } else {
+                try? FileManager.default.removeItem(at: url)
+            }
+        }
     }
 
     func beginHoldToRecord(
@@ -302,6 +369,10 @@ final class DictionaryPronunciationRecorder {
 
     func endHoldToRecord() {
         guard phase == .recording, let capture = activeCapture else { return }
+        if startTask != nil && recorder == nil {
+            pendingReleaseBeforeStart = true
+            return
+        }
         let elapsed = recordingStartedAt.map { Date().timeIntervalSince($0) } ?? 0
         if elapsed < Self.minimumHoldDuration {
             cancelRecordingOnly()
@@ -309,7 +380,8 @@ final class DictionaryPronunciationRecorder {
             feedbackIsError = false
             return
         }
-        UIImpactFeedbackGenerator(style: .soft).impactOccurred()
+        stopHaptic.impactOccurred()
+        stopHaptic.prepare()
         stopAndTranscribe(
             targetTerm: capture.targetTerm,
             engine: capture.engine,
@@ -345,13 +417,34 @@ final class DictionaryPronunciationRecorder {
     }
 
     func cancel() {
+        prepareTask?.cancel()
+        prepareTask = nil
         cancelRecordingOnly()
+        discardStandbyRecorder()
         transcribeTask?.cancel()
         transcribeTask = nil
+        if isAudioSessionPrimed {
+            isAudioSessionPrimed = false
+            Task.detached(priority: .utility) {
+                try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+            }
+        }
         phase = .idle
     }
 
+    private func discardStandbyRecorder() {
+        standbyRecorder?.stop()
+        standbyRecorder = nil
+        if let url = standbyFileURL {
+            try? FileManager.default.removeItem(at: url)
+            standbyFileURL = nil
+        }
+    }
+
     private func cancelRecordingOnly() {
+        startTask?.cancel()
+        startTask = nil
+        pendingReleaseBeforeStart = false
         autoStopTask?.cancel()
         autoStopTask = nil
         recordingStartedAt = nil
@@ -362,7 +455,6 @@ final class DictionaryPronunciationRecorder {
             try? FileManager.default.removeItem(at: url)
             activeFileURL = nil
         }
-        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
         if phase == .recording {
             phase = .idle
         }
@@ -393,6 +485,7 @@ final class DictionaryPronunciationRecorder {
                 let granted = await AVAudioApplication.requestRecordPermission()
                 guard let self else { return }
                 if granted {
+                    self.prepareForInstantHold()
                     self.feedbackMessage = "Microphone ready — press and hold to record."
                     self.feedbackIsError = false
                 } else {
@@ -407,54 +500,135 @@ final class DictionaryPronunciationRecorder {
             break
         }
 
-        do {
-            let session = AVAudioSession.sharedInstance()
-            try session.setCategory(
-                .playAndRecord,
-                mode: .measurement,
-                options: [.defaultToSpeaker, .allowBluetoothHFP]
-            )
-            try session.setActive(true)
+        // Instantaneous visual & haptic response on touch-down (frame 0).
+        self.activeCapture = (targetTerm, engine, languageCode, onCapturedAlias)
+        self.recordingStartedAt = Date()
+        self.pendingReleaseBeforeStart = false
+        self.phase = .recording
+        self.startHaptic.impactOccurred()
+        self.startHaptic.prepare()
 
-            let wavURL = FileManager.default.temporaryDirectory
-                .appendingPathComponent("dict-pronunciation-\(UUID().uuidString).wav")
-            let settings: [String: Any] = [
-                AVFormatIDKey: Int(kAudioFormatLinearPCM),
-                AVSampleRateKey: 16_000.0,
-                AVNumberOfChannelsKey: 1,
-                AVLinearPCMBitDepthKey: 16,
-                AVLinearPCMIsFloatKey: false,
-                AVLinearPCMIsBigEndianKey: false,
-            ]
-            let rec = try AVAudioRecorder(url: wavURL, settings: settings)
-            rec.prepareToRecord()
-            guard rec.record() else {
-                try? FileManager.default.removeItem(at: wavURL)
-                throw DictionaryPronunciationError.recorderFailed
-            }
-            self.recorder = rec
-            self.activeFileURL = wavURL
-            self.recordingStartedAt = Date()
-            self.activeCapture = (targetTerm, engine, languageCode, onCapturedAlias)
-            self.phase = .recording
-            UIImpactFeedbackGenerator(style: .light).impactOccurred()
-
-            // Auto-stop after 5 seconds so users never capture a huge clip for a single word.
-            self.autoStopTask?.cancel()
-            self.autoStopTask = Task { @MainActor [weak self] in
-                try? await Task.sleep(for: .seconds(5))
-                guard let self, !Task.isCancelled, self.phase == .recording else { return }
-                self.stopAndTranscribe(
+        // Fast path: audio session + standby recorder are already primed -> < 5 ms start!
+        if isAudioSessionPrimed, let rec = standbyRecorder, let wavURL = standbyFileURL {
+            standbyRecorder = nil
+            standbyFileURL = nil
+            if rec.record() {
+                self.recorder = rec
+                self.activeFileURL = wavURL
+                scheduleAutoStop(
                     targetTerm: targetTerm,
                     engine: engine,
                     languageCode: languageCode,
                     onCapturedAlias: onCapturedAlias
                 )
+                return
+            } else {
+                try? FileManager.default.removeItem(at: wavURL)
             }
-        } catch {
-            self.feedbackMessage = error.localizedDescription
-            self.feedbackIsError = true
-            self.phase = .idle
+        }
+
+        // Fallback path (e.g. other media was playing or first press before background prime finished):
+        // activate AVAudioSession off the main thread so the UI stays responsive.
+        let existingStandby = standbyRecorder
+        let existingStandbyURL = standbyFileURL
+        standbyRecorder = nil
+        standbyFileURL = nil
+
+        startTask?.cancel()
+        startTask = Task { @MainActor [weak self] in
+            let started = await Task.detached(priority: .high) { () -> Result<(AVAudioRecorder, URL), Error> in
+                do {
+                    let session = AVAudioSession.sharedInstance()
+                    try session.setCategory(
+                        .playAndRecord,
+                        mode: .measurement,
+                        options: [.defaultToSpeaker, .allowBluetoothHFP]
+                    )
+                    try session.setActive(true)
+
+                    let rec: AVAudioRecorder
+                    let wavURL: URL
+                    if let existingStandby, let existingStandbyURL {
+                        rec = existingStandby
+                        wavURL = existingStandbyURL
+                    } else {
+                        wavURL = FileManager.default.temporaryDirectory
+                            .appendingPathComponent("dict-pronunciation-\(UUID().uuidString).wav")
+                        rec = try AVAudioRecorder(url: wavURL, settings: Self.makeRecorderSettings())
+                        rec.prepareToRecord()
+                    }
+                    guard rec.record() else {
+                        try? FileManager.default.removeItem(at: wavURL)
+                        return .failure(DictionaryPronunciationError.recorderFailed)
+                    }
+                    return .success((rec, wavURL))
+                } catch {
+                    if let existingStandbyURL {
+                        try? FileManager.default.removeItem(at: existingStandbyURL)
+                    }
+                    return .failure(error)
+                }
+            }.value
+
+            guard let self else {
+                if case .success(let (rec, url)) = started {
+                    rec.stop()
+                    try? FileManager.default.removeItem(at: url)
+                }
+                return
+            }
+            self.startTask = nil
+            guard !Task.isCancelled, self.phase == .recording else {
+                if case .success(let (rec, url)) = started {
+                    rec.stop()
+                    try? FileManager.default.removeItem(at: url)
+                }
+                return
+            }
+
+            switch started {
+            case .success(let (rec, wavURL)):
+                self.isAudioSessionPrimed = true
+                self.recorder = rec
+                self.activeFileURL = wavURL
+                if self.pendingReleaseBeforeStart {
+                    self.pendingReleaseBeforeStart = false
+                    self.cancelRecordingOnly()
+                    self.feedbackMessage = "Press and hold while saying the word, then let go."
+                    self.feedbackIsError = false
+                    self.prepareForInstantHold()
+                    return
+                }
+                self.scheduleAutoStop(
+                    targetTerm: targetTerm,
+                    engine: engine,
+                    languageCode: languageCode,
+                    onCapturedAlias: onCapturedAlias
+                )
+            case .failure(let error):
+                self.cancelRecordingOnly()
+                self.feedbackMessage = error.localizedDescription
+                self.feedbackIsError = true
+            }
+        }
+    }
+
+    private func scheduleAutoStop(
+        targetTerm: String,
+        engine: TranscriptionEngine,
+        languageCode: String,
+        onCapturedAlias: @escaping @MainActor (String) -> Void
+    ) {
+        autoStopTask?.cancel()
+        autoStopTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(5))
+            guard let self, !Task.isCancelled, self.phase == .recording else { return }
+            self.stopAndTranscribe(
+                targetTerm: targetTerm,
+                engine: engine,
+                languageCode: languageCode,
+                onCapturedAlias: onCapturedAlias
+            )
         }
     }
 
@@ -464,13 +638,15 @@ final class DictionaryPronunciationRecorder {
         languageCode: String,
         onCapturedAlias: @escaping @MainActor (String) -> Void
     ) {
+        startTask?.cancel()
+        startTask = nil
+        pendingReleaseBeforeStart = false
         autoStopTask?.cancel()
         autoStopTask = nil
         recordingStartedAt = nil
         activeCapture = nil
         recorder?.stop()
         recorder = nil
-        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
 
         guard let wavURL = activeFileURL else {
             phase = .idle
@@ -497,6 +673,7 @@ final class DictionaryPronunciationRecorder {
                     targetTerm: targetTerm
                 )
                 self.phase = .idle
+                self.prepareForInstantHold()
                 switch outcome {
                 case .empty:
                     self.feedbackMessage = DictionaryPronunciationError.noSpeechDetected.errorDescription
@@ -512,6 +689,7 @@ final class DictionaryPronunciationRecorder {
             } catch {
                 guard !Task.isCancelled else { return }
                 self.phase = .idle
+                self.prepareForInstantHold()
                 self.feedbackMessage = error.localizedDescription
                 self.feedbackIsError = true
             }

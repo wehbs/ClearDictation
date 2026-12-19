@@ -1,5 +1,7 @@
 import ClearDictationKit
 import SwiftUI
+import UIKit
+import UIKit.UIGestureRecognizerSubclass
 import UniformTypeIdentifiers
 
 extension UTType {
@@ -435,7 +437,7 @@ private struct DictionaryEditorSheet: View {
     @State private var pronunciationAliases: [String]
     @State private var recorder = DictionaryPronunciationRecorder()
     @State private var pronunciationWarmup = CompanionPronunciationWarmup.shared
-    @GestureState private var isPressingMic = false
+    @State private var isPressingMic = false
 
     init(
         title: String,
@@ -623,31 +625,30 @@ private struct DictionaryEditorSheet: View {
                     .padding(.vertical, 12)
                     .background(isPressingMic && recorder.phase != .transcribing ? AppTheme.layer01.opacity(0.45) : Color.clear)
                     .contentShape(Rectangle())
-                    .highPriorityGesture(
-                        DragGesture(minimumDistance: 0)
-                            .updating($isPressingMic) { _, pressing, _ in
-                                pressing = true
-                            }
-                    )
-                    .onChange(of: isPressingMic) { _, pressed in
-                        guard recorder.phase != .transcribing else { return }
-                        if pressed {
-                            focusedField = nil
-                            recorder.beginHoldToRecord(
-                                targetTerm: term,
-                                engine: transcriptionEngine,
-                                languageCode: languageCode
-                            ) { alias in
-                                let key = LocalCleanupSpanRetriever.cleanAlnum(alias)
-                                if !pronunciationAliases.contains(where: { LocalCleanupSpanRetriever.cleanAlnum($0) == key }) {
-                                    pronunciationAliases.append(alias)
+                    .overlay {
+                        InstantHoldTouchOverlay(
+                            isEnabled: recorder.phase != .transcribing,
+                            onPressChanged: { pressed in
+                                isPressingMic = pressed
+                                guard recorder.phase != .transcribing else { return }
+                                if pressed {
+                                    focusedField = nil
+                                    recorder.beginHoldToRecord(
+                                        targetTerm: term,
+                                        engine: transcriptionEngine,
+                                        languageCode: languageCode
+                                    ) { alias in
+                                        let key = LocalCleanupSpanRetriever.cleanAlnum(alias)
+                                        if !pronunciationAliases.contains(where: { LocalCleanupSpanRetriever.cleanAlnum($0) == key }) {
+                                            pronunciationAliases.append(alias)
+                                        }
+                                    }
+                                } else {
+                                    recorder.endHoldToRecord()
                                 }
                             }
-                        } else {
-                            recorder.endHoldToRecord()
-                        }
+                        )
                     }
-                    .allowsHitTesting(recorder.phase != .transcribing)
                     .accessibilityElement(children: .combine)
                     .accessibilityAddTraits(.isButton)
                     .accessibilityLabel(micPrimaryLabel)
@@ -697,8 +698,10 @@ private struct DictionaryEditorSheet: View {
         }
         .onAppear {
             pronunciationWarmup.prewarmForDictionary()
+            recorder.prepareForInstantHold()
         }
         .onDisappear {
+            isPressingMic = false
             recorder.cancel()
         }
     }
@@ -723,6 +726,99 @@ private struct DictionaryEditorSheet: View {
         case .idle:
             "Press and hold while saying it once — captures what \(transcriptionEngine.shortName) hears"
         }
+    }
+}
+
+/// Zero-delay touch-down/touch-up overlay that bypasses `UIScrollView.delaysContentTouches`
+/// (~150 ms) so press-and-hold pronunciation recording fires on the exact touch-down frame.
+private struct InstantHoldTouchOverlay: UIViewRepresentable {
+    let isEnabled: Bool
+    let onPressChanged: @MainActor (Bool) -> Void
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(onPressChanged: onPressChanged)
+    }
+
+    func makeUIView(context: Context) -> UIView {
+        let view = UIView()
+        view.backgroundColor = .clear
+        view.isAccessibilityElement = false
+        let recognizer = ImmediateHoldGestureRecognizer(
+            target: context.coordinator,
+            action: #selector(Coordinator.handleHold(_:))
+        )
+        recognizer.cancelsTouchesInView = true
+        recognizer.delaysTouchesBegan = false
+        recognizer.delaysTouchesEnded = false
+        recognizer.isEnabled = isEnabled
+        view.addGestureRecognizer(recognizer)
+        context.coordinator.recognizer = recognizer
+        return view
+    }
+
+    func updateUIView(_ uiView: UIView, context: Context) {
+        context.coordinator.onPressChanged = onPressChanged
+        context.coordinator.recognizer?.isEnabled = isEnabled
+    }
+
+    @MainActor
+    final class Coordinator: NSObject {
+        var onPressChanged: @MainActor (Bool) -> Void
+        weak var recognizer: ImmediateHoldGestureRecognizer?
+        private var isPressed = false
+
+        init(onPressChanged: @escaping @MainActor (Bool) -> Void) {
+            self.onPressChanged = onPressChanged
+        }
+
+        @objc func handleHold(_ sender: ImmediateHoldGestureRecognizer) {
+            let nextPressed: Bool
+            switch sender.state {
+            case .began, .changed:
+                nextPressed = true
+            case .ended, .cancelled, .failed:
+                nextPressed = false
+            default:
+                return
+            }
+            guard nextPressed != isPressed else { return }
+            isPressed = nextPressed
+            onPressChanged(nextPressed)
+        }
+    }
+}
+
+private final class ImmediateHoldGestureRecognizer: UIGestureRecognizer {
+    override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent) {
+        super.touchesBegan(touches, with: event)
+        if state == .possible {
+            state = .began
+        }
+    }
+
+    override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent) {
+        super.touchesMoved(touches, with: event)
+        if state == .began || state == .changed {
+            state = .changed
+        }
+    }
+
+    override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent) {
+        super.touchesEnded(touches, with: event)
+        if state == .began || state == .changed {
+            state = .ended
+        }
+    }
+
+    override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent) {
+        super.touchesCancelled(touches, with: event)
+        if state == .began || state == .changed {
+            state = .cancelled
+        }
+    }
+
+    override func canBePrevented(by preventingGestureRecognizer: UIGestureRecognizer) -> Bool {
+        false
     }
 }
 
