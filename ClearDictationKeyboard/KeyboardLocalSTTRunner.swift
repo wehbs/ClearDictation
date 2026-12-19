@@ -86,12 +86,25 @@ final class KeyboardLocalSTTRunner {
     var isLoadingCohereNano: Bool { loadState.isLoading }
     var cohereLoadStartedAt: Date? { loadState.startedAt }
     var isColdCompilingCohereNano: Bool { loadState.isLoading && loadState.isColdCompile }
-    var onLoadStateChanged: (@MainActor (LoadState) -> Void)?
+    private var loadStateObservers: [UUID: @MainActor (LoadState) -> Void] = [:]
+
+    @discardableResult
+    func addLoadStateObserver(_ observer: @escaping @MainActor (LoadState) -> Void) -> UUID {
+        let id = UUID()
+        loadStateObservers[id] = observer
+        return id
+    }
+
+    func removeLoadStateObserver(_ id: UUID) {
+        loadStateObservers.removeValue(forKey: id)
+    }
 
     private func updateLoadState(_ next: LoadState) {
         guard loadState != next else { return }
         loadState = next
-        onLoadStateChanged?(next)
+        for observer in loadStateObservers.values {
+            observer(next)
+        }
     }
 
     /// True when the keyboard is eligible to load Cohere Nano right now and expects a cold E5RT
@@ -724,5 +737,72 @@ final class KeyboardLocalSTTRunner {
         }
         program.functions.values.forEach { walk($0.block) }
         return total > 0 && neural / total >= 0.5
+    }
+}
+
+/// Process-scoped coordinator for Clear Local's one-time keyboard Neural Engine compilation.
+/// Survives `KeyboardViewController` teardown/recreation cycles and notifies every active
+/// `KeyboardViewModel` observer by token so an old controller's teardown can never orphan the UI.
+@MainActor
+final class KeyboardLocalCleanupWarmupRunner {
+    static let shared = KeyboardLocalCleanupWarmupRunner()
+
+    struct LoadState: Equatable, Sendable {
+        let isLoading: Bool
+        let startedAt: Date?
+
+        static let idle = LoadState(isLoading: false, startedAt: nil)
+    }
+
+    private(set) var loadState: LoadState = .idle
+    var isWarmingUp: Bool { loadState.isLoading }
+
+    private var warmupTask: Task<Void, Never>?
+    private var observers: [UUID: @MainActor (LoadState) -> Void] = [:]
+
+    @discardableResult
+    func addObserver(_ observer: @escaping @MainActor (LoadState) -> Void) -> UUID {
+        let id = UUID()
+        observers[id] = observer
+        return id
+    }
+
+    func removeObserver(_ id: UUID) {
+        observers.removeValue(forKey: id)
+    }
+
+    func startIfNeeded(prewarmWork: (@Sendable () async throws -> Void)? = nil) {
+        guard warmupTask == nil else { return }
+        updateState(LoadState(isLoading: true, startedAt: Date()))
+        let runPrewarm: @Sendable () async throws -> Void = prewarmWork ?? {
+            try await LocalCleanupRuntimeCache.shared.prewarm()
+        }
+        warmupTask = Task { @MainActor [weak self] in
+            defer {
+                self?.warmupTask = nil
+                self?.updateState(.idle)
+            }
+            if prewarmWork == nil {
+                KeyboardLocalSTTRunner.shared.releaseCachedRuntimeForLocalCleanupIfNeeded()
+            }
+            do {
+                try await runPrewarm()
+            } catch {
+                // Best-effort one-time warmup; on-demand cleanup/fallback handles real errors.
+            }
+        }
+    }
+
+    func handleMemoryWarning() {
+        // Core ML E5RT compilation is non-interruptible; let an active compile finish writing its
+        // cache rather than falsely unlocking Dictate mid-compile.
+    }
+
+    private func updateState(_ next: LoadState) {
+        guard loadState != next else { return }
+        loadState = next
+        for observer in observers.values {
+            observer(next)
+        }
     }
 }

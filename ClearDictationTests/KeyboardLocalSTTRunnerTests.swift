@@ -307,4 +307,33 @@ struct KeyboardLocalSTTRunnerTests {
             #expect(error == .modelNotInstalled)
         }
     }
+
+    @Test("Tearing down an older KeyboardViewModel never drops warmup completion for a newer active observer")
+    @MainActor
+    func multiObserverWarmupSurvivesViewControllerTeardown() async {
+        let cleanupRunner = KeyboardLocalCleanupWarmupRunner()
+        var observed2: [Bool] = []
+
+        let id1 = cleanupRunner.addObserver { _ in }
+        let id2 = cleanupRunner.addObserver { state in
+            observed2.append(state.isLoading)
+        }
+        defer { cleanupRunner.removeObserver(id2) }
+
+        cleanupRunner.startIfNeeded {
+            try? await Task.sleep(for: .milliseconds(40))
+        }
+        #expect(cleanupRunner.isWarmingUp == true)
+
+        // Simulate VC #1 deallocating mid-compile: removing observer 1 must not clobber observer 2.
+        cleanupRunner.removeObserver(id1)
+
+        let deadline = ContinuousClock.now + .seconds(2)
+        while cleanupRunner.isWarmingUp && ContinuousClock.now < deadline {
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+
+        #expect(cleanupRunner.isWarmingUp == false)
+        #expect(observed2 == [true, false])
+    }
 }
