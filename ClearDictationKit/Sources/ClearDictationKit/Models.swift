@@ -179,9 +179,9 @@ public enum DictationStyle: String, Codable, CaseIterable, Sendable, Identifiabl
         case .conciseChat:
             "Tighten the message into noticeably fewer words: cut wordy phrases, redundant qualifiers, and repetition while keeping sentences crisp and direct. Keep all questions, facts, and final corrected values. Preserve the exact language(s) spoken (including mixed-language speech) and tone."
         case .polishedEmail:
-            "Edit without translating, keeping each phrase in the exact language(s) spoken (including mixed-language speech). Improve grammar, punctuation, and paragraph structure for a professional tone. Keep the speaker's voice, details, and acronyms intact."
+            "Improve grammar, punctuation, and paragraph structure for a professional tone while keeping the speaker's voice, details, and acronyms intact. Preserve the exact language(s) spoken (including mixed-language speech) without translating."
         case .veryCasual:
-            "Write in a very casual texting style: use lowercase at the start of sentences unless it is a proper noun or 'I', keep question marks, and omit trailing periods."
+            "Write in a very casual texting style: use lowercase at the start of sentences unless it is a proper noun or 'I', keep question marks, and omit trailing periods. Preserve the exact language(s) spoken (including mixed-language speech)."
         }
     }
 }
