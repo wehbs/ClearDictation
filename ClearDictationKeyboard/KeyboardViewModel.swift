@@ -140,6 +140,8 @@ final class KeyboardViewModel {
             return "OpenAI Fast (gpt-6.2-sol)"
         case .openAIAudio:
             return "OpenAI Audio (gpt-6.3-astra)"
+        case .geminiAudio:
+            return "Gemini Audio (gemini-helium)"
         case .off:
             return "Off (Speech Only)"
         }
@@ -167,6 +169,8 @@ final class KeyboardViewModel {
             message = issue.message
         } else if provider.requiresOpenAIAPIKey && shouldCheckOpenAIKey && !openAIKeyChecker() {
             message = "Add an OpenAI API key in Clear Dictation Settings"
+        } else if provider.isGemini && shouldCheckGeminiKey && !geminiKeyChecker() {
+            message = "Add a Gemini API key in Clear Dictation Settings"
         } else {
             return true
         }
@@ -273,10 +277,13 @@ final class KeyboardViewModel {
     private let privateCloudCleaner: (@Sendable (String, DictationConfig) async throws -> String)?
     private let openAICleaner: DictationPipeline.OpenAICleaner?
     private let openAIAudioTranscriber: DictationPipeline.OpenAIAudioTranscriber?
+    private let geminiAudioTranscriber: DictationPipeline.GeminiAudioTranscriber?
     private let privateCloudPrewarmer: @Sendable (DictationConfig) -> Void
     private let privateCloudCacheClearer: @Sendable () -> Void
     private let openAIKeyChecker: @Sendable () -> Bool
     private let shouldCheckOpenAIKey: Bool
+    private let geminiKeyChecker: @Sendable () -> Bool
+    private let shouldCheckGeminiKey: Bool
     private let cohereModelInstalledChecker: @Sendable () -> Bool
     private let shouldCheckLocalSpeechModelInstalled: Bool
     private let localSTTWarmupHandler: (@MainActor (TranscriptionEngine) -> Void)?
@@ -503,6 +510,7 @@ final class KeyboardViewModel {
         privateCloudCleaner: (@Sendable (String, DictationConfig) async throws -> String)? = nil,
         openAICleaner: DictationPipeline.OpenAICleaner? = nil,
         openAIAudioTranscriber: DictationPipeline.OpenAIAudioTranscriber? = nil,
+        geminiAudioTranscriber: DictationPipeline.GeminiAudioTranscriber? = nil,
         privateCloudPrewarmer: @escaping @Sendable (DictationConfig) -> Void = { config in
             Task.detached(priority: .userInitiated) {
                 ApplePrivateCloudCleaner.prewarm(config: config)
@@ -512,6 +520,7 @@ final class KeyboardViewModel {
             ApplePrivateCloudCleaner.clearPrewarmedSession()
         },
         openAIKeyChecker: (@Sendable () -> Bool)? = nil,
+        geminiKeyChecker: (@Sendable () -> Bool)? = nil,
         cohereModelInstalledChecker: (@Sendable () -> Bool)? = nil,
         localSTTWarmupHandler: (@MainActor (TranscriptionEngine) -> Void)? = nil,
         autoStartDelay: Duration = .zero,
@@ -540,10 +549,13 @@ final class KeyboardViewModel {
         self.privateCloudCleaner = privateCloudCleaner
         self.openAICleaner = openAICleaner
         self.openAIAudioTranscriber = openAIAudioTranscriber
+        self.geminiAudioTranscriber = geminiAudioTranscriber
         self.privateCloudPrewarmer = privateCloudPrewarmer
         self.privateCloudCacheClearer = privateCloudCacheClearer
         self.openAIKeyChecker = openAIKeyChecker ?? { SharedKeychain.shared.hasOpenAIAPIKey() }
         self.shouldCheckOpenAIKey = openAIKeyChecker != nil || (openAICleaner == nil && openAIAudioTranscriber == nil)
+        self.geminiKeyChecker = geminiKeyChecker ?? { SharedKeychain.shared.hasGeminiAPIKey() }
+        self.shouldCheckGeminiKey = geminiKeyChecker != nil || geminiAudioTranscriber == nil
         self.cohereModelInstalledChecker = cohereModelInstalledChecker ?? { CohereNanoModelStore.installed() != nil }
         self.shouldCheckLocalSpeechModelInstalled = cohereModelInstalledChecker != nil || self.usesDefaultLocalSTTRunner
         self.localSTTWarmupHandler = localSTTWarmupHandler
@@ -1594,7 +1606,8 @@ final class KeyboardViewModel {
                     localCleaner: self.localCleaner,
                     privateCloudCleaner: self.privateCloudCleaner,
                     openAICleaner: self.openAICleaner,
-                    openAIAudioTranscriber: self.openAIAudioTranscriber
+                    openAIAudioTranscriber: self.openAIAudioTranscriber,
+                    geminiAudioTranscriber: self.geminiAudioTranscriber
                 )
 
                 guard self.sessionID == currentSession, !Task.isCancelled else {
@@ -1828,6 +1841,14 @@ final class KeyboardViewModel {
                 return true
             }
         }
+        if let geminiError = error as? GeminiClientError {
+            switch geminiError {
+            case .missingAPIKey, .invalidAPIKey, .quotaExceeded, .blockedResponse:
+                return false
+            case .rateLimited, .offline, .timedOut, .emptyResponse, .streamError, .httpError, .networkError:
+                return true
+            }
+        }
         if let pipelineError = error as? DictationPipelineError {
             switch pipelineError {
             case .emptyAudio, .emptyTranscript:
@@ -1866,6 +1887,9 @@ final class KeyboardViewModel {
         }
         if let openAIError = error as? OpenAIClientError {
             return openAIError.localizedDescription
+        }
+        if let geminiError = error as? GeminiClientError {
+            return geminiError.localizedDescription
         }
         if let pipelineError = error as? DictationPipelineError {
             switch pipelineError {

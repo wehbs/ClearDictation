@@ -1,6 +1,6 @@
 # ClearDictation
 
-A voice-first iOS custom keyboard and SwiftUI companion app that transcribes speech on-device and cleans it up with Apple Intelligence. You can also use your ChatGPT plan or your own OpenAI API key. No account is required for the Apple modes.
+A voice-first iOS custom keyboard and SwiftUI companion app that transcribes speech on-device and cleans it up with Apple Intelligence — no accounts, subscriptions, ads, or tracking required, plus optional ChatGPT sign-in and Bring-Your-Own-Key OpenAI and Gemini modes.
 
 ## Features
 
@@ -14,6 +14,7 @@ A voice-first iOS custom keyboard and SwiftUI companion app that transcribes spe
   - **ChatGPT** uses GPT-6.2 Sol at Standard speed and low reasoning after local speech recognition. Choose **Settings → Cleanup → Provider → ChatGPT**, tap **Continue with ChatGPT**, and enable **AI Cleanup**. The app and keyboard share a renewable session in the device Keychain. Requests use your plan allowance or credits and never switch to API billing. Select ChatGPT again to manage usage or sign out.
   - **OpenAI Fast** (optional BYOK, `gpt-6.2-sol`) — streaming text cleanup after on-device STT (audio stays on your iPhone, `store: false`, API key stored locally in your iPhone's Keychain).
   - **OpenAI Audio** (optional BYOK, `gpt-6.3-astra`) — single-pass 32 kbps AAC audio transcription and cleanup (`store: false`).
+  - **Gemini Audio** (optional BYOK, `gemini-helium`) — single-pass 32 kbps AAC audio transcription and cleanup (`thinkingLevel: "low"`, API key stored locally in your iPhone's Keychain).
   - **Cleanup Off** — raw on-device dictation (with Cohere Nano native filler stripping).
 - **Writing controls:** Style presets (`Natural`, `Concise`, `Polished`, `very casual`), custom instructions, style-linked custom dictionaries, voice snippets, `.cleardict` dictionary/snippet template sharing, bounded mid-sentence cursor context awareness (password, one-time-code, and payment fields excluded), and one-tap **Auto / EN / ES** language switching with mid-sentence code-switching preservation.
 
@@ -21,7 +22,7 @@ A voice-first iOS custom keyboard and SwiftUI companion app that transcribes spe
 
 - `ClearDictation/` — SwiftUI companion app (Home, Scratchpad, Dictionary, Snippets, History, Settings, Setup)
 - `ClearDictationKeyboard/` — `UIInputViewController` custom keyboard extension (`RequestsOpenAccess = true`)
-- `ClearDictationKit/` — Shared Swift package (pipeline, settings/history store, Keychain, WAV/M4A encoders, Core ML runtime, Apple Speech, Foundation Models & optional OpenAI client)
+- `ClearDictationKit/` — Shared Swift package (pipeline, settings/history store, Keychain, WAV/M4A encoders, Core ML runtime, Apple Speech, Foundation Models & optional OpenAI/Gemini clients)
 - `ClearDictationTests/` — iOS keyboard & `WKWebView` capture regression tests
 - `docs/` — Static landing, Privacy Policy, and Support pages hosted via GitHub Pages
 - `project.yml` — XcodeGen specification for `ClearDictation.xcodeproj`
@@ -39,7 +40,7 @@ A voice-first iOS custom keyboard and SwiftUI companion app that transcribes spe
    ```sh
    xcodegen generate
    ```
-3. **Private Cloud Compute entitlement note:** `com.apple.developer.private-cloud-compute` requires Apple approval on your Developer Team. If your team doesn't have it enabled yet, remove that key from both `.entitlements` files — the app falls back cleanly to **Apple On-Device** cleanup, raw on-device transcription, or optional BYOK OpenAI modes.
+3. **Private Cloud Compute entitlement note:** `com.apple.developer.private-cloud-compute` requires Apple approval on your Developer Team. If your team doesn't have it enabled yet, remove that key from both `.entitlements` files — the app falls back cleanly to **Apple On-Device** cleanup, raw on-device transcription, or optional BYOK OpenAI/Gemini modes.
 4. Build and run tests:
    ```sh
    swift test --package-path ClearDictationKit
