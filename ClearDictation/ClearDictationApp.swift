@@ -19,6 +19,7 @@ struct ClearDictationApp: App {
                         viewModel.refreshLiveState()
                         CohereNanoDownloadManager.shared.refreshStatus()
                         LocalCleanupDownloadManager.shared.refreshStatus()
+                        CompanionPronunciationWarmup.shared.prewarmOnAppLaunchIfNeeded()
                     case .inactive, .background:
                         viewModel.flushPendingConfigSave()
                     @unknown default:
@@ -34,6 +35,7 @@ struct ClearDictationApp: App {
                     viewModel.refreshLiveState()
                     CohereNanoDownloadManager.shared.refreshKeyboardWarmupStatus()
                     LocalCleanupDownloadManager.shared.refreshKeyboardWarmupStatus()
+                    CompanionPronunciationWarmup.shared.prewarmOnAppLaunchIfNeeded()
                 }
         }
     }

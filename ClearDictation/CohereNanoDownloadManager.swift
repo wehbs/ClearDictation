@@ -403,6 +403,7 @@ final class CohereNanoDownloadManager {
         keyboardLoadDiagnostic = nil
         hasPartialDownload = false
         state = .notInstalled
+        CompanionPronunciationWarmup.shared.reset()
 
         pendingCleanupTask = Task.detached(priority: .utility) { [weak self] in
             await previousCleanup?.value

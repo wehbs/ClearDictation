@@ -268,6 +268,7 @@ struct DictionaryView: View {
         }
         .onAppear {
             viewModel.refreshLiveState()
+            CompanionPronunciationWarmup.shared.prewarmForDictionary()
         }
         .onChange(of: viewModel.selectedDictionarySelection) { _, _ in
             searchText = ""
@@ -433,6 +434,7 @@ private struct DictionaryEditorSheet: View {
     @State private var contextRule: String
     @State private var pronunciationAliases: [String]
     @State private var recorder = DictionaryPronunciationRecorder()
+    @State private var pronunciationWarmup = CompanionPronunciationWarmup.shared
 
     init(
         title: String,
@@ -582,13 +584,48 @@ private struct DictionaryEditorSheet: View {
                             .accessibilityHidden(true)
 
                             VStack(alignment: .leading, spacing: 2) {
-                                Text(micPrimaryLabel)
-                                    .font(.subheadline.weight(.semibold))
-                                    .foregroundStyle(recorder.phase == .recording ? AppTheme.danger : AppTheme.textBase)
-                                Text(micSecondaryLabel)
-                                    .font(.caption)
-                                    .foregroundStyle(AppTheme.textMuted)
-                                    .fixedSize(horizontal: false, vertical: true)
+                                if recorder.phase == .transcribing,
+                                   pronunciationWarmup.isWarmingUp,
+                                   let warmupStart = pronunciationWarmup.warmupStartedAt {
+                                    TimelineView(.periodic(from: warmupStart, by: 1.0)) { context in
+                                        let elapsed = max(0, Int(context.date.timeIntervalSince(warmupStart)))
+                                        let showOneTime = pronunciationWarmup.isColdCompiling || elapsed >= 2
+                                        Text(showOneTime ? "Preparing Cohere Nano (one-time)…" : micPrimaryLabel)
+                                            .font(.subheadline.weight(.semibold))
+                                            .foregroundStyle(AppTheme.textBase)
+                                        Text(
+                                            showOneTime
+                                                ? (elapsed >= 1 ? "Optimizing speech model on device… \(elapsed)s" : "Optimizing speech model on device…")
+                                                : micSecondaryLabel
+                                        )
+                                            .font(.caption)
+                                            .monospacedDigit()
+                                            .foregroundStyle(AppTheme.textMuted)
+                                            .fixedSize(horizontal: false, vertical: true)
+                                    }
+                                } else if recorder.phase == .idle,
+                                          pronunciationWarmup.isColdCompiling,
+                                          let warmupStart = pronunciationWarmup.warmupStartedAt {
+                                    Text(micPrimaryLabel)
+                                        .font(.subheadline.weight(.semibold))
+                                        .foregroundStyle(AppTheme.textBase)
+                                    TimelineView(.periodic(from: warmupStart, by: 1.0)) { context in
+                                        let elapsed = max(0, Int(context.date.timeIntervalSince(warmupStart)))
+                                        Text(elapsed >= 1 ? "Preparing Cohere Nano (one-time)… \(elapsed)s" : "Preparing Cohere Nano (one-time)…")
+                                            .font(.caption)
+                                            .monospacedDigit()
+                                            .foregroundStyle(AppTheme.textMuted)
+                                            .fixedSize(horizontal: false, vertical: true)
+                                    }
+                                } else {
+                                    Text(micPrimaryLabel)
+                                        .font(.subheadline.weight(.semibold))
+                                        .foregroundStyle(recorder.phase == .recording ? AppTheme.danger : AppTheme.textBase)
+                                    Text(micSecondaryLabel)
+                                        .font(.caption)
+                                        .foregroundStyle(AppTheme.textMuted)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                }
                             }
                             Spacer(minLength: 8)
                         }
@@ -628,6 +665,9 @@ private struct DictionaryEditorSheet: View {
                 .buttonStyle(PlainActionButtonStyle())
                 .padding(.top, 8)
             }
+        }
+        .onAppear {
+            pronunciationWarmup.prewarmForDictionary()
         }
         .onDisappear {
             recorder.cancel()

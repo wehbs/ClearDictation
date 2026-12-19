@@ -3,42 +3,235 @@ import ClearDictationKit
 import Foundation
 import Observation
 
+/// Tracks and deduplicates companion-app `CohereNanoRuntime` warm-up so Dictionary pronunciation
+/// capture is instant and transparently reports one-time Neural Engine compilation when cold.
+@MainActor
+@Observable
+final class CompanionPronunciationWarmup {
+    static let shared = CompanionPronunciationWarmup()
+
+    private(set) var isWarmingUp = false
+    private(set) var isColdCompiling = false
+    private(set) var warmupStartedAt: Date?
+    private(set) var isRuntimeLoaded = false
+
+    @ObservationIgnored private var warmupTask: Task<Void, Never>?
+
+    private static let markerFilename = "cleardictation.cohereNano.app-e5rt-warmed.txt"
+
+    private static var markerURL: URL {
+        let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
+            ?? FileManager.default.temporaryDirectory
+        return caches.appendingPathComponent(markerFilename, isDirectory: false)
+    }
+
+    private static let appBinaryUUID: String? = Bundle.main.executableURL.flatMap {
+        CohereNanoModelStore.readMachOUUID(at: $0)
+    }
+
+    static func appWarmupToken(for sha256: String = CohereNanoModelStore.release.sha256) -> String {
+        let osVersion = ProcessInfo.processInfo.operatingSystemVersionString
+        let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? ""
+        if let uuid = appBinaryUUID, !uuid.isEmpty {
+            return "\(sha256)|\(osVersion)|\(build)|\(uuid)"
+        }
+        return "\(sha256)|\(osVersion)|\(build)"
+    }
+
+    static func isAppRuntimeWarmed() -> Bool {
+        guard let raw = try? String(contentsOf: markerURL, encoding: .utf8) else {
+            return false
+        }
+        return raw.trimmingCharacters(in: .whitespacesAndNewlines) == appWarmupToken()
+    }
+
+    static func markAppRuntimeWarmed() {
+        let token = appWarmupToken()
+        let url = markerURL
+        try? FileManager.default.createDirectory(
+            at: url.deletingLastPathComponent(),
+            withIntermediateDirectories: true
+        )
+        try? Data(token.utf8).write(to: url, options: .atomic)
+    }
+
+    /// Quietly performs the companion app's one-time Cohere Nano E5RT compilation on launch
+    /// (only when not already cached on disk and when the keyboard isn't awaiting its own ANE setup).
+    func prewarmOnAppLaunchIfNeeded() {
+        guard !Self.isAppRuntimeWarmed() else { return }
+        guard !CohereNanoDownloadManager.shared.needsKeyboardOptimization,
+              !LocalCleanupDownloadManager.shared.needsKeyboardOptimization,
+              !CohereNanoDownloadManager.shared.isBusy else {
+            return
+        }
+        prewarm(priority: .utility)
+    }
+
+    /// Warms (or reloads from disk cache) Cohere Nano when opening Dictionary or the Term editor
+    /// so tapping the pronunciation mic finishes in ~150 ms.
+    func prewarmForDictionary() {
+        guard !CohereNanoDownloadManager.shared.isBusy else { return }
+        prewarm(priority: .userInitiated)
+    }
+
+    func reset() {
+        warmupTask?.cancel()
+        warmupTask = nil
+        isWarmingUp = false
+        isColdCompiling = false
+        warmupStartedAt = nil
+        isRuntimeLoaded = false
+        try? FileManager.default.removeItem(at: Self.markerURL)
+        Task.detached(priority: .utility) {
+            await CompanionPronunciationTranscriber.shared.evict()
+        }
+    }
+
+    func markLoadedState(_ loaded: Bool) {
+        if isRuntimeLoaded != loaded {
+            isRuntimeLoaded = loaded
+        }
+    }
+
+    func updateLoadingState(isLoading: Bool, isCold: Bool) {
+        if isLoading {
+            isWarmingUp = true
+            isColdCompiling = isCold
+            if warmupStartedAt == nil {
+                warmupStartedAt = Date()
+            }
+        } else {
+            isWarmingUp = false
+            isColdCompiling = false
+            warmupStartedAt = nil
+        }
+    }
+
+    private func prewarm(priority: TaskPriority) {
+        guard warmupTask == nil, !isRuntimeLoaded else { return }
+        guard CohereNanoModelStore.isInstalled() else { return }
+        warmupTask = Task { @MainActor [weak self] in
+            defer { self?.warmupTask = nil }
+            do {
+                try await Task.detached(priority: priority) {
+                    try await CompanionPronunciationTranscriber.shared.prewarm()
+                }.value
+            } catch {
+                // Best-effort prewarm; explicit mic tap will surface any real error.
+            }
+        }
+    }
+}
+
 /// Lightweight companion-app actor caching `CohereNanoRuntime` for instant repeat pronunciation
 /// captures while staying completely separate from the keyboard extension's process memory.
 private actor CompanionPronunciationTranscriber {
     static let shared = CompanionPronunciationTranscriber()
+    private static let idleTTL: Duration = .seconds(90)
 
     private var cachedCohere: CohereNanoRuntime?
     private var cachedInstalled: CohereNanoModelStore.Installed?
+    private var inFlightLoad: Task<CohereNanoRuntime, Error>?
+    private var evictionTask: Task<Void, Never>?
+    private var generation: UInt64 = 0
+
+    func prewarm() async throws {
+        _ = try await ensureLoaded()
+        scheduleEviction()
+    }
 
     func transcribe(
         wavURL: URL,
         engine _: TranscriptionEngine,
         languageCode: String
     ) async throws -> String {
-        guard let installed = CohereNanoModelStore.installed() else {
-            throw DictionaryPronunciationError.cohereNotInstalled
-        }
-        let runtime: CohereNanoRuntime
-        if let existing = cachedCohere, cachedInstalled == installed {
-            runtime = existing
-        } else {
-            let loaded = try CohereNanoRuntime(installed: installed)
-            cachedCohere = loaded
-            cachedInstalled = installed
-            runtime = loaded
-        }
+        let runtime = try await ensureLoaded()
         let langToken = CohereNanoModelStore.tokenID(for: languageCode)
-        return try runtime.transcribe(
+        let text = try runtime.transcribe(
             audioURL: wavURL,
             languageTokenID: langToken,
             transcriptMode: .verbatim
         )
+        scheduleEviction()
+        return text
     }
 
     func evict() {
+        generation &+= 1
+        evictionTask?.cancel()
+        evictionTask = nil
+        inFlightLoad?.cancel()
+        inFlightLoad = nil
         cachedCohere = nil
         cachedInstalled = nil
+        Task { @MainActor in
+            CompanionPronunciationWarmup.shared.markLoadedState(false)
+        }
+    }
+
+    private func ensureLoaded() async throws -> CohereNanoRuntime {
+        evictionTask?.cancel()
+        evictionTask = nil
+
+        guard let installed = CohereNanoModelStore.installed() else {
+            throw DictionaryPronunciationError.cohereNotInstalled
+        }
+        if let existing = cachedCohere, cachedInstalled == installed {
+            return existing
+        }
+        if let existingTask = inFlightLoad {
+            return try await existingTask.value
+        }
+
+        let isCold = await MainActor.run { !CompanionPronunciationWarmup.isAppRuntimeWarmed() }
+        await MainActor.run {
+            CompanionPronunciationWarmup.shared.updateLoadingState(isLoading: true, isCold: isCold)
+        }
+
+        let loadTask = Task.detached(priority: .userInitiated) {
+            try CohereNanoRuntime(installed: installed)
+        }
+        inFlightLoad = loadTask
+
+        do {
+            let loaded = try await loadTask.value
+            inFlightLoad = nil
+            cachedCohere = loaded
+            cachedInstalled = installed
+            await MainActor.run {
+                CompanionPronunciationWarmup.markAppRuntimeWarmed()
+                CompanionPronunciationWarmup.shared.markLoadedState(true)
+                CompanionPronunciationWarmup.shared.updateLoadingState(isLoading: false, isCold: false)
+            }
+            return loaded
+        } catch {
+            inFlightLoad = nil
+            await MainActor.run {
+                CompanionPronunciationWarmup.shared.updateLoadingState(isLoading: false, isCold: false)
+            }
+            throw error
+        }
+    }
+
+    private func scheduleEviction() {
+        generation &+= 1
+        let expectedGen = generation
+        evictionTask?.cancel()
+        evictionTask = Task { [weak self] in
+            try? await Task.sleep(for: Self.idleTTL)
+            guard !Task.isCancelled, let self else { return }
+            await self.evictIfIdle(expectedGeneration: expectedGen)
+        }
+    }
+
+    private func evictIfIdle(expectedGeneration: UInt64) {
+        guard generation == expectedGeneration else { return }
+        cachedCohere = nil
+        cachedInstalled = nil
+        evictionTask = nil
+        Task { @MainActor in
+            CompanionPronunciationWarmup.shared.markLoadedState(false)
+        }
     }
 }
 
