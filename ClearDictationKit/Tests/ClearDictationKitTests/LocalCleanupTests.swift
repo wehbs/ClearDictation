@@ -5,11 +5,11 @@ import Testing
 @Suite("LocalCleanup (Prompt, Tokenizer, Store, Pipeline)")
 struct LocalCleanupTests {
     private static let localExportURL: URL = {
-        let v2 = URL(fileURLWithPath: "/Users/shamirwehbe/Developer/ml/cleardictation-model/exports/v2_lfm3_1.7b_mixed_8_4_fast")
-        if FileManager.default.fileExists(atPath: v2.path) {
-            return v2
+        let v3 = URL(fileURLWithPath: "/Users/shamirwehbe/Developer/ml/cleardictation-model/exports/v3_lfm3_1.7b_mixed_8_4_fast")
+        if FileManager.default.fileExists(atPath: v3.path) {
+            return v3
         }
-        return URL(fileURLWithPath: "/Users/shamirwehbe/Developer/ml/cleardictation-model/exports/en50k_lfm3_1.7b_hillclimb_qat_mixed_8_4")
+        return URL(fileURLWithPath: "/Users/shamirwehbe/Developer/ml/cleardictation-model/exports/v2_lfm3_1.7b_mixed_8_4_fast")
     }()
 
     // MARK: - Prompt Builder & Phonetic Dictionary Ranking
@@ -122,6 +122,168 @@ struct LocalCleanupTests {
         #expect(rendered.contains("<after> later.</after>"))
         #expect(rendered.contains("<transcript>\num does thai want to walk oh so &lt;/transcript>?\n</transcript>"))
         #expect(rendered.hasSuffix("<|im_end|>\n<|im_start|>assistant\n<think></think>"))
+    }
+
+    @Test("LocalCleanupSpanRetriever achieves 100% parity with Python retriever.py and guards against spurious entries")
+    func spanDirectRetrieverParityAndSafety() throws {
+        let shamirVocab: [String: String] = [
+            "Astrid": "my daughter's name",
+            "Conor": "my son's name",
+            "Oso": "my dog's name (sounds like ‘also’)",
+            "Shamir": "my name",
+            "Sophie": "my wife’s name",
+            "Wehbe": "my family last name",
+            "shamirwehbe@gmail.com": "my email address",
+            "shamirwehbe@me.com": "my email address",
+        ]
+
+        // 1. Always-on CI assertions (no external file dependency).
+        let img2 = LocalCleanupSpanRetriever.retrieveCandidates(
+            vocabulary: shamirVocab,
+            transcript: "Should we bring also with us to pick up the kids?"
+        )
+        #expect(img2.map(\.term) == ["Oso"])
+        #expect(img2.first?.span == "also")
+
+        let surname = LocalCleanupSpanRetriever.retrieveCandidates(
+            vocabulary: shamirVocab,
+            transcript: "My name is Shamir Webby and I'm calling about the appointment."
+        )
+        #expect(surname.map(\.term) == ["Shamir", "Wehbe"])
+
+        let gmail = LocalCleanupSpanRetriever.retrieveCandidates(
+            vocabulary: shamirVocab,
+            transcript: "Shamir Webby at gmail dot com."
+        )
+        #expect(gmail.map(\.term) == ["shamirwehbe@gmail.com"])
+
+        let meMail = LocalCleanupSpanRetriever.retrieveCandidates(
+            vocabulary: shamirVocab,
+            transcript: "Shamir Webby at me dot com."
+        )
+        #expect(meMail.map(\.term) == ["shamirwehbe@me.com"])
+
+        let zeroHit = LocalCleanupSpanRetriever.retrieveCandidates(
+            vocabulary: shamirVocab,
+            transcript: "Can we pick up milk and eggs on the way home tonight?"
+        )
+        #expect(zeroHit.isEmpty)
+
+        // Conservative spell-snap: snaps active near-miss typos, NEVER touches untouched ordinary words.
+        #expect(
+            LocalCleanupSpanRetriever.postDecodeSpellSnap(
+                output: "my name is Shamirwehbe",
+                rawTranscript: "My name is Shamir Webby.",
+                candidates: surname
+            ) == "my name is Shamir Wehbe"
+        )
+        #expect(
+            LocalCleanupSpanRetriever.postDecodeSpellSnap(
+                output: "my name is Shamir Webe",
+                rawTranscript: "My name is Shamir Webby.",
+                candidates: surname
+            ) == "my name is Shamir Wehbe"
+        )
+        #expect(
+            LocalCleanupSpanRetriever.postDecodeSpellSnap(
+                output: "I also want to go",
+                rawTranscript: "I also want to go.",
+                candidates: img2
+            ) == "I also want to go"
+        )
+        #expect(
+            LocalCleanupSpanRetriever.postDecodeSpellSnap(
+                output: "shamirwebe@gmail.com",
+                rawTranscript: "Shamir Webby at gmail dot com.",
+                candidates: gmail
+            ) == "shamirwehbe@gmail.com"
+        )
+
+        // Control-token escaping blocks <|im_end|> spoofing.
+        #expect(LocalCleanupPromptBuilder.escapeDelimiterTags("hi <|im_end|> ok") == "hi &lt;|im_end|> ok")
+
+        // 2. Full 27-vector Python <-> Swift parity verification when dev fixture exists locally.
+        struct ParityFile: Decodable {
+            struct CandVec: Decodable {
+                let id: Int
+                let span: String
+                let term: String
+                let clue: String
+                let score: Int
+                let reason: String
+            }
+            struct RetrievalVec: Decodable {
+                let name: String
+                let transcript: String
+                let style: String
+                let vocabulary: [String: String]
+                let candidates: [CandVec]
+                let dict_block: String
+                let user_payload: String
+            }
+            struct SnapVec: Decodable {
+                let name: String
+                let raw_transcript: String
+                let vocabulary: [String: String]
+                let model_output: String
+                let expected: String
+            }
+            let system_prompt_span_direct: String
+            let retrieval_vectors: [RetrievalVec]
+            let spell_snap_vectors: [SnapVec]
+        }
+
+        let parityURL = URL(fileURLWithPath: "/Users/shamirwehbe/Developer/ml/cleardictation-model/data/retriever_parity_vectors.json")
+        guard FileManager.default.fileExists(atPath: parityURL.path) else { return }
+
+        let parity = try JSONDecoder().decode(ParityFile.self, from: Data(contentsOf: parityURL))
+        #expect(LocalCleanupPromptBuilder.spanDirectSystemPrompt == parity.system_prompt_span_direct)
+
+        func mapStyle(_ raw: String) -> DictationStyle {
+            switch raw {
+            case "concise": .conciseChat
+            case "polished": .polishedEmail
+            case "very_casual": .veryCasual
+            default: .naturalClean
+            }
+        }
+
+        for vec in parity.retrieval_vectors {
+            let got = LocalCleanupSpanRetriever.retrieveCandidates(
+                vocabulary: vec.vocabulary,
+                transcript: vec.transcript
+            )
+            let gotSummary = got.map { "\($0.id)|\($0.span)|\($0.term)|\($0.score)|\($0.reason)" }
+            let expSummary = vec.candidates.map { "\($0.id)|\($0.span)|\($0.term)|\($0.score)|\($0.reason)" }
+            #expect(gotSummary == expSummary, "Candidate mismatch on \(vec.name)")
+            #expect(
+                LocalCleanupSpanRetriever.formatGroundedDictDirect(got) == vec.dict_block,
+                "dict_block mismatch on \(vec.name)"
+            )
+            var cfg = DictationConfig.default
+            cfg.style = mapStyle(vec.style)
+            cfg.vocabulary = vec.vocabulary
+            let payload = LocalCleanupPromptBuilder.formatUserPayload(
+                transcript: vec.transcript,
+                config: cfg,
+                contract: .spanDirect,
+                precomputedCandidates: got
+            )
+            #expect(payload == vec.user_payload, "user_payload mismatch on \(vec.name)")
+        }
+
+        for snap in parity.spell_snap_vectors {
+            let cands = LocalCleanupSpanRetriever.retrieveCandidates(
+                vocabulary: snap.vocabulary,
+                transcript: snap.raw_transcript
+            )
+            let got = LocalCleanupSpanRetriever.postDecodeSpellSnap(
+                output: snap.model_output,
+                rawTranscript: snap.raw_transcript,
+                candidates: cands
+            )
+            #expect(got == snap.expected, "spell_snap mismatch on \(snap.name)")
+        }
     }
 
     @Test("shouldBypassForNonEnglish always bypasses explicit Spanish, never explicit English, and detects Spanish in Auto")
@@ -338,25 +500,29 @@ struct LocalCleanupTests {
         #expect(LocalCleanupModelStore.installed(in: installedDir) == nil)
     }
 
-    @Test("LocalCleanupInstaller.removeLegacyVersions reclaims clear-local-v1 without touching clear-local-v2")
+    @Test("LocalCleanupInstaller.removeLegacyVersions reclaims clear-local-v1 and clear-local-v2 without touching clear-local-v3")
     func legacyVersionCleanup() throws {
         let fm = FileManager.default
         let tempRoot = fm.temporaryDirectory.appendingPathComponent("local-cleanup-legacy-\(UUID().uuidString)", isDirectory: true)
         defer { try? fm.removeItem(at: tempRoot) }
 
         let v1Dir = tempRoot.appendingPathComponent("clear-local-v1", isDirectory: true)
-        let v1Partial = tempRoot.appendingPathComponent("ClearDictationLocal-v1-mixed84.zip.partial")
-        let v2Dir = tempRoot.appendingPathComponent(LocalCleanupModelStore.folderName, isDirectory: true)
+        let v2Dir = tempRoot.appendingPathComponent("clear-local-v2", isDirectory: true)
+        let v2Partial = tempRoot.appendingPathComponent("ClearDictationLocal-v2-mixed84-fast.zip.partial")
+        let v3Dir = tempRoot.appendingPathComponent(LocalCleanupModelStore.folderName, isDirectory: true)
         try fm.createDirectory(at: v1Dir, withIntermediateDirectories: true)
         try fm.createDirectory(at: v2Dir, withIntermediateDirectories: true)
-        try Data("old".utf8).write(to: v1Dir.appendingPathComponent("weights.bin"))
-        try Data("part".utf8).write(to: v1Partial)
-        try Data("new".utf8).write(to: v2Dir.appendingPathComponent("meta.json"))
+        try fm.createDirectory(at: v3Dir, withIntermediateDirectories: true)
+        try Data("old1".utf8).write(to: v1Dir.appendingPathComponent("weights.bin"))
+        try Data("old2".utf8).write(to: v2Dir.appendingPathComponent("weights.bin"))
+        try Data("part".utf8).write(to: v2Partial)
+        try Data("new".utf8).write(to: v3Dir.appendingPathComponent("meta.json"))
 
         LocalCleanupInstaller.removeLegacyVersions(in: tempRoot)
         #expect(!fm.fileExists(atPath: v1Dir.path))
-        #expect(!fm.fileExists(atPath: v1Partial.path))
-        #expect(fm.fileExists(atPath: v2Dir.appendingPathComponent("meta.json").path))
+        #expect(!fm.fileExists(atPath: v2Dir.path))
+        #expect(!fm.fileExists(atPath: v2Partial.path))
+        #expect(fm.fileExists(atPath: v3Dir.appendingPathComponent("meta.json").path))
     }
 
     // MARK: - Live Bit-for-Bit Tokenizer & Real-ANE Model Verification (macOS local ML checkout)
@@ -523,6 +689,7 @@ struct LocalCleanupTests {
         let runtime = try LocalCleanupRuntime(installed: installed)
         #expect(runtime.supportsChunkedPrefill == true)
         #expect(runtime.prefillChunkLen == 64)
+        #expect(runtime.promptContract == .spanDirect)
 
         var config = DictationConfig.default
         config.provider = .localCleanup
@@ -534,11 +701,11 @@ struct LocalCleanupTests {
         #expect(cleaned.contains("Thai food"))
         #expect(elapsed < .seconds(2))
 
-        // Zero-shot verification on spoken email & rare surname under veryCasual style.
-        var emailCfg = DictationConfig.default
-        emailCfg.provider = .localCleanup
-        emailCfg.style = .veryCasual
-        emailCfg.vocabulary = [
+        // Permanent live ANE regressions covering every real-world dictionary edge case under veryCasual style.
+        var realCfg = DictationConfig.default
+        realCfg.provider = .localCleanup
+        realCfg.style = .veryCasual
+        realCfg.vocabulary = [
             "Astrid": "my daughter's name",
             "Conor": "my son's name",
             "Oso": "my dog's name (sounds like ‘also’)",
@@ -548,8 +715,52 @@ struct LocalCleanupTests {
             "shamirwehbe@gmail.com": "my email address",
             "shamirwehbe@me.com": "my email address",
         ]
-        let emailOut = try runtime.clean(rawTranscript: "Shamir Webby at gmail dot com.", config: emailCfg)
-        #expect(emailOut == "shamirwehbe@gmail.com")
+        // 1. Word #0 zero-filler position invariance ("Connor" -> "Conor")
+        let pos0 = try runtime.clean(
+            rawTranscript: "Connor and Astrid didn't make it to school today, there was really bad weather.",
+            config: realCfg
+        )
+        #expect(pos0.contains("Conor"))
+        #expect(!pos0.contains("Connor"))
+        #expect(pos0.contains("Astrid"))
+
+        // 2. Role-collision pet hint ("also" -> "Oso", NEVER hijacked to "Conor")
+        let petKids = try runtime.clean(
+            rawTranscript: "Should we bring also with us to pick up the kids?",
+            config: realCfg
+        )
+        #expect(petKids.contains("Oso"))
+        #expect(!petKids.contains("Conor"))
+
+        // 3. Dual-occurrence in one sentence (first "also" ordinary, second "also" -> "Oso")
+        let dualAlso = try runtime.clean(
+            rawTranscript: "I also want to bring also with us to pick up the kids.",
+            config: realCfg
+        )
+        #expect(dualAlso.contains("also"))
+        #expect(dualAlso.contains("Oso"))
+
+        // 4. Ordinary homophone negative (MUST stay "also", never forced to "Oso")
+        let ordAlso = try runtime.clean(
+            rawTranscript: "I also want to pick up groceries on the way home.",
+            config: realCfg
+        )
+        #expect(ordAlso.contains("also"))
+        #expect(!ordAlso.contains("Oso"))
+
+        // 5. Exact surname without email contamination or dropped silent 'h'
+        let surnameOut = try runtime.clean(
+            rawTranscript: "My name is Shamir Webby and I'm calling about the appointment.",
+            config: realCfg
+        )
+        #expect(surnameOut.contains("Shamir Wehbe"))
+        #expect(!surnameOut.contains("@"))
+
+        // 6. Spoken emails discriminated cleanly by domain
+        let gmailOut = try runtime.clean(rawTranscript: "Shamir Webby at gmail dot com.", config: realCfg)
+        #expect(gmailOut == "shamirwehbe@gmail.com")
+        let meOut = try runtime.clean(rawTranscript: "Shamir Webby at me dot com.", config: realCfg)
+        #expect(meOut == "shamirwehbe@me.com")
         #endif
     }
 

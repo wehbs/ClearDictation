@@ -289,17 +289,21 @@ public enum LocalCleanupInstaller {
         return freed
     }
 
-    /// Removes older installed local-cleanup versions (e.g. `clear-local-v1`) so upgrading to v2
-    /// reclaims ~1.35 GB immediately on the user's iPhone.
+    /// Removes older installed local-cleanup versions (e.g. `clear-local-v1`, `clear-local-v2`)
+    /// and any stale partial archives so upgrading reclaims ~1.35 GB immediately on the user's iPhone.
     public static func removeLegacyVersions(in root: URL = LocalCleanupModelStore.modelsRoot) {
         let fm = FileManager.default
         for legacy in LocalCleanupModelStore.legacyFolderNames {
             try? fm.removeItem(at: root.appendingPathComponent(legacy, isDirectory: true))
             try? fm.removeItem(at: root.appendingPathComponent(".\(legacy).unpacking", isDirectory: true))
         }
+        let currentPartialName = "\(LocalCleanupModelStore.release.asset).partial"
         if let contents = try? fm.contentsOfDirectory(at: root, includingPropertiesForKeys: nil) {
-            for item in contents where item.lastPathComponent.hasPrefix("ClearDictationLocal-v1") {
-                try? fm.removeItem(at: item)
+            for item in contents {
+                let name = item.lastPathComponent
+                if name.hasPrefix("ClearDictationLocal-") && name != currentPartialName {
+                    try? fm.removeItem(at: item)
+                }
             }
         }
     }

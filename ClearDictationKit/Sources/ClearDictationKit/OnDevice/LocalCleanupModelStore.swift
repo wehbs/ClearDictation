@@ -36,17 +36,17 @@ public enum LocalCleanupModelStore {
         }
     }
 
-    /// Release manifest for the `LFM3-1.7B mixed_8_4` QAT v2 Multi-Function (`prefill64` + `decode`)
-    /// 100%-ANE cleanup bundle (~8-10x faster prompt prefill, email/URL & rare-surname hill-climb).
+    /// Release manifest for the `LFM3-1.7B mixed_8_4` QAT v3 Multi-Function (`prefill64` + `decode`)
+    /// 100%-ANE cleanup bundle with grounded per-span contextual dictionary (`span_direct` contract).
     public static let release = Release(
-        tag: "clear-local-v2",
-        asset: "ClearDictationLocal-v2-mixed84-fast.zip",
-        bytes: 1_192_932_037,
-        sha256: "a6c3a52274a897ad5948378882d28b8e1f5d03c71578b92ee6cccaa4e6560e7a"
+        tag: "clear-local-v3",
+        asset: "ClearDictationLocal-v3-mixed84-fast.zip",
+        bytes: 1_192_925_992,
+        sha256: "220723a2d71bbbdea6b6ff10302f17302f24ff154d09d1d76ae6d9f84166f251"
     )
 
-    public static let folderName = "clear-local-v2"
-    public static let legacyFolderNames = ["clear-local-v1"]
+    public static let folderName = "clear-local-v3"
+    public static let legacyFolderNames = ["clear-local-v1", "clear-local-v2"]
     public static let modelPackageName = "ClearLocalCleanup.mlpackage"
     public static let fallbackCompiledModelName = "ClearLocalCleanup.mlmodelc"
     public static let rawExportCompiledModelName = "model.mlmodelc"

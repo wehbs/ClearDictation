@@ -1,0 +1,1090 @@
+import Foundation
+
+/// High-recall per-span contextual dictionary candidate retriever & conservative post-decode
+/// spell-snap for Clear Dictation's `span_direct` v3 contract (byte-for-byte parity with
+/// `retriever.py`).
+///
+/// Design invariant:
+/// - Swift NEVER forces a dictionary replacement. It retrieves only dictionary entries that
+///   plausibly match a concrete spoken span in the transcript (zero-match entries are omitted).
+/// - The local LLM sees `"spoken" => Target | clue` and makes every contextual decision.
+/// - `postDecodeSpellSnap` only corrects an actively edited OOV near-miss typo (e.g. `Webe` ->
+///   `Wehbe` or glued `Shamirwehbe` -> `Shamir Wehbe`) and NEVER touches untouched raw words.
+public enum LocalCleanupSpanRetriever {
+    public struct Candidate: Equatable, Sendable {
+        public let id: Int
+        public let span: String
+        public let spanStart: Int
+        public let spanEnd: Int
+        public let term: String
+        public let clue: String
+        public let score: Int
+        public let reason: String
+
+        public init(
+            id: Int,
+            span: String,
+            spanStart: Int,
+            spanEnd: Int,
+            term: String,
+            clue: String,
+            score: Int,
+            reason: String
+        ) {
+            self.id = id
+            self.span = span
+            self.spanStart = spanStart
+            self.spanEnd = spanEnd
+            self.term = term
+            self.clue = clue
+            self.score = score
+            self.reason = reason
+        }
+    }
+
+    private struct WordToken {
+        let raw: String
+        let folded: String
+        let clean: String
+        let cleanNum: String
+        let start: Int
+        let end: Int
+    }
+
+    private struct NgramSpan {
+        let raw: String
+        let start: Int
+        let end: Int
+        let clean: String
+        let cleanNum: String
+        let pk1: String
+        let pk2: String
+    }
+
+    private struct RawMatch {
+        let start: Int
+        let end: Int
+        let span: String
+        let term: String
+        let clue: String
+        let score: Int
+        let reason: String
+    }
+
+    private static let spokenDigits: [String: String] = [
+        "zero": "0",
+        "oh": "0",
+        "one": "1",
+        "two": "2",
+        "three": "3",
+        "four": "4",
+        "five": "5",
+        "six": "6",
+        "seven": "7",
+        "eight": "8",
+        "nine": "9",
+    ]
+
+    private static let emailTLDs: [String] = [
+        "ai", "app", "ca", "co", "com", "dev", "edu", "gov", "health", "io",
+        "law", "me", "net", "org", "tech", "uk", "us", "xyz",
+    ]
+
+    private static let emailLeadStopwords: Set<String> = [
+        "to", "from", "for", "at", "in", "on", "of", "the", "a", "an", "is", "are", "was", "be",
+        "my", "your", "his", "her", "our", "their", "send", "email", "mail", "cc", "bcc",
+        "forward", "reply", "write", "copy", "share", "add", "put", "drop", "message", "text",
+        "contract", "receipt", "invoice", "quote", "deck", "report", "notes", "link", "invite",
+        "confirmation", "itinerary", "agreement", "proposal", "lease", "documents", "files",
+        "results", "draft", "address", "please", "hey", "hi", "um", "uh", "like", "just",
+    ]
+
+    private static let tldAlternation = emailTLDs.joined(separator: "|")
+
+    private static let wordSpanRegex = try! NSRegularExpression(
+        pattern: #"[A-Za-z0-9\u00C0-\u024F]+(?:['\u2019][A-Za-z0-9\u00C0-\u024F]+)*"#
+    )
+    private static let emailLocalTokenRegex = try! NSRegularExpression(
+        pattern: #"[A-Za-z0-9\u00C0-\u024F'\u2019]+"#
+    )
+    private static let literalEmailRegex = try! NSRegularExpression(
+        pattern: #"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b"#
+    )
+    private static let spokenEmailRegex = try! NSRegularExpression(
+        pattern: #"\b([A-Za-z0-9\u00C0-\u024F'\u2019]+(?:\s+(?:dot|underscore|dash|hyphen|[A-Za-z0-9\u00C0-\u024F'\u2019]+)){0,4}\s+at\s+[A-Za-z0-9\u00C0-\u024F]+(?:\s+[A-Za-z0-9\u00C0-\u024F]+){0,2}\s+dot\s+(?:"# + tldAlternation + #"))\b"#,
+        options: [.caseInsensitive]
+    )
+    private static let urlCueRegex = try! NSRegularExpression(
+        pattern: #"(https?://|www\.|\bdot\s+(?:"# + tldAlternation + #")\b|\bslash\b|/[A-Za-z0-9])"#,
+        options: [.caseInsensitive]
+    )
+    private static let emailCueRegex = try! NSRegularExpression(
+        pattern: #"(@|\bat\s+[a-z0-9]+(?:\s+[a-z0-9]+){0,2}\s+dot\s+(?:"# + tldAlternation + #")\b|\b(?:gmail|icloud|outlook|yahoo|fastmail|proton|protonmail|hotmail)\b|\bemail\b)"#,
+        options: [.caseInsensitive]
+    )
+    private static let spokenURLRegex = try! NSRegularExpression(
+        pattern: #"\b(?:https?\s+colon\s+slash\s+slash\s+)?[A-Za-z0-9]+(?:\s+(?:dot|dash|[A-Za-z0-9]+)){0,4}\s+dot\s+(?:"# + tldAlternation + #")(?:\s+slash\s+[A-Za-z0-9_-]+){0,3}\b"#,
+        options: [.caseInsensitive]
+    )
+    private static let urlTermTLDRegex = try! NSRegularExpression(
+        pattern: #"\.(?:"# + tldAlternation + #")\b"#,
+        options: [.caseInsensitive]
+    )
+    private static let hintCueRegex = try! NSRegularExpression(
+        pattern: #"(?:sounds\s+like|pronounced(?:\s+like|\s+as)?|heard\s+as|rhymes\s+with|spelled\s+like|aka)\s+(.+)"#,
+        options: [.caseInsensitive]
+    )
+    private static let quotedHintRegex = try! NSRegularExpression(
+        pattern: #"['\u2018\u2019"\u201C\u201D/]([A-Za-z0-9\u00C0-\u024F ]{2,28})['\u2018\u2019"\u201C\u201D/]"#
+    )
+    private static let parenQuotedRegex = try! NSRegularExpression(
+        pattern: #"\([^)]*['\u2018\u2019"\u201C\u201D]([A-Za-z0-9\u00C0-\u024F ]{2,28})['\u2018\u2019"\u201C\u201D][^)]*\)"#
+    )
+    private static let leadArticleRegex = try! NSRegularExpression(
+        pattern: #"^(?:the\s+word\s+|a\s+)"#,
+        options: [.caseInsensitive]
+    )
+    private static let seaBeforeNRegex = try! NSRegularExpression(pattern: #"^sea(?=n)"#)
+    private static let alAuAwBeforeSZRegex = try! NSRegularExpression(pattern: #"(?:al|au|aw)(?=[sz])"#)
+    private static let eauxEndRegex = try! NSRegularExpression(pattern: #"eaux$"#)
+    private static let tionEndRegex = try! NSRegularExpression(pattern: #"tion$"#)
+    private static let sionEndRegex = try! NSRegularExpression(pattern: #"sion$"#)
+    private static let finalYRegex = try! NSRegularExpression(pattern: #"(?:ey|ie|ee|y)$"#)
+    private static let ouOwRegex = try! NSRegularExpression(pattern: #"(?:ou|ow)"#)
+    private static let eaEndRegex = try! NSRegularExpression(pattern: #"ea$"#)
+    private static let snapWordRegex = try! NSRegularExpression(pattern: #"\b[A-Za-z\u00C0-\u024F']{3,}\b"#)
+    private static let snapEmailRegex = try! NSRegularExpression(pattern: #"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}"#)
+    private static let snapURLRegex = try! NSRegularExpression(pattern: #"[A-Za-z0-9.-]+\.[A-Za-z]{2,}(?:/[A-Za-z0-9._~/-]*)?"#)
+
+    // MARK: - Phonetic & Hint Primitives
+
+    public static func cleanAlnum(_ text: String) -> String {
+        let folded = LocalCleanupPromptBuilder.foldASCII(text)
+        var out = ""
+        out.reserveCapacity(folded.utf8.count)
+        for byte in folded.utf8 {
+            if (byte >= 97 && byte <= 122) || (byte >= 48 && byte <= 57) {
+                out.append(Character(UnicodeScalar(byte)))
+            }
+        }
+        return out
+    }
+
+    public static func vowelPhoneticKey(_ word: String) -> String {
+        var s = cleanAlnum(word)
+        guard !s.isEmpty else { return "" }
+        s = s.replacingOccurrences(of: "ph", with: "f")
+            .replacingOccurrences(of: "gh", with: "")
+            .replacingOccurrences(of: "ck", with: "k")
+            .replacingOccurrences(of: "ch", with: "x")
+            .replacingOccurrences(of: "sh", with: "x")
+            .replacingOccurrences(of: "th", with: "t")
+        s = s.replacingOccurrences(of: "c", with: "k")
+            .replacingOccurrences(of: "q", with: "k")
+            .replacingOccurrences(of: "z", with: "s")
+            .replacingOccurrences(of: "v", with: "b")
+            .replacingOccurrences(of: "y", with: "i")
+            .replacingOccurrences(of: "w", with: "u")
+        if s.count > 1 {
+            let first = s[s.startIndex]
+            let rest = s[s.index(after: s.startIndex)...].replacingOccurrences(of: "h", with: "")
+            s = String(first) + rest
+        }
+        s = replaceRegex(eaEndRegex, in: s, with: "ia")
+        s = s.replacingOccurrences(of: "ea", with: "i")
+            .replacingOccurrences(of: "ee", with: "i")
+            .replacingOccurrences(of: "ie", with: "i")
+            .replacingOccurrences(of: "ei", with: "i")
+            .replacingOccurrences(of: "ey", with: "i")
+        s = s.replacingOccurrences(of: "oe", with: "o")
+            .replacingOccurrences(of: "oa", with: "o")
+            .replacingOccurrences(of: "ou", with: "o")
+        return collapseConsecutive(s)
+    }
+
+    public static func secondaryPhoneticKey(_ word: String) -> String {
+        var s = cleanAlnum(word)
+        guard !s.isEmpty else { return "" }
+        // Expand literal 'x' -> 'ks' BEFORE encoding palatal 'sh'/'ch'/'tion'/'sea(n)' as 'x'.
+        s = s.replacingOccurrences(of: "x", with: "ks")
+        s = replaceRegex(seaBeforeNRegex, in: s, with: "xo")
+        s = s.replacingOccurrences(of: "sio", with: "xo")
+        s = replaceRegex(alAuAwBeforeSZRegex, in: s, with: "o")
+        s = s.replacingOccurrences(of: "aw", with: "o")
+        s = replaceRegex(eauxEndRegex, in: s, with: "o")
+        s = s.replacingOccurrences(of: "eau", with: "o")
+        s = s.replacingOccurrences(of: "ough", with: "o")
+        s = s.replacingOccurrences(of: "augh", with: "o")
+        s = replaceRegex(tionEndRegex, in: s, with: "xn")
+        s = replaceRegex(sionEndRegex, in: s, with: "xn")
+        s = replaceRegex(finalYRegex, in: s, with: "i")
+        s = replaceRegex(ouOwRegex, in: s, with: "o")
+        s = s.replacingOccurrences(of: "wh", with: "w")
+            .replacingOccurrences(of: "wr", with: "r")
+            .replacingOccurrences(of: "kn", with: "n")
+            .replacingOccurrences(of: "gn", with: "n")
+        s = s.replacingOccurrences(of: "ph", with: "f")
+            .replacingOccurrences(of: "gh", with: "")
+            .replacingOccurrences(of: "ck", with: "k")
+            .replacingOccurrences(of: "sch", with: "x")
+        s = s.replacingOccurrences(of: "ch", with: "x")
+            .replacingOccurrences(of: "sh", with: "x")
+            .replacingOccurrences(of: "th", with: "t")
+            .replacingOccurrences(of: "qu", with: "k")
+        s = s.replacingOccurrences(of: "sz", with: "x")
+            .replacingOccurrences(of: "cz", with: "x")
+            .replacingOccurrences(of: "zh", with: "j")
+        s = s.replacingOccurrences(of: "c", with: "k")
+            .replacingOccurrences(of: "q", with: "k")
+            .replacingOccurrences(of: "z", with: "s")
+            .replacingOccurrences(of: "v", with: "b")
+            .replacingOccurrences(of: "w", with: "u")
+        if s.count > 1 {
+            let first = s[s.startIndex]
+            let rest = s[s.index(after: s.startIndex)...].replacingOccurrences(of: "h", with: "")
+            s = String(first) + rest
+        }
+        s = collapseConsecutive(s)
+        if s.count <= 2 {
+            return s
+        }
+        let first = s[s.startIndex]
+        var rest = ""
+        rest.reserveCapacity(s.count)
+        for ch in s.dropFirst() {
+            if ch != "a" && ch != "e" && ch != "i" && ch != "o" && ch != "u" {
+                rest.append(ch)
+            }
+        }
+        return rest.isEmpty ? String(s.prefix(2)) : (String(first) + rest)
+    }
+
+    public static func extractPronunciationHints(from clue: String) -> [String] {
+        guard !clue.isEmpty else { return [] }
+        var hints: [String] = []
+        var seen = Set<String>()
+
+        func addHint(_ raw: String) {
+            let h = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            let hc = cleanAlnum(h)
+            if hc.count >= 2 && seen.insert(hc).inserted {
+                hints.append(h)
+            }
+        }
+
+        let nsClue = clue as NSString
+        let fullRange = NSRange(location: 0, length: nsClue.length)
+        if let m = hintCueRegex.firstMatch(in: clue, range: fullRange), m.numberOfRanges > 1 {
+            let tailRange = m.range(at: 1)
+            if tailRange.location != NSNotFound {
+                let tail = nsClue.substring(with: tailRange)
+                let nsTail = tail as NSString
+                let quotedMatches = quotedHintRegex.matches(
+                    in: tail,
+                    range: NSRange(location: 0, length: nsTail.length)
+                )
+                if !quotedMatches.isEmpty {
+                    for qm in quotedMatches where qm.numberOfRanges > 1 {
+                        let r = qm.range(at: 1)
+                        if r.location != NSNotFound {
+                            addHint(nsTail.substring(with: r))
+                        }
+                    }
+                } else {
+                    var piece = tail.split(
+                        maxSplits: 1,
+                        omittingEmptySubsequences: false,
+                        whereSeparator: { ",;).!?".contains($0) }
+                    ).first.map(String.init)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                    piece = replaceRegex(leadArticleRegex, in: piece, with: "")
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                    let wordCount = piece.split(whereSeparator: \.isWhitespace).count
+                    if wordCount >= 1 && wordCount <= 3 {
+                        addHint(piece)
+                    }
+                }
+            }
+        }
+
+        for pm in parenQuotedRegex.matches(in: clue, range: fullRange) where pm.numberOfRanges > 1 {
+            let r = pm.range(at: 1)
+            if r.location != NSNotFound {
+                addHint(nsClue.substring(with: r))
+            }
+        }
+
+        return hints
+    }
+
+    // MARK: - Per-Span Retrieval
+
+    /// Retrieves grounded per-span dictionary candidates in transcript appearance order.
+    /// Zero-match dictionary entries are NEVER returned.
+    public static func retrieveCandidates(
+        vocabulary: [String: String],
+        transcript: String,
+        maxPerSpan: Int = 3,
+        maxTotal: Int = 12
+    ) -> [Candidate] {
+        guard !vocabulary.isEmpty,
+              !transcript.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              maxTotal > 0 else {
+            return []
+        }
+
+        let nsTranscript = transcript as NSString
+        let fullRange = NSRange(location: 0, length: nsTranscript.length)
+        let foldedTr = LocalCleanupPromptBuilder.foldASCII(transcript)
+        let tokens = tokenizeWords(transcript)
+        let ngramSpans = buildNgramSpans(transcript: transcript, tokens: tokens, maxN: 3)
+
+        // Pre-extract literal and spoken email spans.
+        var emailSpans: [(span: String, start: Int, end: Int)] = []
+        for m in literalEmailRegex.matches(in: transcript, range: fullRange) {
+            let r = m.range
+            emailSpans.append((nsTranscript.substring(with: r), r.location, r.location + r.length))
+        }
+        for m in spokenEmailRegex.matches(in: transcript, range: fullRange) where m.numberOfRanges > 1 {
+            let r = m.range(at: 1)
+            guard r.location != NSNotFound else { continue }
+            var s = r.location
+            let e = r.location + r.length
+            var rawSp = nsTranscript.substring(with: r)
+            // Trim leading prose stopwords before " at ".
+            let lowerSp = rawSp.lowercased() as NSString
+            let atRange = lowerSp.range(of: " at ", options: .backwards)
+            if atRange.location != NSNotFound && atRange.location > 0 {
+                let leftPart = (rawSp as NSString).substring(to: atRange.location)
+                let nsLeft = leftPart as NSString
+                let leftMatches = emailLocalTokenRegex.matches(
+                    in: leftPart,
+                    range: NSRange(location: 0, length: nsLeft.length)
+                )
+                var trimStart = 0
+                while leftMatches.count - trimStart > 1 {
+                    let word = nsLeft.substring(with: leftMatches[trimStart].range).lowercased()
+                    if emailLeadStopwords.contains(word) {
+                        trimStart += 1
+                    } else {
+                        break
+                    }
+                }
+                if trimStart > 0 {
+                    let delta = leftMatches[trimStart].range.location
+                    s += delta
+                    rawSp = nsTranscript.substring(with: NSRange(location: s, length: e - s))
+                }
+            }
+            if !emailSpans.contains(where: { !(e <= $0.start || s >= $0.end) }) {
+                emailSpans.append((rawSp, s, e))
+            }
+        }
+
+        var urlSpans: [(span: String, start: Int, end: Int)] = []
+        for m in spokenURLRegex.matches(in: transcript, range: fullRange) {
+            let r = m.range
+            urlSpans.append((nsTranscript.substring(with: r), r.location, r.location + r.length))
+        }
+
+        // Group email entries by local-part for exact-domain sibling pruning.
+        var emailsByLocal: [String: [String]] = [:]
+        for term in vocabulary.keys where term.contains("@") {
+            let parts = LocalCleanupPromptBuilder.foldASCII(term).split(separator: "@", maxSplits: 1)
+            if let local = parts.first {
+                let loc = cleanAlnum(String(local))
+                if !loc.isEmpty {
+                    emailsByLocal[loc, default: []].append(term)
+                }
+            }
+        }
+
+        var rawMatches: [RawMatch] = []
+        for (term, clue) in vocabulary {
+            if term.contains("@") {
+                if let match = scoreEmailEntry(
+                    term: term,
+                    clue: clue,
+                    transcript: transcript,
+                    foldedTr: foldedTr,
+                    emailSpans: emailSpans,
+                    emailsByLocal: emailsByLocal
+                ) {
+                    rawMatches.append(match)
+                }
+            } else if !term.contains(" ") && (term.contains("/") || hasRegexMatch(urlTermTLDRegex, in: term)) {
+                guard hasRegexMatch(urlCueRegex, in: foldedTr) else { continue }
+                let tClean = cleanAlnum(term)
+                var matched = false
+                for (sp, s, e) in urlSpans {
+                    let normalized = sp
+                        .replacingOccurrences(of: " dot ", with: "", options: .caseInsensitive)
+                        .replacingOccurrences(of: " slash ", with: "", options: .caseInsensitive)
+                        .replacingOccurrences(of: " dash ", with: "", options: .caseInsensitive)
+                    let spClean = cleanAlnum(normalized)
+                    if spClean == tClean || LocalCleanupPromptBuilder.levenshtein(tClean, spClean, maxDistance: 3) <= 3 {
+                        rawMatches.append(RawMatch(
+                            start: s, end: e, span: sp, term: term, clue: clue, score: 95, reason: "url_span"
+                        ))
+                        matched = true
+                        break
+                    }
+                }
+                if !matched {
+                    rawMatches.append(contentsOf: scoreNormalEntry(term: term, clue: clue, ngramSpans: ngramSpans))
+                }
+            } else {
+                rawMatches.append(contentsOf: scoreNormalEntry(term: term, clue: clue, ngramSpans: ngramSpans))
+            }
+        }
+
+        guard !rawMatches.isEmpty else { return [] }
+
+        // Sort deterministically: (spanStart, -score, term.lowercased(), term)
+        rawMatches.sort { a, b in
+            if a.start != b.start { return a.start < b.start }
+            if a.score != b.score { return a.score > b.score }
+            let al = a.term.lowercased()
+            let bl = b.term.lowercased()
+            if al != bl { return al < bl }
+            return a.term < b.term
+        }
+
+        // Deduplicate same (term, overlapping_span) keeping highest score.
+        var byTermDedup: [RawMatch] = []
+        for item in rawMatches {
+            if byTermDedup.contains(where: { $0.term == item.term && !(item.end <= $0.start || item.start >= $0.end) }) {
+                continue
+            }
+            byTermDedup.append(item)
+        }
+
+        // Group overlapping matches into span clusters in transcript order.
+        let orderedForClusters = byTermDedup.sorted { a, b in
+            if a.start != b.start { return a.start < b.start }
+            if a.end != b.end { return a.end < b.end }
+            if a.score != b.score { return a.score > b.score }
+            return a.term.lowercased() < b.term.lowercased()
+        }
+        var clusters: [[RawMatch]] = []
+        for item in orderedForClusters {
+            var placed = false
+            for idx in clusters.indices {
+                let clStart = clusters[idx].map(\.start).min() ?? item.start
+                let clEnd = clusters[idx].map(\.end).max() ?? item.end
+                if !(item.end <= clStart || item.start >= clEnd) {
+                    clusters[idx].append(item)
+                    placed = true
+                    break
+                }
+            }
+            if !placed {
+                clusters.append([item])
+            }
+        }
+
+        var selected: [RawMatch] = []
+        for var cl in clusters {
+            cl.sort { a, b in
+                if a.score != b.score { return a.score > b.score }
+                let al = a.term.lowercased()
+                let bl = b.term.lowercased()
+                if al != bl { return al < bl }
+                return a.term < b.term
+            }
+            let hasStrongEmail = cl.contains(where: { $0.reason == "email_span" && $0.score >= 110 })
+            let topScore = cl[0].score
+            var kept: [RawMatch] = []
+            for item in cl {
+                if hasStrongEmail && item.reason != "email_span" {
+                    continue
+                }
+                if item.score < topScore - 35
+                    && (item.reason == "phonetic_d1" || item.reason == "phonetic_d2" || item.reason == "char_d2") {
+                    continue
+                }
+                kept.append(item)
+                if kept.count >= maxPerSpan {
+                    break
+                }
+            }
+            selected.append(contentsOf: kept)
+        }
+
+        // Deduplicate repeated (span.lowercased(), term) across multiple occurrences in one utterance.
+        var finalItems: [RawMatch] = []
+        var seenPairs = Set<String>()
+        for item in selected {
+            let key = "\(item.span.lowercased())\u{001F}\(item.term)"
+            if seenPairs.insert(key).inserted {
+                finalItems.append(item)
+            }
+        }
+
+        // Enforce global cap maxTotal while preserving transcript appearance order.
+        if finalItems.count > maxTotal {
+            let rankedIndices = finalItems.indices.sorted { i, j in
+                if finalItems[i].score != finalItems[j].score {
+                    return finalItems[i].score > finalItems[j].score
+                }
+                return i < j
+            }
+            let keepSet = Set(rankedIndices.prefix(maxTotal))
+            finalItems = finalItems.enumerated().compactMap { keepSet.contains($0.offset) ? $0.element : nil }
+        }
+
+        return finalItems.enumerated().map { offset, item in
+            Candidate(
+                id: offset + 1,
+                span: item.span,
+                spanStart: item.start,
+                spanEnd: item.end,
+                term: item.term,
+                clue: item.clue,
+                score: item.score,
+                reason: item.reason
+            )
+        }
+    }
+
+    /// Formats Contract A (`span_direct`) grounded dictionary block (`"spoken" => Target | clue`).
+    public static func formatGroundedDictDirect(_ candidates: [Candidate]) -> String {
+        var lines: [String] = []
+        lines.reserveCapacity(candidates.count)
+        for c in candidates {
+            let sp = LocalCleanupPromptBuilder.escapeDelimiterTags(c.span)
+            let term = LocalCleanupPromptBuilder.escapeDelimiterTags(c.term)
+            let clue = LocalCleanupPromptBuilder.escapeDelimiterTags(c.clue)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if !clue.isEmpty {
+                lines.append("\"\(sp)\" => \(term) | \(clue)")
+            } else {
+                lines.append("\"\(sp)\" => \(term)")
+            }
+        }
+        return lines.joined(separator: "\n")
+    }
+
+    // MARK: - Conservative Post-Decode Spell-Snap
+
+    /// Conservative post-decode spell-snap for `span_direct` mode.
+    ///
+    /// Corrects only actively edited OOV near-miss typos (e.g. `Webby` -> `Webe` snapped to
+    /// `Wehbe`, `kind` -> `Kaih` snapped to `Khai`, glued `Shamirwehbe` -> `Shamir Wehbe`, or a
+    /// same-domain 1–2 edit email typo). NEVER touches untouched words from the raw transcript.
+    public static func postDecodeSpellSnap(
+        output: String,
+        rawTranscript: String,
+        candidates: [Candidate]
+    ) -> String {
+        guard !candidates.isEmpty, !output.isEmpty else { return output }
+
+        var rawWordsLower = Set<String>()
+        let nsRaw = rawTranscript as NSString
+        for m in emailLocalTokenRegex.matches(in: rawTranscript, range: NSRange(location: 0, length: nsRaw.length)) {
+            let w = nsRaw.substring(with: m.range).lowercased()
+            rawWordsLower.insert(w)
+        }
+        let candTermsExact = Set(candidates.map(\.term))
+        var out = output
+
+        // 1. Glued FirstLast split guard (e.g. "Shamirwehbe" -> "Shamir Wehbe").
+        let nameTerms = candidates.map(\.term).filter {
+            !$0.contains("@") && !$0.contains("/") && !$0.contains(" ") && $0.count >= 3
+        }
+        for a in nameTerms {
+            for b in nameTerms where a != b {
+                let glued = (a + b).lowercased()
+                guard !rawWordsLower.contains(glued) else { continue }
+                let escaped = NSRegularExpression.escapedPattern(for: a + b)
+                if let pat = try? NSRegularExpression(pattern: #"\b"# + escaped + #"\b"#, options: [.caseInsensitive]) {
+                    let nsOut = out as NSString
+                    out = pat.stringByReplacingMatches(
+                        in: out,
+                        range: NSRange(location: 0, length: nsOut.length),
+                        withTemplate: NSRegularExpression.escapedTemplate(for: "\(a) \(b)")
+                    )
+                }
+            }
+        }
+
+        // 2. Near-miss silent-letter / transposition / same-domain email snap for actively edited words.
+        for c in candidates {
+            let term = c.term
+            if term.contains(" ") || term.count < 3 { continue }
+            if out.contains(term) { continue }
+
+            // 2a. Email / URL near-miss snap (only if the model actually emitted an email/URL token).
+            if term.contains("@") || term.contains("/") {
+                let regex = term.contains("@") ? snapEmailRegex : snapURLRegex
+                let tLow = term.lowercased()
+                let tDomain = term.contains("@") ? tLow.split(separator: "@", maxSplits: 1).last.map(String.init) : nil
+                let nsOut = out as NSString
+                for m in regex.matches(in: out, range: NSRange(location: 0, length: nsOut.length)) {
+                    let w = nsOut.substring(with: m.range)
+                    if candTermsExact.contains(w) || rawWordsLower.contains(w.lowercased()) {
+                        continue
+                    }
+                    let wLow = w.lowercased()
+                    if LocalCleanupPromptBuilder.levenshtein(wLow, tLow, maxDistance: 2) <= 2 {
+                        if let tDomain {
+                            let wDomain = wLow.split(separator: "@", maxSplits: 1).last.map(String.init)
+                            if wDomain != tDomain { continue }
+                        }
+                        out = nsOut.replacingCharacters(in: m.range, with: term)
+                        break
+                    }
+                }
+                continue
+            }
+
+            let tClean = cleanAlnum(term)
+            let tPK1 = LocalCleanupPromptBuilder.phoneticKey(term)
+            let tPK2 = secondaryPhoneticKey(term)
+            let tSorted = tClean.sorted()
+            let tFirstLower = term.first?.lowercased()
+
+            let nsOut = out as NSString
+            for m in snapWordRegex.matches(in: out, range: NSRange(location: 0, length: nsOut.length)) {
+                let w = nsOut.substring(with: m.range)
+                if candTermsExact.contains(w) || rawWordsLower.contains(w.lowercased()) {
+                    continue
+                }
+                let wClean = cleanAlnum(w)
+                if wClean.count < 3 || abs(wClean.count - tClean.count) > 2 {
+                    continue
+                }
+                let cDist = LocalCleanupPromptBuilder.levenshtein(wClean, tClean, maxDistance: 2)
+                let sameAnagram = (wClean.count == tClean.count && wClean.sorted() == tSorted && cDist <= 2)
+                let samePhonetic = (!tPK1.isEmpty && LocalCleanupPromptBuilder.phoneticKey(w) == tPK1)
+                    || (!tPK2.isEmpty && secondaryPhoneticKey(w) == tPK2)
+                if (cDist == 1 && samePhonetic) || (sameAnagram && w.first?.lowercased() == tFirstLower) {
+                    out = nsOut.replacingCharacters(in: m.range, with: term)
+                    break
+                }
+            }
+        }
+
+        return out
+    }
+
+    // MARK: - Internal Scoring
+
+    private static func tokenizeWords(_ transcript: String) -> [WordToken] {
+        let ns = transcript as NSString
+        var tokens: [WordToken] = []
+        for m in wordSpanRegex.matches(in: transcript, range: NSRange(location: 0, length: ns.length)) {
+            let r = m.range
+            let raw = ns.substring(with: r)
+            let folded = LocalCleanupPromptBuilder.foldASCII(raw)
+            let clean = cleanAlnum(raw)
+            guard !clean.isEmpty else { continue }
+            let cleanNum = spokenDigits[clean] ?? clean
+            tokens.append(WordToken(
+                raw: raw,
+                folded: folded,
+                clean: clean,
+                cleanNum: cleanNum,
+                start: r.location,
+                end: r.location + r.length
+            ))
+        }
+        return tokens
+    }
+
+    private static func stripPossessive(_ raw: String) -> (base: String, trimUTF16: Int) {
+        if raw.count >= 4 && (raw.hasSuffix("'s") || raw.hasSuffix("\u{2019}s")) {
+            return (String(raw.dropLast(2)), 2)
+        }
+        return (raw, 0)
+    }
+
+    private static func buildNgramSpans(transcript: String, tokens: [WordToken], maxN: Int) -> [NgramSpan] {
+        let ns = transcript as NSString
+        var spans: [NgramSpan] = []
+        let nTok = tokens.count
+        for i in 0..<nTok {
+            let maxWidth = min(maxN, nTok - i)
+            for width in 1...maxWidth {
+                let first = tokens[i]
+                let last = tokens[i + width - 1]
+                let rawSlice = ns.substring(with: NSRange(location: first.start, length: last.end - first.start))
+                if width > 1 && rawSlice.contains(where: { "\n.!?;:".contains($0) }) {
+                    break
+                }
+                let (baseSlice, trim) = stripPossessive(rawSlice)
+                let endPos = last.end - trim
+                let clean = cleanAlnum(baseSlice)
+                if clean.isEmpty { continue }
+                if width == 1 && clean.count < 2 { continue }
+                let cleanNum: String
+                if trim > 0 {
+                    let prefixJoined = tokens[i..<(i + width - 1)].map(\.cleanNum).joined()
+                    let lastBase = cleanAlnum(stripPossessive(last.raw).base)
+                    cleanNum = prefixJoined + (spokenDigits[lastBase] ?? lastBase)
+                } else {
+                    cleanNum = tokens[i..<(i + width)].map(\.cleanNum).joined()
+                }
+                spans.append(NgramSpan(
+                    raw: baseSlice,
+                    start: first.start,
+                    end: endPos,
+                    clean: clean,
+                    cleanNum: cleanNum,
+                    pk1: LocalCleanupPromptBuilder.phoneticKey(baseSlice),
+                    pk2: secondaryPhoneticKey(baseSlice)
+                ))
+            }
+        }
+        return spans
+    }
+
+    private static func scoreEmailEntry(
+        term: String,
+        clue: String,
+        transcript: String,
+        foldedTr: String,
+        emailSpans: [(span: String, start: Int, end: Int)],
+        emailsByLocal: [String: [String]]
+    ) -> RawMatch? {
+        guard hasRegexMatch(emailCueRegex, in: foldedTr) else { return nil }
+        let parts = LocalCleanupPromptBuilder.foldASCII(term).split(separator: "@", maxSplits: 1)
+        guard parts.count == 2 else { return nil }
+        let localPart = String(parts[0])
+        let domainPart = String(parts[1])
+        let localClean = cleanAlnum(localPart)
+        let domLabels = splitAlnumTokens(domainPart)
+        let domHost = domLabels.first ?? ""
+        let domTLD = domLabels.count >= 2 ? (domLabels.last ?? "") : ""
+        let domClean = cleanAlnum(domainPart)
+
+        var searchSpans = emailSpans
+        if searchSpans.isEmpty && transcript.split(whereSeparator: \.isWhitespace).count <= 9 {
+            var trimmed = transcript.trimmingCharacters(in: .whitespacesAndNewlines)
+            while trimmed.hasSuffix(".") { trimmed.removeLast() }
+            if !trimmed.isEmpty {
+                let nsTr = transcript as NSString
+                let r = nsTr.range(of: trimmed)
+                let start = r.location == NSNotFound ? 0 : r.location
+                searchSpans.append((trimmed, start, start + (trimmed as NSString).length))
+            }
+        }
+        guard !searchSpans.isEmpty else { return nil }
+
+        var best: RawMatch?
+        for (rawSp, spStart, spEnd) in searchSpans {
+            let spFold = LocalCleanupPromptBuilder.foldASCII(rawSp)
+            let spLocRaw: String
+            let spDomRaw: String
+            if let atIdx = spFold.firstIndex(of: "@") {
+                spLocRaw = String(spFold[..<atIdx])
+                spDomRaw = String(spFold[spFold.index(after: atIdx)...])
+            } else if let atRange = spFold.range(of: " at ", options: .backwards) {
+                spLocRaw = String(spFold[..<atRange.lowerBound])
+                spDomRaw = String(spFold[atRange.upperBound...])
+            } else {
+                spLocRaw = spFold
+                spDomRaw = ""
+            }
+
+            let skipWords: Set<String> = ["dot", "underscore", "dash", "hyphen"]
+            let spLocWords = splitAlnumTokens(spLocRaw).filter { !skipWords.contains($0) }
+            let spLocClean = spLocWords.joined()
+            let spDomClean = cleanAlnum(spDomRaw.replacingOccurrences(of: " dot ", with: ""))
+
+            let domExact = !spDomClean.isEmpty && (
+                spDomClean == domClean
+                    || (!domHost.isEmpty && !domTLD.isEmpty && spDomRaw.contains(domHost) && spDomRaw.contains(domTLD))
+            )
+            let siblings = emailsByLocal[localClean] ?? []
+            if !domExact && !spDomClean.isEmpty && siblings.count > 1 {
+                var anySiblingExact = false
+                for sib in siblings where sib != term {
+                    let sibParts = LocalCleanupPromptBuilder.foldASCII(sib).split(separator: "@", maxSplits: 1)
+                    guard sibParts.count == 2 else { continue }
+                    let sibDom = String(sibParts[1])
+                    let sibDomClean = cleanAlnum(sibDom)
+                    let sibLabels = splitAlnumTokens(sibDom)
+                    if spDomClean == sibDomClean
+                        || (sibLabels.count >= 2 && spDomRaw.contains(sibLabels[0]) && spDomRaw.contains(sibLabels.last!)) {
+                        anySiblingExact = true
+                        break
+                    }
+                }
+                if anySiblingExact {
+                    continue
+                }
+            }
+
+            var locScore = 0
+            if !spLocClean.isEmpty && spLocClean == localClean {
+                locScore = 100
+            } else if !spLocClean.isEmpty {
+                let pkLoc = LocalCleanupPromptBuilder.phoneticKey(localClean)
+                let pkSp = LocalCleanupPromptBuilder.phoneticKey(spLocClean)
+                let pk2Loc = secondaryPhoneticKey(localClean)
+                let pk2Sp = secondaryPhoneticKey(spLocClean)
+                if !pkLoc.isEmpty && pkLoc == pkSp {
+                    locScore = 90
+                } else if !pk2Loc.isEmpty && pk2Loc == pk2Sp {
+                    locScore = 85
+                } else {
+                    let subHits = spLocWords.filter { $0.count >= 3 && localClean.contains($0) }.count
+                    let pkDist = (!pkLoc.isEmpty && !pkSp.isEmpty)
+                        ? LocalCleanupPromptBuilder.levenshtein(pkLoc, pkSp, maxDistance: 3)
+                        : 9
+                    if subHits >= 1 && pkDist <= 3 {
+                        locScore = 80
+                    } else if pkDist <= 2 && pkLoc.count >= 4 {
+                        locScore = 70
+                    } else if subHits >= 1 {
+                        locScore = 60
+                    } else {
+                        let locParts = splitAlnumTokens(localPart).filter { $0.count >= 2 }
+                        let anyPartHit = locParts.contains { lp in
+                            let lpKey = LocalCleanupPromptBuilder.phoneticKey(lp)
+                            return spLocWords.contains { sw in
+                                guard sw.count >= 2 else { return false }
+                                let swKey = LocalCleanupPromptBuilder.phoneticKey(sw)
+                                return lpKey == swKey
+                                    || LocalCleanupPromptBuilder.levenshtein(lpKey, swKey, maxDistance: 1) <= 1
+                            }
+                        }
+                        if anyPartHit {
+                            locScore = 65
+                        }
+                    }
+                }
+            }
+
+            guard locScore >= 55 else { continue }
+            let domBonus = domExact ? 60 : ((!domHost.isEmpty && spFold.contains(domHost)) ? 20 : 0)
+            let total = locScore + domBonus
+            if best == nil || total > best!.score {
+                best = RawMatch(
+                    start: spStart,
+                    end: spEnd,
+                    span: rawSp,
+                    term: term,
+                    clue: clue,
+                    score: total,
+                    reason: "email_span"
+                )
+            }
+        }
+        return best
+    }
+
+    private static func scoreNormalEntry(
+        term: String,
+        clue: String,
+        ngramSpans: [NgramSpan]
+    ) -> [RawMatch] {
+        let tClean = cleanAlnum(term)
+        guard !tClean.isEmpty else { return [] }
+        let tPK1 = LocalCleanupPromptBuilder.phoneticKey(term)
+        let tPK2 = secondaryPhoneticKey(term)
+        let tVPK = vowelPhoneticKey(term)
+        let hints = extractPronunciationHints(from: clue)
+        let hintData: [(hc: String, hpk1: String, hpk2: String)] = hints.compactMap { h in
+            let hc = cleanAlnum(h)
+            guard !hc.isEmpty else { return nil }
+            return (hc, LocalCleanupPromptBuilder.phoneticKey(h), secondaryPhoneticKey(h))
+        }
+        let nsTerm = term as NSString
+        let nTermWords = max(1, wordSpanRegex.numberOfMatches(in: term, range: NSRange(location: 0, length: nsTerm.length)))
+
+        var hits: [RawMatch] = []
+        for sp in ngramSpans {
+            var bestScore = 0
+            var reason = ""
+
+            // 1. Exact clean or spoken-digit normalized match.
+            if sp.clean == tClean || sp.cleanNum == tClean {
+                bestScore = 100
+                reason = "exact"
+            }
+
+            // 2. Clue pronunciation hint match.
+            if bestScore < 95 && !hintData.isEmpty {
+                for (hc, hpk1, hpk2) in hintData {
+                    if hc == sp.clean || hc == sp.cleanNum {
+                        if 95 > bestScore {
+                            bestScore = 95
+                            reason = "hint_exact"
+                        }
+                        break
+                    }
+                    if !hpk1.isEmpty && hpk1.count >= 2 && hpk1 == sp.pk1
+                        && abs(hc.count - sp.clean.count) <= max(3, hc.count / 2) {
+                        if 80 > bestScore {
+                            bestScore = 80
+                            reason = "hint_phonetic"
+                        }
+                    } else if !hpk2.isEmpty && hpk2.count >= 2 && hpk2 == sp.pk2
+                        && abs(hc.count - sp.clean.count) <= max(3, hc.count / 2) {
+                        if 72 > bestScore {
+                            bestScore = 72
+                            reason = "hint_phonetic2"
+                        }
+                    } else if hpk1.count >= 3 && sp.pk1.count >= 3
+                        && LocalCleanupPromptBuilder.levenshtein(hpk1, sp.pk1, maxDistance: 1) == 1
+                        && abs(hc.count - sp.clean.count) <= 3 {
+                        if 60 > bestScore {
+                            bestScore = 60
+                            reason = "hint_fuzzy"
+                        }
+                    }
+                }
+            }
+
+            // 3. Primary phonetic skeleton exact match.
+            if bestScore < 85 && tPK1.count >= 2 && tPK1 == sp.pk1 {
+                if abs(tClean.count - sp.clean.count) <= max(3, tClean.count / 2) {
+                    bestScore = 85
+                    reason = "phonetic_exact"
+                }
+            }
+
+            // 3b. Vowel-preserving phonetic match for short vowel-heavy names (Leah <-> Lia).
+            if bestScore < 82 && tPK1.count <= 2 && tClean.count >= 2 && sp.clean.count >= 2 {
+                let spVPK = vowelPhoneticKey(sp.raw)
+                if !tVPK.isEmpty && spVPK == tVPK && abs(tClean.count - sp.clean.count) <= 2 {
+                    bestScore = 82
+                    reason = "vowel_phonetic_exact"
+                }
+            }
+
+            // 4. Secondary American-English phonological key match (also <-> Oso, Sean <-> Shawn).
+            if bestScore < 75 && tPK2.count >= 2 && tPK2 == sp.pk2 {
+                if abs(tClean.count - sp.clean.count) <= max(4, tClean.count / 2 + 1) {
+                    bestScore = 75
+                    reason = "phonetic2_exact"
+                }
+            }
+
+            // 4b. Common CLI/tech abbreviation expansion ("kube control" -> "kubectl").
+            let nSpWords = max(1, sp.raw.split(whereSeparator: \.isWhitespace).count)
+            if bestScore < 75 && nSpWords == 2 && nTermWords == 1 && tClean.count >= 5 {
+                let spAbbr = sp.clean
+                    .replacingOccurrences(of: "control", with: "ctl")
+                    .replacingOccurrences(of: "config", with: "cfg")
+                    .replacingOccurrences(of: "library", with: "lib")
+                if spAbbr == tClean || (LocalCleanupPromptBuilder.phoneticKey(spAbbr) == tPK1 && tPK1.count >= 3) {
+                    bestScore = 78
+                    reason = "abbr_exact"
+                }
+            }
+
+            // 5. Bounded fuzzy phonetic + char distance (strictly requires len(pk) >= 3 on both sides).
+            if bestScore < 68 && sp.clean.count >= 3 && tClean.count >= 3 {
+                let lenGap = abs(tClean.count - sp.clean.count)
+                let maxLenGap = max(3, tClean.count / 2 + 1)
+                if lenGap <= maxLenGap {
+                    let minPK1 = min(tPK1.count, sp.pk1.count)
+                    let minPK2 = min(tPK2.count, sp.pk2.count)
+                    let d1 = minPK1 >= 3 ? LocalCleanupPromptBuilder.levenshtein(tPK1, sp.pk1, maxDistance: 2) : 9
+                    let d2 = minPK2 >= 3 ? LocalCleanupPromptBuilder.levenshtein(tPK2, sp.pk2, maxDistance: 2) : 9
+                    let dPK = min(d1, d2)
+                    let cDist = LocalCleanupPromptBuilder.levenshtein(tClean, sp.clean, maxDistance: 4)
+                    let firstMatch = (!tPK1.isEmpty && !sp.pk1.isEmpty && tPK1.first == sp.pk1.first)
+                        || (!tPK2.isEmpty && !sp.pk2.isEmpty && tPK2.first == sp.pk2.first)
+                    let maxCDist = max(3, (max(tClean.count, sp.clean.count) + 1) / 2)
+                    if dPK == 1 && cDist <= maxCDist {
+                        let sc = firstMatch ? 68 : 56
+                        if sc > bestScore {
+                            bestScore = sc
+                            reason = "phonetic_d1"
+                        }
+                    } else if dPK == 2 && max(minPK1, minPK2) >= 4 && (firstMatch || cDist <= 3) && cDist <= maxCDist + 1 {
+                        if 48 > bestScore {
+                            bestScore = 48
+                            reason = "phonetic_d2"
+                        }
+                    } else if tClean.count >= 5 && cDist <= 2 {
+                        if 55 > bestScore {
+                            bestScore = 55
+                            reason = "char_d2"
+                        }
+                    }
+                }
+            }
+
+            if bestScore >= 48 {
+                if nSpWords > 1 && nTermWords == 1
+                    && (reason == "phonetic_d1" || reason == "phonetic_d2" || reason == "char_d2") {
+                    continue
+                }
+                hits.append(RawMatch(
+                    start: sp.start,
+                    end: sp.end,
+                    span: sp.raw,
+                    term: term,
+                    clue: clue,
+                    score: bestScore,
+                    reason: reason
+                ))
+            }
+        }
+
+        // Deduplicate overlapping spans for the SAME dictionary entry.
+        hits.sort { a, b in
+            if a.score != b.score { return a.score > b.score }
+            let aLen = a.end - a.start
+            let bLen = b.end - b.start
+            if aLen != bLen { return aLen > bLen }
+            return a.start < b.start
+        }
+        var deduped: [RawMatch] = []
+        for h in hits {
+            if deduped.contains(where: { !(h.end <= $0.start || h.start >= $0.end) }) {
+                continue
+            }
+            deduped.append(h)
+        }
+        return deduped
+    }
+
+    // MARK: - Utilities
+
+    private static func collapseConsecutive(_ s: String) -> String {
+        var out = ""
+        out.reserveCapacity(s.count)
+        var prev: Character?
+        for ch in s where ch != prev {
+            out.append(ch)
+            prev = ch
+        }
+        return out
+    }
+
+    private static func splitAlnumTokens(_ foldedASCII: String) -> [String] {
+        var words: [String] = []
+        var current = ""
+        for byte in foldedASCII.utf8 {
+            if (byte >= 97 && byte <= 122) || (byte >= 48 && byte <= 57) {
+                current.append(Character(UnicodeScalar(byte)))
+            } else if !current.isEmpty {
+                words.append(current)
+                current.removeAll(keepingCapacity: true)
+            }
+        }
+        if !current.isEmpty {
+            words.append(current)
+        }
+        return words
+    }
+
+    private static func hasRegexMatch(_ regex: NSRegularExpression, in text: String) -> Bool {
+        let ns = text as NSString
+        return regex.firstMatch(in: text, range: NSRange(location: 0, length: ns.length)) != nil
+    }
+
+    private static func replaceRegex(_ regex: NSRegularExpression, in text: String, with template: String) -> String {
+        let ns = text as NSString
+        return regex.stringByReplacingMatches(
+            in: text,
+            range: NSRange(location: 0, length: ns.length),
+            withTemplate: template
+        )
+    }
+}

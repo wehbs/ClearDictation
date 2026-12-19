@@ -73,15 +73,18 @@ public final class LocalCleanupRuntime: @unchecked Sendable {
 
     private struct BundleMetadata: Decodable {
         let prefillChunkLen: Int?
+        let promptContract: String?
 
         enum CodingKeys: String, CodingKey {
             case prefillChunkLen = "prefill_chunk_len"
+            case promptContract = "prompt_contract"
         }
     }
 
     private let decodeModel: MLModel
     private let prefillModel: MLModel?
     public let prefillChunkLen: Int
+    public let promptContract: LocalCleanupPromptContract
     private let embedTokensData: Data
     private let embedScalesData: Data
     private let ropeCosFullData: Data
@@ -122,14 +125,20 @@ public final class LocalCleanupRuntime: @unchecked Sendable {
         eosTokenIDs = [Int(tokenizer.imEndTokenID), Int(tokenizer.endOfTextTokenID)]
 
         let declaredPrefillChunk: Int
+        let resolvedContract: LocalCleanupPromptContract
         if let metaData = try? Data(contentsOf: installed.metadata),
-           let meta = try? JSONDecoder().decode(BundleMetadata.self, from: metaData),
-           let chunkLen = meta.prefillChunkLen,
-           chunkLen > 1 {
-            declaredPrefillChunk = chunkLen
+           let meta = try? JSONDecoder().decode(BundleMetadata.self, from: metaData) {
+            if let chunkLen = meta.prefillChunkLen, chunkLen > 1 {
+                declaredPrefillChunk = chunkLen
+            } else {
+                declaredPrefillChunk = 0
+            }
+            resolvedContract = LocalCleanupPromptContract.resolved(from: meta.promptContract)
         } else {
             declaredPrefillChunk = 0
+            resolvedContract = .flat
         }
+        promptContract = resolvedContract
 
         try Task.checkCancellation()
         let decodeConfig = MLModelConfiguration()
@@ -243,7 +252,7 @@ public final class LocalCleanupRuntime: @unchecked Sendable {
     ) throws -> String {
         let transcriptTokens = tokenizer.encode(rawTranscript).count
         let desiredOutputBudget = min(200, max(64, transcriptTokens * 2 + 32))
-        let promptIDs = buildFittingPromptIDs(
+        let (promptIDs, retrievedCandidates) = buildFittingPromptIDs(
             rawTranscript: rawTranscript,
             config: config,
             cursorContext: cursorContext,
@@ -270,8 +279,19 @@ public final class LocalCleanupRuntime: @unchecked Sendable {
             )
         }
 
+        let postProcessed: String
+        if promptContract == .spanDirect && !retrievedCandidates.isEmpty {
+            postProcessed = LocalCleanupSpanRetriever.postDecodeSpellSnap(
+                output: generatedText,
+                rawTranscript: rawTranscript,
+                candidates: retrievedCandidates
+            )
+        } else {
+            postProcessed = generatedText
+        }
+
         return Self.normalizeOutput(
-            generatedText,
+            postProcessed,
             rawTranscript: rawTranscript,
             config: config,
             cursorContext: cursorContext
@@ -283,7 +303,7 @@ public final class LocalCleanupRuntime: @unchecked Sendable {
         config: DictationConfig,
         cursorContext: CursorContext?,
         desiredOutputBudget: Int
-    ) -> [Int32] {
+    ) -> (ids: [Int32], candidates: [LocalCleanupSpanRetriever.Candidate]) {
         let prefillReserve = supportsChunkedPrefill ? prefillChunkLen : 0
         let maxPromptTokens = Self.maxSeqLen - min(desiredOutputBudget, 180) - prefillReserve
         let attempts: [(dictCap: Int, snipCap: Int, includeCursor: Bool)] = [
@@ -293,26 +313,40 @@ public final class LocalCleanupRuntime: @unchecked Sendable {
             (0, 0, false),
         ]
         var lastIDs: [Int32] = []
+        var lastCandidates: [LocalCleanupSpanRetriever.Candidate] = []
         for attempt in attempts {
+            let candidates: [LocalCleanupSpanRetriever.Candidate]
+            if promptContract == .spanDirect && attempt.dictCap > 0 {
+                candidates = LocalCleanupSpanRetriever.retrieveCandidates(
+                    vocabulary: config.effectiveVocabulary,
+                    transcript: rawTranscript,
+                    maxTotal: min(attempt.dictCap, 12)
+                )
+            } else {
+                candidates = []
+            }
             let prompt = LocalCleanupPromptBuilder.renderChatPrompt(
                 transcript: rawTranscript,
                 config: config,
                 cursorContext: attempt.includeCursor ? cursorContext : nil,
                 filterDictionary: true,
                 maxDictEntries: attempt.dictCap,
-                maxSnippets: attempt.snipCap
+                maxSnippets: attempt.snipCap,
+                contract: promptContract,
+                precomputedCandidates: promptContract == .spanDirect ? candidates : nil
             )
             let ids = tokenizer.encode(prompt)
             lastIDs = ids
+            lastCandidates = candidates
             if ids.count <= maxPromptTokens {
-                return ids
+                return (ids, candidates)
             }
         }
         let hardLimit = Self.maxSeqLen - 16 - prefillReserve
         if lastIDs.count >= hardLimit {
-            return Array(lastIDs.suffix(hardLimit))
+            return (Array(lastIDs.suffix(hardLimit)), lastCandidates)
         }
-        return lastIDs
+        return (lastIDs, lastCandidates)
     }
 
     private func runAutoregressiveDecode(
