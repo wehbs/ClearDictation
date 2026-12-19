@@ -6,6 +6,7 @@
 import CryptoKit
 import Darwin
 import Foundation
+import MachO
 #if !os(macOS)
 import os
 #endif
@@ -312,14 +313,115 @@ public enum CohereNanoModelStore {
         "\(sha256)|\(osVersion)"
     }
 
-    /// Combines model SHA-256, host OS version, and app build number so fresh installs, app
-    /// updates, iOS updates, and model changes trigger upfront keyboard E5RT warm-up gating.
+    public static let currentKeyboardBinaryUUID: String? = keyboardBinaryUUID(bundle: .main)
+
+    /// Returns the Mach-O `LC_UUID` of the `ClearDictationKeyboard` executable. Both the companion
+    /// app (`PlugIns/ClearDictationKeyboard.appex/ClearDictationKeyboard`) and the keyboard extension
+    /// itself (`Bundle.main.executableURL`) resolve to the exact same UUID, which changes on every
+    /// rebuild/sideload/TestFlight/App Store update even when `CFBundleVersion` is unchanged.
+    public static func keyboardBinaryUUID(bundle: Bundle = .main) -> String? {
+        if bundle.bundleURL.pathExtension == "appex", let execURL = bundle.executableURL {
+            return readMachOUUID(at: execURL)
+        }
+        if let pluginsURL = bundle.builtInPlugInsURL {
+            let keyboardExec = pluginsURL
+                .appendingPathComponent("ClearDictationKeyboard.appex", isDirectory: true)
+                .appendingPathComponent("ClearDictationKeyboard", isDirectory: false)
+            if FileManager.default.fileExists(atPath: keyboardExec.path) {
+                return readMachOUUID(at: keyboardExec)
+            }
+        }
+        return nil
+    }
+
+    /// Reads the 16-byte `LC_UUID` load command from a Mach-O executable (thin 64-bit or fat/universal).
+    public static func readMachOUUID(at url: URL) -> String? {
+        guard let handle = try? FileHandle(forReadingFrom: url) else { return nil }
+        defer { try? handle.close() }
+        guard let headerData = try? handle.read(upToCount: 65_536), headerData.count >= 32 else {
+            return nil
+        }
+
+        func readUInt32(_ data: Data, at offset: Int) -> UInt32 {
+            var value: UInt32 = 0
+            _ = withUnsafeMutableBytes(of: &value) { dst in
+                data.copyBytes(to: dst, from: offset..<(offset + 4))
+            }
+            return value
+        }
+
+        func parseThin64(_ data: Data) -> String? {
+            guard data.count >= MemoryLayout<mach_header_64>.size else { return nil }
+            let magic = readUInt32(data, at: 0)
+            guard magic == MH_MAGIC_64 else { return nil }
+            let ncmds = readUInt32(data, at: 16)
+            var offset = MemoryLayout<mach_header_64>.size
+            for _ in 0..<ncmds {
+                guard offset + 8 <= data.count else { break }
+                let cmd = readUInt32(data, at: offset)
+                let cmdsize = Int(readUInt32(data, at: offset + 4))
+                guard cmdsize >= 8, offset + cmdsize <= data.count else { break }
+                if cmd == UInt32(LC_UUID), cmdsize >= 24 {
+                    let b = data[(offset + 8)..<(offset + 24)]
+                    let bytes = Array(b)
+                    let uuid = UUID(uuid: (
+                        bytes[0], bytes[1], bytes[2], bytes[3],
+                        bytes[4], bytes[5], bytes[6], bytes[7],
+                        bytes[8], bytes[9], bytes[10], bytes[11],
+                        bytes[12], bytes[13], bytes[14], bytes[15]
+                    ))
+                    return uuid.uuidString
+                }
+                offset += cmdsize
+            }
+            return nil
+        }
+
+        let magic = readUInt32(headerData, at: 0)
+        if magic == MH_MAGIC_64 {
+            return parseThin64(headerData)
+        }
+        if magic == FAT_CIGAM || magic == FAT_MAGIC {
+            let swap = (magic == FAT_CIGAM)
+            let rawCount = readUInt32(headerData, at: 4)
+            let archCount = Int(swap ? rawCount.byteSwapped : rawCount)
+            var chosenOffset: UInt64?
+            for idx in 0..<min(archCount, 16) {
+                let entryStart = 8 + idx * 20
+                guard entryStart + 20 <= headerData.count else { break }
+                let rawCPU = readUInt32(headerData, at: entryStart)
+                let cpu = Int32(bitPattern: swap ? rawCPU.byteSwapped : rawCPU)
+                let rawOff = readUInt32(headerData, at: entryStart + 8)
+                let sliceOffset = UInt64(swap ? rawOff.byteSwapped : rawOff)
+                if chosenOffset == nil || cpu == CPU_TYPE_ARM64 {
+                    chosenOffset = sliceOffset
+                    if cpu == CPU_TYPE_ARM64 { break }
+                }
+            }
+            if let sliceOffset = chosenOffset {
+                try? handle.seek(toOffset: sliceOffset)
+                if let sliceData = try? handle.read(upToCount: 65_536) {
+                    return parseThin64(sliceData)
+                }
+            }
+        }
+        return nil
+    }
+
+    /// Combines model SHA-256, host OS version, app build number, and keyboard binary UUID so
+    /// fresh installs, sideloads, app updates, iOS updates, and model changes trigger upfront
+    /// keyboard E5RT warm-up gating.
     public static func keyboardWarmupToken(
         for sha256: String = release.sha256,
         osVersion: String = ProcessInfo.processInfo.operatingSystemVersionString,
-        build: String = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? ""
+        build: String = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "",
+        binaryUUID: String? = nil
     ) -> String {
-        "\(sha256)|\(osVersion)|\(build)"
+        let resolvedUUID = binaryUUID ?? currentKeyboardBinaryUUID
+        if let resolvedUUID, !resolvedUUID.isEmpty {
+            return "\(sha256)|\(osVersion)|\(build)|\(resolvedUUID)"
+        }
+        return "\(sha256)|\(osVersion)|\(build)"
     }
 
     public static var defaultKeyboardWarmupMarkerURL: URL {

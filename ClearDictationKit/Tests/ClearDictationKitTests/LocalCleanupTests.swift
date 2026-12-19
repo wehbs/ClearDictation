@@ -940,6 +940,22 @@ struct LocalCleanupTests {
         #endif
     }
 
+    @Test("Mach-O binary UUID invalidates keyboard warmup tokens on same-build sideloads")
+    func keyboardWarmupTokenTracksBinaryUUID() {
+        if let execURL = Bundle.main.executableURL {
+            let uuid = CohereNanoModelStore.readMachOUUID(at: execURL)
+            #expect(uuid != nil)
+            #expect(uuid?.count == 36)
+        }
+        let cohereA = CohereNanoModelStore.keyboardWarmupToken(for: "sha", osVersion: "27.2", build: "22", binaryUUID: "UUID-A")
+        let cohereB = CohereNanoModelStore.keyboardWarmupToken(for: "sha", osVersion: "27.2", build: "22", binaryUUID: "UUID-B")
+        #expect(cohereA != cohereB)
+
+        let localA = LocalCleanupModelStore.keyboardWarmupToken(for: "marker", osVersion: "27.2", build: "22", binaryUUID: "UUID-A")
+        let localB = LocalCleanupModelStore.keyboardWarmupToken(for: "marker", osVersion: "27.2", build: "22", binaryUUID: "UUID-B")
+        #expect(localA != localB)
+    }
+
     // MARK: - Helpers
 
     private func makeAudibleWAV() throws -> URL {

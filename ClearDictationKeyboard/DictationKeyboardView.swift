@@ -197,16 +197,15 @@ struct DictationKeyboardView: View {
             }
 
         case .cleaningUp:
-            if let warmupStart = viewModel.localCleanupWarmupStartedAt,
-               viewModel.config.provider == .localCleanup {
+            if viewModel.isLoadingLocalCleanupModel,
+               let warmupStart = viewModel.localCleanupWarmupStartedAt {
                 TimelineView(.periodic(from: warmupStart, by: 1.0)) { context in
                     let elapsed = max(0, Int(context.date.timeIntervalSince(warmupStart)))
-                    Text(elapsed >= 3 ? "Optimizing Clear Local (one-time)… \(elapsed)s" : "Loading Clear Local…")
+                    let showOneTime = viewModel.isLocalCleanupLoadingColdCompile || elapsed >= 2
+                    Text(showOneTime ? "One-time setup" : "Cleaning up…")
                         .font(.footnote.weight(.medium))
-                        .monospacedDigit()
                         .foregroundStyle(p.textMuted)
                         .lineLimit(1)
-                        .minimumScaleFactor(0.85)
                 }
             } else {
                 Text("Cleaning up…")
@@ -621,8 +620,30 @@ struct DictationKeyboardView: View {
                     }
                     .accessibilityLabel("Cancel")
 
-                    LiveTrace(viewModel: viewModel)
-                        .frame(height: 39)
+                    if viewModel.state == .cleaningUp,
+                       viewModel.isLoadingLocalCleanupModel,
+                       !viewModel.hasStreamedPartialText,
+                       let warmupStart = viewModel.localCleanupWarmupStartedAt {
+                        TimelineView(.periodic(from: warmupStart, by: 1.0)) { context in
+                            let elapsed = max(0, Int(context.date.timeIntervalSince(warmupStart)))
+                            let showOneTime = viewModel.isLocalCleanupLoadingColdCompile || elapsed >= 2
+                            if showOneTime {
+                                Text(elapsed >= 1 ? "Optimizing Clear Local (one-time)… \(elapsed)s" : "Optimizing Clear Local (one-time)…")
+                                    .font(.subheadline.weight(.medium))
+                                    .monospacedDigit()
+                                    .foregroundStyle(p.textMuted)
+                                    .lineLimit(1)
+                                    .minimumScaleFactor(0.82)
+                                    .frame(maxWidth: .infinity)
+                            } else {
+                                LiveTrace(viewModel: viewModel)
+                                    .frame(height: 39)
+                            }
+                        }
+                    } else {
+                        LiveTrace(viewModel: viewModel)
+                            .frame(height: 39)
+                    }
 
                     if viewModel.state.isRecording {
                         Button {

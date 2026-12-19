@@ -348,9 +348,14 @@ public enum LocalCleanupModelStore {
     public static func keyboardWarmupToken(
         for marker: String? = nil,
         osVersion: String = ProcessInfo.processInfo.operatingSystemVersionString,
-        build: String = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? ""
+        build: String = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "",
+        binaryUUID: String? = nil
     ) -> String {
         let resolvedMarker = marker ?? activeMarkerToken()
+        let resolvedUUID = binaryUUID ?? CohereNanoModelStore.currentKeyboardBinaryUUID
+        if let resolvedUUID, !resolvedUUID.isEmpty {
+            return "\(resolvedMarker)|\(osVersion)|\(build)|\(resolvedUUID)"
+        }
         return "\(resolvedMarker)|\(osVersion)|\(build)"
     }
 

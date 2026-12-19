@@ -82,6 +82,7 @@ public struct DictationPipeline: Sendable {
         localCleaner: LocalCleaner? = nil,
         localCleanupCleaner: LocalCleanupCleaner? = nil,
         beforeLocalCleanupLoad: (@Sendable () async -> Void)? = nil,
+        onLocalCleanupLoadingChanged: (@Sendable (Bool) -> Void)? = nil,
         privateCloudCleaner: PrivateCloudCleaner? = nil,
         openAICleaner: OpenAICleaner? = nil,
         openAIAudioTranscriber: OpenAIAudioTranscriber? = nil
@@ -156,6 +157,7 @@ public struct DictationPipeline: Sendable {
                         onStage: onStage,
                         localCleaner: localCleanupCleaner ?? localCleaner,
                         beforeLocalCleanupLoad: beforeLocalCleanupLoad,
+                        onLocalCleanupLoadingChanged: onLocalCleanupLoadingChanged,
                         fallbackReason: .offline,
                         fallbackDetail: "No internet connection.",
                         attemptedCloudMs: nil
@@ -180,6 +182,7 @@ public struct DictationPipeline: Sendable {
                         onStage: onStage,
                         localCleaner: localCleanupCleaner ?? localCleaner,
                         beforeLocalCleanupLoad: beforeLocalCleanupLoad,
+                        onLocalCleanupLoadingChanged: onLocalCleanupLoadingChanged,
                         fallbackReason: .quotaLimitReached,
                         fallbackDetail: detail,
                         attemptedCloudMs: nil
@@ -194,6 +197,7 @@ public struct DictationPipeline: Sendable {
                         onStage: onStage,
                         localCleaner: localCleanupCleaner ?? localCleaner,
                         beforeLocalCleanupLoad: beforeLocalCleanupLoad,
+                        onLocalCleanupLoadingChanged: onLocalCleanupLoadingChanged,
                         fallbackReason: .unavailable,
                         fallbackDetail: pccAvailability.shortStatus,
                         attemptedCloudMs: nil
@@ -209,6 +213,7 @@ public struct DictationPipeline: Sendable {
                             onStage: onStage,
                             localCleaner: localCleanupCleaner ?? localCleaner,
                             beforeLocalCleanupLoad: beforeLocalCleanupLoad,
+                            onLocalCleanupLoadingChanged: onLocalCleanupLoadingChanged,
                             fallbackReason: .unavailable,
                             fallbackDetail: "Turn on Apple Intelligence in iOS Settings",
                             attemptedCloudMs: nil
@@ -277,6 +282,7 @@ public struct DictationPipeline: Sendable {
                         onStage: onStage,
                         localCleaner: localCleanupCleaner ?? localCleaner,
                         beforeLocalCleanupLoad: beforeLocalCleanupLoad,
+                        onLocalCleanupLoadingChanged: onLocalCleanupLoadingChanged,
                         fallbackReason: .emptyResponse,
                         fallbackDetail: "Private Cloud returned empty text.",
                         attemptedCloudMs: cloudElapsedMs
@@ -316,6 +322,7 @@ public struct DictationPipeline: Sendable {
                     onStage: onStage,
                     localCleaner: localCleanupCleaner ?? localCleaner,
                     beforeLocalCleanupLoad: beforeLocalCleanupLoad,
+                    onLocalCleanupLoadingChanged: onLocalCleanupLoadingChanged,
                     allowOnDeviceForGuardrail: error.isGuardrailRefusal,
                     fallbackReason: error.fallbackReason,
                     fallbackDetail: error.fallbackDetail,
@@ -426,7 +433,8 @@ public struct DictationPipeline: Sendable {
                             rawTranscript: trimmedRaw,
                             config: config,
                             cursorContext: cursorContext,
-                            onPartialText: partialForwarder
+                            onPartialText: partialForwarder,
+                            onModelLoadStateChanged: onLocalCleanupLoadingChanged
                         )
                     }
                     cleanedText = try await withTaskCancellationHandler {
@@ -529,6 +537,7 @@ public struct DictationPipeline: Sendable {
                         onStage: onStage,
                         localCleaner: localCleanupCleaner ?? localCleaner,
                         beforeLocalCleanupLoad: beforeLocalCleanupLoad,
+                        onLocalCleanupLoadingChanged: onLocalCleanupLoadingChanged,
                         fallbackReason: .offline,
                         fallbackDetail: "No internet connection.",
                         attemptedCloudMs: nil
@@ -592,6 +601,7 @@ public struct DictationPipeline: Sendable {
                         onStage: onStage,
                         localCleaner: localCleanupCleaner ?? localCleaner,
                         beforeLocalCleanupLoad: beforeLocalCleanupLoad,
+                        onLocalCleanupLoadingChanged: onLocalCleanupLoadingChanged,
                         fallbackReason: .emptyResponse,
                         fallbackDetail: "OpenAI returned empty text.",
                         attemptedCloudMs: cloudElapsedMs
@@ -638,6 +648,7 @@ public struct DictationPipeline: Sendable {
                     onStage: onStage,
                     localCleaner: localCleanupCleaner ?? localCleaner,
                     beforeLocalCleanupLoad: beforeLocalCleanupLoad,
+                    onLocalCleanupLoadingChanged: onLocalCleanupLoadingChanged,
                     fallbackReason: openAIError.fallbackReason,
                     fallbackDetail: openAIError.fallbackDetail,
                     attemptedCloudMs: cloudElapsedMs
@@ -660,6 +671,7 @@ public struct DictationPipeline: Sendable {
                     onStage: onStage,
                     localCleaner: localCleanupCleaner ?? localCleaner,
                     beforeLocalCleanupLoad: beforeLocalCleanupLoad,
+                    onLocalCleanupLoadingChanged: onLocalCleanupLoadingChanged,
                     fallbackReason: .error,
                     fallbackDetail: error.localizedDescription,
                     attemptedCloudMs: cloudElapsedMs
@@ -695,6 +707,7 @@ public struct DictationPipeline: Sendable {
         onStage: (@Sendable (PipelineStage) -> Void)?,
         localCleaner: LocalCleaner?,
         beforeLocalCleanupLoad: (@Sendable () async -> Void)? = nil,
+        onLocalCleanupLoadingChanged: (@Sendable (Bool) -> Void)? = nil,
         allowOnDeviceForGuardrail: Bool = false,
         fallbackReason: CleanupFallbackReason,
         fallbackDetail: String? = nil,
@@ -733,7 +746,8 @@ public struct DictationPipeline: Sendable {
                         rawTranscript: transcript,
                         config: cfg,
                         cursorContext: cursorContext,
-                        installed: installed
+                        installed: installed,
+                        onModelLoadStateChanged: onLocalCleanupLoadingChanged
                     )
                 }
             } else {

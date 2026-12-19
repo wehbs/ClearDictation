@@ -1394,13 +1394,17 @@ public actor LocalCleanupRuntimeCache {
         config: DictationConfig,
         cursorContext: CursorContext? = nil,
         installed: LocalCleanupModelStore.Installed? = nil,
-        onPartialText: (@Sendable (String) -> Void)? = nil
+        onPartialText: (@Sendable (String) -> Void)? = nil,
+        onModelLoadStateChanged: (@Sendable (Bool) -> Void)? = nil
     ) async throws -> String {
         evictionTask?.cancel()
         evictionTask = nil
         try Task.checkCancellation()
 
-        let runtime = try ensureLoaded(installed: installed)
+        let runtime = try ensureLoaded(
+            installed: installed,
+            onLoadingChanged: onModelLoadStateChanged
+        )
 
         let runMem = CohereNanoModelStore.KeyboardMemorySnapshot.current()
         guard LocalCleanupModelStore.allowsKeyboardCleanup(snapshot: runMem) else {
@@ -1417,7 +1421,10 @@ public actor LocalCleanupRuntimeCache {
         return cleaned
     }
 
-    private func ensureLoaded(installed: LocalCleanupModelStore.Installed?) throws -> LocalCleanupRuntime {
+    private func ensureLoaded(
+        installed: LocalCleanupModelStore.Installed?,
+        onLoadingChanged: (@Sendable (Bool) -> Void)? = nil
+    ) throws -> LocalCleanupRuntime {
         let resolvedInstalled: LocalCleanupModelStore.Installed
         if let installed {
             resolvedInstalled = installed
@@ -1454,7 +1461,11 @@ public actor LocalCleanupRuntimeCache {
         )
         loadGuard.beginLoad()
         var succeeded = false
-        defer { loadGuard.finishLoad(succeeded: succeeded) }
+        onLoadingChanged?(true)
+        defer {
+            onLoadingChanged?(false)
+            loadGuard.finishLoad(succeeded: succeeded)
+        }
 
         let loaded = try LocalCleanupRuntime(installed: resolvedInstalled)
         let postMem = CohereNanoModelStore.KeyboardMemorySnapshot.current()

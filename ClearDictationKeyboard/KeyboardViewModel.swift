@@ -85,6 +85,8 @@ final class KeyboardViewModel {
     private(set) var isPendingColdWarmup: Bool = false
     private(set) var localCleanupWarmupStartedAt: Date?
     private(set) var isLocalCleanupColdCompiling: Bool = false
+    private(set) var isLoadingLocalCleanupModel: Bool = false
+    private(set) var isLocalCleanupLoadingColdCompile: Bool = false
 
     /// True while the keyboard should hold recording and show the one-time speech-model
     /// optimization state (cold E5RT compile after install/update/cache purge, or an unexpectedly
@@ -1012,6 +1014,8 @@ final class KeyboardViewModel {
         localCleanupWarmupTask?.cancel()
         localCleanupWarmupTask = nil
         isLocalCleanupColdCompiling = false
+        isLoadingLocalCleanupModel = false
+        isLocalCleanupLoadingColdCompile = false
         localCleanupWarmupStartedAt = nil
         syncSharedWarmupInProgress()
         KeyboardLocalSTTRunner.shared.handleMemoryWarning()
@@ -1045,6 +1049,8 @@ final class KeyboardViewModel {
         isPendingColdWarmup = false
         localCleanupWarmupStartedAt = nil
         isLocalCleanupColdCompiling = false
+        isLoadingLocalCleanupModel = false
+        isLocalCleanupLoadingColdCompile = false
         syncSharedWarmupInProgress()
         privateCloudCacheClearer()
         DictationPipeline.releaseCachedBatchRuntime()
@@ -1233,6 +1239,8 @@ final class KeyboardViewModel {
             if !isLocalCleanupColdCompiling {
                 localCleanupWarmupStartedAt = nil
             }
+            isLoadingLocalCleanupModel = false
+            isLocalCleanupLoadingColdCompile = false
             if webCapture.isBusy {
                 webCapture.cancelCapture()
             }
@@ -1692,6 +1700,8 @@ final class KeyboardViewModel {
         pipelineTask = Task { @MainActor [weak self] in
             guard let self else { return }
             defer {
+                self.isLoadingLocalCleanupModel = false
+                self.isLocalCleanupLoadingColdCompile = false
                 if !self.isLocalCleanupColdCompiling {
                     self.localCleanupWarmupStartedAt = nil
                 }
@@ -1714,9 +1724,12 @@ final class KeyboardViewModel {
                                 self.state = .cleaningUp
                                 if activeConfig.provider == .localCleanup,
                                    self.localCleanupCleaner == nil,
-                                   !LocalCleanupModelStore.isKeyboardRuntimeWarmed(),
-                                   self.localCleanupWarmupStartedAt == nil {
-                                    self.localCleanupWarmupStartedAt = Date()
+                                   !LocalCleanupModelStore.isKeyboardRuntimeWarmed() {
+                                    self.isLoadingLocalCleanupModel = true
+                                    self.isLocalCleanupLoadingColdCompile = true
+                                    if self.localCleanupWarmupStartedAt == nil {
+                                        self.localCleanupWarmupStartedAt = Date()
+                                    }
                                 }
                             }
                         }
@@ -1748,6 +1761,25 @@ final class KeyboardViewModel {
                     localCleaner: self.localCleaner,
                     localCleanupCleaner: self.localCleanupCleaner,
                     beforeLocalCleanupLoad: beforeLocalCleanupLoad,
+                    onLocalCleanupLoadingChanged: { [weak self] isLoading in
+                        Task { @MainActor [weak self] in
+                            guard let self,
+                                  self.sessionID == currentSession,
+                                  self.state.isProcessing else { return }
+                            self.isLoadingLocalCleanupModel = isLoading
+                            if isLoading {
+                                self.isLocalCleanupLoadingColdCompile = !LocalCleanupModelStore.isKeyboardRuntimeWarmed()
+                                if self.localCleanupWarmupStartedAt == nil {
+                                    self.localCleanupWarmupStartedAt = Date()
+                                }
+                            } else {
+                                self.isLocalCleanupLoadingColdCompile = false
+                                if !self.isLocalCleanupColdCompiling {
+                                    self.localCleanupWarmupStartedAt = nil
+                                }
+                            }
+                        }
+                    },
                     privateCloudCleaner: self.privateCloudCleaner,
                     openAICleaner: self.openAICleaner,
                     openAIAudioTranscriber: self.openAIAudioTranscriber
