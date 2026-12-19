@@ -59,6 +59,7 @@ public enum LocalCleanupSpanRetriever {
         let cleanNum: String
         let pk1: String
         let pk2: String
+        let phonemes: [UInt8]
     }
 
     private struct RawMatch {
@@ -328,7 +329,8 @@ public enum LocalCleanupSpanRetriever {
         vocabulary: [String: String],
         transcript: String,
         maxPerSpan: Int = 3,
-        maxTotal: Int = 12
+        maxTotal: Int = 12,
+        useG2P: Bool = true
     ) -> [Candidate] {
         guard !vocabulary.isEmpty,
               !transcript.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
@@ -340,7 +342,7 @@ public enum LocalCleanupSpanRetriever {
         let fullRange = NSRange(location: 0, length: nsTranscript.length)
         let foldedTr = LocalCleanupPromptBuilder.foldASCII(transcript)
         let tokens = tokenizeWords(transcript)
-        let ngramSpans = buildNgramSpans(transcript: transcript, tokens: tokens, maxN: 3)
+        let ngramSpans = buildNgramSpans(transcript: transcript, tokens: tokens, maxN: 3, useG2P: useG2P)
 
         // Pre-extract literal and spoken email spans.
         var emailSpans: [(span: String, start: Int, end: Int)] = []
@@ -442,10 +444,10 @@ public enum LocalCleanupSpanRetriever {
                     }
                 }
                 if !matched {
-                    rawMatches.append(contentsOf: scoreNormalEntry(term: term, clue: clue, ngramSpans: ngramSpans))
+                    rawMatches.append(contentsOf: scoreNormalEntry(term: term, clue: clue, ngramSpans: ngramSpans, useG2P: useG2P))
                 }
             } else {
-                rawMatches.append(contentsOf: scoreNormalEntry(term: term, clue: clue, ngramSpans: ngramSpans))
+                rawMatches.append(contentsOf: scoreNormalEntry(term: term, clue: clue, ngramSpans: ngramSpans, useG2P: useG2P))
             }
         }
 
@@ -679,6 +681,107 @@ public enum LocalCleanupSpanRetriever {
         return out
     }
 
+    // MARK: - Dictionary Pronunciation Rule Parsing & Formatting
+
+    /// Outcome of normalizing a single spoken word captured via the Dictionary pronunciation mic.
+    public enum PronunciationCaptureOutcome: Equatable, Sendable {
+        case empty
+        case alreadyExact(String)
+        case captured(String)
+    }
+
+    private static let trailingSoundsLikeBlockRegex = try! NSRegularExpression(
+        pattern: #"\s*\(\s*sounds\s+like\s+([^)]*)\)\s*$"#,
+        options: [.caseInsensitive]
+    )
+
+    /// Splits a dictionary rule string (e.g. `"my dog's name (sounds like ‘also’, ‘oh so’)"`)
+    /// into its clean semantic context and its explicit pronunciation aliases.
+    public static func parsePronunciationRule(_ rule: String) -> (context: String, aliases: [String]) {
+        let trimmed = rule.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return ("", []) }
+        let ns = trimmed as NSString
+        let fullRange = NSRange(location: 0, length: ns.length)
+        guard let match = trailingSoundsLikeBlockRegex.firstMatch(in: trimmed, range: fullRange),
+              match.numberOfRanges > 1 else {
+            return (trimmed, [])
+        }
+        let bodyRange = match.range(at: 1)
+        guard bodyRange.location != NSNotFound else { return (trimmed, []) }
+        let body = ns.substring(with: bodyRange)
+
+        var aliases: [String] = []
+        var seen = Set<String>()
+        func addAlias(_ raw: String) {
+            let cleaned = raw
+                .trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "'‘’\"“”.,!?;:")))
+            let key = cleanAlnum(cleaned)
+            if !key.isEmpty && seen.insert(key).inserted {
+                aliases.append(cleaned)
+            }
+        }
+
+        let nsBody = body as NSString
+        let quoted = quotedHintRegex.matches(in: body, range: NSRange(location: 0, length: nsBody.length))
+        if !quoted.isEmpty {
+            for qm in quoted where qm.numberOfRanges > 1 {
+                let r = qm.range(at: 1)
+                if r.location != NSNotFound {
+                    addAlias(nsBody.substring(with: r))
+                }
+            }
+        } else {
+            for piece in body.split(separator: ",") {
+                addAlias(String(piece))
+            }
+        }
+
+        let prefix = ns.substring(to: match.range.location).trimmingCharacters(in: .whitespacesAndNewlines)
+        return (prefix, aliases)
+    }
+
+    /// Combines semantic context and explicit pronunciation aliases back into the canonical,
+    /// backward-compatible rule format understood by all local & cloud cleanup providers.
+    public static func formatPronunciationRule(context: String, aliases: [String]) -> String {
+        let cleanContext = context.trimmingCharacters(in: .whitespacesAndNewlines)
+        var deduped: [String] = []
+        var seen = Set<String>()
+        for raw in aliases {
+            let cleaned = raw
+                .trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "'‘’\"“”.,!?;:")))
+            let key = cleanAlnum(cleaned)
+            if !key.isEmpty && seen.insert(key).inserted {
+                deduped.append(cleaned)
+            }
+        }
+        guard !deduped.isEmpty else { return cleanContext }
+        let quotedList = deduped.map { "\u{2018}\($0)\u{2019}" }.joined(separator: ", ")
+        let suffix = "(sounds like \(quotedList))"
+        if cleanContext.isEmpty {
+            return suffix
+        }
+        return "\(cleanContext) \(suffix)"
+    }
+
+    /// Normalizes raw ASR output from the Dictionary pronunciation mic and determines whether it
+    /// differs meaningfully from `targetTerm` (so exact matches aren't added redundantly).
+    public static func normalizePronunciationCapture(
+        rawTranscript: String,
+        targetTerm: String
+    ) -> PronunciationCaptureOutcome {
+        let trimmed = rawTranscript
+            .trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: ".,!?;:\"'‘’“”")))
+            .split(whereSeparator: \.isWhitespace)
+            .joined(separator: " ")
+        let heardKey = cleanAlnum(trimmed)
+        guard !heardKey.isEmpty else { return .empty }
+        let targetKey = cleanAlnum(targetTerm)
+        if !targetKey.isEmpty && heardKey == targetKey {
+            return .alreadyExact(trimmed)
+        }
+        return .captured(trimmed)
+    }
+
     // MARK: - Internal Scoring
 
     private static func tokenizeWords(_ transcript: String) -> [WordToken] {
@@ -710,7 +813,12 @@ public enum LocalCleanupSpanRetriever {
         return (raw, 0)
     }
 
-    private static func buildNgramSpans(transcript: String, tokens: [WordToken], maxN: Int) -> [NgramSpan] {
+    private static func buildNgramSpans(
+        transcript: String,
+        tokens: [WordToken],
+        maxN: Int,
+        useG2P: Bool
+    ) -> [NgramSpan] {
         let ns = transcript as NSString
         var spans: [NgramSpan] = []
         let nTok = tokens.count
@@ -743,7 +851,8 @@ public enum LocalCleanupSpanRetriever {
                     clean: clean,
                     cleanNum: cleanNum,
                     pk1: LocalCleanupPromptBuilder.phoneticKey(baseSlice),
-                    pk2: secondaryPhoneticKey(baseSlice)
+                    pk2: secondaryPhoneticKey(baseSlice),
+                    phonemes: useG2P ? LocalCleanupPhonetics.shared.phonemes(for: baseSlice) : []
                 ))
             }
         }
@@ -896,18 +1005,25 @@ public enum LocalCleanupSpanRetriever {
     private static func scoreNormalEntry(
         term: String,
         clue: String,
-        ngramSpans: [NgramSpan]
+        ngramSpans: [NgramSpan],
+        useG2P: Bool
     ) -> [RawMatch] {
         let tClean = cleanAlnum(term)
         guard !tClean.isEmpty else { return [] }
         let tPK1 = LocalCleanupPromptBuilder.phoneticKey(term)
         let tPK2 = secondaryPhoneticKey(term)
         let tVPK = vowelPhoneticKey(term)
+        let tPhonemes = useG2P ? LocalCleanupPhonetics.shared.phonemes(for: term) : []
         let hints = extractPronunciationHints(from: clue)
-        let hintData: [(hc: String, hpk1: String, hpk2: String)] = hints.compactMap { h in
+        let hintData: [(hc: String, hpk1: String, hpk2: String, hph: [UInt8])] = hints.compactMap { h in
             let hc = cleanAlnum(h)
             guard !hc.isEmpty else { return nil }
-            return (hc, LocalCleanupPromptBuilder.phoneticKey(h), secondaryPhoneticKey(h))
+            return (
+                hc,
+                LocalCleanupPromptBuilder.phoneticKey(h),
+                secondaryPhoneticKey(h),
+                useG2P ? LocalCleanupPhonetics.shared.phonemes(for: h) : []
+            )
         }
         let nsTerm = term as NSString
         let nTermWords = max(1, wordSpanRegex.numberOfMatches(in: term, range: NSRange(location: 0, length: nsTerm.length)))
@@ -925,7 +1041,7 @@ public enum LocalCleanupSpanRetriever {
 
             // 2. Clue pronunciation hint match.
             if bestScore < 95 && !hintData.isEmpty {
-                for (hc, hpk1, hpk2) in hintData {
+                for (hc, hpk1, hpk2, hph) in hintData {
                     if hc == sp.clean || hc == sp.cleanNum {
                         if 95 > bestScore {
                             bestScore = 95
@@ -933,7 +1049,12 @@ public enum LocalCleanupSpanRetriever {
                         }
                         break
                     }
-                    if !hpk1.isEmpty && hpk1.count >= 2 && hpk1 == sp.pk1
+                    if useG2P && hph.count >= 2 && hph == sp.phonemes {
+                        if 86 > bestScore {
+                            bestScore = 86
+                            reason = "hint_g2p"
+                        }
+                    } else if !hpk1.isEmpty && hpk1.count >= 2 && hpk1 == sp.pk1
                         && abs(hc.count - sp.clean.count) <= max(3, hc.count / 2) {
                         if 80 > bestScore {
                             bestScore = 80
@@ -956,7 +1077,18 @@ public enum LocalCleanupSpanRetriever {
                 }
             }
 
-            // 3. Primary phonetic skeleton exact match.
+            // 3. Exact G2P phoneme match (Niamh == Neve, Siobhan == Shavon, Colonel == kernel, SQL == sequel, C# == C sharp).
+            let nSpWords = max(1, sp.raw.split(whereSeparator: \.isWhitespace).count)
+            if useG2P && bestScore < 88 && tPhonemes.count >= 2 && tPhonemes == sp.phonemes {
+                // Prevent 1-phoneme/tiny noise while allowing multi-word spoken forms ("C sharp" -> "C#", "P and L" -> "P&L").
+                let symbolExpanded = term.contains("#") || term.contains("+") || term.contains("&")
+                if nSpWords <= nTermWords + (symbolExpanded ? 2 : 1) {
+                    bestScore = 88
+                    reason = "g2p_exact"
+                }
+            }
+
+            // 3b. Primary phonetic skeleton exact match.
             if bestScore < 85 && tPK1.count >= 2 && tPK1 == sp.pk1 {
                 if abs(tClean.count - sp.clean.count) <= max(3, tClean.count / 2) {
                     bestScore = 85
@@ -964,7 +1096,7 @@ public enum LocalCleanupSpanRetriever {
                 }
             }
 
-            // 3b. Vowel-preserving phonetic match for short vowel-heavy names (Leah <-> Lia).
+            // 3c. Vowel-preserving phonetic match for short vowel-heavy names (Leah <-> Lia).
             if bestScore < 82 && tPK1.count <= 2 && tClean.count >= 2 && sp.clean.count >= 2 {
                 let spVPK = vowelPhoneticKey(sp.raw)
                 if !tVPK.isEmpty && spVPK == tVPK && abs(tClean.count - sp.clean.count) <= 2 {
@@ -982,7 +1114,6 @@ public enum LocalCleanupSpanRetriever {
             }
 
             // 4b. Common CLI/tech abbreviation expansion ("kube control" -> "kubectl").
-            let nSpWords = max(1, sp.raw.split(whereSeparator: \.isWhitespace).count)
             if bestScore < 75 && nSpWords == 2 && nTermWords == 1 && tClean.count >= 5 {
                 let spAbbr = sp.clean
                     .replacingOccurrences(of: "control", with: "ctl")
@@ -991,6 +1122,21 @@ public enum LocalCleanupSpanRetriever {
                 if spAbbr == tClean || (LocalCleanupPromptBuilder.phoneticKey(spAbbr) == tPK1 && tPK1.count >= 3) {
                     bestScore = 78
                     reason = "abbr_exact"
+                }
+            }
+
+            // 4c. Tight weighted G2P phoneme near-match (e.g. single voicing/vowel shift: Fusus <-> Fuses).
+            if useG2P && bestScore < 76 && min(tPhonemes.count, sp.phonemes.count) >= 3 && (nSpWords == 1 || nTermWords > 1) {
+                let phDist = LocalCleanupPhonetics.scaledPhonemeDistance(tPhonemes, sp.phonemes, maxScaledDistance: 2)
+                if phDist == 1 {
+                    bestScore = 76
+                    reason = "g2p_near"
+                } else if phDist == 2 && min(tPhonemes.count, sp.phonemes.count) >= 4
+                    && tPhonemes.first == sp.phonemes.first {
+                    if 68 > bestScore {
+                        bestScore = 68
+                        reason = "g2p_d1"
+                    }
                 }
             }
 

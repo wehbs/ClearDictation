@@ -5,11 +5,21 @@ struct ScratchpadView: View {
     @Bindable var viewModel: AppViewModel
     @FocusState private var isFocused: Bool
     @State private var localModels = CohereNanoDownloadManager.shared
+    @State private var localCleanup = LocalCleanupDownloadManager.shared
 
-    private var needsKeyboardOptimization: Bool {
+    private var needsCohereOptimization: Bool {
         !viewModel.config.provider.usesDirectAudio
             && viewModel.config.transcriptionEngine == .cohereNano
             && localModels.needsKeyboardOptimization
+    }
+
+    private var needsLocalCleanupOptimization: Bool {
+        viewModel.config.provider == .localCleanup
+            && localCleanup.needsKeyboardOptimization
+    }
+
+    private var needsKeyboardOptimization: Bool {
+        needsCohereOptimization || needsLocalCleanupOptimization
     }
 
     var body: some View {
@@ -50,12 +60,14 @@ struct ScratchpadView: View {
         .navigationBarTitleDisplayMode(.inline)
         .onAppear {
             localModels.refreshKeyboardWarmupStatus()
+            localCleanup.refreshKeyboardWarmupStatus()
             isFocused = true
         }
         .task(id: needsKeyboardOptimization) {
             guard needsKeyboardOptimization else { return }
             while !Task.isCancelled && needsKeyboardOptimization {
                 localModels.refreshKeyboardWarmupStatus()
+                localCleanup.refreshKeyboardWarmupStatus()
                 try? await Task.sleep(for: .milliseconds(750))
             }
         }

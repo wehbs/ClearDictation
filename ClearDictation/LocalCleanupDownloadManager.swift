@@ -25,6 +25,7 @@ final class LocalCleanupDownloadManager {
     private(set) var wasKeyboardLoadInterrupted = false
     private(set) var keyboardLoadDiagnostic: String?
     private(set) var hasPartialDownload = false
+    private(set) var isKeyboardRuntimeWarmed = false
 
     @ObservationIgnored private var downloadTask: Task<Void, Never>?
     @ObservationIgnored private var pendingCleanupTask: Task<Void, Never>?
@@ -62,6 +63,17 @@ final class LocalCleanupDownloadManager {
         LocalCleanupModelStore.isKeyboardEligible()
     }
 
+    var needsKeyboardOptimization: Bool {
+        isInstalled && isKeyboardHardwareEligible && !isKeyboardRuntimeWarmed
+    }
+
+    func refreshKeyboardWarmupStatus() {
+        let warmed = LocalCleanupModelStore.isKeyboardWarmupRecorded()
+        if isKeyboardRuntimeWarmed != warmed {
+            isKeyboardRuntimeWarmed = warmed
+        }
+    }
+
     var isDownloadConfigured: Bool {
         LocalCleanupModelStore.release.isDownloadConfigured
     }
@@ -74,6 +86,7 @@ final class LocalCleanupDownloadManager {
         let guardStore = LocalCleanupModelStore.makeLoadGuard()
         wasKeyboardLoadInterrupted = guardStore.lastLoadWasInterrupted
         keyboardLoadDiagnostic = guardStore.lastDiagnostic
+        refreshKeyboardWarmupStatus()
         guard downloadTask == nil else { return }
         let activeGen = generation
         let warmedToken = sharedDefaults.string(forKey: Self.aneWarmedTokenKey)
@@ -215,6 +228,7 @@ final class LocalCleanupDownloadManager {
                     self.endBackgroundWork()
                     self.hasResolvedStatus = true
                     self.state = .ready(bytesOnDisk: bytes, aneWarmed: aneVerified)
+                    self.refreshKeyboardWarmupStatus()
                 }
             } catch {
                 guard !Task.isCancelled, !(error is CancellationError) else {
@@ -248,6 +262,7 @@ final class LocalCleanupDownloadManager {
         previousTask?.cancel()
         endBackgroundWork()
         hasPartialDownload = false
+        isKeyboardRuntimeWarmed = false
         state = .notInstalled
 
         pendingCleanupTask = Task.detached(priority: .utility) { [weak self] in
@@ -302,6 +317,7 @@ final class LocalCleanupDownloadManager {
         wasKeyboardLoadInterrupted = false
         keyboardLoadDiagnostic = nil
         hasPartialDownload = false
+        isKeyboardRuntimeWarmed = false
         state = .notInstalled
 
         pendingCleanupTask = Task.detached(priority: .utility) { [weak self] in

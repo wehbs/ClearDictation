@@ -146,7 +146,7 @@ struct DictationKeyboardView: View {
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(KeyboardPillButtonStyle())
-            } else if viewModel.isBlockingForSpeechModelWarmup {
+            } else if viewModel.isBlockingForModelWarmup {
                 Text("One-time setup")
                     .font(.footnote.weight(.medium))
                     .foregroundStyle(p.textMuted)
@@ -197,10 +197,23 @@ struct DictationKeyboardView: View {
             }
 
         case .cleaningUp:
-            Text("Cleaning up…")
-                .font(.footnote.weight(.medium))
-                .foregroundStyle(p.textMuted)
-                .lineLimit(1)
+            if let warmupStart = viewModel.localCleanupWarmupStartedAt,
+               viewModel.config.provider == .localCleanup {
+                TimelineView(.periodic(from: warmupStart, by: 1.0)) { context in
+                    let elapsed = max(0, Int(context.date.timeIntervalSince(warmupStart)))
+                    Text(elapsed >= 3 ? "Optimizing Clear Local (one-time)… \(elapsed)s" : "Loading Clear Local…")
+                        .font(.footnote.weight(.medium))
+                        .monospacedDigit()
+                        .foregroundStyle(p.textMuted)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.85)
+                }
+            } else {
+                Text("Cleaning up…")
+                    .font(.footnote.weight(.medium))
+                    .foregroundStyle(p.textMuted)
+                    .lineLimit(1)
+            }
 
         case .inserted(let status):
             let statusLabel: String = switch status {
@@ -518,7 +531,7 @@ struct DictationKeyboardView: View {
     private var primaryStage: some View {
         let p = palette
         let setup = viewModel.setupIssue != nil
-        let optimizing = viewModel.isBlockingForSpeechModelWarmup
+        let optimizing = viewModel.isBlockingForModelWarmup
         let hideIdleStage = isStageActive || optimizing
         let shape = RoundedRectangle(cornerRadius: 13, style: .continuous)
         return ZStack {
@@ -566,16 +579,33 @@ struct DictationKeyboardView: View {
                     ProgressView()
                         .controlSize(.small)
                         .tint(nil)
-                    Text("Optimizing speech model…")
-                        .font(.subheadline.weight(.medium))
-                        .foregroundStyle(p.textMuted)
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.85)
+                    if viewModel.isBlockingForLocalCleanupWarmup,
+                       let start = viewModel.localCleanupWarmupStartedAt {
+                        TimelineView(.periodic(from: start, by: 1.0)) { context in
+                            let elapsed = max(0, Int(context.date.timeIntervalSince(start)))
+                            Text(elapsed >= 2 ? "Optimizing Clear Local (one-time)… \(elapsed)s" : "Optimizing Clear Local (one-time)…")
+                                .font(.subheadline.weight(.medium))
+                                .monospacedDigit()
+                                .foregroundStyle(p.textMuted)
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.85)
+                        }
+                    } else {
+                        Text("Optimizing speech model…")
+                            .font(.subheadline.weight(.medium))
+                            .foregroundStyle(p.textMuted)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.85)
+                    }
                 }
                 .padding(.horizontal, 16)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .accessibilityElement(children: .combine)
-                .accessibilityLabel("Optimizing speech model, one-time setup")
+                .accessibilityLabel(
+                    viewModel.isBlockingForLocalCleanupWarmup
+                        ? "Optimizing Clear Local, one-time setup"
+                        : "Optimizing speech model, one-time setup"
+                )
             }
 
             if isStageActive {

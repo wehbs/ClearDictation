@@ -1379,6 +1379,16 @@ public actor LocalCleanupRuntimeCache {
     private var generation: UInt64 = 0
     private var notedLaunch = false
 
+    /// Pre-loads and compiles the Neural Engine E5RT shader cache inside the active process
+    /// sandbox so the user's first dictation completes in sub-second latency.
+    public func prewarm(installed: LocalCleanupModelStore.Installed? = nil) async throws {
+        evictionTask?.cancel()
+        evictionTask = nil
+        try Task.checkCancellation()
+        _ = try ensureLoaded(installed: installed)
+        scheduleEviction()
+    }
+
     public func clean(
         rawTranscript: String,
         config: DictationConfig,
@@ -1390,59 +1400,7 @@ public actor LocalCleanupRuntimeCache {
         evictionTask = nil
         try Task.checkCancellation()
 
-        let resolvedInstalled: LocalCleanupModelStore.Installed
-        if let installed {
-            resolvedInstalled = installed
-        } else if let defaultInstalled = LocalCleanupModelStore.installed() {
-            resolvedInstalled = defaultInstalled
-        } else {
-            throw LocalCleanupRuntimeError.modelNotInstalled
-        }
-
-        let runtime: LocalCleanupRuntime
-        if let existing = cachedRuntime, cachedInstalled == resolvedInstalled {
-            runtime = existing
-        } else {
-            guard LocalCleanupModelStore.isKeyboardEligible() else {
-                throw LocalCleanupRuntimeError.hardwareUnsupported
-            }
-            let loadGuard = LocalCleanupModelStore.makeLoadGuard()
-            if !notedLaunch {
-                notedLaunch = true
-                loadGuard.noteLaunch()
-            }
-            guard !loadGuard.lastLoadWasInterrupted else {
-                throw LocalCleanupRuntimeError.keyboardLoadPaused
-            }
-            let preMem = CohereNanoModelStore.KeyboardMemorySnapshot.current()
-            guard LocalCleanupModelStore.allowsKeyboardModelLoad(snapshot: preMem) else {
-                loadGuard.recordDiagnostic(
-                    "Low headroom (\(preMem.available >> 20) MB free / \(preMem.limit >> 20) MB limit)"
-                )
-                throw LocalCleanupRuntimeError.lowMemoryHeadroom
-            }
-            loadGuard.recordDiagnostic(
-                "Loading (\(preMem.footprint >> 20) MB used, \(preMem.available >> 20) MB free / \(preMem.limit >> 20) MB limit)"
-            )
-            loadGuard.beginLoad()
-            var succeeded = false
-            defer { loadGuard.finishLoad(succeeded: succeeded) }
-
-            let loaded = try LocalCleanupRuntime(installed: resolvedInstalled)
-            let postMem = CohereNanoModelStore.KeyboardMemorySnapshot.current()
-            if postMem.neural >= preMem.neural,
-               postMem.neural - preMem.neural >= LocalCleanupModelStore.minimumNeuralEngineLedgerDelta {
-                LocalCleanupModelStore.markANEPlanVerified(for: resolvedInstalled.marker)
-            }
-            succeeded = true
-            LocalCleanupModelStore.markKeyboardRuntimeWarmed(for: resolvedInstalled.marker)
-            loadGuard.recordDiagnostic(
-                "Ready (\(postMem.footprint >> 20) MB used, \(postMem.available >> 20) MB free, \(postMem.neural >> 20) MB ANE)"
-            )
-            cachedInstalled = resolvedInstalled
-            cachedRuntime = loaded
-            runtime = loaded
-        }
+        let runtime = try ensureLoaded(installed: installed)
 
         let runMem = CohereNanoModelStore.KeyboardMemorySnapshot.current()
         guard LocalCleanupModelStore.allowsKeyboardCleanup(snapshot: runMem) else {
@@ -1457,6 +1415,61 @@ public actor LocalCleanupRuntimeCache {
         )
         scheduleEviction()
         return cleaned
+    }
+
+    private func ensureLoaded(installed: LocalCleanupModelStore.Installed?) throws -> LocalCleanupRuntime {
+        let resolvedInstalled: LocalCleanupModelStore.Installed
+        if let installed {
+            resolvedInstalled = installed
+        } else if let defaultInstalled = LocalCleanupModelStore.installed() {
+            resolvedInstalled = defaultInstalled
+        } else {
+            throw LocalCleanupRuntimeError.modelNotInstalled
+        }
+
+        if let existing = cachedRuntime, cachedInstalled == resolvedInstalled {
+            return existing
+        }
+
+        guard LocalCleanupModelStore.isKeyboardEligible() else {
+            throw LocalCleanupRuntimeError.hardwareUnsupported
+        }
+        let loadGuard = LocalCleanupModelStore.makeLoadGuard()
+        if !notedLaunch {
+            notedLaunch = true
+            loadGuard.noteLaunch()
+        }
+        guard !loadGuard.lastLoadWasInterrupted else {
+            throw LocalCleanupRuntimeError.keyboardLoadPaused
+        }
+        let preMem = CohereNanoModelStore.KeyboardMemorySnapshot.current()
+        guard LocalCleanupModelStore.allowsKeyboardModelLoad(snapshot: preMem) else {
+            loadGuard.recordDiagnostic(
+                "Low headroom (\(preMem.available >> 20) MB free / \(preMem.limit >> 20) MB limit)"
+            )
+            throw LocalCleanupRuntimeError.lowMemoryHeadroom
+        }
+        loadGuard.recordDiagnostic(
+            "Loading (\(preMem.footprint >> 20) MB used, \(preMem.available >> 20) MB free / \(preMem.limit >> 20) MB limit)"
+        )
+        loadGuard.beginLoad()
+        var succeeded = false
+        defer { loadGuard.finishLoad(succeeded: succeeded) }
+
+        let loaded = try LocalCleanupRuntime(installed: resolvedInstalled)
+        let postMem = CohereNanoModelStore.KeyboardMemorySnapshot.current()
+        if postMem.neural >= preMem.neural,
+           postMem.neural - preMem.neural >= LocalCleanupModelStore.minimumNeuralEngineLedgerDelta {
+            LocalCleanupModelStore.markANEPlanVerified(for: resolvedInstalled.marker)
+        }
+        succeeded = true
+        LocalCleanupModelStore.markKeyboardRuntimeWarmed(for: resolvedInstalled.marker)
+        loadGuard.recordDiagnostic(
+            "Ready (\(postMem.footprint >> 20) MB used, \(postMem.available >> 20) MB free, \(postMem.neural >> 20) MB ANE)"
+        )
+        cachedInstalled = resolvedInstalled
+        cachedRuntime = loaded
+        return loaded
     }
 
     public func evictNow() {

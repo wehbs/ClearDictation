@@ -4,6 +4,7 @@ import SwiftUI
 struct HomeView: View {
     @Bindable var viewModel: AppViewModel
     @State private var localModels = CohereNanoDownloadManager.shared
+    @State private var localCleanup = LocalCleanupDownloadManager.shared
 
     var body: some View {
         VStack(spacing: 0) {
@@ -51,6 +52,7 @@ struct HomeView: View {
         .onAppear {
             viewModel.refreshLiveState()
             localModels.refreshStatus()
+            localCleanup.refreshStatus()
         }
     }
 
@@ -59,31 +61,42 @@ struct HomeView: View {
             && viewModel.config.transcriptionEngine == .cohereNano
     }
 
+    private var usesLocalCleanup: Bool {
+        viewModel.config.provider == .localCleanup
+    }
+
     @ViewBuilder
     private var speechModelBanner: some View {
-        if usesCohereNano {
-            if localModels.isBusy || localModels.isFailed {
-                ModelProgress(models: localModels)
-                    .frame(maxWidth: AppTheme.maxColumnWidth)
-                    .padding(.horizontal, AppTheme.pageMargin)
-            } else if localModels.hasResolvedStatus,
-                      localModels.state == .notInstalled,
-                      localModels.isKeyboardHardwareEligible {
-                SpeechModelDownloadCard(
-                    sizeLabel: localModels.downloadSizeFormatted
-                ) {
-                    localModels.startDownload()
-                }
+        let needsCohereOpt = usesCohereNano && localModels.needsKeyboardOptimization
+        let needsLocalCleanupOpt = usesLocalCleanup && localCleanup.needsKeyboardOptimization
+        if usesCohereNano && (localModels.isBusy || localModels.isFailed) {
+            ModelProgress(models: localModels)
                 .frame(maxWidth: AppTheme.maxColumnWidth)
                 .padding(.horizontal, AppTheme.pageMargin)
-            } else if localModels.needsKeyboardOptimization,
-                      viewModel.isKeyboardEnabled {
-                OptimizeKeyboardBanner {
-                    viewModel.showScratchpad()
-                }
-                .frame(maxWidth: AppTheme.maxColumnWidth)
-                .padding(.horizontal, AppTheme.pageMargin)
+        } else if usesCohereNano,
+                  localModels.hasResolvedStatus,
+                  localModels.state == .notInstalled,
+                  localModels.isKeyboardHardwareEligible {
+            SpeechModelDownloadCard(
+                sizeLabel: localModels.downloadSizeFormatted
+            ) {
+                localModels.startDownload()
             }
+            .frame(maxWidth: AppTheme.maxColumnWidth)
+            .padding(.horizontal, AppTheme.pageMargin)
+        } else if (needsCohereOpt || needsLocalCleanupOpt), viewModel.isKeyboardEnabled {
+            let subtitle: String = if needsCohereOpt && needsLocalCleanupOpt {
+                "Open Scratchpad for ~25s to finish one-time speech & Clear Local setup."
+            } else if needsLocalCleanupOpt {
+                "Open Scratchpad for ~15s to finish one-time Clear Local setup."
+            } else {
+                "Open Scratchpad for ~20s to finish one-time speech model setup."
+            }
+            OptimizeKeyboardBanner(subtitle: subtitle) {
+                viewModel.showScratchpad()
+            }
+            .frame(maxWidth: AppTheme.maxColumnWidth)
+            .padding(.horizontal, AppTheme.pageMargin)
         }
     }
 
@@ -349,6 +362,7 @@ private struct SpeechModelDownloadCard: View {
 }
 
 private struct OptimizeKeyboardBanner: View {
+    let subtitle: String
     let action: () -> Void
 
     var body: some View {
@@ -359,7 +373,7 @@ private struct OptimizeKeyboardBanner: View {
                         Label("Optimize Keyboard", systemImage: "keyboard")
                             .font(.headline)
                             .foregroundStyle(AppTheme.textBase)
-                        Text("Open Scratchpad for ~20s to finish one-time speech model setup.")
+                        Text(subtitle)
                             .font(.subheadline)
                             .foregroundStyle(AppTheme.textMuted)
                             .multilineTextAlignment(.leading)

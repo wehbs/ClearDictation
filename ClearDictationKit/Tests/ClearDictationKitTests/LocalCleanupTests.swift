@@ -265,7 +265,8 @@ struct LocalCleanupTests {
         for vec in parity.retrieval_vectors {
             let got = LocalCleanupSpanRetriever.retrieveCandidates(
                 vocabulary: vec.vocabulary,
-                transcript: vec.transcript
+                transcript: vec.transcript,
+                useG2P: false
             )
             let gotSummary = got.map { "\($0.id)|\($0.span)|\($0.term)|\($0.score)|\($0.reason)" }
             let expSummary = vec.candidates.map { "\($0.id)|\($0.span)|\($0.term)|\($0.score)|\($0.reason)" }
@@ -284,6 +285,16 @@ struct LocalCleanupTests {
                 precomputedCandidates: got
             )
             #expect(payload == vec.user_payload, "user_payload mismatch on \(vec.name)")
+
+            // Also verify G2P-enabled production retrieval preserves 100% of expected terms.
+            let gotG2P = LocalCleanupSpanRetriever.retrieveCandidates(
+                vocabulary: vec.vocabulary,
+                transcript: vec.transcript,
+                useG2P: true
+            )
+            let expTerms = Set(vec.candidates.map(\.term))
+            let gotG2PTerms = Set(gotG2P.map(\.term))
+            #expect(expTerms.isSubset(of: gotG2PTerms), "G2P dropped term on \(vec.name)")
         }
 
         for snap in parity.spell_snap_vectors {
@@ -298,6 +309,88 @@ struct LocalCleanupTests {
             )
             #expect(got == snap.expected, "spell_snap mismatch on \(snap.name)")
         }
+    }
+
+    @Test("Offline mmap G2P phoneme engine matches irregular names, acronyms, and symbols with zero hints")
+    func offlineG2PPhonemeMatching() {
+        let g2p = LocalCleanupPhonetics.shared
+        #expect(g2p.isLexiconLoaded == true)
+
+        let hardVocab: [String: String] = [
+            "Niamh": "my Irish coworker",
+            "Siobhan": "project manager",
+            "Colonel": "military rank",
+            "Geoff": "our designer",
+            "SQL": "database query language",
+            "Phoebe": "my sister",
+            "K8s": "container cluster",
+            "C#": "programming language",
+            "P&L": "profit and loss statement",
+            "Nginx": "reverse proxy server",
+        ]
+
+        let cases: [(transcript: String, expectedTerm: String)] = [
+            ("Did Neve send over the deck yet?", "Niamh"),
+            ("Ask Shavon if the timeline works.", "Siobhan"),
+            ("The kernel gave a great speech.", "Colonel"),
+            ("Tell Jeff we loved the mockups.", "Geoff"),
+            ("I wrote a sequel query for the dashboard.", "SQL"),
+            ("Can Feebee pick up coffee on the way?", "Phoebe"),
+            ("We migrated the service to Kubernetes last week.", "K8s"),
+            ("The backend service is written in C sharp.", "C#"),
+            ("Review the P and L before the board call.", "P&L"),
+            ("Check the engine X config for timeouts.", "Nginx"),
+        ]
+
+        for tc in cases {
+            let cands = LocalCleanupSpanRetriever.retrieveCandidates(
+                vocabulary: hardVocab,
+                transcript: tc.transcript,
+                useG2P: true
+            )
+            #expect(
+                cands.contains(where: { $0.term == tc.expectedTerm }),
+                "G2P failed to retrieve \(tc.expectedTerm) for '\(tc.transcript)' (got \(cands.map(\.term)))"
+            )
+        }
+
+        // Ordinary sentence with zero phonetic matches should produce zero false positives.
+        let clean = LocalCleanupSpanRetriever.retrieveCandidates(
+            vocabulary: hardVocab,
+            transcript: "Let's grab lunch at noon tomorrow and review the road trip.",
+            useG2P: true
+        )
+        #expect(clean.isEmpty, "Unexpected G2P false positives: \(clean.map { "\($0.span)=>\($0.term) (\($0.reason))" })")
+    }
+
+    @Test("Dictionary pronunciation rule parser/formatter round-trips aliases cleanly and detects exact speech captures")
+    func dictionaryPronunciationRuleHelpers() {
+        // Parses existing user rule seamlessly into clean context + alias pills.
+        let existing = LocalCleanupSpanRetriever.parsePronunciationRule("my dog's name (sounds like ‘also’)")
+        #expect(existing.context == "my dog's name")
+        #expect(existing.aliases == ["also"])
+
+        // Multi-alias format round-trip and retriever integration.
+        let formatted = LocalCleanupSpanRetriever.formatPronunciationRule(
+            context: "my dog's name",
+            aliases: ["also", "oh so", "Also"]
+        )
+        #expect(formatted == "my dog's name (sounds like ‘also’, ‘oh so’)")
+        let reparsed = LocalCleanupSpanRetriever.parsePronunciationRule(formatted)
+        #expect(reparsed.context == "my dog's name")
+        #expect(reparsed.aliases == ["also", "oh so"])
+
+        // Standalone alias with empty context.
+        let aliasOnly = LocalCleanupSpanRetriever.formatPronunciationRule(context: "", aliases: ["Webby"])
+        #expect(aliasOnly == "(sounds like ‘Webby’)")
+        let aliasOnlyParsed = LocalCleanupSpanRetriever.parsePronunciationRule(aliasOnly)
+        #expect(aliasOnlyParsed.context == "")
+        #expect(aliasOnlyParsed.aliases == ["Webby"])
+
+        // Mic capture normalization detects exact match vs useful alias vs empty.
+        #expect(LocalCleanupSpanRetriever.normalizePronunciationCapture(rawTranscript: "Webby.", targetTerm: "Wehbe") == .captured("Webby"))
+        #expect(LocalCleanupSpanRetriever.normalizePronunciationCapture(rawTranscript: "Astrid!", targetTerm: "Astrid") == .alreadyExact("Astrid"))
+        #expect(LocalCleanupSpanRetriever.normalizePronunciationCapture(rawTranscript: " ... ", targetTerm: "Oso") == .empty)
     }
 
     @Test("shouldBypassForNonEnglish always bypasses explicit Spanish, never explicit English, and detects Spanish in Auto")

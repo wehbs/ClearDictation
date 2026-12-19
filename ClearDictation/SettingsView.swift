@@ -1553,6 +1553,17 @@ struct ThirdPartyLicensesPage: View {
     https://www.liquid.ai/lfm-license
     """
 
+    private static let cmuDictLicenseText = """
+    Copyright (C) 1993-2015 Carnegie Mellon University. All rights reserved.
+
+    Redistribution and use in source and binary forms, with or without modification, are permitted provided that the following conditions are met:
+
+    1. Redistributions of source code must retain the above copyright notice, this list of conditions and the following disclaimer.
+    2. Redistributions in binary form must reproduce the above copyright notice, this list of conditions and the following disclaimer in the documentation and/or other materials provided with the distribution.
+
+    THIS SOFTWARE IS PROVIDED BY CARNEGIE MELLON UNIVERSITY "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE DISCLAIMED.
+    """
+
     var body: some View {
         PlainPageScaffold(title: "Third-Party Licenses") {
             PlainSectionHeader(title: "Clear Local (Liquid AI LFM3-1.7B)")
@@ -1598,6 +1609,23 @@ struct ThirdPartyLicensesPage: View {
                         .foregroundStyle(AppTheme.textBase)
 
                     Text(Self.hexMITLicenseText)
+                        .font(.caption)
+                        .foregroundStyle(AppTheme.textMuted)
+                        .textSelection(.enabled)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .padding(16)
+            }
+
+            PlainSectionHeader(title: "CMU Pronouncing Dictionary")
+
+            PlainCard {
+                VStack(alignment: .leading, spacing: 10) {
+                    Text("On-device phonetic dictionary retrieval includes pronunciation data derived from the Carnegie Mellon University Pronouncing Dictionary (BSD 2-Clause License).")
+                        .font(.subheadline)
+                        .foregroundStyle(AppTheme.textBase)
+
+                    Text(Self.cmuDictLicenseText)
                         .font(.caption)
                         .foregroundStyle(AppTheme.textMuted)
                         .textSelection(.enabled)

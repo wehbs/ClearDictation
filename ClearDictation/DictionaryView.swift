@@ -282,6 +282,8 @@ struct DictionaryView: View {
                         termPlaceholder: selectedCustomDictionary == nil ? "Katerina" : "Asana",
                         initialTerm: "",
                         initialRule: "",
+                        transcriptionEngine: viewModel.config.transcriptionEngine,
+                        languageCode: viewModel.config.language,
                         onSave: { term, rule in
                             viewModel.upsertVocabularyTerm(
                                 in: effectiveSelection,
@@ -299,6 +301,8 @@ struct DictionaryView: View {
                         termPlaceholder: "Target spelling",
                         initialTerm: item.term,
                         initialRule: item.rule,
+                        transcriptionEngine: viewModel.config.transcriptionEngine,
+                        languageCode: viewModel.config.language,
                         onSave: { term, rule in
                             viewModel.upsertVocabularyTerm(
                                 in: effectiveSelection,
@@ -340,7 +344,7 @@ struct DictionaryView: View {
                 }
             }
             .tint(AppTheme.accent)
-            .presentationDetents(sheet.isTermEditor ? AppTheme.editorDetents : [.large])
+            .presentationDetents(sheet.isTermEditor ? [.height(640), .large] : [.large])
             .presentationDragIndicator(sheet.isTermEditor ? .visible : .automatic)
         }
     }
@@ -416,19 +420,27 @@ private struct DictionaryEditorSheet: View {
     let termPlaceholder: String
     let initialTerm: String
     let initialRule: String
+    let initialContextRule: String
+    let initialPronunciationAliases: [String]
+    let transcriptionEngine: TranscriptionEngine
+    let languageCode: String
     let onSave: (String, String) -> Void
     let onDelete: (() -> Void)?
 
     @Environment(\.dismiss) private var dismiss
     @FocusState private var focusedField: Field?
     @State private var term: String
-    @State private var rule: String
+    @State private var contextRule: String
+    @State private var pronunciationAliases: [String]
+    @State private var recorder = DictionaryPronunciationRecorder()
 
     init(
         title: String,
         termPlaceholder: String,
         initialTerm: String,
         initialRule: String,
+        transcriptionEngine: TranscriptionEngine,
+        languageCode: String,
         onSave: @escaping (String, String) -> Void,
         onDelete: (() -> Void)?
     ) {
@@ -436,18 +448,33 @@ private struct DictionaryEditorSheet: View {
         self.termPlaceholder = termPlaceholder
         self.initialTerm = initialTerm
         self.initialRule = initialRule
+        self.transcriptionEngine = transcriptionEngine
+        self.languageCode = languageCode
         self.onSave = onSave
         self.onDelete = onDelete
+        let parsed = LocalCleanupSpanRetriever.parsePronunciationRule(initialRule)
+        self.initialContextRule = parsed.context
+        self.initialPronunciationAliases = parsed.aliases
         _term = State(initialValue: initialTerm)
-        _rule = State(initialValue: initialRule)
+        _contextRule = State(initialValue: parsed.context)
+        _pronunciationAliases = State(initialValue: parsed.aliases)
+    }
+
+    private var combinedRule: String {
+        LocalCleanupSpanRetriever.formatPronunciationRule(
+            context: contextRule,
+            aliases: pronunciationAliases
+        )
     }
 
     private var canSave: Bool {
-        !term.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        !term.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !recorder.isBusy
     }
 
     private var hasUnsavedChanges: Bool {
-        term != initialTerm || rule != initialRule
+        term != initialTerm
+            || contextRule != initialContextRule
+            || pronunciationAliases != initialPronunciationAliases
     }
 
     var body: some View {
@@ -455,7 +482,10 @@ private struct DictionaryEditorSheet: View {
             title: title,
             canSave: canSave,
             hasUnsavedChanges: hasUnsavedChanges,
-            onSave: { onSave(term, rule) }
+            onSave: {
+                recorder.cancel()
+                onSave(term, combinedRule)
+            }
         ) {
             PlainSectionHeader(title: "Spelling")
             PlainCard {
@@ -478,20 +508,113 @@ private struct DictionaryEditorSheet: View {
             PlainCard {
                 TextField(
                     "",
-                    text: $rule,
-                    prompt: Text("Optional pronunciation or rule").foregroundStyle(AppTheme.textFaint),
+                    text: $contextRule,
+                    prompt: Text("Optional meaning or context (e.g. my dog's name)").foregroundStyle(AppTheme.textFaint),
                     axis: .vertical
                 )
                 .font(.subheadline)
                 .foregroundStyle(AppTheme.textBase)
-                .lineLimit(3...6)
+                .lineLimit(2...5)
                 .focused($focusedField, equals: .rule)
                 .padding(16)
-                .accessibilityLabel("Context or rule")
+                .accessibilityLabel("Context or meaning")
+            }
+
+            PlainSectionHeader(title: "Sounds Like (Optional)")
+            PlainCard {
+                VStack(alignment: .leading, spacing: 0) {
+                    if !pronunciationAliases.isEmpty {
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 8) {
+                                ForEach(pronunciationAliases, id: \.self) { alias in
+                                    HStack(spacing: 6) {
+                                        Text("“\(alias)”")
+                                            .font(.subheadline.weight(.medium))
+                                            .foregroundStyle(AppTheme.textBase)
+                                        Button {
+                                            pronunciationAliases.removeAll { $0 == alias }
+                                        } label: {
+                                            Image(systemName: "xmark.circle.fill")
+                                                .font(.footnote)
+                                                .foregroundStyle(AppTheme.textMuted)
+                                        }
+                                        .buttonStyle(.plain)
+                                        .accessibilityLabel("Remove pronunciation \(alias)")
+                                    }
+                                    .padding(.horizontal, 12)
+                                    .padding(.vertical, 7)
+                                    .background(AppTheme.layer01, in: Capsule())
+                                }
+                            }
+                            .padding(.horizontal, 16)
+                            .padding(.vertical, 12)
+                        }
+                        PlainDivider()
+                    }
+
+                    Button {
+                        focusedField = nil
+                        recorder.toggleRecording(
+                            targetTerm: term,
+                            engine: transcriptionEngine,
+                            languageCode: languageCode
+                        ) { alias in
+                            let key = LocalCleanupSpanRetriever.cleanAlnum(alias)
+                            if !pronunciationAliases.contains(where: { LocalCleanupSpanRetriever.cleanAlnum($0) == key }) {
+                                pronunciationAliases.append(alias)
+                            }
+                        }
+                    } label: {
+                        HStack(spacing: 12) {
+                            ZStack {
+                                Circle()
+                                    .fill(recorder.phase == .recording ? AppTheme.danger : AppTheme.layer01)
+                                    .frame(width: 38, height: 38)
+                                if recorder.phase == .transcribing {
+                                    ProgressView()
+                                        .controlSize(.small)
+                                } else {
+                                    Image(systemName: recorder.phase == .recording ? "stop.fill" : "mic.fill")
+                                        .font(.subheadline.weight(.semibold))
+                                        .foregroundStyle(recorder.phase == .recording ? Color.white : AppTheme.textBase)
+                                }
+                            }
+                            .accessibilityHidden(true)
+
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(micPrimaryLabel)
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(recorder.phase == .recording ? AppTheme.danger : AppTheme.textBase)
+                                Text(micSecondaryLabel)
+                                    .font(.caption)
+                                    .foregroundStyle(AppTheme.textMuted)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                            Spacer(minLength: 8)
+                        }
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 12)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(PlainRowButtonStyle())
+                    .disabled(recorder.phase == .transcribing)
+                    .accessibilityLabel(micPrimaryLabel)
+
+                    if let feedback = recorder.feedbackMessage {
+                        PlainDivider()
+                        Text(feedback)
+                            .font(.footnote)
+                            .foregroundStyle(recorder.feedbackIsError ? AppTheme.danger : AppTheme.textMuted)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .padding(.horizontal, 16)
+                            .padding(.vertical, 11)
+                    }
+                }
             }
 
             if let onDelete {
                 Button(role: .destructive) {
+                    recorder.cancel()
                     onDelete()
                     dismiss()
                 } label: {
@@ -505,6 +628,31 @@ private struct DictionaryEditorSheet: View {
                 .buttonStyle(PlainActionButtonStyle())
                 .padding(.top, 8)
             }
+        }
+        .onDisappear {
+            recorder.cancel()
+        }
+    }
+
+    private var micPrimaryLabel: String {
+        switch recorder.phase {
+        case .recording:
+            "Listening… Tap to stop"
+        case .transcribing:
+            "Listening to how speech hears it…"
+        case .idle:
+            pronunciationAliases.isEmpty ? "Tap mic and say it once" : "Record another pronunciation"
+        }
+    }
+
+    private var micSecondaryLabel: String {
+        switch recorder.phase {
+        case .recording:
+            "Say the word clearly once"
+        case .transcribing:
+            "Checking how \(transcriptionEngine.shortName) transcribes your voice"
+        case .idle:
+            "Captures the exact spelling \(transcriptionEngine.shortName) hears from your voice"
         }
     }
 }

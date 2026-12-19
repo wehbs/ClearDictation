@@ -32,10 +32,12 @@ struct ClearDictationApp: App {
                 .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardDidShowNotification)) { _ in
                     viewModel.refreshLiveState()
                     CohereNanoDownloadManager.shared.refreshKeyboardWarmupStatus()
+                    LocalCleanupDownloadManager.shared.refreshKeyboardWarmupStatus()
                 }
                 .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardDidHideNotification)) { _ in
                     viewModel.refreshLiveState()
                     CohereNanoDownloadManager.shared.refreshKeyboardWarmupStatus()
+                    LocalCleanupDownloadManager.shared.refreshKeyboardWarmupStatus()
                 }
         }
     }

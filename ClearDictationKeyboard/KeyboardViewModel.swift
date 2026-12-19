@@ -83,6 +83,8 @@ final class KeyboardViewModel {
     private(set) var isSpeechModelColdCompiling: Bool = false
     private(set) var isSlowWarmupDetected: Bool = false
     private(set) var isPendingColdWarmup: Bool = false
+    private(set) var localCleanupWarmupStartedAt: Date?
+    private(set) var isLocalCleanupColdCompiling: Bool = false
 
     /// True while the keyboard should hold recording and show the one-time speech-model
     /// optimization state (cold E5RT compile after install/update/cache purge, or an unexpectedly
@@ -99,8 +101,25 @@ final class KeyboardViewModel {
         return isSpeechModelColdCompiling || isPendingColdWarmup || isSlowWarmupDetected
     }
 
+    /// True while the keyboard is performing the one-time Clear Local Neural Engine
+    /// optimization after install, app update, or iOS update.
+    var isBlockingForLocalCleanupWarmup: Bool {
+        guard setupIssue == nil,
+              config.provider == .localCleanup else {
+            return false
+        }
+        guard !state.isActiveCapture, !state.isProcessing else {
+            return false
+        }
+        return isLocalCleanupColdCompiling
+    }
+
+    var isBlockingForModelWarmup: Bool {
+        isBlockingForSpeechModelWarmup || isBlockingForLocalCleanupWarmup
+    }
+
     var showIdleWarmupHint: Bool {
-        isBlockingForSpeechModelWarmup
+        isBlockingForModelWarmup
     }
 
     var canUndoLastDictation: Bool {
@@ -194,6 +213,9 @@ final class KeyboardViewModel {
         if wasDirectAudio && !updated.provider.usesDirectAudio {
             prewarmCaptureAndLocalSTT(hasFullAccess: hasFullAccess, requireVisible: true)
         }
+        if updated.provider == .localCleanup {
+            prewarmLocalCleanupIfNeeded()
+        }
         syncSharedWarmupInProgress()
 
         if !updated.provider.usesDirectAudio,
@@ -239,6 +261,9 @@ final class KeyboardViewModel {
         privateCloudCacheClearer()
         if wasDirectAudio && !updated.provider.usesDirectAudio {
             prewarmCaptureAndLocalSTT(hasFullAccess: hasFullAccess, requireVisible: true)
+        }
+        if wasOff && updated.provider == .localCleanup {
+            prewarmLocalCleanupIfNeeded()
         }
         syncSharedWarmupInProgress()
         triggerImpact(.light)
@@ -486,6 +511,7 @@ final class KeyboardViewModel {
     @ObservationIgnored private var statusResetTask: Task<Void, Never>?
     @ObservationIgnored private var retryableAudioExpiryTask: Task<Void, Never>?
     @ObservationIgnored private var idleWarmupHintTask: Task<Void, Never>?
+    @ObservationIgnored private var localCleanupWarmupTask: Task<Void, Never>?
     @ObservationIgnored private let retryableAudioTTL: Duration
     @ObservationIgnored private let idleWarmupHintDelay: Duration
 
@@ -572,7 +598,7 @@ final class KeyboardViewModel {
 
     private func syncSharedWarmupInProgress() {
         guard usesDefaultLocalSTTRunner, hasFullAccess else { return }
-        CohereNanoModelStore.setKeyboardWarmupInProgress(isKeyboardVisible && isBlockingForSpeechModelWarmup)
+        CohereNanoModelStore.setKeyboardWarmupInProgress(isKeyboardVisible && isBlockingForModelWarmup)
     }
 
     func updateSpeechModelWarmupState(
@@ -592,9 +618,11 @@ final class KeyboardViewModel {
             if wasBlocking && isKeyboardVisible {
                 triggerImpact(.light)
                 UIAccessibility.post(notification: .announcement, argument: "Speech model ready")
-                if hasFullAccess {
-                    webCapture.prewarmIfPermitted(hasFullAccess: true, onReady: nil)
-                }
+            }
+            if isKeyboardVisible && willPerformColdLocalCleanupWarmup() {
+                prewarmLocalCleanupIfNeeded()
+            } else if wasBlocking && isKeyboardVisible && hasFullAccess {
+                webCapture.prewarmIfPermitted(hasFullAccess: true, onReady: nil)
             }
             return
         }
@@ -686,6 +714,7 @@ final class KeyboardViewModel {
         refreshEnvironment()
         webCapture.attach(to: hostView)
         prewarmCaptureAndLocalSTT(hasFullAccess: hasFullAccess, requireVisible: true)
+        prewarmLocalCleanupIfNeeded()
         syncSharedWarmupInProgress()
         sweepOrphanedTempAudioOnce()
     }
@@ -711,6 +740,7 @@ final class KeyboardViewModel {
         refreshEnvironment()
         webCapture.attach(to: hostView)
         prewarmCaptureAndLocalSTT(hasFullAccess: hasFullAccess, requireVisible: true)
+        prewarmLocalCleanupIfNeeded()
         syncSharedWarmupInProgress()
     }
 
@@ -747,6 +777,15 @@ final class KeyboardViewModel {
             }
             return
         }
+        if localSTTWarmupHandler == nil,
+           hasFullAccess,
+           requireVisible,
+           willPerformColdLocalCleanupWarmup() {
+            // Defer routine Cohere + WKWebView prewarm until Clear Local completes its
+            // one-time cold E5RT compile so compiler RAM never overlaps in Jetsam.
+            isPendingColdWarmup = false
+            return
+        }
         if hasFullAccess,
            engine == .cohereNano,
            (localSTTWarmupHandler != nil || CohereNanoModelStore.allowsParallelKeyboardWarmup()) {
@@ -771,6 +810,83 @@ final class KeyboardViewModel {
         }
     }
 
+    private func willPerformColdLocalCleanupWarmup() -> Bool {
+        guard usesDefaultLocalSTTRunner,
+              localCleanupCleaner == nil,
+              hasFullAccess,
+              config.provider == .localCleanup,
+              LocalCleanupModelStore.isInstalled(),
+              LocalCleanupModelStore.isKeyboardEligible(),
+              !LocalCleanupModelStore.isKeyboardRuntimeWarmed(),
+              !LocalCleanupModelStore.makeLoadGuard().lastLoadWasInterrupted else {
+            return false
+        }
+        return true
+    }
+
+    private func prewarmLocalCleanupIfNeeded() {
+        guard localCleanupWarmupTask == nil,
+              isKeyboardVisible,
+              !state.isActiveCapture,
+              !state.isProcessing,
+              willPerformColdLocalCleanupWarmup() else {
+            return
+        }
+        guard !KeyboardLocalSTTRunner.shared.isLoadingCohereNano else {
+            return
+        }
+        cancelAutoStart()
+        isLocalCleanupColdCompiling = true
+        localCleanupWarmupStartedAt = Date()
+        syncSharedWarmupInProgress()
+
+        let activeConfig = config
+        localCleanupWarmupTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer {
+                self.localCleanupWarmupTask = nil
+                self.isLocalCleanupColdCompiling = false
+                if !self.state.isProcessing {
+                    self.localCleanupWarmupStartedAt = nil
+                }
+                self.syncSharedWarmupInProgress()
+            }
+            KeyboardLocalSTTRunner.shared.releaseCachedRuntimeForLocalCleanupIfNeeded()
+            do {
+                try await LocalCleanupRuntimeCache.shared.prewarm()
+                guard !Task.isCancelled else { return }
+                self.isLocalCleanupColdCompiling = false
+                if !self.state.isProcessing {
+                    self.localCleanupWarmupStartedAt = nil
+                }
+                self.syncSharedWarmupInProgress()
+                if self.isKeyboardVisible {
+                    self.triggerImpact(.light)
+                    UIAccessibility.post(notification: .announcement, argument: "Clear Local ready")
+                    if self.hasFullAccess {
+                        self.webCapture.prewarmIfPermitted(hasFullAccess: true, onReady: nil)
+                        if !activeConfig.provider.usesDirectAudio {
+                            self.invokeLocalSTTWarmup(for: activeConfig.transcriptionEngine)
+                        }
+                    }
+                }
+            } catch {
+                guard !Task.isCancelled else { return }
+                self.isLocalCleanupColdCompiling = false
+                if !self.state.isProcessing {
+                    self.localCleanupWarmupStartedAt = nil
+                }
+                self.syncSharedWarmupInProgress()
+                if self.isKeyboardVisible && self.hasFullAccess {
+                    self.webCapture.prewarmIfPermitted(hasFullAccess: true, onReady: nil)
+                    if !activeConfig.provider.usesDirectAudio {
+                        self.invokeLocalSTTWarmup(for: activeConfig.transcriptionEngine)
+                    }
+                }
+            }
+        }
+    }
+
     func handleKeyboardAppearanceChanged(_ appearance: UIKeyboardAppearance) {
         if keyboardAppearance != appearance {
             keyboardAppearance = appearance
@@ -782,7 +898,7 @@ final class KeyboardViewModel {
         // Don't hijack the screen if a held dictation is waiting for one-tap paste
         // or while Cohere Nano is performing its one-time cold Neural Engine optimization.
         guard config.autoStartOnOpen, setupIssue == nil, heldDictation == nil else { return }
-        if isBlockingForSpeechModelWarmup {
+        if isBlockingForModelWarmup {
             hasAutoStartedThisAppearance = true
             return
         }
@@ -807,7 +923,7 @@ final class KeyboardViewModel {
                   self.config.autoStartOnOpen,
                   self.setupIssue == nil,
                   self.heldDictation == nil else { return }
-            if self.isBlockingForSpeechModelWarmup {
+            if self.isBlockingForModelWarmup {
                 self.hasAutoStartedThisAppearance = true
                 return
             }
@@ -895,6 +1011,11 @@ final class KeyboardViewModel {
 
     func handleMemoryWarning() {
         isPendingColdWarmup = false
+        localCleanupWarmupTask?.cancel()
+        localCleanupWarmupTask = nil
+        isLocalCleanupColdCompiling = false
+        localCleanupWarmupStartedAt = nil
+        syncSharedWarmupInProgress()
         KeyboardLocalSTTRunner.shared.handleMemoryWarning()
         DictationPipeline.releaseCachedBatchRuntime()
         privateCloudCacheClearer()
@@ -918,10 +1039,14 @@ final class KeyboardViewModel {
         statusResetTask = nil
         idleWarmupHintTask?.cancel()
         idleWarmupHintTask = nil
+        localCleanupWarmupTask?.cancel()
+        localCleanupWarmupTask = nil
         speechModelWarmupStartedAt = nil
         isSpeechModelColdCompiling = false
         isSlowWarmupDetected = false
         isPendingColdWarmup = false
+        localCleanupWarmupStartedAt = nil
+        isLocalCleanupColdCompiling = false
         syncSharedWarmupInProgress()
         privateCloudCacheClearer()
         DictationPipeline.releaseCachedBatchRuntime()
@@ -984,7 +1109,7 @@ final class KeyboardViewModel {
         // resign-active notification (e.g. mic permission sheet) arrived without re-running viewWillAppear.
         isKeyboardVisible = true
         refreshEnvironment()
-        guard ensureReadyForDictation(), !isBlockingForSpeechModelWarmup else { return }
+        guard ensureReadyForDictation(), !isBlockingForModelWarmup else { return }
 
         switch state {
         case .idle, .inserted, .error:
@@ -1106,6 +1231,9 @@ final class KeyboardViewModel {
             pipelineTask = nil
             if usesDefaultLocalSTTRunner {
                 KeyboardLocalSTTRunner.shared.cancelLiveTranscription()
+            }
+            if !isLocalCleanupColdCompiling {
+                localCleanupWarmupStartedAt = nil
             }
             if webCapture.isBusy {
                 webCapture.cancelCapture()
@@ -1565,6 +1693,11 @@ final class KeyboardViewModel {
 
         pipelineTask = Task { @MainActor [weak self] in
             guard let self else { return }
+            defer {
+                if !self.isLocalCleanupColdCompiling {
+                    self.localCleanupWarmupStartedAt = nil
+                }
+            }
 
             do {
                 let result = try await self.pipeline.run(
@@ -1581,6 +1714,12 @@ final class KeyboardViewModel {
                                 self.state = .transcribing
                             case .cleaningUp:
                                 self.state = .cleaningUp
+                                if activeConfig.provider == .localCleanup,
+                                   self.localCleanupCleaner == nil,
+                                   !LocalCleanupModelStore.isKeyboardRuntimeWarmed(),
+                                   self.localCleanupWarmupStartedAt == nil {
+                                    self.localCleanupWarmupStartedAt = Date()
+                                }
                             }
                         }
                     },
