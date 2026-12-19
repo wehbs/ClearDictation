@@ -422,6 +422,45 @@ struct LocalCleanupTests {
         #endif
     }
 
+    @Test("Release ZIP verifies SHA-256, unpacks via CohereNanoArchive, compiles mlpackage, and runs inference")
+    func releaseArchiveEndToEndInstall() async throws {
+        #if targetEnvironment(simulator)
+        return
+        #else
+        let zipURL = URL(
+            fileURLWithPath: "/Users/shamirwehbe/Developer/ml/cleardictation-model/exports/ClearDictationLocal-v1-mixed84.zip"
+        )
+        guard FileManager.default.fileExists(atPath: zipURL.path),
+              LocalCleanupModelStore.release.isDownloadConfigured else {
+            return
+        }
+        let tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("local-cleanup-release-verify-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+
+        let targetDir = try await LocalCleanupInstaller.install(
+            release: LocalCleanupModelStore.release,
+            root: tempRoot,
+            fetch: { partialURL in
+                try FileManager.default.copyItem(at: zipURL, to: partialURL)
+            }
+        )
+        let installed = try #require(
+            LocalCleanupModelStore.installed(in: targetDir, release: LocalCleanupModelStore.release, requiresMarker: true)
+        )
+        #expect(installed.tokenizerCache != nil)
+        #expect(installed.licenses != nil)
+
+        let runtime = try LocalCleanupRuntime(installed: installed)
+        var config = DictationConfig.default
+        config.provider = .localCleanup
+        config.vocabulary = ["Tai": "My friend"]
+        let cleaned = try runtime.clean(rawTranscript: "um ask thai if he wants thai food", config: config)
+        #expect(cleaned.contains("Tai"))
+        #expect(cleaned.contains("Thai food"))
+        #endif
+    }
+
     // MARK: - Helpers
 
     private func makeAudibleWAV() throws -> URL {

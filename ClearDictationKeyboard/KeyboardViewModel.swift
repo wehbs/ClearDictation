@@ -866,6 +866,7 @@ final class KeyboardViewModel {
         // MLModel loading is non-interruptible and letting it finish prevents redundant cold loads.
         // Mark the dismissal cleanly so routine OS background termination isn't miscounted as OOM.
         KeyboardLocalSTTRunner.shared.handleDisappear()
+        LocalCleanupModelStore.makeLoadGuard().markCleanDismissal()
         // If actively connecting or recording when keyboard dismisses, release the mic cleanly.
         // If already transcribing/cleaning up, roll back any partial streamed text while the host
         // proxy is still attached so completion saves a clean, non-duplicated HeldDictation.

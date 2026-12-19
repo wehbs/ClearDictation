@@ -374,7 +374,7 @@ public struct DictationPipeline: Sendable {
                         attemptedCloudMs: nil
                     )
                 }
-                if LocalCleanupModelStore.installed() == nil {
+                guard let installed = LocalCleanupModelStore.installed() else {
                     return DictationResult(
                         rawTranscript: trimmedRaw,
                         cleanedText: trimmedRaw,
@@ -390,8 +390,9 @@ public struct DictationPipeline: Sendable {
                     )
                 }
                 let preMem = CohereNanoModelStore.KeyboardMemorySnapshot.current()
+                let isColdCompile = !LocalCleanupModelStore.isKeyboardRuntimeWarmed(for: installed.marker)
                 if !(preMem.footprint == 0 && preMem.available == 0),
-                   preMem.available < LocalCleanupModelStore.minimumKeyboardLoadHeadroom {
+                   isColdCompile || preMem.available < LocalCleanupModelStore.minimumKeyboardCoResidentHeadroom {
                     await CohereNanoBatchRuntimeCache.shared.evictNow()
                     await beforeLocalCleanupLoad?()
                 }

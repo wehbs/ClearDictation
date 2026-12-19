@@ -360,6 +360,7 @@ final class LocalCleanupDownloadManager {
 
     private func beginBackgroundWork(name: String) {
         endBackgroundWork()
+        UIApplication.shared.isIdleTimerDisabled = true
         let lock = backgroundTaskLock
         let newID = UIApplication.shared.beginBackgroundTask(withName: name) {
             let expiredID = lock.withLock { current -> UIBackgroundTaskIdentifier in
@@ -375,6 +376,7 @@ final class LocalCleanupDownloadManager {
     }
 
     private func endBackgroundWork() {
+        UIApplication.shared.isIdleTimerDisabled = false
         let activeID = backgroundTaskLock.withLock { current -> UIBackgroundTaskIdentifier in
             let id = current
             current = .invalid

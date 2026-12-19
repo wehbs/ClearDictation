@@ -37,13 +37,11 @@ public enum LocalCleanupModelStore {
     }
 
     /// Release manifest for the `LFM3-1.7B mixed_8_4` QAT 100%-ANE cleanup bundle.
-    /// Populate `bytes` and `sha256` once the GitHub Release asset is published; local/dev
-    /// installs via `LocalCleanupInstaller.installFromLocalDirectory(_:)` work immediately.
     public static let release = Release(
         tag: "clear-local-v1",
         asset: "ClearDictationLocal-v1-mixed84.zip",
-        bytes: 1_395_000_000,
-        sha256: ""
+        bytes: 1_192_543_597,
+        sha256: "aea89defa2a025c32697fd94e40ce7d93f0166c90f7d33c674f05869dddd4ba9"
     )
 
     public static let folderName = "clear-local-v1"
@@ -252,6 +250,10 @@ public enum LocalCleanupModelStore {
     /// 100% of weights stay in `ledger_tag_neural_nofootprint` (off-Jetsam), embeddings + `tokenizer.bin`
     /// are read-only clean mmap pages, and working buffers (~12.5 MB) allocate per-call inside `autoreleasepool`.
     public static let minimumKeyboardLoadHeadroom: UInt64 = 44 << 20
+
+    /// Free headroom (`72 MB`) below which Cohere Nano is evicted before loading Clear Local so
+    /// cold E5RT compilation or warm loading never overlaps peak memory inside the keyboard extension.
+    public static let minimumKeyboardCoResidentHeadroom: UInt64 = 72 << 20
 
     /// Free headroom required to execute a cleanup call (12.5 MB KV/conv buffers + ~11.5 MB margin).
     public static let minimumKeyboardCleanupHeadroom: UInt64 = 24 << 20
