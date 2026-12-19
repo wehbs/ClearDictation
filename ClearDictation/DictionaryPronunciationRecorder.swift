@@ -2,6 +2,7 @@ import AVFAudio
 import ClearDictationKit
 import Foundation
 import Observation
+import UIKit
 
 /// Tracks and deduplicates companion-app `CohereNanoRuntime` warm-up so Dictionary pronunciation
 /// capture is instant and transparently reports one-time Neural Engine compilation when cold.
@@ -250,7 +251,7 @@ enum DictionaryPronunciationError: LocalizedError {
         case .recorderFailed:
             "Couldn’t start the microphone. Try again."
         case .noSpeechDetected:
-            "Didn’t catch a word — tap the mic and say it clearly."
+            "Didn’t catch a word — hold the mic and say it clearly."
         }
     }
 }
@@ -273,11 +274,48 @@ final class DictionaryPronunciationRecorder {
 
     @ObservationIgnored private var recorder: AVAudioRecorder?
     @ObservationIgnored private var activeFileURL: URL?
+    @ObservationIgnored private var recordingStartedAt: Date?
+    @ObservationIgnored private var activeCapture: (targetTerm: String, engine: TranscriptionEngine, languageCode: String, onCapturedAlias: @MainActor (String) -> Void)?
     @ObservationIgnored private var autoStopTask: Task<Void, Never>?
     @ObservationIgnored private var transcribeTask: Task<Void, Never>?
 
+    private static let minimumHoldDuration: TimeInterval = 0.25
+
     var isBusy: Bool {
         phase != .idle
+    }
+
+    func beginHoldToRecord(
+        targetTerm: String,
+        engine: TranscriptionEngine,
+        languageCode: String,
+        onCapturedAlias: @escaping @MainActor (String) -> Void
+    ) {
+        guard phase == .idle else { return }
+        startRecording(
+            targetTerm: targetTerm,
+            engine: engine,
+            languageCode: languageCode,
+            onCapturedAlias: onCapturedAlias
+        )
+    }
+
+    func endHoldToRecord() {
+        guard phase == .recording, let capture = activeCapture else { return }
+        let elapsed = recordingStartedAt.map { Date().timeIntervalSince($0) } ?? 0
+        if elapsed < Self.minimumHoldDuration {
+            cancelRecordingOnly()
+            feedbackMessage = "Press and hold while saying the word, then let go."
+            feedbackIsError = false
+            return
+        }
+        UIImpactFeedbackGenerator(style: .soft).impactOccurred()
+        stopAndTranscribe(
+            targetTerm: capture.targetTerm,
+            engine: capture.engine,
+            languageCode: capture.languageCode,
+            onCapturedAlias: capture.onCapturedAlias
+        )
     }
 
     func toggleRecording(
@@ -307,10 +345,17 @@ final class DictionaryPronunciationRecorder {
     }
 
     func cancel() {
-        autoStopTask?.cancel()
-        autoStopTask = nil
+        cancelRecordingOnly()
         transcribeTask?.cancel()
         transcribeTask = nil
+        phase = .idle
+    }
+
+    private func cancelRecordingOnly() {
+        autoStopTask?.cancel()
+        autoStopTask = nil
+        recordingStartedAt = nil
+        activeCapture = nil
         recorder?.stop()
         recorder = nil
         if let url = activeFileURL {
@@ -318,7 +363,9 @@ final class DictionaryPronunciationRecorder {
             activeFileURL = nil
         }
         try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
-        phase = .idle
+        if phase == .recording {
+            phase = .idle
+        }
     }
 
     private func startRecording(
@@ -336,61 +383,78 @@ final class DictionaryPronunciationRecorder {
             return
         }
 
-        Task { @MainActor [weak self] in
-            guard let self else { return }
-            let granted = await AVAudioApplication.requestRecordPermission()
-            guard granted else {
-                self.feedbackMessage = DictionaryPronunciationError.microphoneDenied.errorDescription
-                self.feedbackIsError = true
-                return
+        switch AVAudioApplication.shared.recordPermission {
+        case .denied:
+            feedbackMessage = DictionaryPronunciationError.microphoneDenied.errorDescription
+            feedbackIsError = true
+            return
+        case .undetermined:
+            Task { @MainActor [weak self] in
+                let granted = await AVAudioApplication.requestRecordPermission()
+                guard let self else { return }
+                if granted {
+                    self.feedbackMessage = "Microphone ready — press and hold to record."
+                    self.feedbackIsError = false
+                } else {
+                    self.feedbackMessage = DictionaryPronunciationError.microphoneDenied.errorDescription
+                    self.feedbackIsError = true
+                }
             }
+            return
+        case .granted:
+            break
+        @unknown default:
+            break
+        }
 
-            do {
-                let session = AVAudioSession.sharedInstance()
-                try session.setCategory(
-                    .playAndRecord,
-                    mode: .measurement,
-                    options: [.defaultToSpeaker, .allowBluetoothHFP]
+        do {
+            let session = AVAudioSession.sharedInstance()
+            try session.setCategory(
+                .playAndRecord,
+                mode: .measurement,
+                options: [.defaultToSpeaker, .allowBluetoothHFP]
+            )
+            try session.setActive(true)
+
+            let wavURL = FileManager.default.temporaryDirectory
+                .appendingPathComponent("dict-pronunciation-\(UUID().uuidString).wav")
+            let settings: [String: Any] = [
+                AVFormatIDKey: Int(kAudioFormatLinearPCM),
+                AVSampleRateKey: 16_000.0,
+                AVNumberOfChannelsKey: 1,
+                AVLinearPCMBitDepthKey: 16,
+                AVLinearPCMIsFloatKey: false,
+                AVLinearPCMIsBigEndianKey: false,
+            ]
+            let rec = try AVAudioRecorder(url: wavURL, settings: settings)
+            rec.prepareToRecord()
+            guard rec.record() else {
+                try? FileManager.default.removeItem(at: wavURL)
+                throw DictionaryPronunciationError.recorderFailed
+            }
+            self.recorder = rec
+            self.activeFileURL = wavURL
+            self.recordingStartedAt = Date()
+            self.activeCapture = (targetTerm, engine, languageCode, onCapturedAlias)
+            self.phase = .recording
+            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+
+            // Auto-stop after 5 seconds so users never capture a huge clip for a single word.
+            self.autoStopTask?.cancel()
+            self.autoStopTask = Task { @MainActor [weak self] in
+                try? await Task.sleep(for: .seconds(5))
+                guard let self, !Task.isCancelled, self.phase == .recording else { return }
+                self.stopAndTranscribe(
+                    targetTerm: targetTerm,
+                    engine: engine,
+                    languageCode: languageCode,
+                    onCapturedAlias: onCapturedAlias
                 )
-                try session.setActive(true)
-
-                let wavURL = FileManager.default.temporaryDirectory
-                    .appendingPathComponent("dict-pronunciation-\(UUID().uuidString).wav")
-                let settings: [String: Any] = [
-                    AVFormatIDKey: Int(kAudioFormatLinearPCM),
-                    AVSampleRateKey: 16_000.0,
-                    AVNumberOfChannelsKey: 1,
-                    AVLinearPCMBitDepthKey: 16,
-                    AVLinearPCMIsFloatKey: false,
-                    AVLinearPCMIsBigEndianKey: false,
-                ]
-                let rec = try AVAudioRecorder(url: wavURL, settings: settings)
-                rec.prepareToRecord()
-                guard rec.record() else {
-                    try? FileManager.default.removeItem(at: wavURL)
-                    throw DictionaryPronunciationError.recorderFailed
-                }
-                self.recorder = rec
-                self.activeFileURL = wavURL
-                self.phase = .recording
-
-                // Auto-stop after 5 seconds so users never forget it's recording a single word.
-                self.autoStopTask?.cancel()
-                self.autoStopTask = Task { @MainActor [weak self] in
-                    try? await Task.sleep(for: .seconds(5))
-                    guard let self, !Task.isCancelled, self.phase == .recording else { return }
-                    self.stopAndTranscribe(
-                        targetTerm: targetTerm,
-                        engine: engine,
-                        languageCode: languageCode,
-                        onCapturedAlias: onCapturedAlias
-                    )
-                }
-            } catch {
-                self.feedbackMessage = error.localizedDescription
-                self.feedbackIsError = true
-                self.phase = .idle
             }
+        } catch {
+            self.feedbackMessage = error.localizedDescription
+            self.feedbackIsError = true
+            self.phase = .idle
         }
     }
 
@@ -402,6 +466,8 @@ final class DictionaryPronunciationRecorder {
     ) {
         autoStopTask?.cancel()
         autoStopTask = nil
+        recordingStartedAt = nil
+        activeCapture = nil
         recorder?.stop()
         recorder = nil
         try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)

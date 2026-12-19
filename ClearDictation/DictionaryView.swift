@@ -435,6 +435,7 @@ private struct DictionaryEditorSheet: View {
     @State private var pronunciationAliases: [String]
     @State private var recorder = DictionaryPronunciationRecorder()
     @State private var pronunciationWarmup = CompanionPronunciationWarmup.shared
+    @GestureState private var isPressingMic = false
 
     init(
         title: String,
@@ -554,7 +555,104 @@ private struct DictionaryEditorSheet: View {
                         PlainDivider()
                     }
 
-                    Button {
+                    HStack(spacing: 12) {
+                        ZStack {
+                            Circle()
+                                .fill(recorder.phase == .recording ? AppTheme.danger : AppTheme.layer01)
+                                .frame(width: 38, height: 38)
+                            if recorder.phase == .transcribing {
+                                ProgressView()
+                                    .controlSize(.small)
+                            } else {
+                                Image(systemName: "mic.fill")
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(recorder.phase == .recording ? Color.white : AppTheme.textBase)
+                            }
+                        }
+                        .scaleEffect(recorder.phase == .recording ? 1.06 : 1.0)
+                        .animation(.easeOut(duration: 0.14), value: recorder.phase == .recording)
+                        .accessibilityHidden(true)
+
+                        VStack(alignment: .leading, spacing: 2) {
+                            if recorder.phase == .transcribing,
+                               pronunciationWarmup.isWarmingUp,
+                               let warmupStart = pronunciationWarmup.warmupStartedAt {
+                                TimelineView(.periodic(from: warmupStart, by: 1.0)) { context in
+                                    let elapsed = max(0, Int(context.date.timeIntervalSince(warmupStart)))
+                                    let showOneTime = pronunciationWarmup.isColdCompiling || elapsed >= 2
+                                    Text(showOneTime ? "Preparing Cohere Nano (one-time)…" : micPrimaryLabel)
+                                        .font(.subheadline.weight(.semibold))
+                                        .foregroundStyle(AppTheme.textBase)
+                                    Text(
+                                        showOneTime
+                                            ? (elapsed >= 1 ? "Optimizing speech model on device… \(elapsed)s" : "Optimizing speech model on device…")
+                                            : micSecondaryLabel
+                                    )
+                                        .font(.caption)
+                                        .monospacedDigit()
+                                        .foregroundStyle(AppTheme.textMuted)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                }
+                            } else if recorder.phase == .idle,
+                                      pronunciationWarmup.isColdCompiling,
+                                      let warmupStart = pronunciationWarmup.warmupStartedAt {
+                                Text(micPrimaryLabel)
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(AppTheme.textBase)
+                                TimelineView(.periodic(from: warmupStart, by: 1.0)) { context in
+                                    let elapsed = max(0, Int(context.date.timeIntervalSince(warmupStart)))
+                                    Text(elapsed >= 1 ? "Preparing Cohere Nano (one-time)… \(elapsed)s" : "Preparing Cohere Nano (one-time)…")
+                                        .font(.caption)
+                                        .monospacedDigit()
+                                        .foregroundStyle(AppTheme.textMuted)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                }
+                            } else {
+                                Text(micPrimaryLabel)
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(recorder.phase == .recording ? AppTheme.danger : AppTheme.textBase)
+                                Text(micSecondaryLabel)
+                                    .font(.caption)
+                                    .foregroundStyle(AppTheme.textMuted)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                        }
+                        Spacer(minLength: 8)
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 12)
+                    .background(isPressingMic && recorder.phase != .transcribing ? AppTheme.layer01.opacity(0.45) : Color.clear)
+                    .contentShape(Rectangle())
+                    .highPriorityGesture(
+                        DragGesture(minimumDistance: 0)
+                            .updating($isPressingMic) { _, pressing, _ in
+                                pressing = true
+                            }
+                    )
+                    .onChange(of: isPressingMic) { _, pressed in
+                        guard recorder.phase != .transcribing else { return }
+                        if pressed {
+                            focusedField = nil
+                            recorder.beginHoldToRecord(
+                                targetTerm: term,
+                                engine: transcriptionEngine,
+                                languageCode: languageCode
+                            ) { alias in
+                                let key = LocalCleanupSpanRetriever.cleanAlnum(alias)
+                                if !pronunciationAliases.contains(where: { LocalCleanupSpanRetriever.cleanAlnum($0) == key }) {
+                                    pronunciationAliases.append(alias)
+                                }
+                            }
+                        } else {
+                            recorder.endHoldToRecord()
+                        }
+                    }
+                    .allowsHitTesting(recorder.phase != .transcribing)
+                    .accessibilityElement(children: .combine)
+                    .accessibilityAddTraits(.isButton)
+                    .accessibilityLabel(micPrimaryLabel)
+                    .accessibilityHint("Press and hold while speaking, then release")
+                    .accessibilityAction {
                         focusedField = nil
                         recorder.toggleRecording(
                             targetTerm: term,
@@ -566,76 +664,7 @@ private struct DictionaryEditorSheet: View {
                                 pronunciationAliases.append(alias)
                             }
                         }
-                    } label: {
-                        HStack(spacing: 12) {
-                            ZStack {
-                                Circle()
-                                    .fill(recorder.phase == .recording ? AppTheme.danger : AppTheme.layer01)
-                                    .frame(width: 38, height: 38)
-                                if recorder.phase == .transcribing {
-                                    ProgressView()
-                                        .controlSize(.small)
-                                } else {
-                                    Image(systemName: recorder.phase == .recording ? "stop.fill" : "mic.fill")
-                                        .font(.subheadline.weight(.semibold))
-                                        .foregroundStyle(recorder.phase == .recording ? Color.white : AppTheme.textBase)
-                                }
-                            }
-                            .accessibilityHidden(true)
-
-                            VStack(alignment: .leading, spacing: 2) {
-                                if recorder.phase == .transcribing,
-                                   pronunciationWarmup.isWarmingUp,
-                                   let warmupStart = pronunciationWarmup.warmupStartedAt {
-                                    TimelineView(.periodic(from: warmupStart, by: 1.0)) { context in
-                                        let elapsed = max(0, Int(context.date.timeIntervalSince(warmupStart)))
-                                        let showOneTime = pronunciationWarmup.isColdCompiling || elapsed >= 2
-                                        Text(showOneTime ? "Preparing Cohere Nano (one-time)…" : micPrimaryLabel)
-                                            .font(.subheadline.weight(.semibold))
-                                            .foregroundStyle(AppTheme.textBase)
-                                        Text(
-                                            showOneTime
-                                                ? (elapsed >= 1 ? "Optimizing speech model on device… \(elapsed)s" : "Optimizing speech model on device…")
-                                                : micSecondaryLabel
-                                        )
-                                            .font(.caption)
-                                            .monospacedDigit()
-                                            .foregroundStyle(AppTheme.textMuted)
-                                            .fixedSize(horizontal: false, vertical: true)
-                                    }
-                                } else if recorder.phase == .idle,
-                                          pronunciationWarmup.isColdCompiling,
-                                          let warmupStart = pronunciationWarmup.warmupStartedAt {
-                                    Text(micPrimaryLabel)
-                                        .font(.subheadline.weight(.semibold))
-                                        .foregroundStyle(AppTheme.textBase)
-                                    TimelineView(.periodic(from: warmupStart, by: 1.0)) { context in
-                                        let elapsed = max(0, Int(context.date.timeIntervalSince(warmupStart)))
-                                        Text(elapsed >= 1 ? "Preparing Cohere Nano (one-time)… \(elapsed)s" : "Preparing Cohere Nano (one-time)…")
-                                            .font(.caption)
-                                            .monospacedDigit()
-                                            .foregroundStyle(AppTheme.textMuted)
-                                            .fixedSize(horizontal: false, vertical: true)
-                                    }
-                                } else {
-                                    Text(micPrimaryLabel)
-                                        .font(.subheadline.weight(.semibold))
-                                        .foregroundStyle(recorder.phase == .recording ? AppTheme.danger : AppTheme.textBase)
-                                    Text(micSecondaryLabel)
-                                        .font(.caption)
-                                        .foregroundStyle(AppTheme.textMuted)
-                                        .fixedSize(horizontal: false, vertical: true)
-                                }
-                            }
-                            Spacer(minLength: 8)
-                        }
-                        .padding(.horizontal, 16)
-                        .padding(.vertical, 12)
-                        .contentShape(Rectangle())
                     }
-                    .buttonStyle(PlainRowButtonStyle())
-                    .disabled(recorder.phase == .transcribing)
-                    .accessibilityLabel(micPrimaryLabel)
 
                     if let feedback = recorder.feedbackMessage {
                         PlainDivider()
@@ -677,22 +706,22 @@ private struct DictionaryEditorSheet: View {
     private var micPrimaryLabel: String {
         switch recorder.phase {
         case .recording:
-            "Listening… Tap to stop"
+            "Listening… Release when done"
         case .transcribing:
             "Listening to how speech hears it…"
         case .idle:
-            pronunciationAliases.isEmpty ? "Tap mic and say it once" : "Record another pronunciation"
+            pronunciationAliases.isEmpty ? "Hold to record" : "Hold to record another"
         }
     }
 
     private var micSecondaryLabel: String {
         switch recorder.phase {
         case .recording:
-            "Say the word clearly once"
+            "Say the word clearly, then let go"
         case .transcribing:
             "Checking how \(transcriptionEngine.shortName) transcribes your voice"
         case .idle:
-            "Captures the exact spelling \(transcriptionEngine.shortName) hears from your voice"
+            "Press and hold while saying it once — captures what \(transcriptionEngine.shortName) hears"
         }
     }
 }
