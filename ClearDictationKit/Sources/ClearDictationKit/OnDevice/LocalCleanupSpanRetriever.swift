@@ -1019,7 +1019,7 @@ public enum LocalCleanupSpanRetriever {
                             bestScore = 48
                             reason = "phonetic_d2"
                         }
-                    } else if tClean.count >= 5 && cDist <= 2 {
+                    } else if min(tClean.count, sp.clean.count) >= 5 && cDist <= 2 {
                         if 55 > bestScore {
                             bestScore = 55
                             reason = "char_d2"

@@ -69,7 +69,7 @@ public final class LocalCleanupRuntime: @unchecked Sendable {
     static let maxConsecutiveRepeat = 16
     static let maxNGramRepeatCount = 6
     private static let maskNegInf = Float16(-10_000.0)
-    private static let maxSingleChunkTranscriptTokens = 145
+    private static let maxSingleChunkTranscriptTokens = 100
 
     private struct BundleMetadata: Decodable {
         let prefillChunkLen: Int?
@@ -207,9 +207,9 @@ public final class LocalCleanupRuntime: @unchecked Sendable {
             )
         }
 
-        // Long dictation (> ~110 words): split cleanly at sentence boundaries so each window stays
-        // comfortably inside the 512-token ANE context limit without truncating the tail.
-        let chunks = Self.splitLongTranscript(trimmedRaw, tokenizer: tokenizer, maxTokensPerChunk: 125)
+        // Long dictation (> ~75 words): split cleanly at sentence boundaries so each window keeps
+        // the full contextual dictionary comfortably inside the 512-token ANE context limit.
+        let chunks = Self.splitLongTranscript(trimmedRaw, tokenizer: tokenizer, maxTokensPerChunk: 85)
         var cleanedParts: [String] = []
         cleanedParts.reserveCapacity(chunks.count)
         for (idx, chunk) in chunks.enumerated() {
@@ -244,6 +244,15 @@ public final class LocalCleanupRuntime: @unchecked Sendable {
         return cleanedParts.joined(separator: " ")
     }
 
+    private func startSlot(forPromptCount count: Int) -> Int {
+        if supportsChunkedPrefill && count > 1 {
+            let prefixCount = count - 1
+            let numChunks = (prefixCount + prefillChunkLen - 1) / prefillChunkLen
+            return numChunks * prefillChunkLen + 1
+        }
+        return count
+    }
+
     private func cleanSingleChunk(
         rawTranscript: String,
         config: DictationConfig,
@@ -251,21 +260,16 @@ public final class LocalCleanupRuntime: @unchecked Sendable {
         onPartialText: (@Sendable (String) -> Void)?
     ) throws -> String {
         let transcriptTokens = tokenizer.encode(rawTranscript).count
-        let desiredOutputBudget = min(200, max(64, transcriptTokens * 2 + 32))
+        // Cleaned dictation is roughly 0.9x-1.25x raw token length; reserve realistic headroom
+        // instead of starving <dict> on 50-90 word dictations.
+        let desiredOutputBudget = min(160, max(48, (transcriptTokens * 5) / 4 + 24))
         let (promptIDs, retrievedCandidates) = buildFittingPromptIDs(
             rawTranscript: rawTranscript,
             config: config,
             cursorContext: cursorContext,
             desiredOutputBudget: desiredOutputBudget
         )
-        let startSlot: Int
-        if supportsChunkedPrefill && promptIDs.count > 1 {
-            let prefixCount = promptIDs.count - 1
-            let numChunks = (prefixCount + prefillChunkLen - 1) / prefillChunkLen
-            startSlot = numChunks * prefillChunkLen + 1
-        } else {
-            startSlot = promptIDs.count
-        }
+        let startSlot = self.startSlot(forPromptCount: promptIDs.count)
         guard !promptIDs.isEmpty, startSlot < Self.maxSeqLen - 4 else {
             return rawTranscript
         }
@@ -304,24 +308,31 @@ public final class LocalCleanupRuntime: @unchecked Sendable {
         cursorContext: CursorContext?,
         desiredOutputBudget: Int
     ) -> (ids: [Int32], candidates: [LocalCleanupSpanRetriever.Candidate]) {
-        let prefillReserve = supportsChunkedPrefill ? prefillChunkLen : 0
-        let maxPromptTokens = Self.maxSeqLen - min(desiredOutputBudget, 180) - prefillReserve
-        let attempts: [(dictCap: Int, snipCap: Int, includeCursor: Bool)] = [
-            (LocalCleanupPromptBuilder.defaultMaxDictEntries, LocalCleanupPromptBuilder.defaultMaxSnippets, true),
-            (8, 6, true),
-            (4, 4, false),
-            (0, 0, false),
+        let attempts: [(dictCap: Int, snipCap: Int, includeCursor: Bool, onlyDifferingDict: Bool)] = [
+            (LocalCleanupPromptBuilder.defaultMaxDictEntries, LocalCleanupPromptBuilder.defaultMaxSnippets, true, false),
+            (LocalCleanupPromptBuilder.defaultMaxDictEntries, LocalCleanupPromptBuilder.defaultMaxSnippets, true, true),
+            (8, 6, true, true),
+            (4, 4, false, true),
+            (0, 0, false, true),
         ]
         var lastIDs: [Int32] = []
         var lastCandidates: [LocalCleanupSpanRetriever.Candidate] = []
         for attempt in attempts {
             let candidates: [LocalCleanupSpanRetriever.Candidate]
             if promptContract == .spanDirect && attempt.dictCap > 0 {
-                candidates = LocalCleanupSpanRetriever.retrieveCandidates(
+                let rawCands = LocalCleanupSpanRetriever.retrieveCandidates(
                     vocabulary: config.effectiveVocabulary,
                     transcript: rawTranscript,
                     maxTotal: min(attempt.dictCap, 12)
                 )
+                if attempt.onlyDifferingDict {
+                    // Preserve candidates where the spoken text actually differs from the target
+                    // spelling (e.g. "Fuses" => Fusus) before dropping exact already-spelled terms.
+                    let diff = rawCands.filter { $0.span != $0.term }
+                    candidates = diff.isEmpty ? rawCands : diff
+                } else {
+                    candidates = rawCands
+                }
             } else {
                 candidates = []
             }
@@ -338,11 +349,12 @@ public final class LocalCleanupRuntime: @unchecked Sendable {
             let ids = tokenizer.encode(prompt)
             lastIDs = ids
             lastCandidates = candidates
-            if ids.count <= maxPromptTokens {
+            let slot = self.startSlot(forPromptCount: ids.count)
+            if slot + desiredOutputBudget <= Self.maxSeqLen {
                 return (ids, candidates)
             }
         }
-        let hardLimit = Self.maxSeqLen - 16 - prefillReserve
+        let hardLimit = Self.maxSeqLen - 16 - (supportsChunkedPrefill ? prefillChunkLen : 0)
         if lastIDs.count >= hardLimit {
             return (Array(lastIDs.suffix(hardLimit)), lastCandidates)
         }

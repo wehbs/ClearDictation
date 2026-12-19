@@ -823,11 +823,27 @@ struct LocalCleanupTests {
         #expect(surnameOut.contains("Shamir Wehbe"))
         #expect(!surnameOut.contains("@"))
 
-        // 6. Spoken emails discriminated cleanly by domain
+        // 6. Spoken emails discriminated cleanly by domain (including literal ".com" & fused spans)
         let gmailOut = try runtime.clean(rawTranscript: "Shamir Webby at gmail dot com.", config: realCfg)
         #expect(gmailOut == "shamirwehbe@gmail.com")
         let meOut = try runtime.clean(rawTranscript: "Shamir Webby at me dot com.", config: realCfg)
         #expect(meOut == "shamirwehbe@me.com")
+        let meLiteralOut = try runtime.clean(rawTranscript: "Send the contract to shamirwebby at me.com.", config: realCfg)
+        #expect(meLiteralOut.contains("shamirwehbe@me.com"))
+
+        // 7. Long 70-word Polished dictation with custom instructions preserves differing dict entries ("Fuses" -> "Fusus")
+        var workCfg = realCfg
+        workCfg.style = .polishedEmail
+        workCfg.customInstructions = "when i speak a number, it should be a number. for example, (three = 3)"
+        workCfg.vocabulary["Axon"] = "the company that i work for"
+        workCfg.vocabulary["Axon Body"] = "the body camera that we sell (has different numbered versions (‘3’, ‘4’, etc)"
+        workCfg.vocabulary["Fusus"] = "The real time crime platform by Axon"
+        let longWorkOut = try runtime.clean(
+            rawTranscript: "So we did go to the council meeting. I think it went pretty well. It sounds like they're going to end up purchasing Axon Body 4 because it seems to be better than Axon Body 3 for them. But we were trying to position Fusus, but the councilmen and councilwomen were a little concerned that the community might not. Be okay with how Fuses works and the feature sets that it offers.",
+            config: workCfg
+        )
+        #expect(longWorkOut.contains("Fusus works"))
+        #expect(!longWorkOut.contains("Fuses"))
         #endif
     }
 
