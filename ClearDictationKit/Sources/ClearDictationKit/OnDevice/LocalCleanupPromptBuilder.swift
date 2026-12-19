@@ -148,7 +148,9 @@ public enum LocalCleanupPromptBuilder {
     }
 
     /// Ranks and caps dictionary entries by phonetic + lexical similarity against single tokens
-    /// and fused 2-word / 3-word spans (so `"oh so"` -> `Oso`, `"test flight"` -> `TestFlight`).
+    /// and fused 2-word / 3-word spans (so `"oh so"` -> `Oso`, `"test flight"` -> `TestFlight`,
+    /// compound emails like `shamirwehbe@gmail.com` match spoken name/domain parts, and clue
+    /// pronunciation hints like `(sounds like ‘also’)` match spoken `"also"`).
     public static func selectRelevantDictionary(
         vocabulary: [String: String],
         transcript: String,
@@ -173,6 +175,7 @@ public enum LocalCleanupPromptBuilder {
         let spanSet = Set(spans)
         let nonEmptyKeySet = Set(spans.map(phoneticKey).filter { !$0.isEmpty })
         let prefixSpans = spans.filter { $0.count >= 3 }
+        let containmentSpans = words.filter { $0.count >= 3 }
 
         var scored: [(score: Int, term: String, clue: String)] = []
         scored.reserveCapacity(vocabulary.count)
@@ -208,6 +211,51 @@ public enum LocalCleanupPromptBuilder {
                     score += 15
                 }
             }
+
+            // Compound term matching (emails like `shamirwehbe@gmail.com`, URLs, multi-word names).
+            let components = compoundComponents(of: term)
+            if components.count > 1 || term.contains("@") || term.contains(".") || term.contains("/") {
+                var componentHits = 0
+                for comp in components where comp.count >= 2 {
+                    if spanSet.contains(comp) {
+                        score += 55
+                        componentHits += 1
+                    } else {
+                        let cKey = phoneticKey(comp)
+                        if !cKey.isEmpty && nonEmptyKeySet.contains(cKey) {
+                            score += 40
+                            componentHits += 1
+                        }
+                    }
+                }
+                // Substring containment inside glued email local-parts (e.g. "shamir" in "shamirwehbe").
+                if tClean.count >= 6 {
+                    var seenSubstrings = Set<String>()
+                    for word in containmentSpans where tClean.contains(word) && seenSubstrings.insert(word).inserted {
+                        score += 35
+                    }
+                }
+                if componentHits >= 2 {
+                    score += 25
+                }
+            }
+
+            // Pronunciation hint matching inside clues (e.g. "my dog's name (sounds like ‘also’)").
+            let hints = pronunciationHints(in: clue)
+            if !hints.isEmpty {
+                for hint in hints {
+                    if spanSet.contains(hint) {
+                        score += 75
+                        break
+                    }
+                    let hKey = phoneticKey(hint)
+                    if !hKey.isEmpty && nonEmptyKeySet.contains(hKey) {
+                        score += 60
+                        break
+                    }
+                }
+            }
+
             scored.append((score, term, clue))
         }
 
@@ -450,5 +498,100 @@ public enum LocalCleanupPromptBuilder {
             words.append(current)
         }
         return words
+    }
+
+    /// Splits a dictionary term on delimiters (`@`, `.`, `-`, `_`, `/`, whitespace) and camelCase
+    /// transitions so compound terms like `shamirwehbe@gmail.com` or `TestFlight` match sub-parts.
+    private static func compoundComponents(of term: String) -> [String] {
+        var splitOnCase = ""
+        splitOnCase.reserveCapacity(term.utf8.count + 8)
+        var prevWasLower = false
+        for ch in term {
+            if ch.isUppercase && prevWasLower {
+                splitOnCase.append(" ")
+            }
+            splitOnCase.append(ch)
+            prevWasLower = ch.isLowercase
+        }
+        let folded = foldASCII(splitOnCase)
+        let rawParts = alphanumericWords(in: folded)
+        var unique: [String] = []
+        var seen = Set<String>()
+        for part in rawParts where part.count >= 2 && seen.insert(part).inserted {
+            unique.append(part)
+        }
+        return unique
+    }
+
+    /// Extracts spoken pronunciation hints from user clues such as
+    /// `"my dog's name (sounds like ‘also’)"` or `"pronounced like see ya"`.
+    private static func pronunciationHints(in clue: String) -> [String] {
+        guard !clue.isEmpty else { return [] }
+        let normalized = clue
+            .replacingOccurrences(of: "\u{2018}", with: "'")
+            .replacingOccurrences(of: "\u{2019}", with: "'")
+            .replacingOccurrences(of: "\u{201C}", with: "\"")
+            .replacingOccurrences(of: "\u{201D}", with: "\"")
+        let lower = normalized.lowercased()
+        let markers = [
+            "sounds like ",
+            "pronounced like ",
+            "pronounced as ",
+            "pronounced ",
+            "rhymes with ",
+            "heard as ",
+        ]
+        var tailStart: String.Index?
+        for marker in markers {
+            if let range = lower.range(of: marker) {
+                if tailStart == nil || range.upperBound < tailStart! {
+                    tailStart = range.upperBound
+                }
+            }
+        }
+        guard let startIdx = tailStart else { return [] }
+        let tail = String(lower[startIdx...])
+
+        var hints: [String] = []
+        // Extract quoted spans AFTER the cue marker so possessives like "my dog's" never interfere.
+        for quote: Character in ["'", "\""] {
+            var idx = tail.startIndex
+            while let open = tail[idx...].firstIndex(of: quote) {
+                let afterOpen = tail.index(after: open)
+                guard afterOpen < tail.endIndex,
+                      let close = tail[afterOpen...].firstIndex(of: quote) else { break }
+                let inside = String(tail[afterOpen..<close])
+                let foldedWords = alphanumericWords(in: foldASCII(inside))
+                if !foldedWords.isEmpty {
+                    let fused = foldedWords.joined()
+                    if fused.count >= 2 {
+                        hints.append(fused)
+                    }
+                    if foldedWords.count > 1 {
+                        hints.append(contentsOf: foldedWords.filter { $0.count >= 2 })
+                    }
+                }
+                idx = tail.index(after: close)
+            }
+        }
+        if !hints.isEmpty {
+            return hints
+        }
+        // Fallback when user wrote `(sounds like also)` without quotes.
+        let unquoted = tail
+            .split(whereSeparator: { $0 == ")" || $0 == "," || $0 == ";" || $0 == "." })
+            .first
+            .map(String.init) ?? ""
+        let words = alphanumericWords(in: foldASCII(unquoted)).prefix(3)
+        if !words.isEmpty {
+            let fused = words.joined()
+            if fused.count >= 2 {
+                hints.append(fused)
+            }
+            if words.count > 1 {
+                hints.append(contentsOf: words.filter { $0.count >= 2 })
+            }
+        }
+        return hints
     }
 }

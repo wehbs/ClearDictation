@@ -4,9 +4,13 @@ import Testing
 
 @Suite("LocalCleanup (Prompt, Tokenizer, Store, Pipeline)")
 struct LocalCleanupTests {
-    private static let localExportURL = URL(
-        fileURLWithPath: "/Users/shamirwehbe/Developer/ml/cleardictation-model/exports/en50k_lfm3_1.7b_hillclimb_qat_mixed_8_4"
-    )
+    private static let localExportURL: URL = {
+        let v2 = URL(fileURLWithPath: "/Users/shamirwehbe/Developer/ml/cleardictation-model/exports/v2_lfm3_1.7b_mixed_8_4_fast")
+        if FileManager.default.fileExists(atPath: v2.path) {
+            return v2
+        }
+        return URL(fileURLWithPath: "/Users/shamirwehbe/Developer/ml/cleardictation-model/exports/en50k_lfm3_1.7b_hillclimb_qat_mixed_8_4")
+    }()
 
     // MARK: - Prompt Builder & Phonetic Dictionary Ranking
 
@@ -44,6 +48,50 @@ struct LocalCleanupTests {
         )
         let terms = Set(ranked.map(\.term))
         #expect(terms == Set(["Tai", "Oso", "TestFlight"]))
+    }
+
+    @Test("selectRelevantDictionary ranks compound emails and clue pronunciation hints ahead of distractors")
+    func compoundEmailAndPronunciationHintRanking() {
+        var vocab: [String: String] = [
+            "Astrid": "my daughter's name",
+            "Conor": "my son's name",
+            "Oso": "my dog's name (sounds like ‘also’)",
+            "Shamir": "my name",
+            "Sophie": "my wife’s name",
+            "Wehbe": "my family last name",
+            "shamirwehbe@gmail.com": "my email address",
+            "shamirwehbe@me.com": "my email address",
+        ]
+        for i in 0..<18 {
+            vocab["DistractorTerm\(i)"] = "unrelated term \(i)"
+        }
+
+        // Email dictation: shamirwehbe@gmail.com must beat shamirwehbe@me.com and all distractors.
+        let emailRanked = LocalCleanupPromptBuilder.selectRelevantDictionary(
+            vocabulary: vocab,
+            transcript: "Shamir Webby at gmail dot com.",
+            maxEntries: 5
+        )
+        #expect(emailRanked.first?.term == "shamirwehbe@gmail.com")
+        let topEmailTerms = Set(emailRanked.map(\.term))
+        #expect(topEmailTerms.contains("Shamir"))
+        #expect(topEmailTerms.contains("Wehbe"))
+
+        // Second email: shamirwehbe@me.com must beat shamirwehbe@gmail.com.
+        let meRanked = LocalCleanupPromptBuilder.selectRelevantDictionary(
+            vocabulary: vocab,
+            transcript: "send it to shamir webby at me dot com",
+            maxEntries: 5
+        )
+        #expect(meRanked.first?.term == "shamirwehbe@me.com")
+
+        // Clue pronunciation hint: "(sounds like ‘also’)" matches spoken "also".
+        let osoRanked = LocalCleanupPromptBuilder.selectRelevantDictionary(
+            vocabulary: vocab,
+            transcript: "can you take also for a walk before dinner",
+            maxEntries: 3
+        )
+        #expect(osoRanked.first?.term == "Oso")
     }
 
     @Test("renderChatPrompt matches exact LFM3 non-thinking template and escapes protected XML tags")
@@ -290,6 +338,27 @@ struct LocalCleanupTests {
         #expect(LocalCleanupModelStore.installed(in: installedDir) == nil)
     }
 
+    @Test("LocalCleanupInstaller.removeLegacyVersions reclaims clear-local-v1 without touching clear-local-v2")
+    func legacyVersionCleanup() throws {
+        let fm = FileManager.default
+        let tempRoot = fm.temporaryDirectory.appendingPathComponent("local-cleanup-legacy-\(UUID().uuidString)", isDirectory: true)
+        defer { try? fm.removeItem(at: tempRoot) }
+
+        let v1Dir = tempRoot.appendingPathComponent("clear-local-v1", isDirectory: true)
+        let v1Partial = tempRoot.appendingPathComponent("ClearDictationLocal-v1-mixed84.zip.partial")
+        let v2Dir = tempRoot.appendingPathComponent(LocalCleanupModelStore.folderName, isDirectory: true)
+        try fm.createDirectory(at: v1Dir, withIntermediateDirectories: true)
+        try fm.createDirectory(at: v2Dir, withIntermediateDirectories: true)
+        try Data("old".utf8).write(to: v1Dir.appendingPathComponent("weights.bin"))
+        try Data("part".utf8).write(to: v1Partial)
+        try Data("new".utf8).write(to: v2Dir.appendingPathComponent("meta.json"))
+
+        LocalCleanupInstaller.removeLegacyVersions(in: tempRoot)
+        #expect(!fm.fileExists(atPath: v1Dir.path))
+        #expect(!fm.fileExists(atPath: v1Partial.path))
+        #expect(fm.fileExists(atPath: v2Dir.appendingPathComponent("meta.json").path))
+    }
+
     // MARK: - Live Bit-for-Bit Tokenizer & Real-ANE Model Verification (macOS local ML checkout)
 
     @Test("LocalCleanupTokenizer matches Python AutoTokenizer bit-for-bit across JSON and mmap binary cache")
@@ -412,23 +481,23 @@ struct LocalCleanupTests {
         #expect(resSwap2.contains("Bryan"))
         #expect(!resSwap2.contains("Brian"))
 
-        // Ordinary homophone stays ordinary ("oh so close").
+        // Ordinary homophone stays ordinary ("so close" / "oh so close", never "Oso").
         let ordinary = try runtime.clean(
             rawTranscript: "that game was oh so close",
             config: configA
         )
         #expect(!ordinary.contains("Oso"))
-        #expect(ordinary.lowercased().contains("oh so close"))
+        #expect(ordinary.lowercased().contains("so close"))
         #endif
     }
 
-    @Test("Release ZIP verifies SHA-256, unpacks via CohereNanoArchive, compiles mlpackage, and runs inference")
+    @Test("Release ZIP verifies SHA-256, unpacks via CohereNanoArchive, compiles mlpackage, and runs fast prefill64 inference")
     func releaseArchiveEndToEndInstall() async throws {
         #if targetEnvironment(simulator)
         return
         #else
         let zipURL = URL(
-            fileURLWithPath: "/Users/shamirwehbe/Developer/ml/cleardictation-model/exports/ClearDictationLocal-v1-mixed84.zip"
+            fileURLWithPath: "/Users/shamirwehbe/Developer/ml/cleardictation-model/exports/\(LocalCleanupModelStore.release.asset)"
         )
         guard FileManager.default.fileExists(atPath: zipURL.path),
               LocalCleanupModelStore.release.isDownloadConfigured else {
@@ -452,12 +521,35 @@ struct LocalCleanupTests {
         #expect(installed.licenses != nil)
 
         let runtime = try LocalCleanupRuntime(installed: installed)
+        #expect(runtime.supportsChunkedPrefill == true)
+        #expect(runtime.prefillChunkLen == 64)
+
         var config = DictationConfig.default
         config.provider = .localCleanup
         config.vocabulary = ["Tai": "My friend"]
+        let start = ContinuousClock.now
         let cleaned = try runtime.clean(rawTranscript: "um ask thai if he wants thai food", config: config)
+        let elapsed = ContinuousClock.now - start
         #expect(cleaned.contains("Tai"))
         #expect(cleaned.contains("Thai food"))
+        #expect(elapsed < .seconds(2))
+
+        // Zero-shot verification on spoken email & rare surname under veryCasual style.
+        var emailCfg = DictationConfig.default
+        emailCfg.provider = .localCleanup
+        emailCfg.style = .veryCasual
+        emailCfg.vocabulary = [
+            "Astrid": "my daughter's name",
+            "Conor": "my son's name",
+            "Oso": "my dog's name (sounds like ‘also’)",
+            "Shamir": "my name",
+            "Sophie": "my wife’s name",
+            "Wehbe": "my family last name",
+            "shamirwehbe@gmail.com": "my email address",
+            "shamirwehbe@me.com": "my email address",
+        ]
+        let emailOut = try runtime.clean(rawTranscript: "Shamir Webby at gmail dot com.", config: emailCfg)
+        #expect(emailOut == "shamirwehbe@gmail.com")
         #endif
     }
 

@@ -69,8 +69,13 @@ public enum LocalCleanupInstaller {
         let target = root.appendingPathComponent(LocalCleanupModelStore.folderName, isDirectory: true)
         if LocalCleanupModelStore.installed(in: target, release: release, requiresMarker: true) != nil {
             removePartial(release: release, root: root)
+            removeLegacyVersions(in: root)
             return target
         }
+
+        // Reclaim older installed versions (e.g. `clear-local-v1`, ~1.35 GB) before checking
+        // free space so upgrading on-device doesn't require double disk headroom.
+        removeLegacyVersions(in: root)
 
         let partial = partialURL(for: release, in: root)
         if let size = CohereNanoModelStore.fileSize(of: partial), size > release.bytes {
@@ -146,6 +151,7 @@ public enum LocalCleanupInstaller {
                 try fm.moveItem(at: staging, to: target)
             }
             try? fm.removeItem(at: partial)
+            removeLegacyVersions(in: root)
             LocalCleanupModelStore.clearKeyboardRuntimeWarmup()
             LocalCleanupModelStore.makeLoadGuard().reset()
             return target
@@ -276,10 +282,26 @@ public enum LocalCleanupInstaller {
         for url in [target, staging, partial] {
             try? fm.removeItem(at: url)
         }
+        removeLegacyVersions(in: root)
         LocalCleanupModelStore.clearANEPlanVerification()
         LocalCleanupModelStore.clearKeyboardRuntimeWarmup()
         LocalCleanupModelStore.makeLoadGuard().reset()
         return freed
+    }
+
+    /// Removes older installed local-cleanup versions (e.g. `clear-local-v1`) so upgrading to v2
+    /// reclaims ~1.35 GB immediately on the user's iPhone.
+    public static func removeLegacyVersions(in root: URL = LocalCleanupModelStore.modelsRoot) {
+        let fm = FileManager.default
+        for legacy in LocalCleanupModelStore.legacyFolderNames {
+            try? fm.removeItem(at: root.appendingPathComponent(legacy, isDirectory: true))
+            try? fm.removeItem(at: root.appendingPathComponent(".\(legacy).unpacking", isDirectory: true))
+        }
+        if let contents = try? fm.contentsOfDirectory(at: root, includingPropertiesForKeys: nil) {
+            for item in contents where item.lastPathComponent.hasPrefix("ClearDictationLocal-v1") {
+                try? fm.removeItem(at: item)
+            }
+        }
     }
 
     public static func fetchArchive(

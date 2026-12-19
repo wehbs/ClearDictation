@@ -387,29 +387,41 @@ final class LocalCleanupDownloadManager {
     }
 
     nonisolated private static func plansNeuralEngine(_ modelURL: URL) async -> Bool {
-        let config = MLModelConfiguration()
-        config.computeUnits = .cpuAndNeuralEngine
-        guard let plan = try? await MLComputePlan.load(contentsOf: modelURL, configuration: config),
-              case .program(let program) = plan.modelStructure else {
-            return false
-        }
-        var neural = 0.0
-        var total = 0.0
-        func walk(_ block: MLModelStructure.Program.Block) {
-            for operation in block.operations {
-                let weight = plan.estimatedCost(of: operation)?.weight ?? 0
-                total += weight
-                if case .neuralEngine = plan.deviceUsage(for: operation)?.preferred {
-                    neural += weight
-                }
-                for sub in operation.blocks {
-                    walk(sub)
+        func checkPlan(functionName: String?) async -> Bool {
+            let config = MLModelConfiguration()
+            config.computeUnits = .cpuAndNeuralEngine
+            if let functionName {
+                config.functionName = functionName
+            }
+            guard let plan = try? await MLComputePlan.load(contentsOf: modelURL, configuration: config),
+                  case .program(let program) = plan.modelStructure else {
+                return false
+            }
+            var neural = 0.0
+            var total = 0.0
+            func walk(_ block: MLModelStructure.Program.Block) {
+                for operation in block.operations {
+                    let weight = plan.estimatedCost(of: operation)?.weight ?? 0
+                    total += weight
+                    if case .neuralEngine = plan.deviceUsage(for: operation)?.preferred {
+                        neural += weight
+                    }
+                    for sub in operation.blocks {
+                        walk(sub)
+                    }
                 }
             }
+            for (_, function) in program.functions {
+                walk(function.block)
+            }
+            return total > 0 && neural >= total * 0.5
         }
-        for (_, function) in program.functions {
-            walk(function.block)
+        if await checkPlan(functionName: "decode") {
+            // Also warm the chunked `prefill` function on ANE in the companion app so the
+            // keyboard extension avoids cold E5RT compilation on its first dictation.
+            _ = await checkPlan(functionName: "prefill")
+            return true
         }
-        return total > 0 && neural >= total * 0.5
+        return await checkPlan(functionName: nil)
     }
 }

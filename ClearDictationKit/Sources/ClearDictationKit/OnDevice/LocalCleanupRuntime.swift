@@ -69,9 +69,19 @@ public final class LocalCleanupRuntime: @unchecked Sendable {
     static let maxConsecutiveRepeat = 16
     static let maxNGramRepeatCount = 6
     private static let maskNegInf = Float16(-10_000.0)
-    private static let maxSingleChunkTranscriptTokens = 165
+    private static let maxSingleChunkTranscriptTokens = 145
 
-    private let model: MLModel
+    private struct BundleMetadata: Decodable {
+        let prefillChunkLen: Int?
+
+        enum CodingKeys: String, CodingKey {
+            case prefillChunkLen = "prefill_chunk_len"
+        }
+    }
+
+    private let decodeModel: MLModel
+    private let prefillModel: MLModel?
+    public let prefillChunkLen: Int
     private let embedTokensData: Data
     private let embedScalesData: Data
     private let ropeCosFullData: Data
@@ -80,6 +90,10 @@ public final class LocalCleanupRuntime: @unchecked Sendable {
     private let ropeSinSlidingData: Data
     private let tokenizer: LocalCleanupTokenizer
     private let eosTokenIDs: Set<Int>
+
+    public var supportsChunkedPrefill: Bool {
+        prefillModel != nil && prefillChunkLen > 1
+    }
 
     public init(installed: LocalCleanupModelStore.Installed) throws {
         try Task.checkCancellation()
@@ -107,17 +121,60 @@ public final class LocalCleanupRuntime: @unchecked Sendable {
         }
         eosTokenIDs = [Int(tokenizer.imEndTokenID), Int(tokenizer.endOfTextTokenID)]
 
-        try Task.checkCancellation()
-        let config = MLModelConfiguration()
-        // Never `.all`: GPU weight copies spike dirty memory inside the keyboard extension.
-        config.computeUnits = .cpuAndNeuralEngine
-        model = try MLModel(contentsOf: installed.model, configuration: config)
+        let declaredPrefillChunk: Int
+        if let metaData = try? Data(contentsOf: installed.metadata),
+           let meta = try? JSONDecoder().decode(BundleMetadata.self, from: metaData),
+           let chunkLen = meta.prefillChunkLen,
+           chunkLen > 1 {
+            declaredPrefillChunk = chunkLen
+        } else {
+            declaredPrefillChunk = 0
+        }
 
-        guard Self.matchesShape(model, input: "hidden_states", expected: [1, 1, Self.hiddenSize]),
-              Self.matchesShape(model, input: "k_cache", expected: [Self.numAttnLayers, Self.numKVHeads, Self.maxSeqLen, Self.headDim]),
-              Self.matchesShape(model, input: "conv_states", expected: [Self.numConvLayers, Self.hiddenSize, Self.convStateWidth]) else {
+        try Task.checkCancellation()
+        let decodeConfig = MLModelConfiguration()
+        // Never `.all`: GPU weight copies spike dirty memory inside the keyboard extension.
+        decodeConfig.computeUnits = .cpuAndNeuralEngine
+        let loadedDecode: MLModel
+        if declaredPrefillChunk > 1 {
+            decodeConfig.functionName = "decode"
+            if let multiFuncDecode = try? MLModel(contentsOf: installed.model, configuration: decodeConfig) {
+                loadedDecode = multiFuncDecode
+            } else {
+                decodeConfig.functionName = nil
+                loadedDecode = try MLModel(contentsOf: installed.model, configuration: decodeConfig)
+            }
+        } else {
+            loadedDecode = try MLModel(contentsOf: installed.model, configuration: decodeConfig)
+        }
+        decodeModel = loadedDecode
+
+        guard Self.matchesShape(decodeModel, input: "hidden_states", expected: [1, 1, Self.hiddenSize]),
+              Self.matchesShape(decodeModel, input: "k_cache", expected: [Self.numAttnLayers, Self.numKVHeads, Self.maxSeqLen, Self.headDim]),
+              Self.matchesShape(decodeModel, input: "conv_states", expected: [Self.numConvLayers, Self.hiddenSize, Self.convStateWidth]) else {
             throw LocalCleanupRuntimeError.invalidModelShape
         }
+
+        var loadedPrefill: MLModel?
+        var resolvedPrefillChunk = 0
+        if declaredPrefillChunk > 1 {
+            try Task.checkCancellation()
+            let prefillConfig = MLModelConfiguration()
+            prefillConfig.computeUnits = .cpuAndNeuralEngine
+            prefillConfig.functionName = "prefill"
+            if let candidate = try? MLModel(contentsOf: installed.model, configuration: prefillConfig),
+               Self.matchesShape(candidate, input: "hidden_states", expected: [1, declaredPrefillChunk, Self.hiddenSize]),
+               Self.matchesShape(candidate, input: "k_cache", expected: [Self.numAttnLayers, Self.numKVHeads, Self.maxSeqLen, Self.headDim]),
+               Self.matchesShape(candidate, input: "conv_states", expected: [Self.numConvLayers, Self.hiddenSize, Self.convStateWidth]),
+               Self.matchesShape(candidate, input: "attn_bias_full", expected: [1, 1, declaredPrefillChunk, Self.maxSeqLen + declaredPrefillChunk]),
+               Self.matchesShape(candidate, input: "attn_bias_sliding", expected: [1, 1, declaredPrefillChunk, Self.maxSeqLen + declaredPrefillChunk]),
+               Self.matchesShape(candidate, input: "rope_cos_full", expected: [1, 1, declaredPrefillChunk, Self.headDim]) {
+                loadedPrefill = candidate
+                resolvedPrefillChunk = declaredPrefillChunk
+            }
+        }
+        prefillModel = loadedPrefill
+        prefillChunkLen = resolvedPrefillChunk
     }
 
     /// Cleans a dictated English transcript using the local 100%-ANE model, applying contextual
@@ -141,9 +198,9 @@ public final class LocalCleanupRuntime: @unchecked Sendable {
             )
         }
 
-        // Long dictation (> ~130 words): split cleanly at sentence boundaries so each window stays
+        // Long dictation (> ~110 words): split cleanly at sentence boundaries so each window stays
         // comfortably inside the 512-token ANE context limit without truncating the tail.
-        let chunks = Self.splitLongTranscript(trimmedRaw, tokenizer: tokenizer, maxTokensPerChunk: 140)
+        let chunks = Self.splitLongTranscript(trimmedRaw, tokenizer: tokenizer, maxTokensPerChunk: 125)
         var cleanedParts: [String] = []
         cleanedParts.reserveCapacity(chunks.count)
         for (idx, chunk) in chunks.enumerated() {
@@ -192,11 +249,19 @@ public final class LocalCleanupRuntime: @unchecked Sendable {
             cursorContext: cursorContext,
             desiredOutputBudget: desiredOutputBudget
         )
-        guard !promptIDs.isEmpty, promptIDs.count < Self.maxSeqLen - 4 else {
+        let startSlot: Int
+        if supportsChunkedPrefill && promptIDs.count > 1 {
+            let prefixCount = promptIDs.count - 1
+            let numChunks = (prefixCount + prefillChunkLen - 1) / prefillChunkLen
+            startSlot = numChunks * prefillChunkLen + 1
+        } else {
+            startSlot = promptIDs.count
+        }
+        guard !promptIDs.isEmpty, startSlot < Self.maxSeqLen - 4 else {
             return rawTranscript
         }
 
-        let maxNewTokens = min(Self.maxSeqLen - promptIDs.count, desiredOutputBudget)
+        let maxNewTokens = min(Self.maxSeqLen - startSlot, desiredOutputBudget)
         let generatedText = try autoreleasepool {
             try runAutoregressiveDecode(
                 promptIDs: promptIDs,
@@ -219,7 +284,8 @@ public final class LocalCleanupRuntime: @unchecked Sendable {
         cursorContext: CursorContext?,
         desiredOutputBudget: Int
     ) -> [Int32] {
-        let maxPromptTokens = Self.maxSeqLen - min(desiredOutputBudget, 180)
+        let prefillReserve = supportsChunkedPrefill ? prefillChunkLen : 0
+        let maxPromptTokens = Self.maxSeqLen - min(desiredOutputBudget, 180) - prefillReserve
         let attempts: [(dictCap: Int, snipCap: Int, includeCursor: Bool)] = [
             (LocalCleanupPromptBuilder.defaultMaxDictEntries, LocalCleanupPromptBuilder.defaultMaxSnippets, true),
             (8, 6, true),
@@ -242,8 +308,9 @@ public final class LocalCleanupRuntime: @unchecked Sendable {
                 return ids
             }
         }
-        if lastIDs.count >= Self.maxSeqLen - 16 {
-            return Array(lastIDs.suffix(Self.maxSeqLen - 16))
+        let hardLimit = Self.maxSeqLen - 16 - prefillReserve
+        if lastIDs.count >= hardLimit {
+            return Array(lastIDs.suffix(hardLimit))
         }
         return lastIDs
     }
@@ -327,16 +394,23 @@ public final class LocalCleanupRuntime: @unchecked Sendable {
 
         var embedScratch = [Float](repeating: 0, count: Self.hiddenSize)
         var chunkLogitsScratch = [Float](repeating: 0, count: Self.logitChunkSize)
-        var predictionOptions: MLPredictionOptions? = makePredictionOptions()
+        var predictionOptions: MLPredictionOptions? = makeDecodePredictionOptions()
 
-        func runStep(tokenID: Int, pos: Int, computeNextToken: Bool) throws -> Int {
+        func runDecodeStep(
+            tokenID: Int,
+            slot: Int,
+            rpos: Int,
+            pad: Int,
+            computeNextToken: Bool,
+            unmaskPrev: Bool = true
+        ) throws -> Int {
             try Task.checkCancellation()
             guard tokenID >= 0 && tokenID < Self.vocabSize else {
                 throw LocalCleanupRuntimeError.nonFiniteLogits
             }
             return try autoreleasepool {
                 fillTokenEmbedding(tokenID: tokenID, into: hiddenPtr, scratch: &embedScratch)
-                let ropeByteOffset = pos * Self.headDim * MemoryLayout<Float16>.size
+                let ropeByteOffset = rpos * Self.headDim * MemoryLayout<Float16>.size
                 let ropeBytes = Self.headDim * MemoryLayout<Float16>.size
                 _ = ropeCosFullData.withUnsafeBytes { raw in
                     memcpy(cosFPtr, raw.baseAddress!.advanced(by: ropeByteOffset), ropeBytes)
@@ -351,11 +425,11 @@ public final class LocalCleanupRuntime: @unchecked Sendable {
                     memcpy(sinSPtr, raw.baseAddress!.advanced(by: ropeByteOffset), ropeBytes)
                 }
 
-                if pos > 0 {
-                    biasFPtr[pos - 1] = Float16(0.0)
-                    biasSPtr[pos - 1] = Float16(0.0)
-                    let evict = pos - Self.slidingWindow
-                    if evict >= 0 {
+                if unmaskPrev && slot > pad {
+                    biasFPtr[slot - 1] = Float16(0.0)
+                    biasSPtr[slot - 1] = Float16(0.0)
+                    let evict = slot - Self.slidingWindow
+                    if evict >= pad {
                         biasSPtr[evict] = Self.maskNegInf
                     }
                 }
@@ -363,14 +437,14 @@ public final class LocalCleanupRuntime: @unchecked Sendable {
                 let output: any MLFeatureProvider
                 if let options = predictionOptions {
                     do {
-                        output = try model.prediction(from: provider, options: options)
+                        output = try decodeModel.prediction(from: provider, options: options)
                     } catch {
                         // Fall back cleanly if Core ML rejects custom outputBackings on this OS/device.
                         predictionOptions = nil
-                        output = try model.prediction(from: provider)
+                        output = try decodeModel.prediction(from: provider)
                     }
                 } else {
-                    output = try model.prediction(from: provider)
+                    output = try decodeModel.prediction(from: provider)
                 }
 
                 guard let newK = output.featureValue(for: "new_k")?.multiArrayValue,
@@ -378,8 +452,8 @@ public final class LocalCleanupRuntime: @unchecked Sendable {
                       let newConv = output.featureValue(for: "new_conv_states")?.multiArrayValue else {
                     throw LocalCleanupRuntimeError.missingOutput("state")
                 }
-                try Self.scatterKV(from: newK, into: kPtr, pos: pos)
-                try Self.scatterKV(from: newV, into: vPtr, pos: pos)
+                try Self.scatterKV(from: newK, into: kPtr, pos: slot)
+                try Self.scatterKV(from: newV, into: vPtr, pos: slot)
                 try Self.copyConvStates(from: newConv, into: convPtr, count: convCount)
 
                 guard computeNextToken else { return 0 }
@@ -387,21 +461,225 @@ public final class LocalCleanupRuntime: @unchecked Sendable {
             }
         }
 
-        // Prefill prompt tokens.
+        // Prefill prompt tokens (chunked left-padded ANE prefill when available, else S=1 fallback).
         var nextToken = 0
-        for (pos, tid) in promptIDs.enumerated() {
-            let isLastPrompt = (pos == promptIDs.count - 1)
-            nextToken = try runStep(tokenID: Int(tid), pos: pos, computeNextToken: isLastPrompt)
+        let pad: Int
+        var slot: Int
+        var rpos: Int
+
+        if let prefillModel, prefillChunkLen > 1, promptIDs.count > 1 {
+            let chunkLen = prefillChunkLen
+            let prefixCount = promptIDs.count - 1
+            let lastTokenID = Int(promptIDs[prefixCount])
+            let numChunks = (prefixCount + chunkLen - 1) / chunkLen
+            let totalPre = numChunks * chunkLen
+            let leftPad = totalPre - prefixCount
+
+            if totalPre < Self.maxSeqLen {
+                try autoreleasepool {
+                    let hChunk = try MLMultiArray(
+                        shape: [1, NSNumber(value: chunkLen), NSNumber(value: Self.hiddenSize)],
+                        dataType: .float16
+                    )
+                    let cfChunk = try MLMultiArray(
+                        shape: [1, 1, NSNumber(value: chunkLen), NSNumber(value: Self.headDim)],
+                        dataType: .float16
+                    )
+                    let sfChunk = try MLMultiArray(
+                        shape: [1, 1, NSNumber(value: chunkLen), NSNumber(value: Self.headDim)],
+                        dataType: .float16
+                    )
+                    let csChunk = try MLMultiArray(
+                        shape: [1, 1, NSNumber(value: chunkLen), NSNumber(value: Self.headDim)],
+                        dataType: .float16
+                    )
+                    let ssChunk = try MLMultiArray(
+                        shape: [1, 1, NSNumber(value: chunkLen), NSNumber(value: Self.headDim)],
+                        dataType: .float16
+                    )
+                    let biasRowLen = Self.maxSeqLen + chunkLen
+                    let bfChunk = try MLMultiArray(
+                        shape: [1, 1, NSNumber(value: chunkLen), NSNumber(value: biasRowLen)],
+                        dataType: .float16
+                    )
+                    let bsChunk = try MLMultiArray(
+                        shape: [1, 1, NSNumber(value: chunkLen), NSNumber(value: biasRowLen)],
+                        dataType: .float16
+                    )
+
+                    let hChunkPtr = hChunk.dataPointer.bindMemory(to: Float16.self, capacity: chunkLen * Self.hiddenSize)
+                    let cfPtr = cfChunk.dataPointer.bindMemory(to: Float16.self, capacity: chunkLen * Self.headDim)
+                    let sfPtr = sfChunk.dataPointer.bindMemory(to: Float16.self, capacity: chunkLen * Self.headDim)
+                    let csPtr = csChunk.dataPointer.bindMemory(to: Float16.self, capacity: chunkLen * Self.headDim)
+                    let ssPtr = ssChunk.dataPointer.bindMemory(to: Float16.self, capacity: chunkLen * Self.headDim)
+                    let bfPtr = bfChunk.dataPointer.bindMemory(to: Float16.self, capacity: chunkLen * biasRowLen)
+                    let bsPtr = bsChunk.dataPointer.bindMemory(to: Float16.self, capacity: chunkLen * biasRowLen)
+
+                    let prefillProvider = try MLDictionaryFeatureProvider(dictionary: [
+                        "hidden_states": MLFeatureValue(multiArray: hChunk),
+                        "rope_cos_full": MLFeatureValue(multiArray: cfChunk),
+                        "rope_sin_full": MLFeatureValue(multiArray: sfChunk),
+                        "attn_bias_full": MLFeatureValue(multiArray: bfChunk),
+                        "k_cache": MLFeatureValue(multiArray: kCache),
+                        "v_cache": MLFeatureValue(multiArray: vCache),
+                        "conv_states": MLFeatureValue(multiArray: convStates),
+                        "rope_cos_sliding": MLFeatureValue(multiArray: csChunk),
+                        "rope_sin_sliding": MLFeatureValue(multiArray: ssChunk),
+                        "attn_bias_sliding": MLFeatureValue(multiArray: bsChunk),
+                    ])
+                    var prefillOptions = makePrefillPredictionOptions(prefillModel: prefillModel, chunkLen: chunkLen)
+
+                    let hChunkBytes = chunkLen * Self.hiddenSize * MemoryLayout<Float16>.size
+                    let ropeChunkBytes = chunkLen * Self.headDim * MemoryLayout<Float16>.size
+                    let ropeRowBytes = Self.headDim * MemoryLayout<Float16>.size
+                    let biasTotalCount = chunkLen * biasRowLen
+
+                    for ci in 0..<numChunks {
+                        try Task.checkCancellation()
+                        let slotStart = ci * chunkLen
+                        memset(hChunkPtr, 0, hChunkBytes)
+                        memset(cfPtr, 0, ropeChunkBytes)
+                        memset(sfPtr, 0, ropeChunkBytes)
+                        memset(csPtr, 0, ropeChunkBytes)
+                        memset(ssPtr, 0, ropeChunkBytes)
+                        for idx in 0..<biasTotalCount {
+                            bfPtr[idx] = Self.maskNegInf
+                            bsPtr[idx] = Self.maskNegInf
+                        }
+
+                        for q in 0..<chunkLen {
+                            let gpos = slotStart + q
+                            let bfRow = bfPtr + q * biasRowLen
+                            let bsRow = bsPtr + q * biasRowLen
+                            if gpos < leftPad {
+                                bfRow[Self.maxSeqLen + q] = Float16(0.0)
+                                bsRow[Self.maxSeqLen + q] = Float16(0.0)
+                            } else {
+                                let tokenPos = gpos - leftPad
+                                let tid = Int(promptIDs[tokenPos])
+                                guard tid >= 0 && tid < Self.vocabSize else {
+                                    throw LocalCleanupRuntimeError.nonFiniteLogits
+                                }
+                                fillTokenEmbedding(
+                                    tokenID: tid,
+                                    into: hChunkPtr + q * Self.hiddenSize,
+                                    scratch: &embedScratch
+                                )
+                                let ropeByteOffset = tokenPos * ropeRowBytes
+                                _ = ropeCosFullData.withUnsafeBytes { raw in
+                                    memcpy(cfPtr + q * Self.headDim, raw.baseAddress!.advanced(by: ropeByteOffset), ropeRowBytes)
+                                }
+                                _ = ropeSinFullData.withUnsafeBytes { raw in
+                                    memcpy(sfPtr + q * Self.headDim, raw.baseAddress!.advanced(by: ropeByteOffset), ropeRowBytes)
+                                }
+                                _ = ropeCosSlidingData.withUnsafeBytes { raw in
+                                    memcpy(csPtr + q * Self.headDim, raw.baseAddress!.advanced(by: ropeByteOffset), ropeRowBytes)
+                                }
+                                _ = ropeSinSlidingData.withUnsafeBytes { raw in
+                                    memcpy(ssPtr + q * Self.headDim, raw.baseAddress!.advanced(by: ropeByteOffset), ropeRowBytes)
+                                }
+
+                                if slotStart > leftPad {
+                                    for k in leftPad..<slotStart {
+                                        bfRow[k] = Float16(0.0)
+                                    }
+                                    let sLo = max(leftPad, gpos - Self.slidingWindow + 1)
+                                    if sLo < slotStart {
+                                        for k in sLo..<slotStart {
+                                            bsRow[k] = Float16(0.0)
+                                        }
+                                    }
+                                }
+                                let qLo = max(0, leftPad - slotStart)
+                                for k in qLo...q {
+                                    bfRow[Self.maxSeqLen + k] = Float16(0.0)
+                                }
+                                let qsLo = max(qLo, q - Self.slidingWindow + 1)
+                                for k in qsLo...q {
+                                    bsRow[Self.maxSeqLen + k] = Float16(0.0)
+                                }
+                            }
+                        }
+
+                        let prefillOut: any MLFeatureProvider
+                        if let options = prefillOptions {
+                            do {
+                                prefillOut = try prefillModel.prediction(from: prefillProvider, options: options)
+                            } catch {
+                                prefillOptions = nil
+                                prefillOut = try prefillModel.prediction(from: prefillProvider)
+                            }
+                        } else {
+                            prefillOut = try prefillModel.prediction(from: prefillProvider)
+                        }
+
+                        guard let newK = prefillOut.featureValue(for: "new_k")?.multiArrayValue,
+                              let newV = prefillOut.featureValue(for: "new_v")?.multiArrayValue,
+                              let newConv = prefillOut.featureValue(for: "new_conv_states")?.multiArrayValue else {
+                            throw LocalCleanupRuntimeError.missingOutput("prefill_state")
+                        }
+                        try Self.scatterKVChunk(from: newK, into: kPtr, slotStart: slotStart, chunkLen: chunkLen)
+                        try Self.scatterKVChunk(from: newV, into: vPtr, slotStart: slotStart, chunkLen: chunkLen)
+                        try Self.copyConvStates(from: newConv, into: convPtr, count: convCount)
+                    }
+                }
+
+                if totalPre > leftPad {
+                    for k in leftPad..<totalPre {
+                        biasFPtr[k] = Float16(0.0)
+                    }
+                    let sLo = max(leftPad, totalPre - Self.slidingWindow + 1)
+                    for k in sLo..<totalPre {
+                        biasSPtr[k] = Float16(0.0)
+                    }
+                }
+                pad = leftPad
+                nextToken = try runDecodeStep(
+                    tokenID: lastTokenID,
+                    slot: totalPre,
+                    rpos: prefixCount,
+                    pad: leftPad,
+                    computeNextToken: true,
+                    unmaskPrev: false
+                )
+                slot = totalPre + 1
+                rpos = promptIDs.count
+            } else {
+                pad = 0
+                for (pos, tid) in promptIDs.enumerated() {
+                    nextToken = try runDecodeStep(
+                        tokenID: Int(tid),
+                        slot: pos,
+                        rpos: pos,
+                        pad: 0,
+                        computeNextToken: pos == promptIDs.count - 1
+                    )
+                }
+                slot = promptIDs.count
+                rpos = promptIDs.count
+            }
+        } else {
+            pad = 0
+            for (pos, tid) in promptIDs.enumerated() {
+                nextToken = try runDecodeStep(
+                    tokenID: Int(tid),
+                    slot: pos,
+                    rpos: pos,
+                    pad: 0,
+                    computeNextToken: pos == promptIDs.count - 1
+                )
+            }
+            slot = promptIDs.count
+            rpos = promptIDs.count
         }
 
         // Autoregressive greedy decode.
         var generated: [Int32] = []
         generated.reserveCapacity(min(maxNewTokens, 96))
-        var pos = promptIDs.count
         var prevToken = -1
         var repeatCount = 0
 
-        while generated.count < maxNewTokens && pos < Self.maxSeqLen {
+        while generated.count < maxNewTokens && slot < Self.maxSeqLen && rpos < Self.maxSeqLen {
             if eosTokenIDs.contains(nextToken) {
                 break
             }
@@ -433,8 +711,15 @@ public final class LocalCleanupRuntime: @unchecked Sendable {
                 }
             }
 
-            nextToken = try runStep(tokenID: nextToken, pos: pos, computeNextToken: true)
-            pos += 1
+            nextToken = try runDecodeStep(
+                tokenID: nextToken,
+                slot: slot,
+                rpos: rpos,
+                pad: pad,
+                computeNextToken: true
+            )
+            slot += 1
+            rpos += 1
         }
 
         return tokenizer.decode(generated, skipSpecialTokens: true)
@@ -553,8 +838,8 @@ public final class LocalCleanupRuntime: @unchecked Sendable {
         }
     }
 
-    private func makePredictionOptions() -> MLPredictionOptions? {
-        let outputs = model.modelDescription.outputDescriptionsByName
+    private func makeDecodePredictionOptions() -> MLPredictionOptions? {
+        let outputs = decodeModel.modelDescription.outputDescriptionsByName
         guard let nkDesc = outputs["new_k"]?.multiArrayConstraint,
               let nvDesc = outputs["new_v"]?.multiArrayConstraint,
               let convDesc = outputs["new_conv_states"]?.multiArrayConstraint else {
@@ -597,6 +882,121 @@ public final class LocalCleanupRuntime: @unchecked Sendable {
         let options = MLPredictionOptions()
         options.outputBackings = backings
         return options
+    }
+
+    private func makePrefillPredictionOptions(prefillModel: MLModel, chunkLen: Int) -> MLPredictionOptions? {
+        let outputs = prefillModel.modelDescription.outputDescriptionsByName
+        guard let nkDesc = outputs["new_k"]?.multiArrayConstraint,
+              let nvDesc = outputs["new_v"]?.multiArrayConstraint,
+              let convDesc = outputs["new_conv_states"]?.multiArrayConstraint else {
+            return nil
+        }
+        let kvShape: [NSNumber] = [
+            NSNumber(value: Self.numAttnLayers),
+            NSNumber(value: Self.numKVHeads),
+            NSNumber(value: chunkLen),
+            NSNumber(value: Self.headDim),
+        ]
+        let convShape: [NSNumber] = [
+            NSNumber(value: Self.numConvLayers),
+            NSNumber(value: Self.hiddenSize),
+            NSNumber(value: Self.convStateWidth),
+        ]
+        guard let nkBacking = try? MLMultiArray(shape: kvShape, dataType: nkDesc.dataType),
+              let nvBacking = try? MLMultiArray(shape: kvShape, dataType: nvDesc.dataType),
+              let convBacking = try? MLMultiArray(shape: convShape, dataType: convDesc.dataType) else {
+            return nil
+        }
+        let options = MLPredictionOptions()
+        options.outputBackings = [
+            "new_k": nkBacking,
+            "new_v": nvBacking,
+            "new_conv_states": convBacking,
+        ]
+        return options
+    }
+
+    private static func scatterKVChunk(
+        from src: MLMultiArray,
+        into dst: UnsafeMutablePointer<Float16>,
+        slotStart: Int,
+        chunkLen: Int
+    ) throws {
+        let shape = src.shape
+        let strides = src.strides
+        guard shape.count == 4,
+              strides.count == 4,
+              shape[0].intValue == numAttnLayers,
+              shape[1].intValue == numKVHeads,
+              shape[2].intValue == chunkLen,
+              shape[3].intValue == headDim,
+              slotStart >= 0,
+              slotStart + chunkLen <= maxSeqLen else {
+            throw LocalCleanupRuntimeError.invalidModelShape
+        }
+
+        let s0 = strides[0].intValue
+        let s1 = strides[1].intValue
+        let s2 = strides[2].intValue
+        let s3 = strides[3].intValue
+        let chunkElems = chunkLen * headDim
+        let chunkBytes = chunkElems * MemoryLayout<Float16>.size
+        let layerHeads = numAttnLayers * numKVHeads
+
+        if src.dataType == .float16,
+           s3 == 1,
+           s2 == headDim,
+           s1 == chunkElems,
+           s0 == numKVHeads * chunkElems {
+            let srcPtr = src.dataPointer.bindMemory(to: Float16.self, capacity: layerHeads * chunkElems)
+            for lh in 0..<layerHeads {
+                memcpy(
+                    dst + (lh * maxSeqLen + slotStart) * headDim,
+                    srcPtr + lh * chunkElems,
+                    chunkBytes
+                )
+            }
+            return
+        }
+
+        let srcSpan = (numAttnLayers - 1) * s0
+            + (numKVHeads - 1) * s1
+            + (chunkLen - 1) * s2
+            + (headDim - 1) * s3 + 1
+        switch src.dataType {
+        case .float16:
+            let srcPtr = src.dataPointer.bindMemory(to: Float16.self, capacity: srcSpan)
+            for l in 0..<numAttnLayers {
+                for h in 0..<numKVHeads {
+                    let dstHead = dst + ((l * numKVHeads + h) * maxSeqLen + slotStart) * headDim
+                    let headBase = l * s0 + h * s1
+                    for t in 0..<chunkLen {
+                        let dstRow = dstHead + t * headDim
+                        let rowBase = headBase + t * s2
+                        for d in 0..<headDim {
+                            dstRow[d] = srcPtr[rowBase + d * s3]
+                        }
+                    }
+                }
+            }
+        case .float32:
+            let srcPtr = src.dataPointer.bindMemory(to: Float.self, capacity: srcSpan)
+            for l in 0..<numAttnLayers {
+                for h in 0..<numKVHeads {
+                    let dstHead = dst + ((l * numKVHeads + h) * maxSeqLen + slotStart) * headDim
+                    let headBase = l * s0 + h * s1
+                    for t in 0..<chunkLen {
+                        let dstRow = dstHead + t * headDim
+                        let rowBase = headBase + t * s2
+                        for d in 0..<headDim {
+                            dstRow[d] = Float16(srcPtr[rowBase + d * s3])
+                        }
+                    }
+                }
+            }
+        default:
+            throw LocalCleanupRuntimeError.invalidModelShape
+        }
     }
 
     private static func scatterKV(from src: MLMultiArray, into dst: UnsafeMutablePointer<Float16>, pos: Int) throws {
