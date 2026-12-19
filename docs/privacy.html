@@ -30,7 +30,7 @@
         <p>Effective date: December 19, 2026</p>
 
         <h2>Overview</h2>
-        <p>Clear Dictation is built to be private by design. There are no user accounts, no subscriptions, no ads, no analytics SDKs, and no tracking. Wehbe LLC does not operate backend servers and does not collect, receive, log, or sell your audio, transcripts, API keys, or typing.</p>
+        <p>Clear Dictation is built to be private by design. Clear Dictation requires no account or subscription. There are no ads, analytics SDKs, or tracking. Wehbe LLC does not operate backend servers and does not collect, receive, log, or sell your audio, transcripts, API keys, or typing.</p>
 
         <h2>On-Device Audio &amp; Speech Recognition</h2>
         <p>By default, when you dictate using the Clear Dictation keyboard, microphone audio is captured locally on your iPhone and transcribed 100% on-device using either Cohere Transcribe 2.0 Nano (Core ML) or built-in Apple Speech. Temporary audio files are deleted immediately after transcription finishes, or within 30 seconds (and immediately when you dismiss the keyboard) if a retryable error occurs. Audio is only sent off-device if you explicitly opt into an optional direct-audio mode (OpenAI Audio or Gemini Audio) with your own API key (described below).</p>
@@ -41,7 +41,7 @@
             <li><strong>In-keyboard microphone capture:</strong> Recording speech directly inside the keyboard without switching apps.</li>
             <li><strong>Shared on-device storage:</strong> Sharing your preferences, custom dictionaries, voice snippets, optional local history, and optional on-device speech model between the companion app and keyboard via Apple's local App Group container.</li>
             <li><strong>Apple Private Cloud Compute:</strong> Allowing the keyboard extension to invoke Apple's native Private Cloud Compute cleanup model when enabled.</li>
-            <li><strong>Optional API-key modes (off by default):</strong> Allowing the keyboard extension to send requests directly to OpenAI or Google Gemini if you choose to enter your own API key in Settings.</li>
+            <li><strong>Optional cloud modes (off by default):</strong> Allowing the keyboard extension to send requests directly to OpenAI or Google Gemini if you sign in with ChatGPT or enter your own API key in Settings.</li>
         </ul>
         <p>Clear Dictation never sends your audio or keystrokes to Wehbe LLC or any third-party analytics or ad server.</p>
 
@@ -52,13 +52,15 @@
             <li><strong>Cleanup Off:</strong> Inserts raw on-device transcription with no language model pass.</li>
         </ul>
 
-        <h2>Optional Cloud Modes (Bring Your Own API Key)</h2>
-        <p>Clear Dictation optionally supports Bring-Your-Own-Key modes in Settings &rarr; Cleanup &rarr; Provider. All API-key modes are off by default and are never required:</p>
+        <h2>Optional Cloud Modes (ChatGPT &amp; Bring Your Own API Key)</h2>
+        <p>Clear Dictation optionally supports ChatGPT and Bring-Your-Own-Key modes in Settings &rarr; Cleanup &rarr; Provider. All cloud options are off by default and are never required:</p>
         <ul>
+            <li><strong>ChatGPT</strong> uses your ChatGPT allowance or credits. Speech recognition runs on your iPhone. The keyboard sends the transcript, limited nearby text with the same sensitive-field exclusions described above, active style, instructions, dictionary and snippets directly to OpenAI with <code>store: false</code>. Audio stays on your iPhone.</li>
             <li><strong>OpenAI Fast:</strong> Speech-to-text stays 100% on your iPhone. Only your raw transcript, bounded nearby cursor text (never from password, one-time-code, or payment fields), and active style, dictionary, and snippet instructions are sent directly from your iPhone to OpenAI's API (<code>api.openai.com</code>) with server-side storage disabled (<code>store: false</code>).</li>
             <li><strong>OpenAI Audio:</strong> A compressed 32 kbps audio clip, bounded nearby cursor text (never from password, one-time-code, or payment fields), and active instructions are sent directly from your iPhone to OpenAI's API (<code>api.openai.com</code>) with server-side storage disabled (<code>store: false</code>) for single-pass transcription and cleanup.</li>
             <li><strong>Gemini Audio:</strong> A compressed 32 kbps audio clip, bounded nearby cursor text (never from password, one-time-code, or payment fields), and active instructions are sent directly from your iPhone to Google's Gemini API (<code>generativelanguage.googleapis.com</code>) for single-pass transcription and cleanup. Under Google's Gemini API terms, paid-tier Google AI Studio keys are not used to improve Google products, while free-tier keys may be.</li>
         </ul>
+        <p>When you connect ChatGPT, OpenAI handles sign-in. The app verifies your account and checks model availability. The app and keyboard share your renewable session and account label in the device Keychain, separately from any API key. Signing out in Settings removes the local session and requests revocation from OpenAI. The app keeps an installation identifier, client registration and hashed account identifier locally so you can reconnect.</p>
         <p>If you choose to enter an OpenAI or Gemini API key, it is stored exclusively in your iPhone's local Keychain (shared only between the Clear Dictation app and keyboard extension) and can be deleted anytime in Settings. Optional API requests are sent directly from your device under <a href="https://openai.com/policies/privacy-policy">OpenAI's Privacy Policy</a> or <a href="https://ai.google.dev/gemini-api/terms">Google's Gemini API Terms</a> and <a href="https://policies.google.com/privacy">Privacy Policy</a>. Wehbe LLC never receives, stores, or has access to your API keys, audio, or transcripts.</p>
 
         <h2>Local Storage &amp; History</h2>

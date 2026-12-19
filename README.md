@@ -1,6 +1,6 @@
 # ClearDictation
 
-A voice-first iOS custom keyboard and SwiftUI companion app that transcribes speech on-device and cleans it up with Apple Intelligence — no accounts, subscriptions, ads, or tracking, plus optional Bring-Your-Own-Key OpenAI and Gemini modes.
+A voice-first iOS custom keyboard and SwiftUI companion app that transcribes speech on-device and cleans it up with Apple Intelligence — no accounts, subscriptions, ads, or tracking required, plus optional ChatGPT sign-in and Bring-Your-Own-Key OpenAI and Gemini modes.
 
 ## Features
 
@@ -8,9 +8,10 @@ A voice-first iOS custom keyboard and SwiftUI companion app that transcribes spe
 - **On-device speech-to-text (default):**
   - **Cohere Transcribe 2.0 Nano** — optional 418 MB quantized Core ML bundle running on the Apple Neural Engine (8 GB+ iPhones, downloaded on demand into the shared App Group container).
   - **Apple Speech** — built-in `SpeechAnalyzer` + `SpeechTranscriber` (0 MB download, default on `< 8 GB` iPhones) with live PCM streaming for low post-recording latency.
-- **Transcript cleanup & optional BYOK cloud modes:**
+- **Transcript cleanup and cloud options:**
   - **Apple Private Cloud Compute** (default on eligible devices, iOS 27+) — streams cleaned text directly into the active text field with session prewarming and automatic offline/guardrail fallback.
   - **Apple On-Device** — 100% offline `SystemLanguageModel` cleanup.
+  - **ChatGPT** uses GPT-6.2 Sol at Standard speed and low reasoning after local speech recognition. Choose **Settings → Cleanup → Provider → ChatGPT**, tap **Continue with ChatGPT**, and enable **AI Cleanup**. The app and keyboard share a renewable session in the device Keychain. Requests use your plan allowance or credits and never switch to API billing. Select ChatGPT again to manage usage or sign out.
   - **OpenAI Fast** (optional BYOK, `gpt-6.2-sol`) — streaming text cleanup after on-device STT (audio stays on your iPhone, `store: false`, API key stored locally in your iPhone's Keychain).
   - **OpenAI Audio** (optional BYOK, `gpt-6.3-astra`) — single-pass 32 kbps AAC audio transcription and cleanup (`store: false`).
   - **Gemini Audio** (optional BYOK, `gemini-helium`) — single-pass 32 kbps AAC audio transcription and cleanup (`thinkingLevel: "low"`, API key stored locally in your iPhone's Keychain).

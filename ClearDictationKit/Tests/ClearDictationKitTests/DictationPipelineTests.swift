@@ -1507,14 +1507,15 @@ struct DictationPipelineTests {
         #expect(!tailChunkerB.flushTail().isEmpty)
     }
 
-    @Test("OpenAI Fast runs local STT + OpenAI cleanup, falls back on transient errors, and surfaces config errors")
-    func openAIFastPipelineLifecycle() async throws {
-        let wavURL = try makeAudibleWAV(name: "openai-fast")
+    @Test("Text providers use local STT and only fall back on transient errors",
+          arguments: [CleanupProvider.openAIFast, .chatGPT])
+    func openAITextPipelineLifecycle(provider: CleanupProvider) async throws {
+        let wavURL = try makeAudibleWAV(name: provider.rawValue)
         defer { try? FileManager.default.removeItem(at: wavURL) }
 
         var config = DictationConfig.default
         config.transcriptionEngine = .cohereNano
-        config.provider = .openAIFast
+        config.provider = provider
         config.fallbackToAppleOnDeviceCleanup = false
 
         let stages = OSAllocatedUnfairLock<[PipelineStage]>(initialState: [])
@@ -1567,7 +1568,10 @@ struct DictationPipelineTests {
         #expect(onDeviceFallback.fallbackDetail == "No internet connection.")
 
         // Configuration errors (missing/invalid API key, quota exceeded) must propagate instead of silently falling back.
-        for configError in [OpenAIClientError.missingAPIKey, .invalidAPIKey, .quotaExceeded] {
+        let errors: [OpenAIClientError] = provider == .chatGPT
+            ? [.chatGPT(.usageLimit), .chatGPT(.signIn), .chatGPT(.unavailable)]
+            : [.missingAPIKey, .invalidAPIKey, .quotaExceeded]
+        for configError in errors {
             await #expect(throws: configError) {
                 _ = try await pipeline.run(
                     wavURL: wavURL,

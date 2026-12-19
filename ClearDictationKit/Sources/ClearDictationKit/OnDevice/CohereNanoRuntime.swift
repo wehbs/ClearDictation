@@ -96,7 +96,7 @@ public enum CohereNanoTranscriptMode: String, Equatable, Sendable {
         case .appleIntelligence:
             return onDeviceAvailability.isAvailable ? .verbatim : .clean
 
-        case .openAIFast:
+        case .chatGPT, .openAIFast:
             guard isDefinitelyOffline else { return .verbatim }
             let onDeviceFallbackWillRun = config.fallbackToAppleOnDeviceCleanup && onDeviceAvailability.isAvailable
             return onDeviceFallbackWillRun ? .verbatim : .clean

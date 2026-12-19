@@ -117,7 +117,10 @@ struct SettingsPage: View {
                     .accessibilityValue(viewModel.config.resolvedActiveProvider.displayName)
                 }
 
-                if viewModel.config.resolvedActiveProvider.isOpenAI {
+                if viewModel.config.resolvedActiveProvider == .chatGPT {
+                    PlainDivider()
+                    ChatGPTAccountSection(viewModel: viewModel)
+                } else if viewModel.config.resolvedActiveProvider.requiresOpenAIAPIKey {
                     PlainDivider()
                     openAIKeySection
                 } else if viewModel.config.resolvedActiveProvider.isGemini {
@@ -126,7 +129,7 @@ struct SettingsPage: View {
                 }
 
                 if viewModel.config.isCleanupEnabled
-                    && (viewModel.config.provider == .applePrivateCloud || viewModel.config.provider == .openAIFast)
+                    && viewModel.config.provider.supportsOfflineFallback
                     && viewModel.isAppleCleanupSupported
                     && viewModel.appleAvailability != .deviceNotEligible
                     && viewModel.appleAvailability != .unsupportedPlatform
@@ -933,6 +936,8 @@ struct SettingsPage: View {
                 return contextNote
             }
             return "\(viewModel.appleAvailability.detailMessage) \(contextNote)"
+        case .chatGPT:
+            return "Audio stays on your iPhone. \(contextNote)"
         case .openAIFast:
             return "Audio stays on your iPhone. Transcripts are cleaned with OpenAI (gpt-6.2-sol) using your API key, stored in this device's Keychain. \(contextNote)"
         case .openAIAudio:

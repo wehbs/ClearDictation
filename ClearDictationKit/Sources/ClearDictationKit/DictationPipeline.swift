@@ -52,7 +52,7 @@ public struct DictationPipeline: Sendable {
                 cursorContext: cursorContext
             )
             return (text: cleaned, cachedTokens: nil)
-        case .openAIFast, .openAIAudio:
+        case .chatGPT, .openAIFast, .openAIAudio:
             let result = try await OpenAIResponsesClient.cleanTextStreaming(
                 trimmedTranscript,
                 config: config,
@@ -420,9 +420,12 @@ public struct DictationPipeline: Sendable {
                 }
             }
 
-        case .openAIFast:
+        case .chatGPT, .openAIFast:
             if openAICleaner == nil {
-                guard SharedKeychain.shared.hasOpenAIAPIKey() else {
+                if config.provider == .chatGPT, let issue = ChatGPTSessionStore.shared.status.issue {
+                    throw OpenAIClientError.chatGPT(issue)
+                }
+                if config.provider.requiresOpenAIAPIKey && !SharedKeychain.shared.hasOpenAIAPIKey() {
                     throw OpenAIClientError.missingAPIKey
                 }
                 if ApplePrivateCloudCleaner.isDefinitelyOffline {

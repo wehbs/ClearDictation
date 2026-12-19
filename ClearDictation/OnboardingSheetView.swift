@@ -126,7 +126,10 @@ struct OnboardingSheetView: View {
     }
 
     private var cleanupStepSubtitle: String {
-        if viewModel.config.provider.isOpenAI {
+        if viewModel.config.provider == .chatGPT {
+            return "Connect your ChatGPT plan in Settings, or choose another provider."
+        }
+        if viewModel.config.provider.requiresOpenAIAPIKey {
             return "Add your OpenAI API key in Settings, or switch to Apple cleanup."
         }
         if viewModel.config.provider.isGemini {

@@ -66,6 +66,7 @@ final class AppViewModel {
     private(set) var isKeyboardEnabled: Bool
     private(set) var appleAvailability: AppleOnDeviceAvailability
     private(set) var pccAvailability: ApplePrivateCloudAvailability
+    private(set) var chatGPTStatus = ChatGPTSessionStore.shared.status
     private(set) var hasOpenAIAPIKey: Bool
     private(set) var openAIKeyValidationState: OpenAIKeyValidationState = .idle
     private(set) var hasGeminiAPIKey: Bool
@@ -183,6 +184,8 @@ final class AppViewModel {
             pccAvailability.isAvailable
         case .appleIntelligence:
             appleAvailability.isAvailable
+        case .chatGPT:
+            chatGPTStatus.issue == nil
         case .openAIFast, .openAIAudio:
             hasOpenAIAPIKey
         case .geminiAudio:
@@ -200,7 +203,7 @@ final class AppViewModel {
             pccAvailability != .deviceNotEligible && pccAvailability != .requiresIOS27
         case .appleIntelligence:
             appleAvailability != .deviceNotEligible && appleAvailability != .unsupportedPlatform
-        case .openAIFast, .openAIAudio, .geminiAudio:
+        case .chatGPT, .openAIFast, .openAIAudio, .geminiAudio:
             true
         case .off:
             (pccAvailability != .deviceNotEligible && pccAvailability != .requiresIOS27)
@@ -330,6 +333,7 @@ final class AppViewModel {
         if pccAvailability != latestPCC {
             pccAvailability = latestPCC
         }
+        refreshChatGPTStatus()
         let latestHasOpenAIKey = keychain.hasOpenAIAPIKey()
         if hasOpenAIAPIKey != latestHasOpenAIKey {
             hasOpenAIAPIKey = latestHasOpenAIKey
@@ -549,6 +553,10 @@ final class AppViewModel {
         config.customInstructions = ""
         saveConfig()
         announce("Custom instructions cleared")
+    }
+
+    func refreshChatGPTStatus() {
+        chatGPTStatus = ChatGPTSessionStore.shared.status
     }
 
     // MARK: - Optional BYOK OpenAI API Key

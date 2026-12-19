@@ -16,13 +16,15 @@ public enum SharedKeychainError: LocalizedError, Equatable, Sendable {
     }
 }
 
-/// Shared on-device Keychain storage for optional BYOK API keys (OpenAI and Gemini)
-/// across `ClearDictation` and `ClearDictationKeyboard`.
+/// Shared on-device Keychain storage for credentials (ChatGPT sessions and optional BYOK
+/// OpenAI/Gemini API keys) across `ClearDictation` and `ClearDictationKeyboard`.
 public final class SharedKeychain: Sendable {
     public static let shared = SharedKeychain()
 
     private static let openAIAccount = "openai"
     private static let geminiAccount = "gemini"
+
+    private let account: String
 
     private struct LockState {
         var useAccessGroup: Bool
@@ -34,7 +36,12 @@ public final class SharedKeychain: Sendable {
     /// is observed so unsigned simulator/SwiftPM test builds avoid doubled Keychain IPCs.
     private let stateLock: OSAllocatedUnfairLock<LockState>
 
-    public init(service: String = ClearDictationConstants.keychainService, accessGroup: String? = nil) {
+    public convenience init(service: String = ClearDictationConstants.keychainService, accessGroup: String? = nil) {
+        self.init(service: service, accessGroup: accessGroup, account: Self.openAIAccount)
+    }
+
+    init(service: String, accessGroup: String? = nil, account: String) {
+        self.account = account
         self.service = service
         let resolved = Self.resolveAccessGroup(explicit: accessGroup)
         self.accessGroup = resolved
@@ -73,10 +80,31 @@ public final class SharedKeychain: Sendable {
         try deleteKey(forAccount: Self.geminiAccount)
     }
 
+    func loadValue() -> String? {
+        try? readValue()
+    }
+
+    // Preserve read errors for callers that will write back a modified collection.
+    func readValue() throws -> String? {
+        try readKey(forAccount: account)
+    }
+
+    func saveValue(_ rawValue: String) throws {
+        try saveKey(rawValue, forAccount: account)
+    }
+
+    func deleteValue() throws {
+        try deleteKey(forAccount: account)
+    }
+
     // MARK: - Private
 
     private func loadKey(forAccount account: String) -> String? {
-        stateLock.withLock { state in
+        try? readKey(forAccount: account)
+    }
+
+    private func readKey(forAccount account: String) throws -> String? {
+        try stateLock.withLock { state in
             if state.useAccessGroup {
                 let (value, status) = copyMatching(account: account, includeAccessGroup: true)
                 if status == errSecSuccess {
@@ -88,11 +116,13 @@ public final class SharedKeychain: Sendable {
                 if status == errSecMissingEntitlement {
                     state.useAccessGroup = false
                 } else {
-                    return nil
+                    throw SharedKeychainError.unexpectedStatus(status)
                 }
             }
             let (fallbackValue, fallbackStatus) = copyMatching(account: account, includeAccessGroup: false)
-            return fallbackStatus == errSecSuccess ? fallbackValue : nil
+            if fallbackStatus == errSecItemNotFound { return nil }
+            guard fallbackStatus == errSecSuccess else { throw SharedKeychainError.unexpectedStatus(fallbackStatus) }
+            return fallbackValue
         }
     }
 
