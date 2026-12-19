@@ -111,7 +111,11 @@ public enum LocalCleanupSpanRetriever {
         pattern: #"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b"#
     )
     private static let spokenEmailRegex = try! NSRegularExpression(
-        pattern: #"\b([A-Za-z0-9\u00C0-\u024F'\u2019]+(?:\s+(?:dot|underscore|dash|hyphen|[A-Za-z0-9\u00C0-\u024F'\u2019]+)){0,4}\s+at\s+[A-Za-z0-9\u00C0-\u024F]+(?:\s+[A-Za-z0-9\u00C0-\u024F]+){0,2}\s+dot\s+(?:"# + tldAlternation + #"))\b"#,
+        pattern: #"\b([A-Za-z0-9\u00C0-\u024F'\u2019]+(?:\s+(?:dot|underscore|dash|hyphen|[A-Za-z0-9\u00C0-\u024F'\u2019]+)){0,4}\s+at\s+[A-Za-z0-9\u00C0-\u024F]+(?:\s+[A-Za-z0-9\u00C0-\u024F]+){0,2}(?:\s+dot\s+|\.)(?:"# + tldAlternation + #"))\b"#,
+        options: [.caseInsensitive]
+    )
+    private static let fusedDomainRegex = try! NSRegularExpression(
+        pattern: #"\b[A-Za-z0-9\u00C0-\u024F._%+-]{4,}\.(?:"# + tldAlternation + #")\b"#,
         options: [.caseInsensitive]
     )
     private static let urlCueRegex = try! NSRegularExpression(
@@ -119,7 +123,7 @@ public enum LocalCleanupSpanRetriever {
         options: [.caseInsensitive]
     )
     private static let emailCueRegex = try! NSRegularExpression(
-        pattern: #"(@|\bat\s+[a-z0-9]+(?:\s+[a-z0-9]+){0,2}\s+dot\s+(?:"# + tldAlternation + #")\b|\b(?:gmail|icloud|outlook|yahoo|fastmail|proton|protonmail|hotmail)\b|\bemail\b)"#,
+        pattern: #"(@|\bat\s+[a-z0-9]+(?:\s+[a-z0-9]+){0,2}(?:\s+dot\s+|\.)(?:"# + tldAlternation + #")\b|\b[a-z0-9._%+-]{4,}\.(?:"# + tldAlternation + #")\b|\b(?:gmail|icloud|outlook|yahoo|fastmail|proton|protonmail|hotmail)\b|\bemail\b)"#,
         options: [.caseInsensitive]
     )
     private static let spokenURLRegex = try! NSRegularExpression(
@@ -377,6 +381,14 @@ public enum LocalCleanupSpanRetriever {
             }
             if !emailSpans.contains(where: { !(e <= $0.start || s >= $0.end) }) {
                 emailSpans.append((rawSp, s, e))
+            }
+        }
+        for m in fusedDomainRegex.matches(in: transcript, range: fullRange) {
+            let r = m.range
+            let s = r.location
+            let e = r.location + r.length
+            if !emailSpans.contains(where: { !(e <= $0.start || s >= $0.end) }) {
+                emailSpans.append((nsTranscript.substring(with: r), s, e))
             }
         }
 
@@ -781,6 +793,9 @@ public enum LocalCleanupSpanRetriever {
             } else if let atRange = spFold.range(of: " at ", options: .backwards) {
                 spLocRaw = String(spFold[..<atRange.lowerBound])
                 spDomRaw = String(spFold[atRange.upperBound...])
+            } else if !domainPart.isEmpty && spFold.hasSuffix(domainPart) && spFold.count > domainPart.count + 2 {
+                spLocRaw = String(spFold.dropLast(domainPart.count))
+                spDomRaw = domainPart
             } else {
                 spLocRaw = spFold
                 spDomRaw = ""
@@ -796,7 +811,7 @@ public enum LocalCleanupSpanRetriever {
                     || (!domHost.isEmpty && !domTLD.isEmpty && spDomRaw.contains(domHost) && spDomRaw.contains(domTLD))
             )
             let siblings = emailsByLocal[localClean] ?? []
-            if !domExact && !spDomClean.isEmpty && siblings.count > 1 {
+            if !domExact && siblings.count > 1 {
                 var anySiblingExact = false
                 for sib in siblings where sib != term {
                     let sibParts = LocalCleanupPromptBuilder.foldASCII(sib).split(separator: "@", maxSplits: 1)
@@ -804,8 +819,12 @@ public enum LocalCleanupSpanRetriever {
                     let sibDom = String(sibParts[1])
                     let sibDomClean = cleanAlnum(sibDom)
                     let sibLabels = splitAlnumTokens(sibDom)
-                    if spDomClean == sibDomClean
-                        || (sibLabels.count >= 2 && spDomRaw.contains(sibLabels[0]) && spDomRaw.contains(sibLabels.last!)) {
+                    let matchesSpDom = !spDomClean.isEmpty && (
+                        spDomClean == sibDomClean
+                            || (sibLabels.count >= 2 && spDomRaw.contains(sibLabels[0]) && spDomRaw.contains(sibLabels.last!))
+                    )
+                    let matchesFusedSuffix = spDomClean.isEmpty && !sibDom.isEmpty && spFold.hasSuffix(sibDom)
+                    if matchesSpDom || matchesFusedSuffix {
                         anySiblingExact = true
                         break
                     }

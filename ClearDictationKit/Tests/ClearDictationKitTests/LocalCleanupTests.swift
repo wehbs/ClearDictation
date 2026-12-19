@@ -163,6 +163,20 @@ struct LocalCleanupTests {
         )
         #expect(meMail.map(\.term) == ["shamirwehbe@me.com"])
 
+        // Real Cohere ASR outputs often emit literal ".com" or fuse the domain ("at me.com", "ShamirWebbyMe.com").
+        let meLiteralDot = LocalCleanupSpanRetriever.retrieveCandidates(
+            vocabulary: shamirVocab,
+            transcript: "Send the contract to shamirwebby at me.com."
+        )
+        #expect(meLiteralDot.map(\.term) == ["shamirwehbe@me.com"])
+        #expect(meLiteralDot.first?.span == "shamirwebby at me.com")
+
+        let meFused = LocalCleanupSpanRetriever.retrieveCandidates(
+            vocabulary: shamirVocab,
+            transcript: "ShamirWebbyMe.com"
+        )
+        #expect(meFused.map(\.term) == ["shamirwehbe@me.com"])
+
         let zeroHit = LocalCleanupSpanRetriever.retrieveCandidates(
             vocabulary: shamirVocab,
             transcript: "Can we pick up milk and eggs on the way home tonight?"
