@@ -145,7 +145,7 @@ final class KeyboardViewModel {
     private static func modelLabel(for config: DictationConfig, result: DictationResult) -> String {
         if result.usedOfflineFallback {
             return usedOnDeviceFallback(for: config, result: result)
-                ? "Apple On-Device (Fallback)"
+                ? "Clear Local (Fallback)"
                 : "Raw (On-Device)"
         }
         switch config.provider {
@@ -155,8 +155,6 @@ final class KeyboardViewModel {
             return result.cleanupOutcome == .off
                 ? "Clear Local (Spanish Pass-Through)"
                 : "Clear Local (LFM3-1.7B)"
-        case .appleIntelligence:
-            return "Apple On-Device"
         case .openAIFast:
             return "OpenAI Fast (gpt-6.2-sol)"
         case .openAIAudio:
@@ -223,7 +221,7 @@ final class KeyboardViewModel {
            shouldCheckLocalSpeechModelInstalled,
            !cohereModelInstalledChecker() {
             triggerNotification(.warning)
-            showTransientError("Download Cohere Nano or switch to Apple Speech in Settings", duration: 4.5)
+            showTransientError("Download Cohere Nano in Clear Dictation Settings", duration: 4.5)
             return
         }
 
@@ -1481,7 +1479,7 @@ final class KeyboardViewModel {
            shouldCheckLocalSpeechModelInstalled,
            !cohereModelInstalledChecker() {
             triggerNotification(.warning)
-            showTransientError("Download Cohere Nano or switch to Apple Speech in Settings", duration: 4.5)
+            showTransientError("Download Cohere Nano in Clear Dictation Settings", duration: 4.5)
             return false
         }
         return true
@@ -1968,22 +1966,8 @@ final class KeyboardViewModel {
                 return true
             }
         }
-        if let sttError = error as? AppleOnDeviceTranscriberError {
-            switch sttError {
-            case .unavailableOnPlatform, .unsupportedLanguage:
-                return false
-            case .assetInstallFailed, .timedOut:
-                return true
-            }
-        }
         if let pccError = error as? ApplePrivateCloudCleanupError {
             if case .unavailable = pccError {
-                return false
-            }
-            return true
-        }
-        if let appleError = error as? AppleOnDeviceCleanupError {
-            if case .unavailable = appleError {
                 return false
             }
             return true
@@ -2018,14 +2002,6 @@ final class KeyboardViewModel {
         }
         if let pccError = error as? ApplePrivateCloudCleanupError {
             switch pccError {
-            case .unavailable(let status):
-                return status.shortStatus
-            case .recoverableFallback(let reason):
-                return reason
-            }
-        }
-        if let appleError = error as? AppleOnDeviceCleanupError {
-            switch appleError {
             case .unavailable(let status):
                 return status.shortStatus
             case .recoverableFallback(let reason):

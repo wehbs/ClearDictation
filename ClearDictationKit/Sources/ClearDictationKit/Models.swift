@@ -3,7 +3,6 @@ import Foundation
 public enum CleanupProvider: String, Codable, CaseIterable, Sendable, Identifiable {
     case applePrivateCloud
     case localCleanup
-    case appleIntelligence
     case openAIFast
     case openAIAudio
     case off
@@ -14,7 +13,6 @@ public enum CleanupProvider: String, Codable, CaseIterable, Sendable, Identifiab
     public static let activeProviders: [CleanupProvider] = [
         .applePrivateCloud,
         .localCleanup,
-        .appleIntelligence,
         .openAIFast,
         .openAIAudio,
     ]
@@ -33,7 +31,6 @@ public enum CleanupProvider: String, Codable, CaseIterable, Sendable, Identifiab
         switch self {
         case .applePrivateCloud: "Apple Private Cloud"
         case .localCleanup: "Clear Local"
-        case .appleIntelligence: "Apple On-Device"
         case .openAIFast: "OpenAI Fast"
         case .openAIAudio: "OpenAI Audio"
         case .off: "Off"
@@ -46,8 +43,6 @@ public enum CleanupProvider: String, Codable, CaseIterable, Sendable, Identifiab
             "Best accuracy via Apple Private Cloud Compute · private, zero accounts"
         case .localCleanup:
             "Custom on-device English cleanup with contextual dictionary · 100% offline on Neural Engine"
-        case .appleIntelligence:
-            "Runs 100% offline on your device using Apple Intelligence"
         case .openAIFast:
             "Fastest zero-refusal cleanup via your OpenAI API key (gpt-6.2-sol) · audio stays on-device"
         case .openAIAudio:
@@ -66,21 +61,18 @@ public enum CleanupProvider: String, Codable, CaseIterable, Sendable, Identifiab
 
 public enum TranscriptionEngine: String, Codable, CaseIterable, Sendable, Identifiable {
     case cohereNano
-    case appleSpeech
 
     public var id: String { rawValue }
 
     public var shortName: String {
         switch self {
         case .cohereNano: "Cohere Nano"
-        case .appleSpeech: "Apple Speech"
         }
     }
 
     public var subtitle: String {
         switch self {
         case .cohereNano: "On-device Cohere Transcribe 2.0 Nano (Neural Engine) · falls back to raw transcript when offline."
-        case .appleSpeech: "Built-in Apple Speech (0 MB download) · falls back to raw transcript when offline."
         }
     }
 

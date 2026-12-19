@@ -19,10 +19,6 @@ struct ClearDictationApp: App {
                         viewModel.refreshLiveState()
                         CohereNanoDownloadManager.shared.refreshStatus()
                         LocalCleanupDownloadManager.shared.refreshStatus()
-                        if viewModel.config.transcriptionEngine == .appleSpeech {
-                            let code = DictationLanguage.resolved(from: viewModel.config.language).rawValue
-                            CohereNanoDownloadManager.shared.refreshAppleSpeechStatus(languageCode: code)
-                        }
                     case .inactive, .background:
                         viewModel.flushPendingConfigSave()
                     @unknown default:

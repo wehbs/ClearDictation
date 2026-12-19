@@ -465,9 +465,9 @@ struct KeyboardViewModelTests {
         vm.selectStyle(.conciseChat)
         #expect(counter.clearCount == 1)
 
-        // Switching to Apple On-Device must NOT trigger PCC prewarm on record start.
+        // Switching to Clear Local must NOT trigger PCC prewarm on record start.
         var onDeviceCfg = store.loadConfig()
-        onDeviceCfg.provider = .appleIntelligence
+        onDeviceCfg.provider = .localCleanup
         store.saveConfig(onDeviceCfg)
         let vmOnDevice = KeyboardViewModel(
             settingsStore: store,
@@ -512,7 +512,7 @@ struct KeyboardViewModelTests {
         vmAuto.cancelActiveOperation()
     }
 
-    @Test("Saved history records the actual dictation engine used, including Apple Speech fallback")
+    @Test("Saved history records the Cohere Nano transcription engine used")
     func historyRecordsActualTranscriptionEngine() async {
         let (store, suite) = makeIsolatedStore()
         defer { UserDefaults.standard.removePersistentDomain(forName: suite) }
@@ -526,14 +526,13 @@ struct KeyboardViewModelTests {
         let capture = MockAudioCapture()
         let proxy = MockTextProxy()
 
-        // Simulate Cohere Nano configured, but runner fell back to Apple Speech for this clip.
         let vm = KeyboardViewModel(
             settingsStore: store,
             webCapture: capture,
             localTranscriberWithEngine: { _, _ in
-                LocalTranscriptionOutput(text: "um fallback check", engine: .appleSpeech)
+                LocalTranscriptionOutput(text: "um engine check", engine: .cohereNano)
             },
-            privateCloudCleaner: { _, _ in "Fallback check." },
+            privateCloudCleaner: { _, _ in "Engine check." },
             privateCloudPrewarmer: { _ in }
         )
         vm.bind(proxyProvider: { proxy }, advanceInputMode: {}, handleInputModeList: { _, _ in }, openURL: { _ in })
@@ -543,10 +542,10 @@ struct KeyboardViewModelTests {
         #expect(await waitUntil { vm.state.isRecording })
         vm.finishRecording()
 
-        #expect(await waitUntil { proxy.insertedTexts == ["Fallback check."] })
+        #expect(await waitUntil { proxy.insertedTexts == ["Engine check."] })
         let saved = store.loadHistory()
         #expect(saved.count == 1)
-        #expect(saved[0].transcriptionEngine == .appleSpeech)
+        #expect(saved[0].transcriptionEngine == .cohereNano)
         #expect(saved[0].model == "Apple Private Cloud")
     }
 
@@ -794,7 +793,7 @@ struct KeyboardViewModelTests {
             settingsStore: store,
             webCapture: capture,
             localTranscriberWithEngine: { _, _ in
-                LocalTranscriptionOutput(text: "Quick note from iPhone 15", engine: .appleSpeech)
+                LocalTranscriptionOutput(text: "Quick note from iPhone 15", engine: .cohereNano)
             },
             privateCloudCleaner: { _, _ in
                 throw ApplePrivateCloudCleanupError.unavailable(.deviceNotEligible)
@@ -819,7 +818,7 @@ struct KeyboardViewModelTests {
 
         let saved = store.loadHistory()
         #expect(saved.count == 1)
-        #expect(saved[0].transcriptionEngine == .appleSpeech)
+        #expect(saved[0].transcriptionEngine == .cohereNano)
         #expect(saved[0].model == "Raw (On-Device)")
         #expect(saved[0].cleanupMs == 0)
         #expect(saved[0].fallbackReason == .unavailable)
@@ -900,7 +899,7 @@ struct KeyboardViewModelTests {
         })
         #expect(onDeviceProxy.insertedTexts == ["Checking weak cell fallback."])
         let onDeviceHistory = store.loadHistory().first
-        #expect(onDeviceHistory?.model == "Apple On-Device (Fallback)")
+        #expect(onDeviceHistory?.model == "Clear Local (Fallback)")
         #expect(onDeviceHistory?.fallbackReason == .timeout)
         #expect(onDeviceHistory?.fallbackDetail == "Private Cloud timed out waiting for first token.")
         #expect(onDeviceHistory?.attemptedCloudMs != nil)
@@ -1160,7 +1159,7 @@ struct KeyboardViewModelTests {
 
         var cfg = DictationConfig.default
         cfg.provider = .off
-        cfg.transcriptionEngine = .appleSpeech
+        cfg.transcriptionEngine = .cohereNano
         cfg.hapticsEnabled = false
         cfg.saveHistory = false
         cfg.autoStartOnOpen = false
@@ -1172,7 +1171,7 @@ struct KeyboardViewModelTests {
             settingsStore: store,
             webCapture: capture,
             localTranscriber: { _, _ in
-                throw AppleOnDeviceTranscriberError.timedOut
+                throw CohereNanoRuntimeError.lowMemoryHeadroom
             },
             retryableAudioTTL: .milliseconds(80)
         )
@@ -1204,7 +1203,7 @@ struct KeyboardViewModelTests {
             settingsStore: store,
             webCapture: capture,
             localTranscriber: { _, _ in
-                throw AppleOnDeviceTranscriberError.timedOut
+                throw CohereNanoRuntimeError.lowMemoryHeadroom
             },
             retryableAudioTTL: .seconds(30)
         )
@@ -1445,12 +1444,6 @@ struct KeyboardViewModelTests {
         )
         vm.handleAppear(hostView: UIView(), hasFullAccess: true, needsInputModeSwitchKey: true)
         vm.updateSpeechModelWarmupState(isLoading: true, startedAt: Date(), isColdCompile: true)
-        #expect(vm.isBlockingForSpeechModelWarmup == false)
-
-        cfg.provider = .applePrivateCloud
-        cfg.transcriptionEngine = .appleSpeech
-        store.saveConfig(cfg)
-        vm.refreshEnvironment()
         #expect(vm.isBlockingForSpeechModelWarmup == false)
         vm.teardown()
     }
@@ -1748,7 +1741,6 @@ struct AppViewModelCompatibilityTests {
             settingsStore: store,
             micPermission: .granted,
             isKeyboardEnabled: true,
-            appleAvailability: .deviceNotEligible,
             pccAvailability: .deviceNotEligible
         )
         #expect(!ineligible.isAppleCleanupSupported)
@@ -1763,7 +1755,6 @@ struct AppViewModelCompatibilityTests {
             settingsStore: store,
             micPermission: .granted,
             isKeyboardEnabled: true,
-            appleAvailability: .appleIntelligenceNotEnabled,
             pccAvailability: .systemNotReady
         )
         #expect(appleOff.isAppleCleanupSupported)
@@ -1778,7 +1769,6 @@ struct AppViewModelCompatibilityTests {
             settingsStore: store,
             micPermission: .granted,
             isKeyboardEnabled: true,
-            appleAvailability: .available,
             pccAvailability: .available(approachingLimit: false)
         )
         #expect(eligibleReady.isAppleCleanupSupported)
@@ -1799,7 +1789,6 @@ struct AppViewModelCompatibilityTests {
             settingsStore: store,
             micPermission: .granted,
             isKeyboardEnabled: true,
-            appleAvailability: .available,
             pccAvailability: .available(approachingLimit: false)
         )
 
@@ -1838,7 +1827,6 @@ struct AppViewModelCompatibilityTests {
             settingsStore: store,
             micPermission: .granted,
             isKeyboardEnabled: true,
-            appleAvailability: .appleIntelligenceNotEnabled,
             pccAvailability: .systemNotReady
         )
         #expect(vm.isAppleCleanupSupported)
@@ -1857,7 +1845,6 @@ struct AppViewModelCompatibilityTests {
             settingsStore: store,
             micPermission: .granted,
             isKeyboardEnabled: true,
-            appleAvailability: .available,
             pccAvailability: .available(approachingLimit: false)
         )
 
@@ -1901,7 +1888,6 @@ struct AppViewModelCompatibilityTests {
             settingsStore: store,
             micPermission: .granted,
             isKeyboardEnabled: true,
-            appleAvailability: .available,
             pccAvailability: .available(approachingLimit: false)
         )
 
@@ -1972,7 +1958,6 @@ struct AppViewModelCompatibilityTests {
             settingsStore: store,
             micPermission: .granted,
             isKeyboardEnabled: true,
-            appleAvailability: .available,
             pccAvailability: .available(approachingLimit: false)
         )
 
@@ -2039,7 +2024,6 @@ struct AppViewModelCompatibilityTests {
             settingsStore: store,
             micPermission: .granted,
             isKeyboardEnabled: true,
-            appleAvailability: .available,
             pccAvailability: .available(approachingLimit: false)
         )
         let undoManager = UndoManager()
@@ -2107,7 +2091,6 @@ struct AppViewModelCompatibilityTests {
             },
             micPermission: .granted,
             isKeyboardEnabled: true,
-            appleAvailability: .deviceNotEligible,
             pccAvailability: .deviceNotEligible
         )
 
@@ -2188,7 +2171,6 @@ struct AppViewModelCompatibilityTests {
             settingsStore: store,
             micPermission: .granted,
             isKeyboardEnabled: true,
-            appleAvailability: .available,
             pccAvailability: .available(approachingLimit: false)
         )
 
@@ -2222,16 +2204,16 @@ struct AppViewModelCompatibilityTests {
         #expect(appVM.config.provider == .off)
         #expect(appVM.config.lastActiveProvider == .openAIFast)
 
-        appVM.selectActiveProvider(.appleIntelligence)
+        appVM.selectActiveProvider(.localCleanup)
         #expect(appVM.config.provider == .off)
-        #expect(appVM.config.lastActiveProvider == .appleIntelligence)
+        #expect(appVM.config.lastActiveProvider == .localCleanup)
         #expect(store.loadConfig().provider == .off)
-        #expect(store.loadConfig().lastActiveProvider == .appleIntelligence)
+        #expect(store.loadConfig().lastActiveProvider == .localCleanup)
 
-        // Turning Settings Cleanup switch back on restores the updated remembered provider (.appleIntelligence).
+        // Turning Settings Cleanup switch back on restores the updated remembered provider (.localCleanup).
         appVM.setCleanupEnabled(true)
-        #expect(appVM.config.provider == .appleIntelligence)
-        #expect(store.loadConfig().provider == .appleIntelligence)
+        #expect(appVM.config.provider == .localCleanup)
+        #expect(store.loadConfig().provider == .localCleanup)
 
         // Changing Provider while Cleanup is On updates provider immediately.
         appVM.selectActiveProvider(.applePrivateCloud)
@@ -2254,7 +2236,6 @@ struct AppViewModelCompatibilityTests {
             settingsStore: store,
             micPermission: .granted,
             isKeyboardEnabled: true,
-            appleAvailability: .appleIntelligenceNotEnabled,
             pccAvailability: .deviceNotEligible,
             localCleanupInstalledChecker: { false }
         )
@@ -2265,7 +2246,6 @@ struct AppViewModelCompatibilityTests {
             settingsStore: store,
             micPermission: .granted,
             isKeyboardEnabled: true,
-            appleAvailability: .appleIntelligenceNotEnabled,
             pccAvailability: .deviceNotEligible,
             localCleanupInstalledChecker: { true }
         )

@@ -13,37 +13,27 @@ private actor CompanionPronunciationTranscriber {
 
     func transcribe(
         wavURL: URL,
-        engine: TranscriptionEngine,
+        engine _: TranscriptionEngine,
         languageCode: String
     ) async throws -> String {
-        switch engine {
-        case .cohereNano:
-            guard let installed = CohereNanoModelStore.installed() else {
-                throw DictionaryPronunciationError.cohereNotInstalled
-            }
-            let runtime: CohereNanoRuntime
-            if let existing = cachedCohere, cachedInstalled == installed {
-                runtime = existing
-            } else {
-                let loaded = try CohereNanoRuntime(installed: installed)
-                cachedCohere = loaded
-                cachedInstalled = installed
-                runtime = loaded
-            }
-            let langToken = CohereNanoModelStore.tokenID(for: languageCode)
-            return try runtime.transcribe(
-                audioURL: wavURL,
-                languageTokenID: langToken,
-                transcriptMode: .verbatim
-            )
-
-        case .appleSpeech:
-            return try await AppleOnDeviceTranscriber.transcribe(
-                wavURL: wavURL,
-                languageCode: languageCode,
-                vocabularyTerms: []
-            )
+        guard let installed = CohereNanoModelStore.installed() else {
+            throw DictionaryPronunciationError.cohereNotInstalled
         }
+        let runtime: CohereNanoRuntime
+        if let existing = cachedCohere, cachedInstalled == installed {
+            runtime = existing
+        } else {
+            let loaded = try CohereNanoRuntime(installed: installed)
+            cachedCohere = loaded
+            cachedInstalled = installed
+            runtime = loaded
+        }
+        let langToken = CohereNanoModelStore.tokenID(for: languageCode)
+        return try runtime.transcribe(
+            audioURL: wavURL,
+            languageTokenID: langToken,
+            transcriptMode: .verbatim
+        )
     }
 
     func evict() {

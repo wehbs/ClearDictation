@@ -9,14 +9,15 @@ struct OnboardingSheetView: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.openURL) private var openURL
     @State private var localModels = CohereNanoDownloadManager.shared
+    @State private var localCleanup = LocalCleanupDownloadManager.shared
 
     private var showsCohereSpeechStep: Bool {
         !viewModel.config.provider.usesDirectAudio
-            && viewModel.config.transcriptionEngine == .cohereNano
     }
 
     private var needsKeyboardOptimization: Bool {
-        showsCohereSpeechStep && localModels.needsKeyboardOptimization
+        (showsCohereSpeechStep && localModels.needsKeyboardOptimization)
+            || (viewModel.config.provider == .localCleanup && localCleanup.needsKeyboardOptimization)
     }
 
     var body: some View {
@@ -37,10 +38,8 @@ struct OnboardingSheetView: View {
                 PlainDivider(leading: 36)
                 SetupStep(title: "Speech Model", complete: localModels.isInstalled) {
                     if !localModels.isKeyboardHardwareEligible {
-                        Text("Cohere Nano requires an 8 GB+ iPhone. Use built-in Apple Speech instead.")
-                        Button("Switch to Apple Speech") {
-                            viewModel.selectTranscriptionEngine(.appleSpeech)
-                        }
+                        Text("Cohere Nano requires an 8 GB+ iPhone. Use OpenAI Audio in Settings on this device.")
+                        Button("Open Settings") { onOpenSettings() }
                     } else {
                         switch localModels.state {
                         case .notInstalled:
@@ -121,6 +120,7 @@ struct OnboardingSheetView: View {
         .onAppear {
             viewModel.refreshLiveState()
             localModels.refreshStatus()
+            localCleanup.refreshStatus()
         }
     }
 

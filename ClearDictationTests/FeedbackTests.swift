@@ -15,7 +15,6 @@ final class FeedbackTests {
             settingsStore: store,
             micPermission: .granted,
             isKeyboardEnabled: true,
-            appleAvailability: .available,
             pccAvailability: .available(approachingLimit: false)
         )
         model.config.hapticsEnabled = false
