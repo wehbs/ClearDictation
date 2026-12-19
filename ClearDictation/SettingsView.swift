@@ -7,8 +7,10 @@ struct SettingsPage: View {
     @Bindable var viewModel: AppViewModel
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @State private var localModels = CohereNanoDownloadManager.shared
+    @State private var localCleanup = LocalCleanupDownloadManager.shared
     @Environment(\.openURL) private var openURL
     @State private var showRemoveModelConfirmation = false
+    @State private var showRemoveLocalCleanupConfirmation = false
     @State private var showRemoveOpenAIKeyConfirmation = false
     @State private var openAIKeyDraft = ""
     @FocusState private var isOpenAIKeyFieldFocused: Bool
@@ -108,6 +110,11 @@ struct SettingsPage: View {
                     }
                     .accessibilityLabel("Cleanup Provider")
                     .accessibilityValue(viewModel.config.resolvedActiveProvider.displayName)
+                }
+
+                if viewModel.config.resolvedActiveProvider == .localCleanup {
+                    PlainDivider()
+                    localCleanupRow
                 }
 
                 if viewModel.config.resolvedActiveProvider.isOpenAI {
@@ -239,10 +246,19 @@ struct SettingsPage: View {
         .onAppear {
             viewModel.refreshLiveState()
             localModels.refreshStatus()
+            localCleanup.refreshStatus()
             if viewModel.config.transcriptionEngine == .appleSpeech {
                 let code = DictationLanguage.resolved(from: viewModel.config.language).rawValue
                 localModels.refreshAppleSpeechStatus(languageCode: code)
             }
+        }
+        .onChange(of: viewModel.config.resolvedActiveProvider) { _, newProvider in
+            if newProvider == .localCleanup {
+                localCleanup.refreshStatus()
+            }
+        }
+        .onChange(of: localCleanup.isInstalled) { _, _ in
+            viewModel.refreshLiveState()
         }
         .onChange(of: viewModel.config.transcriptionEngine) { _, newEngine in
             if newEngine == .appleSpeech {
@@ -273,6 +289,17 @@ struct SettingsPage: View {
             Button("Cancel", role: .cancel) {}
         } message: {
             Text("Frees ~440 MB of storage. Switch Model to Apple Speech or download Cohere Nano again to dictate.")
+        }
+        .alert(
+            "Remove Clear Local?",
+            isPresented: $showRemoveLocalCleanupConfirmation
+        ) {
+            Button("Remove Model", role: .destructive) {
+                localCleanup.removeModel()
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("Frees ~1.35 GB of storage. Dictations will use raw speech-to-text until you re-download Clear Local or switch providers.")
         }
         .alert(
             "Remove OpenAI API Key?",
@@ -630,6 +657,190 @@ struct SettingsPage: View {
         .padding(16)
     }
 
+    private var localCleanupRow: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            let info = VStack(alignment: .leading, spacing: 3) {
+                Text(localCleanupStatusSubtitle)
+                    .font(.footnote)
+                    .foregroundStyle(AppTheme.textMuted)
+            }
+
+            if dynamicTypeSize.isAccessibilitySize {
+                VStack(alignment: .leading, spacing: 10) {
+                    info
+                    localCleanupActionControl
+                }
+            } else {
+                HStack(spacing: 10) {
+                    info
+                    Spacer(minLength: 8)
+                    localCleanupActionControl
+                }
+            }
+
+            if case .downloading(let received, let total) = localCleanup.state, total > 0 {
+                ProgressView(value: min(1.0, Double(received) / Double(total)))
+                    .tint(nil)
+            }
+
+            if case .failed(let message) = localCleanup.state {
+                Text(message)
+                    .font(.footnote)
+                    .foregroundStyle(AppTheme.danger)
+            }
+
+            if localCleanup.isInstalled && localCleanup.wasKeyboardLoadInterrupted {
+                let interruptedInfo = VStack(alignment: .leading, spacing: 2) {
+                    Text("Paused in keyboard after a recent memory limit. Tap Retry or switch cleanup providers.")
+                        .font(.footnote)
+                        .foregroundStyle(AppTheme.warning)
+                    if let detail = localCleanup.keyboardLoadDiagnostic, !detail.isEmpty {
+                        Text(detail)
+                            .font(.caption)
+                            .foregroundStyle(AppTheme.textFaint)
+                    }
+                }
+                let retryButton = Button {
+                    localCleanup.resetKeyboardCrashGuard()
+                } label: {
+                    Text("Retry")
+                        .font(.footnote.weight(.medium))
+                        .foregroundStyle(AppTheme.textBase)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 7)
+                        .background(AppTheme.layer02, in: Capsule())
+                        .frame(minHeight: 44)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(PlainActionButtonStyle())
+
+                if dynamicTypeSize.isAccessibilitySize {
+                    VStack(alignment: .leading, spacing: 8) {
+                        interruptedInfo
+                        retryButton
+                    }
+                } else {
+                    HStack(spacing: 10) {
+                        interruptedInfo
+                        Spacer(minLength: 6)
+                        retryButton
+                    }
+                }
+            }
+
+            if !localCleanup.isKeyboardHardwareEligible {
+                Text("Clear Local requires an 8 GB+ iPhone. Switch Provider to Apple Private Cloud or Apple On-Device on this device.")
+                    .font(.footnote)
+                    .foregroundStyle(AppTheme.warning)
+            }
+        }
+        .padding(16)
+    }
+
+    @ViewBuilder
+    private var localCleanupActionControl: some View {
+        switch localCleanup.state {
+        case .notInstalled, .failed:
+            if localCleanup.isKeyboardHardwareEligible && localCleanup.isDownloadConfigured {
+                HStack(spacing: 8) {
+                    if case .failed = localCleanup.state, localCleanup.hasPartialDownload {
+                        Button(role: .destructive) {
+                            localCleanup.discardPartialDownload()
+                        } label: {
+                            Text("Discard")
+                                .font(.footnote.weight(.medium))
+                                .foregroundStyle(AppTheme.danger)
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 7)
+                                .background(AppTheme.dangerSurface, in: Capsule())
+                                .frame(minHeight: 44)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(PlainActionButtonStyle())
+                    }
+                    Button {
+                        localCleanup.startDownload()
+                    } label: {
+                        Text("Download")
+                            .font(.footnote.weight(.semibold))
+                            .foregroundStyle(AppTheme.textContrast)
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 7)
+                            .background(AppTheme.bgContrast, in: Capsule())
+                            .frame(minHeight: 44)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(PlainActionButtonStyle())
+                }
+            }
+
+        case .downloading:
+            Button(role: .destructive) {
+                localCleanup.cancelDownload()
+            } label: {
+                Text("Cancel")
+                    .font(.footnote.weight(.medium))
+                    .foregroundStyle(AppTheme.danger)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 7)
+                    .background(AppTheme.dangerSurface, in: Capsule())
+                    .frame(minHeight: 44)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(PlainActionButtonStyle())
+
+        case .preparing, .warmingNeuralEngine:
+            ProgressView()
+                .controlSize(.small)
+
+        case .ready:
+            Button(role: .destructive) {
+                showRemoveLocalCleanupConfirmation = true
+            } label: {
+                Text("Remove")
+                    .font(.footnote.weight(.medium))
+                    .foregroundStyle(AppTheme.danger)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 7)
+                    .background(AppTheme.dangerSurface, in: Capsule())
+                    .frame(minHeight: 44)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(PlainActionButtonStyle())
+        }
+    }
+
+    private var localCleanupStatusSubtitle: String {
+        switch localCleanup.state {
+        case .notInstalled:
+            if !localCleanup.isDownloadConfigured {
+                return "Model release not published yet (\(localCleanup.downloadSizeFormatted))"
+            }
+            return "\(localCleanup.downloadSizeFormatted) download · English + contextual dictionary"
+        case .downloading(let received, let total):
+            let got = ByteCountFormatter.string(fromByteCount: received, countStyle: .file)
+            let exp = ByteCountFormatter.string(fromByteCount: total, countStyle: .file)
+            return "Downloading \(got) of \(exp)…"
+        case .preparing:
+            return "Preparing local cleanup model…"
+        case .warmingNeuralEngine:
+            return "Verifying Neural Engine…"
+        case .ready(let bytesOnDisk, let aneWarmed):
+            let size = ByteCountFormatter.string(
+                fromByteCount: max(bytesOnDisk, LocalCleanupModelStore.release.bytes),
+                countStyle: .file
+            )
+            if !localCleanup.isKeyboardHardwareEligible {
+                return "Installed (\(size) · requires 8 GB+ iPhone)"
+            }
+            return aneWarmed
+                ? "Ready on device (\(size))"
+                : "Installed (\(size))"
+        case .failed:
+            return "Download failed"
+        }
+    }
+
     private var openAIKeySection: some View {
         let trimmedDraft = openAIKeyDraft.trimmingCharacters(in: .whitespacesAndNewlines)
         let isValidating = viewModel.openAIKeyValidationState == .validating
@@ -833,6 +1044,8 @@ struct SettingsPage: View {
                 )
                 return "\(warning) \(contextNote)"
             }
+        case .localCleanup:
+            return "Runs 100% offline on the Neural Engine for English dictation and contextual dictionary corrections. Spanish passes straight through from Cohere Nano. \(contextNote)"
         case .appleIntelligence:
             if viewModel.appleAvailability.isAvailable {
                 return contextNote
@@ -1223,8 +1436,31 @@ struct ThirdPartyLicensesPage: View {
     Unless required by applicable law or agreed to in writing, software distributed under the License is distributed on an "AS IS" BASIS, WITHOUT WARRANTY OF ANY KIND, either express or implied. See the License for the specific language governing permissions and limitations under the License.
     """
 
+    private static let lfmLicenseNoticeText = """
+    Licensed under the LFM Open License v1.0. Model weights are fine-tuned from LiquidAI/LFM3-1.7B for on-device dictation cleanup and contextual dictionary disambiguation. Full license terms are available at:
+
+    https://www.liquid.ai/lfm-license
+    """
+
     var body: some View {
         PlainPageScaffold(title: "Third-Party Licenses") {
+            PlainSectionHeader(title: "Clear Local (Liquid AI LFM3-1.7B)")
+
+            PlainCard {
+                VStack(alignment: .leading, spacing: 10) {
+                    Text("Optional on-device cleanup weights derived from LiquidAI/LFM3-1.7B (LFM Open License v1.0).")
+                        .font(.subheadline)
+                        .foregroundStyle(AppTheme.textBase)
+
+                    Text(Self.lfmLicenseNoticeText)
+                        .font(.caption)
+                        .foregroundStyle(AppTheme.textMuted)
+                        .textSelection(.enabled)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .padding(16)
+            }
+
             PlainSectionHeader(title: "Cohere Transcribe 2.0 Nano")
 
             PlainCard {

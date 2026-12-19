@@ -132,6 +132,10 @@ final class KeyboardViewModel {
         switch config.provider {
         case .applePrivateCloud:
             return "Apple Private Cloud"
+        case .localCleanup:
+            return result.cleanupOutcome == .off
+                ? "Clear Local (Spanish Pass-Through)"
+                : "Clear Local (LFM3-1.7B)"
         case .appleIntelligence:
             return "Apple On-Device"
         case .openAIFast:
@@ -264,6 +268,7 @@ final class KeyboardViewModel {
     private let localTranscriberWithEngine: (@Sendable (URL, DictationConfig) async throws -> LocalTranscriptionOutput)?
     private let usesDefaultLocalSTTRunner: Bool
     private let localCleaner: (@Sendable (String, DictationConfig) async throws -> String)?
+    private let localCleanupCleaner: DictationPipeline.LocalCleanupCleaner?
     private let privateCloudCleaner: (@Sendable (String, DictationConfig) async throws -> String)?
     private let openAICleaner: DictationPipeline.OpenAICleaner?
     private let openAIAudioTranscriber: DictationPipeline.OpenAIAudioTranscriber?
@@ -494,6 +499,7 @@ final class KeyboardViewModel {
         localTranscriber: (@Sendable (URL, DictationConfig) async throws -> String)? = nil,
         localTranscriberWithEngine: (@Sendable (URL, DictationConfig) async throws -> LocalTranscriptionOutput)? = nil,
         localCleaner: (@Sendable (String, DictationConfig) async throws -> String)? = nil,
+        localCleanupCleaner: DictationPipeline.LocalCleanupCleaner? = nil,
         privateCloudCleaner: (@Sendable (String, DictationConfig) async throws -> String)? = nil,
         openAICleaner: DictationPipeline.OpenAICleaner? = nil,
         openAIAudioTranscriber: DictationPipeline.OpenAIAudioTranscriber? = nil,
@@ -531,6 +537,7 @@ final class KeyboardViewModel {
             self.usesDefaultLocalSTTRunner = false
         }
         self.localCleaner = localCleaner
+        self.localCleanupCleaner = localCleanupCleaner
         self.privateCloudCleaner = privateCloudCleaner
         self.openAICleaner = openAICleaner
         self.openAIAudioTranscriber = openAIAudioTranscriber
@@ -916,6 +923,7 @@ final class KeyboardViewModel {
         isPendingColdWarmup = false
         syncSharedWarmupInProgress()
         privateCloudCacheClearer()
+        DictationPipeline.releaseCachedBatchRuntime()
         if usesDefaultLocalSTTRunner {
             KeyboardLocalSTTRunner.shared.onLoadStateChanged = nil
             KeyboardLocalSTTRunner.shared.cancelLiveTranscription()
@@ -1543,6 +1551,16 @@ final class KeyboardViewModel {
         let cursorContext = activeConfig.provider == .off
             ? nil
             : Self.captureCursorContext(from: proxyProvider?())
+        let beforeLocalCleanupLoad: (@Sendable () async -> Void)?
+        if usesDefaultLocalSTTRunner {
+            beforeLocalCleanupLoad = {
+                await MainActor.run {
+                    KeyboardLocalSTTRunner.shared.releaseCachedRuntimeForLocalCleanupIfNeeded()
+                }
+            }
+        } else {
+            beforeLocalCleanupLoad = nil
+        }
 
         pipelineTask = Task { @MainActor [weak self] in
             guard let self else { return }
@@ -1590,6 +1608,8 @@ final class KeyboardViewModel {
                     localTranscriber: self.localTranscriber,
                     localTranscriberWithEngine: self.localTranscriberWithEngine,
                     localCleaner: self.localCleaner,
+                    localCleanupCleaner: self.localCleanupCleaner,
+                    beforeLocalCleanupLoad: beforeLocalCleanupLoad,
                     privateCloudCleaner: self.privateCloudCleaner,
                     openAICleaner: self.openAICleaner,
                     openAIAudioTranscriber: self.openAIAudioTranscriber
@@ -1798,6 +1818,14 @@ final class KeyboardViewModel {
                 return true
             }
         }
+        if let localCleanupError = error as? LocalCleanupRuntimeError {
+            switch localCleanupError {
+            case .modelNotInstalled, .hardwareUnsupported, .keyboardLoadPaused, .neuralEngineUnavailable:
+                return false
+            case .lowMemoryHeadroom, .invalidResourceSize, .invalidTokenizer, .invalidModelShape, .nonFiniteLogits, .missingOutput:
+                return true
+            }
+        }
         if let sttError = error as? AppleOnDeviceTranscriberError {
             switch sttError {
             case .unavailableOnPlatform, .unsupportedLanguage:
@@ -1861,6 +1889,9 @@ final class KeyboardViewModel {
             case .recoverableFallback(let reason):
                 return reason
             }
+        }
+        if let localCleanupError = error as? LocalCleanupRuntimeError {
+            return localCleanupError.localizedDescription
         }
         if let openAIError = error as? OpenAIClientError {
             return openAIError.localizedDescription

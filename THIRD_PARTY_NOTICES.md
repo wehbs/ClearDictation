@@ -40,3 +40,12 @@ When enabled by the user, ClearDictation downloads the pre-quantized Core ML dis
 
 - **License:** Apache License, Version 2.0 (<https://www.apache.org/licenses/LICENSE-2.0>)
 - **Model Card:** <https://huggingface.co/CohereLabs/cohere-transcribe-2.0-nano>
+
+---
+
+## Liquid AI LFM3-1.7B (On-Device Cleanup Model Weights)
+
+When enabled by the user, ClearDictation downloads Clear Local, a fine-tuned and quantized Core ML derivative of **Liquid AI LFM3-1.7B** (`LiquidAI/LFM3-1.7B`, packaged as `ClearDictationLocal-v1-mixed84.zip`).
+
+- **License:** LFM Open License v1.0 (<https://www.liquid.ai/lfm-license>)
+- **Base Model:** <https://huggingface.co/LiquidAI/LFM3-1.7B>

@@ -63,15 +63,17 @@ public enum CohereNanoTranscriptMode: String, Equatable, Sendable {
         }
     }
 
-    /// Selects `.verbatim` when an Apple AI cleanup pass is expected to process the transcript,
-    /// or `.clean` when the transcript will be inserted raw without LLM cleanup (offline without
+    /// Selects `.verbatim` when an AI cleanup pass is expected to process the transcript,
+    /// or `.clean` when the transcript will be inserted raw without LLM cleanup (`.off`, Spanish
+    /// bypass on English-only `.localCleanup`, uninstalled/ineligible local cleanup, offline without
     /// on-device cleanup fallback, exhausted daily PCC quota without fallback, non-Apple-Intelligence
     /// hardware, or Apple Intelligence disabled).
     public static func recommended(
         for config: DictationConfig,
         isDefinitelyOffline: Bool = ApplePrivateCloudCleaner.isDefinitelyOffline,
         privateCloudAvailability: ApplePrivateCloudAvailability = ApplePrivateCloudCleaner.availability(),
-        onDeviceAvailability: AppleOnDeviceAvailability = AppleOnDeviceCleaner.availability()
+        onDeviceAvailability: AppleOnDeviceAvailability = AppleOnDeviceCleaner.availability(),
+        localCleanupAvailable: Bool? = nil
     ) -> CohereNanoTranscriptMode {
         switch config.provider {
         case .applePrivateCloud:
@@ -92,6 +94,17 @@ public enum CohereNanoTranscriptMode: String, Equatable, Sendable {
             guard pccWillBeSkipped else { return .verbatim }
             let onDeviceFallbackWillRun = config.fallbackToAppleOnDeviceCleanup && onDeviceAvailability.isAvailable
             return onDeviceFallbackWillRun ? .verbatim : .clean
+
+        case .localCleanup:
+            if DictationLanguage.resolved(from: config.language) == .spanish {
+                return .clean
+            }
+            let isReady = localCleanupAvailable ?? (
+                LocalCleanupModelStore.installed() != nil
+                    && LocalCleanupModelStore.isKeyboardEligible()
+                    && !LocalCleanupModelStore.makeLoadGuard().lastLoadWasInterrupted
+            )
+            return isReady ? .verbatim : .clean
 
         case .appleIntelligence:
             return onDeviceAvailability.isAvailable ? .verbatim : .clean

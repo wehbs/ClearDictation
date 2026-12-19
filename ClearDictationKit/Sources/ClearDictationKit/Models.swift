@@ -2,6 +2,7 @@ import Foundation
 
 public enum CleanupProvider: String, Codable, CaseIterable, Sendable, Identifiable {
     case applePrivateCloud
+    case localCleanup
     case appleIntelligence
     case openAIFast
     case openAIAudio
@@ -12,6 +13,7 @@ public enum CleanupProvider: String, Codable, CaseIterable, Sendable, Identifiab
     /// Cleanup providers that perform AI rewriting (excludes `.off`).
     public static let activeProviders: [CleanupProvider] = [
         .applePrivateCloud,
+        .localCleanup,
         .appleIntelligence,
         .openAIFast,
         .openAIAudio,
@@ -30,6 +32,7 @@ public enum CleanupProvider: String, Codable, CaseIterable, Sendable, Identifiab
     public var displayName: String {
         switch self {
         case .applePrivateCloud: "Apple Private Cloud"
+        case .localCleanup: "Clear Local"
         case .appleIntelligence: "Apple On-Device"
         case .openAIFast: "OpenAI Fast"
         case .openAIAudio: "OpenAI Audio"
@@ -41,6 +44,8 @@ public enum CleanupProvider: String, Codable, CaseIterable, Sendable, Identifiab
         switch self {
         case .applePrivateCloud:
             "Best accuracy via Apple Private Cloud Compute · private, zero accounts"
+        case .localCleanup:
+            "Custom on-device English cleanup with contextual dictionary · 100% offline on Neural Engine"
         case .appleIntelligence:
             "Runs 100% offline on your device using Apple Intelligence"
         case .openAIFast:

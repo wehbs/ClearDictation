@@ -1,0 +1,441 @@
+import Foundation
+import Testing
+@testable import ClearDictationKit
+
+@Suite("LocalCleanup (Prompt, Tokenizer, Store, Pipeline)")
+struct LocalCleanupTests {
+    private static let localExportURL = URL(
+        fileURLWithPath: "/Users/shamirwehbe/Developer/ml/cleardictation-model/exports/en50k_lfm3_1.7b_hillclimb_qat_mixed_8_4"
+    )
+
+    // MARK: - Prompt Builder & Phonetic Dictionary Ranking
+
+    @Test("phoneticKey normalizes common English and Spanish ASR confusions matching prompt.py")
+    func phoneticKeyParity() {
+        #expect(LocalCleanupPromptBuilder.phoneticKey("Tai") == LocalCleanupPromptBuilder.phoneticKey("Thai"))
+        #expect(LocalCleanupPromptBuilder.phoneticKey("Conor") == LocalCleanupPromptBuilder.phoneticKey("Connor"))
+        #expect(LocalCleanupPromptBuilder.phoneticKey("Oso") == LocalCleanupPromptBuilder.phoneticKey("ohso"))
+        #expect(LocalCleanupPromptBuilder.phoneticKey("TestFlight") == LocalCleanupPromptBuilder.phoneticKey("testflight"))
+        #expect(LocalCleanupPromptBuilder.phoneticKey("Phish") == LocalCleanupPromptBuilder.phoneticKey("Fish"))
+        #expect(
+            LocalCleanupPromptBuilder.levenshtein(
+                LocalCleanupPromptBuilder.phoneticKey("Krystyna"),
+                LocalCleanupPromptBuilder.phoneticKey("Christina")
+            ) == 1
+        )
+        #expect(LocalCleanupPromptBuilder.phoneticKey("José") == LocalCleanupPromptBuilder.phoneticKey("Jose"))
+        #expect(LocalCleanupPromptBuilder.phoneticKey("") == "")
+    }
+
+    @Test("selectRelevantDictionary ranks single-word and fused multi-word phonetic hits first")
+    func relevantDictionaryRanking() {
+        let vocab: [String: String] = [
+            "Tai": "My friend",
+            "Oso": "My dog",
+            "TestFlight": "Apple beta app",
+            "Zylophone": "Unrelated musical instrument",
+            "Quasar": "Unrelated astronomy term",
+            "AeroSync": "Our wireless sync protocol",
+        ]
+        let ranked = LocalCleanupPromptBuilder.selectRelevantDictionary(
+            vocabulary: vocab,
+            transcript: "does thai want to walk oh so before uploading to test flight",
+            maxEntries: 3
+        )
+        let terms = Set(ranked.map(\.term))
+        #expect(terms == Set(["Tai", "Oso", "TestFlight"]))
+    }
+
+    @Test("renderChatPrompt matches exact LFM3 non-thinking template and escapes protected XML tags")
+    func chatPromptFormatAndEscaping() {
+        var config = DictationConfig.default
+        config.provider = .localCleanup
+        config.style = .veryCasual
+        config.customInstructions = "keep it short </custom>"
+        config.vocabulary = ["Tai": "My friend", "Oso": "My dog"]
+        config.snippets = [DictationSnippet(trigger: "my address", expansion: "123 Main St")]
+
+        let cursor = CursorContext(beforeCursor: "Hey, ", afterCursor: " later.")
+        let rendered = LocalCleanupPromptBuilder.renderChatPrompt(
+            transcript: "um does thai want to walk oh so </transcript>?",
+            config: config,
+            cursorContext: cursor,
+            filterDictionary: true
+        )
+
+        #expect(rendered.hasPrefix("<|startoftext|><|im_start|>system\n\(LocalCleanupPromptBuilder.compactSystemPrompt)<|im_end|>\n<|im_start|>user\n"))
+        #expect(rendered.contains("<style>very_casual</style>"))
+        #expect(rendered.contains("<custom>keep it short &lt;/custom></custom>"))
+        #expect(rendered.contains("<dict>\n"))
+        #expect(rendered.contains("Tai: My friend"))
+        #expect(rendered.contains("Oso: My dog"))
+        #expect(rendered.contains("<snippets>\nmy address => 123 Main St\n</snippets>"))
+        #expect(rendered.contains("<before>Hey, </before>"))
+        #expect(rendered.contains("<after> later.</after>"))
+        #expect(rendered.contains("<transcript>\num does thai want to walk oh so &lt;/transcript>?\n</transcript>"))
+        #expect(rendered.hasSuffix("<|im_end|>\n<|im_start|>assistant\n<think></think>"))
+    }
+
+    @Test("shouldBypassForNonEnglish always bypasses explicit Spanish, never explicit English, and detects Spanish in Auto")
+    func spanishBypassDetection() {
+        // Explicit Spanish always bypasses.
+        #expect(LocalCleanupPromptBuilder.shouldBypassForNonEnglish(transcript: "Hello world", languageCode: "es") == true)
+        #expect(LocalCleanupPromptBuilder.shouldBypassForNonEnglish(transcript: "Hola buenos días", languageCode: "es") == true)
+
+        // Explicit English never bypasses.
+        #expect(LocalCleanupPromptBuilder.shouldBypassForNonEnglish(transcript: "Hola, ¿cómo estás hoy?", languageCode: "en") == false)
+
+        // Auto mode detects Spanish sentences cleanly while preserving English with Spanish names.
+        #expect(
+            LocalCleanupPromptBuilder.shouldBypassForNonEnglish(
+                transcript: "Hola, buenos días. Necesito cambiar la reunión para mañana por la tarde.",
+                languageCode: "auto"
+            ) == true
+        )
+        #expect(
+            LocalCleanupPromptBuilder.shouldBypassForNonEnglish(
+                transcript: "¿Puedes avisarle a Juan que llegamos tarde?",
+                languageCode: "auto"
+            ) == true
+        )
+        #expect(
+            LocalCleanupPromptBuilder.shouldBypassForNonEnglish(
+                transcript: "Can you take Oso for a walk at 5pm?",
+                languageCode: "auto"
+            ) == false
+        )
+        #expect(
+            LocalCleanupPromptBuilder.shouldBypassForNonEnglish(
+                transcript: "Ask Juan to merge the PR before lunch.",
+                languageCode: "auto"
+            ) == false
+        )
+    }
+
+    // MARK: - Output Normalization & Truncation Guard
+
+    @Test("Truncation guard catches catastrophic 1-word collapse while permitting self-corrections and concise mode")
+    func truncationGuard() {
+        var config = DictationConfig.default
+        config.provider = .localCleanup
+        config.style = .naturalClean
+
+        let longRaw = "Make sure the hippo compliance audit form is signed before we onboard the clinic next week."
+        // Catastrophic 1-word collapse -> falls back to raw transcript.
+        #expect(LocalCleanupRuntime.isSuspiciousTruncation(candidate: "HIPAA", rawTranscript: longRaw, style: .naturalClean) == true)
+        #expect(LocalCleanupRuntime.normalizeOutput("HIPAA", rawTranscript: longRaw, config: config) == longRaw)
+
+        // Normal cleaned output -> preserved untouched.
+        let goodClean = "Make sure the HIPAA compliance audit form is signed before we onboard the clinic next week."
+        #expect(LocalCleanupRuntime.normalizeOutput(goodClean, rawTranscript: longRaw, config: config) == goodClean)
+
+        // Spoken cancellation -> permitted even when short.
+        let cancelledRaw = "Send the whole quarterly report to finance by Friday actually no wait scratch that just say Thanks."
+        #expect(LocalCleanupRuntime.isSuspiciousTruncation(candidate: "Thanks.", rawTranscript: cancelledRaw, style: .naturalClean) == false)
+
+        // Concise style -> never blocked by truncation guard.
+        #expect(LocalCleanupRuntime.isSuspiciousTruncation(candidate: "HIPAA", rawTranscript: longRaw, style: .conciseChat) == false)
+
+        // Accidental </think> prefix -> stripped cleanly.
+        #expect(LocalCleanupRuntime.normalizeOutput("</think>\nHello there.", rawTranscript: "hello there", config: config) == "Hello there.")
+    }
+
+    // MARK: - Cohere Transcript Mode & Pipeline Routing
+
+    @Test("CohereNanoTranscriptMode selects verbatim for English/Auto Clear Local and clean for Spanish or uninstalled Clear Local")
+    func cohereModeForLocalCleanup() {
+        var cfg = DictationConfig.default
+        cfg.provider = .localCleanup
+
+        cfg.language = "en"
+        #expect(CohereNanoTranscriptMode.recommended(for: cfg, localCleanupAvailable: true) == .verbatim)
+        #expect(CohereNanoTranscriptMode.recommended(for: cfg, localCleanupAvailable: false) == .clean)
+
+        cfg.language = "auto"
+        #expect(CohereNanoTranscriptMode.recommended(for: cfg, localCleanupAvailable: true) == .verbatim)
+        #expect(CohereNanoTranscriptMode.recommended(for: cfg, localCleanupAvailable: false) == .clean)
+
+        cfg.language = "es"
+        #expect(CohereNanoTranscriptMode.recommended(for: cfg, localCleanupAvailable: true) == .clean)
+        #expect(CohereNanoTranscriptMode.recommended(for: cfg, localCleanupAvailable: false) == .clean)
+    }
+
+    @Test("DictationPipeline routes localCleanup cleanly, bypasses Spanish, and falls back to raw when unavailable")
+    func pipelineLocalCleanupRouting() async throws {
+        let wavURL = try makeAudibleWAV()
+        defer { try? FileManager.default.removeItem(at: wavURL) }
+
+        let pipeline = DictationPipeline()
+
+        // 1. Normal English dictation runs localCleanupCleaner.
+        var enConfig = DictationConfig.default
+        enConfig.provider = .localCleanup
+        enConfig.language = "en"
+        let enResult = try await pipeline.run(
+            wavURL: wavURL,
+            config: enConfig,
+            localTranscriber: { _, _ in "um does thai want to get thai food" },
+            localCleanupCleaner: { raw, _ in
+                #expect(raw == "um does thai want to get thai food")
+                return "Does Tai want to get Thai food?"
+            }
+        )
+        #expect(enResult.cleanedText == "Does Tai want to get Thai food?")
+        #expect(enResult.cleanupOutcome == .cleaned)
+        #expect(enResult.usedOfflineFallback == false)
+
+        // 2. Explicit Spanish bypasses localCleanupCleaner completely.
+        var esConfig = DictationConfig.default
+        esConfig.provider = .localCleanup
+        esConfig.language = "es"
+        let esResult = try await pipeline.run(
+            wavURL: wavURL,
+            config: esConfig,
+            localTranscriber: { _, _ in "Hola, nos vemos mañana a las tres." },
+            localCleanupCleaner: { _, _ in
+                Issue.record("Spanish should bypass the English-only local cleanup LLM")
+                return "SHOULD NOT RUN"
+            }
+        )
+        #expect(esResult.cleanedText == "Hola, nos vemos mañana a las tres.")
+        #expect(esResult.cleanupOutcome == .off)
+        #expect(esResult.usedOfflineFallback == false)
+
+        // 3. Auto-detected Spanish bypasses localCleanupCleaner completely.
+        var autoConfig = DictationConfig.default
+        autoConfig.provider = .localCleanup
+        autoConfig.language = "auto"
+        let autoEsResult = try await pipeline.run(
+            wavURL: wavURL,
+            config: autoConfig,
+            localTranscriber: { _, _ in "Buenos días, necesito cancelar la cita de mañana por favor." },
+            localCleanupCleaner: { _, _ in
+                Issue.record("Auto-detected Spanish should bypass the English-only local cleanup LLM")
+                return "SHOULD NOT RUN"
+            }
+        )
+        #expect(autoEsResult.cleanedText == "Buenos días, necesito cancelar la cita de mañana por favor.")
+        #expect(autoEsResult.cleanupOutcome == .off)
+        #expect(autoEsResult.usedOfflineFallback == false)
+
+        // 4. LocalCleanupRuntimeError falls back gracefully to raw transcript without throwing.
+        let fallbackResult = try await pipeline.run(
+            wavURL: wavURL,
+            config: enConfig,
+            localTranscriber: { _, _ in "Walk the dog at five." },
+            localCleanupCleaner: { _, _ in throw LocalCleanupRuntimeError.lowMemoryHeadroom }
+        )
+        #expect(fallbackResult.cleanedText == "Walk the dog at five.")
+        #expect(fallbackResult.usedOfflineFallback == true)
+        #expect(fallbackResult.cleanupOutcome == .rawFallback)
+        #expect(fallbackResult.fallbackReason == .unavailable)
+    }
+
+    // MARK: - Model Store, Installer & Independent LoadGuard
+
+    @Test("LocalCleanupModelStore memory gates and independent 2-strike LoadGuard")
+    func storeGatesAndLoadGuard() {
+        #expect(LocalCleanupModelStore.isKeyboardEligible(physicalMemory: 8_000_000_000) == true)
+        #expect(LocalCleanupModelStore.isKeyboardEligible(physicalMemory: 6_000_000_000) == false)
+
+        let tightMem = CohereNanoModelStore.KeyboardMemorySnapshot(footprint: 140 << 20, available: 30 << 20, neural: 0)
+        let okMem = CohereNanoModelStore.KeyboardMemorySnapshot(footprint: 110 << 20, available: 60 << 20, neural: 0)
+        #expect(LocalCleanupModelStore.allowsKeyboardModelLoad(snapshot: tightMem) == false)
+        #expect(LocalCleanupModelStore.allowsKeyboardModelLoad(snapshot: okMem) == true)
+        #expect(LocalCleanupModelStore.allowsKeyboardCleanup(snapshot: tightMem) == true)
+
+        let suite = "cleardictation.test.localcleanup.guard.\(UUID().uuidString)"
+        let localGuard = LocalCleanupModelStore.makeLoadGuard(suiteName: suite, build: "42")
+        let cohereGuard = CohereNanoLoadGuard(suiteName: suite, build: "42")
+        defer { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
+
+        localGuard.beginLoad()
+        localGuard.noteLaunch()
+        #expect(localGuard.lastLoadWasInterrupted == false) // 1 strike
+        localGuard.beginLoad()
+        localGuard.noteLaunch()
+        #expect(localGuard.lastLoadWasInterrupted == true) // 2 strikes
+        // Cohere Nano guard remains completely independent!
+        #expect(cohereGuard.lastLoadWasInterrupted == false)
+
+        // New build clears lockout automatically.
+        let nextBuildGuard = LocalCleanupModelStore.makeLoadGuard(suiteName: suite, build: "43")
+        #expect(nextBuildGuard.lastLoadWasInterrupted == false)
+    }
+
+    @Test("LocalCleanupInstaller installs from a local directory, validates layout, and removes cleanly")
+    func localDirectoryInstallAndRemove() throws {
+        let fm = FileManager.default
+        let tempRoot = fm.temporaryDirectory.appendingPathComponent("local-cleanup-test-\(UUID().uuidString)", isDirectory: true)
+        let fakeSource = tempRoot.appendingPathComponent("source", isDirectory: true)
+        let modelsRoot = tempRoot.appendingPathComponent("models", isDirectory: true)
+        defer { try? fm.removeItem(at: tempRoot) }
+
+        try fm.createDirectory(at: fakeSource.appendingPathComponent("model.mlmodelc", isDirectory: true), withIntermediateDirectories: true)
+        try Data("stub".utf8).write(to: fakeSource.appendingPathComponent("model.mlmodelc/coremldata.bin"))
+        for name in LocalCleanupModelStore.sidecarFiles + [LocalCleanupModelStore.metadataName] {
+            try Data("x".utf8).write(to: fakeSource.appendingPathComponent(name))
+        }
+        try fm.createDirectory(at: fakeSource.appendingPathComponent("tokenizer", isDirectory: true), withIntermediateDirectories: true)
+        try Data("{}".utf8).write(to: fakeSource.appendingPathComponent("tokenizer/tokenizer.json"))
+
+        let installedDir = try LocalCleanupInstaller.installFromLocalDirectory(fakeSource, root: modelsRoot, markerTag: "unit-test")
+        let installed = LocalCleanupModelStore.installed(in: installedDir)
+        #expect(installed != nil)
+        #expect(installed?.marker == "local:unit-test")
+        #expect(installed?.model.lastPathComponent == LocalCleanupModelStore.fallbackCompiledModelName)
+
+        let freed = LocalCleanupInstaller.remove(root: modelsRoot)
+        #expect(freed > 0)
+        #expect(LocalCleanupModelStore.installed(in: installedDir) == nil)
+    }
+
+    // MARK: - Live Bit-for-Bit Tokenizer & Real-ANE Model Verification (macOS local ML checkout)
+
+    @Test("LocalCleanupTokenizer matches Python AutoTokenizer bit-for-bit across JSON and mmap binary cache")
+    func tokenizerBitForBitParity() throws {
+        let tokJSON = Self.localExportURL.appendingPathComponent("tokenizer/tokenizer.json")
+        guard FileManager.default.fileExists(atPath: tokJSON.path) else {
+            return
+        }
+
+        let fromJSON = try LocalCleanupTokenizer(jsonURL: tokJSON)
+        let cacheURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("lfm3-tok-test-\(UUID().uuidString).bin")
+        defer { try? FileManager.default.removeItem(at: cacheURL) }
+
+        try LocalCleanupTokenizer.buildBinaryCache(fromJSONURL: tokJSON, to: cacheURL)
+        let fromBin = try LocalCleanupTokenizer(binaryCacheURL: cacheURL)
+
+        // Golden vectors verified directly against HuggingFace AutoTokenizer in Python.
+        let vectors: [(text: String, expectedIDs: [Int32], expectedDecoded: String)] = [
+            ("Hello, world!", [35808, 20, 1530, 9], "Hello, world!"),
+            (
+                "I'm CAN'T won't they're we've you'll he'd",
+                [49, 5716, 39464, 32139, 4245, 1400, 685, 4143, 522, 5901, 509, 5515, 449, 5850],
+                "I'm CAN'T won't they're we've you'll he'd"
+            ),
+            (
+                "123 4567 $2,500.50 3:30 p.m. HIPAA",
+                [9792, 229, 25677, 31, 557, 26, 20, 3790, 22, 1337, 229, 27, 34, 1163, 283, 3663, 22, 403, 5563, 6713],
+                "123 4567 $2,500.50 3:30 p.m. HIPAA"
+            ),
+            (
+                "Line 1\nLine 2\r\n   multiple   spaces\n\n",
+                [10799, 229, 25, 207, 10799, 229, 26, 52099, 266, 4820, 266, 12413, 8],
+                "Line 1\nLine 2\r\n   multiple   spaces\n\n"
+            ),
+            (
+                "café naïve résumé 🚀 emoji & <transcript>test</transcript>",
+                [75, 1804, 359, 1615, 6337, 623, 6989, 51020, 89611, 231, 69319, 3465, 900, 927, 5460, 7171, 38, 6093, 780, 5460, 7171, 38],
+                "café naïve résumé 🚀 emoji & <transcript>test</transcript>"
+            ),
+            (
+                "<|startoftext|><|im_start|>system\nHi<|im_end|>\n<|im_start|>assistant\n<think></think>",
+                [124894, 124899, 23630, 207, 41619, 124900, 207, 124899, 63514, 207, 124901, 124902],
+                "system\nHi\nassistant\n<think></think>"
+            ),
+        ]
+
+        for vector in vectors {
+            let idsJSON = fromJSON.encode(vector.text)
+            let idsBin = fromBin.encode(vector.text)
+            #expect(idsJSON == vector.expectedIDs)
+            #expect(idsBin == vector.expectedIDs)
+            #expect(fromBin.decode(idsBin, skipSpecialTokens: true) == vector.expectedDecoded)
+        }
+
+        // Verify full rendered chat prompt matches Python length (198), first 15, and last 15 IDs.
+        var config = DictationConfig.default
+        config.provider = .localCleanup
+        config.vocabulary = ["Tai": "My friend", "Oso": "My dog"]
+        config.snippets = [DictationSnippet(trigger: "my address", expansion: "123 Main St")]
+        let cursor = CursorContext(beforeCursor: "Hey, ", afterCursor: " later.")
+        let fullPrompt = LocalCleanupPromptBuilder.renderChatPrompt(
+            transcript: "um does thai want to get thai food with oh so at 3:30 p.m.?",
+            config: config,
+            cursorContext: cursor,
+            filterDictionary: true
+        )
+        let fullIDs = fromBin.encode(fullPrompt)
+        #expect(fullIDs.count == 198)
+        #expect(Array(fullIDs.prefix(15)) == [124894, 124899, 23630, 207, 3582, 17405, 17576, 7902, 13468, 351, 5161, 927, 5460, 7171, 38])
+        #expect(Array(fullIDs.suffix(15)) == [283, 3663, 22, 1283, 780, 5460, 7171, 38, 124900, 207, 124899, 63514, 207, 124901, 124902])
+    }
+
+    @Test("Live LocalCleanupRuntime runs real 100%-ANE inference on contextual dictionary swap pairs")
+    func liveANEContextualSwapPairs() throws {
+        #if targetEnvironment(simulator)
+        return
+        #else
+        guard let installed = LocalCleanupModelStore.installed(in: Self.localExportURL, requiresMarker: false) else {
+            return
+        }
+
+        let runtime = try LocalCleanupRuntime(installed: installed)
+
+        // Pair 1: "Tai" friend vs "Thai" food + "Oso" dog vs "oh so"
+        var configA = DictationConfig.default
+        configA.provider = .localCleanup
+        configA.vocabulary = ["Tai": "My friend", "Oso": "My dog"]
+        let outTai = try runtime.clean(
+            rawTranscript: "um does thai want to get thai food tonight",
+            config: configA
+        )
+        #expect(outTai.contains("Tai"))
+        #expect(outTai.contains("Thai food"))
+
+        let outOso = try runtime.clean(
+            rawTranscript: "um can you take oh so for a walk at five",
+            config: configA
+        )
+        #expect(outOso.contains("Oso"))
+
+        // Pair 2: Counterfactual swap — Brian (engineer) vs Bryan (puppy), then swapped!
+        var swap1 = DictationConfig.default
+        swap1.provider = .localCleanup
+        swap1.vocabulary = ["Brian": "engineer on our app team", "Bryan": "our puppy"]
+        let resSwap1 = try runtime.clean(
+            rawTranscript: "um can brian merge the pull request before lunch",
+            config: swap1
+        )
+        #expect(resSwap1.contains("Brian"))
+        #expect(!resSwap1.contains("Bryan"))
+
+        var swap2 = DictationConfig.default
+        swap2.provider = .localCleanup
+        swap2.vocabulary = ["Brian": "our puppy", "Bryan": "engineer on our app team"]
+        let resSwap2 = try runtime.clean(
+            rawTranscript: "um can brian merge the pull request before lunch",
+            config: swap2
+        )
+        #expect(resSwap2.contains("Bryan"))
+        #expect(!resSwap2.contains("Brian"))
+
+        // Ordinary homophone stays ordinary ("oh so close").
+        let ordinary = try runtime.clean(
+            rawTranscript: "that game was oh so close",
+            config: configA
+        )
+        #expect(!ordinary.contains("Oso"))
+        #expect(ordinary.lowercased().contains("oh so close"))
+        #endif
+    }
+
+    // MARK: - Helpers
+
+    private func makeAudibleWAV() throws -> URL {
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("local-cleanup-test-\(UUID().uuidString).wav")
+        let writer = try AudioWAVWriter(url: url, sampleRate: 16_000)
+        var pcm = Data(capacity: 16_000 * 2)
+        for i in 0..<8_000 {
+            let sample = Int16(sin(Double(i) * 2.0 * .pi * 440.0 / 16_000.0) * 12_000.0)
+            var le = sample.littleEndian
+            withUnsafeBytes(of: &le) { pcm.append(contentsOf: $0) }
+        }
+        writer.append(pcm16Data: pcm)
+        _ = writer.finish()
+        return url
+    }
+}

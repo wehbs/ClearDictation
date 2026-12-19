@@ -756,6 +756,21 @@ final class KeyboardLocalSTTRunner {
         }
     }
 
+    /// Releases the cached Cohere Nano runtime if live Jetsam headroom is tight right before
+    /// loading Clear Local so both models never compete for limited keyboard extension memory.
+    func releaseCachedRuntimeForLocalCleanupIfNeeded() {
+        guard cachedRuntime != nil, !isTranscribing, loadTask == nil else { return }
+        let mem = CohereNanoModelStore.KeyboardMemorySnapshot.current()
+        guard !(mem.footprint == 0 && mem.available == 0),
+              mem.available < LocalCleanupModelStore.minimumKeyboardLoadHeadroom else {
+            return
+        }
+        Self.logger.notice(
+            "cohere-nano: yielding cached runtime before Clear Local load (avail=\(mem.available >> 20, privacy: .public)MB)"
+        )
+        releaseCachedRuntime()
+    }
+
     private func releaseCachedRuntime() {
         cachedRuntime = nil
     }

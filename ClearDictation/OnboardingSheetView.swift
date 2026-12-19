@@ -94,7 +94,9 @@ struct OnboardingSheetView: View {
                     Text(
                         viewModel.config.provider.isOpenAI
                             ? "Add your OpenAI API key in Settings, or switch to Apple cleanup."
-                            : "\(viewModel.config.provider.displayName) is unavailable. You can still dictate without cleanup."
+                            : viewModel.config.provider == .localCleanup
+                                ? "Download Clear Local in Settings for offline English cleanup, or switch providers."
+                                : "\(viewModel.config.provider.displayName) is unavailable. You can still dictate without cleanup."
                     )
                     Button("Review Cleanup") { onOpenSettings() }
                 }

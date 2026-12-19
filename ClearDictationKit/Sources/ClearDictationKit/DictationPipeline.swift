@@ -19,6 +19,7 @@ public struct DictationPipeline: Sendable {
     public typealias LocalTranscriber = @Sendable (URL, DictationConfig) async throws -> String
     public typealias LocalTranscriberWithEngine = @Sendable (URL, DictationConfig) async throws -> LocalTranscriptionOutput
     public typealias LocalCleaner = @Sendable (String, DictationConfig) async throws -> String
+    public typealias LocalCleanupCleaner = @Sendable (String, DictationConfig) async throws -> String
     public typealias PrivateCloudCleaner = @Sendable (String, DictationConfig) async throws -> String
     public typealias OpenAICleaner = @Sendable (String, DictationConfig) async throws -> (text: String, cachedTokens: Int?)
     public typealias OpenAIAudioTranscriber = @Sendable (URL, DictationConfig) async throws -> (text: String, cachedTokens: Int?)
@@ -44,6 +45,19 @@ public struct DictationPipeline: Sendable {
                 config: config,
                 cursorContext: cursorContext
             )
+        case .localCleanup:
+            if LocalCleanupPromptBuilder.shouldBypassForNonEnglish(
+                transcript: trimmedTranscript,
+                languageCode: config.language
+            ) {
+                return (text: trimmedTranscript, cachedTokens: nil)
+            }
+            let cleaned = try await LocalCleanupRuntimeCache.shared.clean(
+                rawTranscript: trimmedTranscript,
+                config: config,
+                cursorContext: cursorContext
+            )
+            return (text: cleaned, cachedTokens: nil)
         case .appleIntelligence:
             let cleaned = try await AppleOnDeviceCleaner.clean(
                 trimmedTranscript,
@@ -73,6 +87,8 @@ public struct DictationPipeline: Sendable {
         localTranscriber: LocalTranscriber? = nil,
         localTranscriberWithEngine: LocalTranscriberWithEngine? = nil,
         localCleaner: LocalCleaner? = nil,
+        localCleanupCleaner: LocalCleanupCleaner? = nil,
+        beforeLocalCleanupLoad: (@Sendable () async -> Void)? = nil,
         privateCloudCleaner: PrivateCloudCleaner? = nil,
         openAICleaner: OpenAICleaner? = nil,
         openAIAudioTranscriber: OpenAIAudioTranscriber? = nil
@@ -306,6 +322,196 @@ public struct DictationPipeline: Sendable {
                     fallbackReason: error.fallbackReason,
                     fallbackDetail: error.fallbackDetail,
                     attemptedCloudMs: cloudElapsedMs
+                )
+            }
+
+        case .localCleanup:
+            if LocalCleanupPromptBuilder.shouldBypassForNonEnglish(
+                transcript: trimmedRaw,
+                languageCode: config.language
+            ) {
+                return DictationResult(
+                    rawTranscript: trimmedRaw,
+                    cleanedText: trimmedRaw,
+                    transcriptionEngine: actualEngine,
+                    transcriptionMs: transcriptionMs,
+                    cleanupMs: 0,
+                    cachedInputTokens: nil,
+                    usedOfflineFallback: false,
+                    cleanupOutcome: .off,
+                    fallbackReason: nil,
+                    attemptedCloudMs: nil
+                )
+            }
+            if localCleanupCleaner == nil {
+                if !LocalCleanupModelStore.isKeyboardEligible() {
+                    return DictationResult(
+                        rawTranscript: trimmedRaw,
+                        cleanedText: trimmedRaw,
+                        transcriptionEngine: actualEngine,
+                        transcriptionMs: transcriptionMs,
+                        cleanupMs: 0,
+                        cachedInputTokens: nil,
+                        usedOfflineFallback: true,
+                        cleanupOutcome: .rawFallback,
+                        fallbackReason: .unavailable,
+                        fallbackDetail: LocalCleanupRuntimeError.hardwareUnsupported.localizedDescription,
+                        attemptedCloudMs: nil
+                    )
+                }
+                if LocalCleanupModelStore.makeLoadGuard().lastLoadWasInterrupted {
+                    return DictationResult(
+                        rawTranscript: trimmedRaw,
+                        cleanedText: trimmedRaw,
+                        transcriptionEngine: actualEngine,
+                        transcriptionMs: transcriptionMs,
+                        cleanupMs: 0,
+                        cachedInputTokens: nil,
+                        usedOfflineFallback: true,
+                        cleanupOutcome: .rawFallback,
+                        fallbackReason: .unavailable,
+                        fallbackDetail: LocalCleanupRuntimeError.keyboardLoadPaused.localizedDescription,
+                        attemptedCloudMs: nil
+                    )
+                }
+                if LocalCleanupModelStore.installed() == nil {
+                    return DictationResult(
+                        rawTranscript: trimmedRaw,
+                        cleanedText: trimmedRaw,
+                        transcriptionEngine: actualEngine,
+                        transcriptionMs: transcriptionMs,
+                        cleanupMs: 0,
+                        cachedInputTokens: nil,
+                        usedOfflineFallback: true,
+                        cleanupOutcome: .rawFallback,
+                        fallbackReason: .unavailable,
+                        fallbackDetail: LocalCleanupRuntimeError.modelNotInstalled.localizedDescription,
+                        attemptedCloudMs: nil
+                    )
+                }
+                let preMem = CohereNanoModelStore.KeyboardMemorySnapshot.current()
+                if !(preMem.footprint == 0 && preMem.available == 0),
+                   preMem.available < LocalCleanupModelStore.minimumKeyboardLoadHeadroom {
+                    await CohereNanoBatchRuntimeCache.shared.evictNow()
+                    await beforeLocalCleanupLoad?()
+                }
+            }
+            onStage?(.cleaningUp)
+            let cleanupStart = ContinuousClock.now
+            struct LocalCleanupStreamGate: Sendable {
+                var closed = false
+                var emitted = false
+            }
+            let partialGate = OSAllocatedUnfairLock(initialState: LocalCleanupStreamGate())
+            do {
+                let cleanedText: String
+                if let localCleanupCleaner {
+                    cleanedText = try await localCleanupCleaner(trimmedRaw, config)
+                } else {
+                    let partialForwarder: (@Sendable (String) -> Void)? = if let onPartialCleanup {
+                        { partial in
+                            let shouldForward = partialGate.withLock { state -> Bool in
+                                guard !state.closed else { return false }
+                                state.emitted = true
+                                return true
+                            }
+                            if shouldForward {
+                                onPartialCleanup(partial)
+                            }
+                        }
+                    } else {
+                        nil
+                    }
+                    let work = Task.detached(priority: .userInitiated) {
+                        try await LocalCleanupRuntimeCache.shared.clean(
+                            rawTranscript: trimmedRaw,
+                            config: config,
+                            cursorContext: cursorContext,
+                            onPartialText: partialForwarder
+                        )
+                    }
+                    cleanedText = try await withTaskCancellationHandler {
+                        try await work.value
+                    } onCancel: {
+                        work.cancel()
+                    }
+                }
+                let finalCleaned = cleanedText.trimmingCharacters(in: .whitespacesAndNewlines)
+                let cleanupMs = millisecondsElapsed(since: cleanupStart)
+                let isEmpty = finalCleaned.isEmpty
+                if isEmpty {
+                    let shouldReset = partialGate.withLock { state -> Bool in
+                        state.closed = true
+                        return state.emitted || onPartialCleanup != nil
+                    }
+                    if shouldReset {
+                        onStreamingReset?()
+                    }
+                }
+                return DictationResult(
+                    rawTranscript: trimmedRaw,
+                    cleanedText: isEmpty ? trimmedRaw : finalCleaned,
+                    transcriptionEngine: actualEngine,
+                    transcriptionMs: transcriptionMs,
+                    cleanupMs: cleanupMs,
+                    cachedInputTokens: nil,
+                    usedOfflineFallback: isEmpty,
+                    cleanupOutcome: isEmpty ? .rawFallback : .cleaned,
+                    fallbackReason: isEmpty ? .emptyResponse : nil,
+                    fallbackDetail: isEmpty ? "Clear Local returned empty text." : nil,
+                    attemptedCloudMs: nil
+                )
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch let error as LocalCleanupRuntimeError {
+                let shouldReset = partialGate.withLock { state -> Bool in
+                    state.closed = true
+                    return state.emitted || onPartialCleanup != nil
+                }
+                if shouldReset {
+                    onStreamingReset?()
+                }
+                let reason: CleanupFallbackReason
+                switch error {
+                case .modelNotInstalled, .hardwareUnsupported, .keyboardLoadPaused, .lowMemoryHeadroom, .neuralEngineUnavailable:
+                    reason = .unavailable
+                case .invalidResourceSize, .invalidTokenizer, .invalidModelShape, .nonFiniteLogits, .missingOutput:
+                    reason = .error
+                }
+                return DictationResult(
+                    rawTranscript: trimmedRaw,
+                    cleanedText: trimmedRaw,
+                    transcriptionEngine: actualEngine,
+                    transcriptionMs: transcriptionMs,
+                    cleanupMs: millisecondsElapsed(since: cleanupStart),
+                    cachedInputTokens: nil,
+                    usedOfflineFallback: true,
+                    cleanupOutcome: .rawFallback,
+                    fallbackReason: reason,
+                    fallbackDetail: Self.normalizedFallbackDetail(error.localizedDescription),
+                    attemptedCloudMs: nil
+                )
+            } catch {
+                let shouldReset = partialGate.withLock { state -> Bool in
+                    state.closed = true
+                    return state.emitted || onPartialCleanup != nil
+                }
+                if shouldReset {
+                    onStreamingReset?()
+                }
+                Self.logger.error("local-cleanup failed: \(error.localizedDescription, privacy: .public)")
+                return DictationResult(
+                    rawTranscript: trimmedRaw,
+                    cleanedText: trimmedRaw,
+                    transcriptionEngine: actualEngine,
+                    transcriptionMs: transcriptionMs,
+                    cleanupMs: millisecondsElapsed(since: cleanupStart),
+                    cachedInputTokens: nil,
+                    usedOfflineFallback: true,
+                    cleanupOutcome: .rawFallback,
+                    fallbackReason: .error,
+                    fallbackDetail: Self.normalizedFallbackDetail(error.localizedDescription),
+                    attemptedCloudMs: nil
                 )
             }
 
@@ -673,11 +879,12 @@ public struct DictationPipeline: Sendable {
         }
     }
 
-    /// Releases any cached batch `CohereNanoRuntime` held by `DictationPipeline.defaultLocalTranscribe`
-    /// (e.g. on memory warnings).
+    /// Releases any cached batch `CohereNanoRuntime` and `LocalCleanupRuntime` instances
+    /// held by `DictationPipeline` (e.g. on memory warnings or keyboard teardown).
     public static func releaseCachedBatchRuntime() {
         Task {
             await CohereNanoBatchRuntimeCache.shared.evictNow()
+            await LocalCleanupRuntimeCache.shared.evictNow()
         }
     }
 

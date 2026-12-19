@@ -2239,4 +2239,43 @@ struct AppViewModelCompatibilityTests {
         #expect(appVM.config.lastActiveProvider == .applePrivateCloud)
         #expect(store.loadConfig().provider == .applePrivateCloud)
     }
+
+    @Test("AppViewModel tracks Clear Local readiness and remembers localCleanup across toggle")
+    func appViewModelLocalCleanupReadiness() {
+        let suiteName = "cleardictation.test.localcleanup.appvm.\(UUID().uuidString)"
+        let store = DictationSettingsStore(suiteName: suiteName)
+        defer { UserDefaults(suiteName: suiteName)?.removePersistentDomain(forName: suiteName) }
+
+        var initial = DictationConfig.default
+        initial.provider = .localCleanup
+        store.saveConfig(initial)
+
+        let notInstalledVM = AppViewModel(
+            settingsStore: store,
+            micPermission: .granted,
+            isKeyboardEnabled: true,
+            appleAvailability: .appleIntelligenceNotEnabled,
+            pccAvailability: .deviceNotEligible,
+            localCleanupInstalledChecker: { false }
+        )
+        #expect(notInstalledVM.config.provider == .localCleanup)
+        #expect(notInstalledVM.isCleanupReady == false)
+
+        let installedVM = AppViewModel(
+            settingsStore: store,
+            micPermission: .granted,
+            isKeyboardEnabled: true,
+            appleAvailability: .appleIntelligenceNotEnabled,
+            pccAvailability: .deviceNotEligible,
+            localCleanupInstalledChecker: { true }
+        )
+        #expect(installedVM.isCleanupReady == LocalCleanupModelStore.isKeyboardEligible())
+
+        installedVM.setCleanupEnabled(false)
+        #expect(installedVM.config.provider == .off)
+        #expect(installedVM.config.lastActiveProvider == .localCleanup)
+
+        installedVM.setCleanupEnabled(true)
+        #expect(installedVM.config.provider == .localCleanup)
+    }
 }
