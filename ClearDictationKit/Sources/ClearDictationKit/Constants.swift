@@ -116,7 +116,7 @@ Output ONLY the final cleaned dictation text — never translate, never echo <su
             return appleOnDeviceSystemPrompt
         case .applePrivateCloud:
             return applePrivateCloudSystemPrompt
-        case .openAIFast, .openAIAudio:
+        case .openAIFast, .openAIAudio, .geminiAudio:
             return openAISystemPrompt
         case .off:
             return ""
