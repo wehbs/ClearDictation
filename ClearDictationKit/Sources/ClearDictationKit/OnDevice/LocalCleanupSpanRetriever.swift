@@ -135,6 +135,9 @@ public enum LocalCleanupSpanRetriever {
         pattern: #"\.(?:"# + tldAlternation + #")\b"#,
         options: [.caseInsensitive]
     )
+    private static let domainHostLabelRegex = try! NSRegularExpression(
+        pattern: #"^[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.([A-Za-z]{2,16})$"#
+    )
     private static let hintCueRegex = try! NSRegularExpression(
         pattern: #"(?:sounds\s+like|pronounced(?:\s+like|\s+as)?|heard\s+as|rhymes\s+with|spelled\s+like|aka)\s+(.+)"#,
         options: [.caseInsensitive]
@@ -425,22 +428,38 @@ public enum LocalCleanupSpanRetriever {
                 ) {
                     rawMatches.append(match)
                 }
-            } else if !term.contains(" ") && (term.contains("/") || hasRegexMatch(urlTermTLDRegex, in: term)) {
-                guard hasRegexMatch(urlCueRegex, in: foldedTr) else { continue }
+            } else if !term.contains(" ") && (term.contains("/") || hasRegexMatch(urlTermTLDRegex, in: term) || (useG2P && domainTLD(of: term) != nil)) {
+                let termTLD = useG2P ? domainTLD(of: term) : nil
+                let hasLiteralOrSpokenURL = hasRegexMatch(urlCueRegex, in: foldedTr)
+                    || (termTLD.map { hasDomainCue(forTLD: $0, in: foldedTr) } ?? false)
+                guard hasLiteralOrSpokenURL else { continue }
                 let tClean = cleanAlnum(term)
                 var matched = false
-                for (sp, s, e) in urlSpans {
-                    let normalized = sp
-                        .replacingOccurrences(of: " dot ", with: "", options: .caseInsensitive)
-                        .replacingOccurrences(of: " slash ", with: "", options: .caseInsensitive)
-                        .replacingOccurrences(of: " dash ", with: "", options: .caseInsensitive)
-                    let spClean = cleanAlnum(normalized)
-                    if spClean == tClean || LocalCleanupPromptBuilder.levenshtein(tClean, spClean, maxDistance: 3) <= 3 {
-                        rawMatches.append(RawMatch(
-                            start: s, end: e, span: sp, term: term, clue: clue, score: 95, reason: "url_span"
-                        ))
-                        matched = true
-                        break
+                if let termTLD,
+                   let domMatch = scoreDomainEntry(
+                       term: term,
+                       clue: clue,
+                       tld: termTLD,
+                       transcript: transcript,
+                       useG2P: useG2P
+                   ) {
+                    rawMatches.append(domMatch)
+                    matched = true
+                }
+                if !matched {
+                    for (sp, s, e) in urlSpans {
+                        let normalized = sp
+                            .replacingOccurrences(of: " dot ", with: "", options: .caseInsensitive)
+                            .replacingOccurrences(of: " slash ", with: "", options: .caseInsensitive)
+                            .replacingOccurrences(of: " dash ", with: "", options: .caseInsensitive)
+                        let spClean = cleanAlnum(normalized)
+                        if spClean == tClean || LocalCleanupPromptBuilder.levenshtein(tClean, spClean, maxDistance: 3) <= 3 {
+                            rawMatches.append(RawMatch(
+                                start: s, end: e, span: sp, term: term, clue: clue, score: 95, reason: "url_span"
+                            ))
+                            matched = true
+                            break
+                        }
                     }
                 }
                 if !matched {
@@ -506,14 +525,25 @@ public enum LocalCleanupSpanRetriever {
                 return a.term < b.term
             }
             let hasStrongEmail = cl.contains(where: { $0.reason == "email_span" && $0.score >= 110 })
+            let hasStrongURL = useG2P && cl.contains(where: { $0.reason == "url_span" && $0.score >= 110 })
             let topScore = cl[0].score
             var kept: [RawMatch] = []
             for item in cl {
                 if hasStrongEmail && item.reason != "email_span" {
                     continue
                 }
+                if hasStrongURL && item.reason != "url_span" {
+                    continue
+                }
+                let isWeakFuzzy = item.reason == "phonetic_d1"
+                    || item.reason == "phonetic_d2"
+                    || item.reason == "char_d2"
+                    || item.reason == "hint_fuzzy"
                 if item.score < topScore - 35
                     && (item.reason == "phonetic_d1" || item.reason == "phonetic_d2" || item.reason == "char_d2") {
+                    continue
+                }
+                if useG2P && topScore >= 85 && isWeakFuzzy && item.score <= topScore - 18 {
                     continue
                 }
                 kept.append(item)
@@ -854,6 +884,25 @@ public enum LocalCleanupSpanRetriever {
                     pk2: secondaryPhoneticKey(baseSlice),
                     phonemes: useG2P ? LocalCleanupPhonetics.shared.phonemes(for: baseSlice) : []
                 ))
+                // Also preserve the unstripped single-word possessive form in G2P mode so short
+                // `-x`/`-s` names misheard as possessives (e.g. "Nick's" -> "Nyx", "Mack's" -> "Max")
+                // still match their exact phoneme sequence while real possessives ("Conor's" -> "Conor")
+                // continue winning on the stripped base span.
+                if useG2P && trim > 0 && width == 1 {
+                    let fullClean = cleanAlnum(rawSlice)
+                    if fullClean.count >= 2 && fullClean != clean {
+                        spans.append(NgramSpan(
+                            raw: rawSlice,
+                            start: first.start,
+                            end: last.end,
+                            clean: fullClean,
+                            cleanNum: spokenDigits[fullClean] ?? fullClean,
+                            pk1: LocalCleanupPromptBuilder.phoneticKey(rawSlice),
+                            pk2: secondaryPhoneticKey(rawSlice),
+                            phonemes: LocalCleanupPhonetics.shared.phonemes(for: rawSlice)
+                        ))
+                    }
+                }
             }
         }
         return spans
@@ -1141,7 +1190,11 @@ public enum LocalCleanupSpanRetriever {
             }
 
             // 5. Bounded fuzzy phonetic + char distance (strictly requires len(pk) >= 3 on both sides).
-            if bestScore < 68 && sp.clean.count >= 3 && tClean.count >= 3 {
+            // When the user supplied explicit pronunciation aliases in G2P mode (e.g. Siobhan -> "Shavonne"),
+            // skip weak raw-spelling consonant-skeleton fuzz so silent-letter spellings don't hijack
+            // unrelated words like "Sloan" (which sounds nothing like "Shavonne").
+            let allowWeakRawSpellingFuzzy = !(useG2P && !hintData.isEmpty)
+            if allowWeakRawSpellingFuzzy && bestScore < 68 && sp.clean.count >= 3 && tClean.count >= 3 {
                 let lenGap = abs(tClean.count - sp.clean.count)
                 let maxLenGap = max(3, tClean.count / 2 + 1)
                 if lenGap <= maxLenGap {
@@ -1207,6 +1260,121 @@ public enum LocalCleanupSpanRetriever {
             deduped.append(h)
         }
         return deduped
+    }
+
+    // MARK: - Dynamic Domain / URL Matching
+
+    /// Extracts the lowercase TLD from a single-token domain/URL dictionary term (e.g.
+    /// `"szymanski.design"` -> `"design"`, `"pinecrestlabs.io/docs"` -> `"io"`).
+    private static func domainTLD(of term: String) -> String? {
+        guard !term.contains(" "), !term.contains("@") else { return nil }
+        var host = term.trimmingCharacters(in: .whitespacesAndNewlines)
+        for prefix in ["https://", "http://", "www."] {
+            if host.lowercased().hasPrefix(prefix) {
+                host = String(host.dropFirst(prefix.count))
+            }
+        }
+        if let slash = host.firstIndex(of: "/") {
+            host = String(host[..<slash])
+        }
+        let nsHost = host as NSString
+        guard let match = domainHostLabelRegex.firstMatch(
+            in: host,
+            range: NSRange(location: 0, length: nsHost.length)
+        ), match.numberOfRanges > 1 else {
+            return nil
+        }
+        let tldRange = match.range(at: 1)
+        guard tldRange.location != NSNotFound else { return nil }
+        let labels = host.split(separator: ".")
+        guard labels.count >= 2, labels[0].count >= 2 else { return nil }
+        return nsHost.substring(with: tldRange).lowercased()
+    }
+
+    private static func hasDomainCue(forTLD tld: String, in foldedTranscript: String) -> Bool {
+        let escaped = NSRegularExpression.escapedPattern(for: tld)
+        let pattern = #"(?:\.|\bdot\s+)"# + escaped + #"\b"#
+        guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else {
+            return false
+        }
+        return hasRegexMatch(regex, in: foldedTranscript)
+    }
+
+    private static func scoreDomainEntry(
+        term: String,
+        clue: String,
+        tld: String,
+        transcript: String,
+        useG2P: Bool
+    ) -> RawMatch? {
+        let escapedTLD = NSRegularExpression.escapedPattern(for: tld)
+        let literalPattern = #"\b(?:https?://)?(?:www\.)?[A-Za-z0-9\u00C0-\u024F_-]{2,}(?:\.[A-Za-z0-9\u00C0-\u024F_-]+)*\."#
+            + escapedTLD + #"(?:/[A-Za-z0-9._~/-]*)?\b"#
+        let spokenPattern = #"\b(?:https?\s+colon\s+slash\s+slash\s+)?[A-Za-z0-9\u00C0-\u024F]+(?:\s+(?:dot|dash|[A-Za-z0-9\u00C0-\u024F]+)){0,4}\s+dot\s+"#
+            + escapedTLD + #"(?:\s+slash\s+[A-Za-z0-9_-]+){0,3}\b"#
+
+        let nsTr = transcript as NSString
+        let fullRange = NSRange(location: 0, length: nsTr.length)
+        var spans: [(span: String, start: Int, end: Int)] = []
+        if let litRegex = try? NSRegularExpression(pattern: literalPattern, options: [.caseInsensitive]) {
+            for m in litRegex.matches(in: transcript, range: fullRange) {
+                let r = m.range
+                spans.append((nsTr.substring(with: r), r.location, r.location + r.length))
+            }
+        }
+        if let spRegex = try? NSRegularExpression(pattern: spokenPattern, options: [.caseInsensitive]) {
+            for m in spRegex.matches(in: transcript, range: fullRange) {
+                let r = m.range
+                let s = r.location
+                let e = r.location + r.length
+                if !spans.contains(where: { !(e <= $0.start || s >= $0.end) }) {
+                    spans.append((nsTr.substring(with: r), s, e))
+                }
+            }
+        }
+        guard !spans.isEmpty else { return nil }
+
+        let tClean = cleanAlnum(term)
+        let tHostPart = term.split(separator: "/").first.map(String.init) ?? term
+        let tHostBase = tHostPart.split(separator: ".").dropLast().joined(separator: "")
+        let tHostPK1 = LocalCleanupPromptBuilder.phoneticKey(tHostBase)
+        let tHostPK2 = secondaryPhoneticKey(tHostBase)
+        let tHostPh = useG2P ? LocalCleanupPhonetics.shared.phonemes(for: tHostBase) : []
+        let hintBases = extractPronunciationHints(from: clue).map { cleanAlnum($0) }.filter { !$0.isEmpty }
+
+        var best: RawMatch?
+        for (rawSp, s, e) in spans {
+            let normalized = rawSp
+                .replacingOccurrences(of: " dot ", with: ".", options: .caseInsensitive)
+                .replacingOccurrences(of: " slash ", with: "/", options: .caseInsensitive)
+                .replacingOccurrences(of: " dash ", with: "-", options: .caseInsensitive)
+            let spClean = cleanAlnum(normalized)
+            let spHostPart = normalized.split(separator: "/").first.map(String.init) ?? normalized
+            let spHostBase = cleanAlnum(spHostPart.split(separator: ".").dropLast().joined(separator: ""))
+
+            var score = 0
+            if spClean == tClean {
+                score = 120
+            } else if !spHostBase.isEmpty && !tHostBase.isEmpty {
+                let cDist = LocalCleanupPromptBuilder.levenshtein(tClean, spClean, maxDistance: 3)
+                let hostPK1 = LocalCleanupPromptBuilder.phoneticKey(spHostBase)
+                let hostPK2 = secondaryPhoneticKey(spHostBase)
+                let hostPh = useG2P ? LocalCleanupPhonetics.shared.phonemes(for: spHostBase) : []
+                if cDist <= 3 {
+                    score = 115
+                } else if (!tHostPK1.isEmpty && hostPK1 == tHostPK1)
+                    || (!tHostPK2.isEmpty && hostPK2 == tHostPK2)
+                    || (useG2P && tHostPh.count >= 2 && LocalCleanupPhonetics.scaledPhonemeDistance(tHostPh, hostPh, maxScaledDistance: 2) <= 2)
+                    || hintBases.contains(where: { LocalCleanupPromptBuilder.phoneticKey($0) == hostPK1 }) {
+                    score = 112
+                }
+            }
+            guard score >= 110 else { continue }
+            if best == nil || score > best!.score {
+                best = RawMatch(start: s, end: e, span: rawSp, term: term, clue: clue, score: score, reason: "url_span")
+            }
+        }
+        return best
     }
 
     // MARK: - Utilities

@@ -363,6 +363,55 @@ struct LocalCleanupTests {
         #expect(clean.isEmpty, "Unexpected G2P false positives: \(clean.map { "\($0.span)=>\($0.term) (\($0.reason))" })")
     }
 
+    @Test("Retriever handles possessive apostrophe-s names, custom domain TLDs, and suppresses alias-contradicting collisions")
+    func retrieverPossessiveCustomTLDAndCollisionRegression() {
+        // 1. Possessive apostrophe-s mishearing ("Nick's" -> "Nyx") while real possessives ("Conor's" -> "Conor") stay stripped.
+        let petVocab: [String: String] = [
+            "Nyx": "my cat's name",
+            "Conor": "my son's name",
+        ]
+        let nyxCands = LocalCleanupSpanRetriever.retrieveCandidates(
+            vocabulary: petVocab,
+            transcript: "Can you feed Nick's before we leave the house?",
+            useG2P: true
+        )
+        #expect(nyxCands.contains(where: { $0.span == "Nick's" && $0.term == "Nyx" && $0.reason == "g2p_exact" }))
+
+        let conorCands = LocalCleanupSpanRetriever.retrieveCandidates(
+            vocabulary: petVocab,
+            transcript: "Grab Connor's backpack by the door.",
+            useG2P: true
+        )
+        #expect(conorCands.contains(where: { $0.span == "Connor" && $0.term == "Conor" }))
+
+        // 2. Non-standard custom domain TLD (".design") matches literal dotted span and beats bare surname inside the URL.
+        let urlVocab: [String: String] = [
+            "Szymanski": "my family last name (sounds like ‘Shimansky’)",
+            "szymanski.design": "my portfolio website",
+        ]
+        let urlCands = LocalCleanupSpanRetriever.retrieveCandidates(
+            vocabulary: urlVocab,
+            transcript: "You can view my portfolio at semansky.design.",
+            useG2P: true
+        )
+        #expect(urlCands.contains(where: { $0.span == "semansky.design" && $0.term == "szymanski.design" && $0.reason == "url_span" }))
+        #expect(!urlCands.contains(where: { $0.term == "Szymanski" }))
+
+        // 3. Explicit Sounds Like alias ("Siobhan" -> "Shavonne") must not collide on "Sloan" when "Sloane" is g2p_exact.
+        let collisionVocab: [String: String] = [
+            "Sloane": "VP of Engineering at Veltrix",
+            "Siobhan": "my aunt's name (sounds like ‘Shavonne’)",
+            "Kestrel": "our cloud observability platform",
+        ]
+        let sloaneCands = LocalCleanupSpanRetriever.retrieveCandidates(
+            vocabulary: collisionVocab,
+            transcript: "Um, let's meet Tuesday, actually no Thursday at three with Sloan to review Kestrel.",
+            useG2P: true
+        )
+        #expect(sloaneCands.contains(where: { $0.span == "Sloan" && $0.term == "Sloane" }))
+        #expect(!sloaneCands.contains(where: { $0.term == "Siobhan" }))
+    }
+
     @Test("Dictionary pronunciation rule parser/formatter round-trips aliases cleanly and detects exact speech captures")
     func dictionaryPronunciationRuleHelpers() {
         // Parses existing user rule seamlessly into clean context + alias pills.
