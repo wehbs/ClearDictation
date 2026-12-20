@@ -1068,6 +1068,9 @@ struct LocalCleanupTests {
         #expect(meOut == "shamirwehbe@me.com")
         let meLiteralOut = try runtime.clean(rawTranscript: "Send the contract to shamirwebby at me.com.", config: realCfg)
         #expect(meLiteralOut.contains("shamirwehbe@me.com"))
+        // 6b. Unsaved composed email built from dictionary names ("Astrid" + "Wehbe") preserves silent 'h'.
+        let astridICloudOut = try runtime.clean(rawTranscript: "Astrid Webby at iCloud dot com.", config: realCfg)
+        #expect(astridICloudOut == "astridwehbe@icloud.com")
 
         // 7. Long 70-word Polished dictation with custom instructions preserves differing dict entries ("Fuses" -> "Fusus")
         var workCfg = realCfg
@@ -1150,6 +1153,138 @@ struct LocalCleanupTests {
             candidates: nameCandidates
         )
         #expect(standaloneSingle == "My name is Shamir Wehbe.")
+    }
+
+    @Test("postDecodeSpellSnap fixes silent-letter near-misses in unsaved composed emails without breaking untouched or ambiguous emails")
+    func composedEmailLocalPartSpellSnap() {
+        let vocab: [String: String] = [
+            "Astrid": "my daughter's name",
+            "Wehbe": "my family last name (sounds like ‘Webby’)",
+            "Khai": "my colleague",
+            "Sara": "marketing lead",
+            "Sarah": "my sister-in-law",
+            "Oso": "my dog's name (sounds like ‘also’)",
+            "shamirwehbe@gmail.com": "my email address",
+        ]
+
+        // 1. Glued First+Last unsaved email (both names in dictionary).
+        let astridTr = "Astrid Webby at iCloud dot com."
+        let astridCands = LocalCleanupSpanRetriever.retrieveCandidates(vocabulary: vocab, transcript: astridTr)
+        #expect(
+            LocalCleanupSpanRetriever.postDecodeSpellSnap(
+                output: "astridwebe@icloud.com",
+                rawTranscript: astridTr,
+                candidates: astridCands
+            ) == "astridwehbe@icloud.com"
+        )
+
+        // 2. Separator-delimited and digit-suffixed composed emails preserve exact formatting.
+        #expect(
+            LocalCleanupSpanRetriever.postDecodeSpellSnap(
+                output: "astrid.webe@icloud.com",
+                rawTranscript: astridTr,
+                candidates: astridCands
+            ) == "astrid.wehbe@icloud.com"
+        )
+        #expect(
+            LocalCleanupSpanRetriever.postDecodeSpellSnap(
+                output: "astrid_webe23@icloud.com",
+                rawTranscript: astridTr,
+                candidates: astridCands
+            ) == "astrid_wehbe23@icloud.com"
+        )
+        #expect(
+            LocalCleanupSpanRetriever.postDecodeSpellSnap(
+                output: "astridwebe23@icloud.com",
+                rawTranscript: astridTr,
+                candidates: astridCands
+            ) == "astridwehbe23@icloud.com"
+        )
+
+        // 3. Glued email where the first name ("Mike") is NOT in the dictionary (anchored via spoken word).
+        let mikeTr = "Send it to Mike Webby at company dot com."
+        let mikeCands = LocalCleanupSpanRetriever.retrieveCandidates(vocabulary: vocab, transcript: mikeTr)
+        #expect(
+            LocalCleanupSpanRetriever.postDecodeSpellSnap(
+                output: "Send it to mikewebe@company.com.",
+                rawTranscript: mikeTr,
+                candidates: mikeCands
+            ) == "Send it to mikewehbe@company.com."
+        )
+
+        // 4. Adjacent 1-letter initial + surname on a custom TLD (.design).
+        let initialTr = "J Webby at acme dot design."
+        let initialCands = LocalCleanupSpanRetriever.retrieveCandidates(vocabulary: vocab, transcript: initialTr)
+        #expect(
+            LocalCleanupSpanRetriever.postDecodeSpellSnap(
+                output: "jwebe@acme.design",
+                rawTranscript: initialTr,
+                candidates: initialCands
+            ) == "jwehbe@acme.design"
+        )
+
+        // 5. Prefix transposition near-miss ("kaihsmith" -> "khaismith").
+        let khaiTr = "Email Kai Smith at gmail dot com."
+        let khaiCands = LocalCleanupSpanRetriever.retrieveCandidates(vocabulary: vocab, transcript: khaiTr)
+        #expect(
+            LocalCleanupSpanRetriever.postDecodeSpellSnap(
+                output: "Email kaihsmith@gmail.com.",
+                rawTranscript: khaiTr,
+                candidates: khaiCands
+            ) == "Email khaismith@gmail.com."
+        )
+
+        // 6. Single-word surname email on an unsaved domain snaps in lowercase when an email cue was spoken.
+        let singleTr = "Reach me at Webby at iCloud dot com."
+        let singleCands = LocalCleanupSpanRetriever.retrieveCandidates(vocabulary: vocab, transcript: singleTr)
+        #expect(
+            LocalCleanupSpanRetriever.postDecodeSpellSnap(
+                output: "Reach me at webe@icloud.com.",
+                rawTranscript: singleTr,
+                candidates: singleCands
+            ) == "Reach me at wehbe@icloud.com."
+        )
+
+        // 7. Safety negatives:
+        // (a) Untouched verbatim word in rawTranscript MUST stay untouched.
+        let verbatimTr = "Send it to webe at gmail dot com."
+        let verbatimCands = LocalCleanupSpanRetriever.retrieveCandidates(vocabulary: vocab, transcript: verbatimTr)
+        #expect(
+            LocalCleanupSpanRetriever.postDecodeSpellSnap(
+                output: "Send it to webe@gmail.com.",
+                rawTranscript: verbatimTr,
+                candidates: verbatimCands
+            ) == "Send it to webe@gmail.com."
+        )
+
+        // (b) Competing dictionary spellings (Sara vs Sarah): exact choice stays untouched, ambiguous miss is not guessed.
+        let saraTr = "Email Sarah at company dot com."
+        let saraCands = LocalCleanupSpanRetriever.retrieveCandidates(vocabulary: vocab, transcript: saraTr)
+        #expect(
+            LocalCleanupSpanRetriever.postDecodeSpellSnap(
+                output: "Email sara@company.com.",
+                rawTranscript: saraTr,
+                candidates: saraCands
+            ) == "Email sara@company.com."
+        )
+        #expect(
+            LocalCleanupSpanRetriever.postDecodeSpellSnap(
+                output: "Email sarh@company.com.",
+                rawTranscript: saraTr,
+                candidates: saraCands
+            ) == "Email sarh@company.com."
+        )
+
+        // (c) Short 3-letter names (Oso) are never fuzzy-snapped inside composed emails.
+        let shortTr = "Send to also at gmail dot com."
+        let shortCands = LocalCleanupSpanRetriever.retrieveCandidates(vocabulary: vocab, transcript: shortTr)
+        #expect(
+            LocalCleanupSpanRetriever.postDecodeSpellSnap(
+                output: "Send to ozo@gmail.com.",
+                rawTranscript: shortTr,
+                candidates: shortCands
+            ) == "Send to ozo@gmail.com."
+        )
     }
 
     @Test("Retriever handles case-expanding Unicode, URL schemes, slash acronyms, and curly apostrophes")
