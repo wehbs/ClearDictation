@@ -483,20 +483,37 @@ struct DictationSettingsStoreTests {
         #expect(decoded.provider == .applePrivateCloud)
     }
 
-    @Test("Legacy Apple Speech and Apple On-Device configs migrate cleanly to Cohere Nano and Apple Private Cloud")
-    func legacyAppleEngineAndProviderMigration() throws {
-        let legacyJSON = Data(#"{"transcriptionEngine":"appleSpeech","provider":"appleIntelligence","lastActiveProvider":"appleIntelligence"}"#.utf8)
-        let decoded = try JSONDecoder().decode(DictationConfig.self, from: legacyJSON)
+    @Test("Fresh installs default to Apple Speech on < 8 GB iPhones and Cohere Nano on 8 GB+ devices while preserving saved Apple choices")
+    func freshInstallEngineDefaultByDeviceEligibilityAndUpgradePreservation() throws {
+        // Existing users who chose Apple Speech + Apple On-Device keep their exact offline choices across upgrades.
+        let savedAppleJSON = Data(#"{"transcriptionEngine":"appleSpeech","provider":"appleIntelligence","lastActiveProvider":"appleIntelligence"}"#.utf8)
+        let decoded = try JSONDecoder().decode(DictationConfig.self, from: savedAppleJSON)
+        #expect(decoded.transcriptionEngine == .appleSpeech)
+        #expect(decoded.provider == .appleIntelligence)
+        #expect(decoded.lastActiveProvider == .appleIntelligence)
 
-        #expect(decoded.transcriptionEngine == .cohereNano)
-        #expect(decoded.provider == .applePrivateCloud)
-        #expect(decoded.lastActiveProvider == .applePrivateCloud)
+        let ineligibleSuite = "wehbellc.ClearDictation.tests.\(UUID().uuidString)"
+        let eligibleSuite = "wehbellc.ClearDictation.tests.\(UUID().uuidString)"
+        defer {
+            cleanupSuite(ineligibleSuite)
+            cleanupSuite(eligibleSuite)
+        }
 
-        let (store, suiteName) = makeIsolatedStore()
-        defer { cleanupSuite(suiteName) }
-        #expect(store.loadConfig().transcriptionEngine == .cohereNano)
-        UserDefaults(suiteName: suiteName)?.set(Data("{corrupt".utf8), forKey: "clearDictation.config.v1")
-        #expect(store.loadConfig().transcriptionEngine == .cohereNano)
+        let ineligibleStore = DictationSettingsStore(suiteName: ineligibleSuite, isCohereNanoEligible: false)
+        let eligibleStore = DictationSettingsStore(suiteName: eligibleSuite, isCohereNanoEligible: true)
+
+        #expect(ineligibleStore.loadConfig().transcriptionEngine == .appleSpeech)
+        #expect(eligibleStore.loadConfig().transcriptionEngine == .cohereNano)
+
+        // Corrupt config on a < 8 GB device also falls back cleanly to Apple Speech.
+        UserDefaults(suiteName: ineligibleSuite)?.set(Data("{corrupt".utf8), forKey: "clearDictation.config.v1")
+        #expect(ineligibleStore.loadConfig().transcriptionEngine == .appleSpeech)
+
+        // Explicitly saved config still preserves the user's chosen engine verbatim.
+        var explicit = DictationConfig.default
+        explicit.transcriptionEngine = .cohereNano
+        ineligibleStore.saveConfig(explicit)
+        #expect(ineligibleStore.loadConfig().transcriptionEngine == .cohereNano)
     }
 
     @Test("Cleanup toggle remembers last active provider across persistence and legacy decode")
@@ -507,6 +524,7 @@ struct DictationSettingsStoreTests {
         for activeProvider in [
             CleanupProvider.applePrivateCloud,
             .localCleanup,
+            .appleIntelligence,
             .openAIFast,
             .openAIAudio,
         ] {

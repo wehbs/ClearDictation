@@ -21,14 +21,17 @@ public final class DictationSettingsStore: @unchecked Sendable {
     private let lock = OSAllocatedUnfairLock()
 
     public init(
-        suiteName: String? = ClearDictationConstants.appGroupID
+        suiteName: String? = ClearDictationConstants.appGroupID,
+        isCohereNanoEligible: Bool = CohereNanoModelStore.isKeyboardEligible()
     ) {
         if let suiteName, let suiteDefaults = UserDefaults(suiteName: suiteName) {
             self.defaults = suiteDefaults
         } else {
             self.defaults = .standard
         }
-        self.defaultConfig = DictationConfig(transcriptionEngine: .cohereNano)
+        self.defaultConfig = DictationConfig(
+            transcriptionEngine: isCohereNanoEligible ? .cohereNano : .appleSpeech
+        )
     }
 
     public func loadConfig() -> DictationConfig {

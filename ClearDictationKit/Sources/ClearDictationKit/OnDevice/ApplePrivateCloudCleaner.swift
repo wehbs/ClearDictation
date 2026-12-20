@@ -37,7 +37,7 @@ public enum ApplePrivateCloudAvailability: Equatable, Sendable {
 
     public func detailMessage(fallbackToOnDevice: Bool) -> String {
         let fallbackLabel = fallbackToOnDevice
-            ? "falls back to Clear Local"
+            ? "falls back to on-device cleanup"
             : "inserts your raw local transcript"
 
         switch self {
@@ -49,9 +49,9 @@ public enum ApplePrivateCloudAvailability: Equatable, Sendable {
         case .quotaLimitReached(let resetDate):
             if let resetDate {
                 let formatted = resetDate.formatted(date: .omitted, time: .shortened)
-                return "Daily Private Cloud limit reached (resets around \(formatted)). Dictations will \(fallbackToOnDevice ? "fall back to Clear Local" : "insert your raw local transcript") until reset."
+                return "Daily Private Cloud limit reached (resets around \(formatted)). Dictations will \(fallbackToOnDevice ? "fall back to on-device cleanup" : "insert your raw local transcript") until reset."
             }
-            return "Daily Private Cloud limit reached. Dictations will \(fallbackToOnDevice ? "fall back to Clear Local" : "insert your raw local transcript") until your quota resets."
+            return "Daily Private Cloud limit reached. Dictations will \(fallbackToOnDevice ? "fall back to on-device cleanup" : "insert your raw local transcript") until your quota resets."
         case .deviceNotEligible:
             return "Apple Private Cloud requires an Apple Intelligence–compatible iPhone (iPhone 15 Pro or newer). Use Clear Local or raw on-device transcription instead."
         case .systemNotReady:

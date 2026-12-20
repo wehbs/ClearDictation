@@ -13,6 +13,7 @@ struct OnboardingSheetView: View {
 
     private var showsCohereSpeechStep: Bool {
         !viewModel.config.provider.usesDirectAudio
+            && viewModel.config.transcriptionEngine == .cohereNano
     }
 
     private var needsKeyboardOptimization: Bool {
@@ -38,8 +39,10 @@ struct OnboardingSheetView: View {
                 PlainDivider(leading: 36)
                 SetupStep(title: "Speech Model", complete: localModels.isInstalled) {
                     if !localModels.isKeyboardHardwareEligible {
-                        Text("Cohere Nano requires an 8 GB+ iPhone. Use OpenAI Audio in Settings on this device.")
-                        Button("Open Settings") { onOpenSettings() }
+                        Text("Cohere Nano requires an 8 GB+ iPhone. Use built-in Apple Speech instead.")
+                        Button("Switch to Apple Speech") {
+                            viewModel.selectTranscriptionEngine(.appleSpeech)
+                        }
                     } else {
                         switch localModels.state {
                         case .notInstalled:

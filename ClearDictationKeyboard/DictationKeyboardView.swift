@@ -83,9 +83,15 @@ struct DictationKeyboardView: View {
                 showStyleTray = false
             }
         }
+        .onChange(of: viewModel.isTrackpadActive) { _, active in
+            if active && showStyleTray {
+                showStyleTray = false
+            }
+        }
         .onDisappear {
             showStyleTray = false
             isPressingDictate = false
+            viewModel.endTrackpadCursorMode()
         }
     }
 
@@ -98,9 +104,24 @@ struct DictationKeyboardView: View {
 
     private func topBar(horizontalInset: CGFloat) -> some View {
         let p = palette
-        let trayVisible = showStyleTray && viewModel.setupIssue == nil
+        let trayVisible = showStyleTray && viewModel.setupIssue == nil && !viewModel.isTrackpadActive
         return ZStack {
-            if trayVisible {
+            if viewModel.isTrackpadActive {
+                HStack(spacing: 8) {
+                    Image(systemName: "chevron.left")
+                        .font(.caption2.weight(.semibold))
+                        .accessibilityHidden(true)
+                    Text("Move Cursor")
+                        .font(.footnote.weight(.medium))
+                        .lineLimit(1)
+                    Image(systemName: "chevron.right")
+                        .font(.caption2.weight(.semibold))
+                        .accessibilityHidden(true)
+                }
+                .foregroundStyle(p.textMuted)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .transition(.opacity)
+            } else if trayVisible {
                 styleTrayBar(palette: p, horizontalInset: horizontalInset)
                     .transition(.opacity)
             } else {
@@ -109,7 +130,8 @@ struct DictationKeyboardView: View {
             }
         }
         .frame(height: topBarHeight)
-        .animation(reduceMotion ? .easeInOut(duration: 0.16) : .spring(duration: 0.24, bounce: 0), value: trayVisible)
+        .animation(reduceMotion ? .easeInOut(duration: 0.14) : .spring(duration: 0.24, bounce: 0), value: trayVisible)
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: viewModel.isTrackpadActive)
     }
 
     private func defaultTopBar(palette p: KeyboardChromePalette, horizontalInset: CGFloat) -> some View {
@@ -551,10 +573,11 @@ struct DictationKeyboardView: View {
                 }
                 .padding(.horizontal, 16)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .opacity(hideIdleStage ? 0 : 1)
+                .opacity(hideIdleStage ? 0 : (viewModel.isTrackpadActive ? 0.14 : 1))
+                .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: viewModel.isTrackpadActive)
 
                 ImmediateDictateTouchOverlay(
-                    isEnabled: !hideIdleStage || isPressingDictate,
+                    isEnabled: (!hideIdleStage || isPressingDictate) && !viewModel.isTrackpadActive,
                     onPress: {
                         isPressingDictate = true
                         if !setup {
@@ -692,6 +715,8 @@ struct DictationKeyboardView: View {
         let p = palette
         let canUndo = viewModel.canUndoLastDictation && !isStageActive
         let keysLockedForStreaming = viewModel.hasStreamedPartialText
+        let trackpadActive = viewModel.isTrackpadActive
+        let nonSpaceOpacity: Double = trackpadActive ? 0.18 : 1.0
         return HStack(spacing: layout.keySpacing) {
             if layout.showsBottomUndoAndGlobe {
                 Button {
@@ -703,7 +728,9 @@ struct DictationKeyboardView: View {
                         .frame(width: layout.undoWidth, height: layout.keyHeight)
                 }
                 .buttonStyle(PlainKeycapStyle(palette: p, cornerRadius: layout.cornerRadius, isDimmed: !canUndo))
-                .disabled(!canUndo)
+                .disabled(!canUndo || trackpadActive)
+                .opacity(nonSpaceOpacity)
+                .allowsHitTesting(!trackpadActive)
                 .accessibilityLabel("Undo last dictation")
 
                 InputModeSwitchKey(
@@ -718,20 +745,35 @@ struct DictationKeyboardView: View {
                     }
                 )
                 .frame(width: layout.globeWidth, height: layout.keyHeight)
+                .opacity(nonSpaceOpacity)
+                .allowsHitTesting(!trackpadActive)
             }
 
-            Button {
-                viewModel.insertSpace()
-            } label: {
-                Text("space")
-                    .font(.system(size: 15, weight: .regular))
-                    .foregroundStyle(keysLockedForStreaming ? p.textMuted.opacity(0.42) : p.textMuted)
-                    .frame(maxWidth: .infinity)
-                    .frame(height: layout.keyHeight)
-            }
-            .buttonStyle(PlainKeycapStyle(palette: p, cornerRadius: layout.cornerRadius, isDimmed: keysLockedForStreaming))
-            .disabled(keysLockedForStreaming)
-            .accessibilityLabel("Space")
+            SpacebarTrackpadKey(
+                isDark: p.isDark,
+                isHighContrast: p.isHighContrast,
+                cornerRadius: layout.cornerRadius,
+                isDisabled: keysLockedForStreaming,
+                canActivateTrackpad: !keysLockedForStreaming && !isStageActive,
+                isTrackpadActive: trackpadActive,
+                onPrepareHaptics: {
+                    viewModel.prepareTrackpadHaptics()
+                },
+                onTapSpace: {
+                    viewModel.insertSpace()
+                },
+                onTrackpadBegin: {
+                    viewModel.beginTrackpadCursorMode()
+                },
+                onMoveCursor: { offset in
+                    viewModel.moveCursor(byCharacterOffset: offset)
+                },
+                onTrackpadEnd: {
+                    viewModel.endTrackpadCursorMode()
+                }
+            )
+            .frame(maxWidth: .infinity)
+            .frame(height: layout.keyHeight)
 
             Button {
                 viewModel.insertReturn()
@@ -742,7 +784,9 @@ struct DictationKeyboardView: View {
                     .frame(width: layout.returnWidth, height: layout.keyHeight)
             }
             .buttonStyle(PlainKeycapStyle(palette: p, cornerRadius: layout.cornerRadius, isDimmed: keysLockedForStreaming))
-            .disabled(keysLockedForStreaming)
+            .disabled(keysLockedForStreaming || trackpadActive)
+            .opacity(nonSpaceOpacity)
+            .allowsHitTesting(!trackpadActive)
             .accessibilityLabel("Return")
 
             RepeatingBackspaceKey(
@@ -751,12 +795,15 @@ struct DictationKeyboardView: View {
                 height: layout.keyHeight,
                 glyphPointSize: max(15, layout.glyphPointSize - 1),
                 cornerRadius: layout.cornerRadius,
-                isDisabled: keysLockedForStreaming
+                isDisabled: keysLockedForStreaming || trackpadActive
             ) { isRepeat in
                 viewModel.deleteBackward(withHaptic: !isRepeat)
             }
+            .opacity(nonSpaceOpacity)
+            .allowsHitTesting(!trackpadActive)
         }
         .frame(height: layout.keyHeight)
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: trackpadActive)
     }
 }
 
@@ -1041,6 +1088,340 @@ private struct RepeatingBackspaceKey: View {
                     onDelete(false)
                 }
             }
+    }
+}
+
+/// Native UIKit Spacebar keycap supporting both zero-latency tap-to-insert-space and
+/// iOS-style trackpad cursor scrubbing (activated via 280 ms hold or immediate horizontal swipe).
+/// Keeping touch tracking inside UIKit ensures continuous cursor movement across the full width
+/// of the keyboard even after the finger leaves the Space keycap's bounds.
+private struct SpacebarTrackpadKey: UIViewRepresentable {
+    let isDark: Bool
+    let isHighContrast: Bool
+    let cornerRadius: CGFloat
+    let isDisabled: Bool
+    let canActivateTrackpad: Bool
+    let isTrackpadActive: Bool
+    let onPrepareHaptics: () -> Void
+    let onTapSpace: () -> Void
+    let onTrackpadBegin: () -> Void
+    let onMoveCursor: (Int) -> Void
+    let onTrackpadEnd: () -> Void
+
+    func makeUIView(context: Context) -> SpacebarTrackpadView {
+        let view = SpacebarTrackpadView()
+        view.onPrepareHaptics = onPrepareHaptics
+        view.onTapSpace = onTapSpace
+        view.onTrackpadBegin = onTrackpadBegin
+        view.onMoveCursor = onMoveCursor
+        view.onTrackpadEnd = onTrackpadEnd
+        view.applyStyle(
+            isDark: isDark,
+            isHighContrast: isHighContrast,
+            cornerRadius: cornerRadius,
+            isDisabled: isDisabled,
+            canActivateTrackpad: canActivateTrackpad,
+            isTrackpadActive: isTrackpadActive
+        )
+        return view
+    }
+
+    func updateUIView(_ uiView: SpacebarTrackpadView, context: Context) {
+        uiView.onPrepareHaptics = onPrepareHaptics
+        uiView.onTapSpace = onTapSpace
+        uiView.onTrackpadBegin = onTrackpadBegin
+        uiView.onMoveCursor = onMoveCursor
+        uiView.onTrackpadEnd = onTrackpadEnd
+        uiView.applyStyle(
+            isDark: isDark,
+            isHighContrast: isHighContrast,
+            cornerRadius: cornerRadius,
+            isDisabled: isDisabled,
+            canActivateTrackpad: canActivateTrackpad,
+            isTrackpadActive: isTrackpadActive
+        )
+    }
+}
+
+private final class SpacebarTrackpadView: UIView {
+    private static let holdActivationDelay: TimeInterval = 0.28
+    private static let holdCancelRadius: CGFloat = 14
+    private static let swipeActivateHorizontalDistance: CGFloat = 12
+    private static let tapBoundsOutset: CGFloat = 18
+
+    var onPrepareHaptics: (() -> Void)?
+    var onTapSpace: (() -> Void)?
+    var onTrackpadBegin: (() -> Void)?
+    var onMoveCursor: ((Int) -> Void)?
+    var onTrackpadEnd: (() -> Void)?
+
+    private let titleLabel = UILabel()
+
+    private var isDarkAppearance = true
+    private var isHighContrastAppearance = false
+    private var isKeyDisabled = false
+    private var allowsTrackpadActivation = true
+    private var isExternalTrackpadActive = false
+
+    private weak var activeTouch: UITouch?
+    private var touchStartWindowPoint: CGPoint = .zero
+    private var lastWindowPoint: CGPoint = .zero
+    private var lastEventTimestamp: TimeInterval = 0
+    private var isTouchInsideTapBounds = false
+    private var isTrackpadEngaged = false
+    private var holdWorkItem: DispatchWorkItem?
+    private var stepper = SpacebarTrackpadStepper()
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        isMultipleTouchEnabled = false
+        isAccessibilityElement = true
+        accessibilityTraits = .button
+        accessibilityLabel = "Space"
+        accessibilityHint = "Hold and drag to move the cursor"
+
+        layer.cornerRadius = 8.5
+        layer.cornerCurve = .continuous
+        layer.shadowOffset = CGSize(width: 0, height: 1)
+        layer.shadowRadius = 0.5
+        layer.shadowOpacity = 1
+
+        titleLabel.text = "space"
+        titleLabel.font = .systemFont(ofSize: 15, weight: .regular)
+        titleLabel.textAlignment = .center
+        titleLabel.translatesAutoresizingMaskIntoConstraints = false
+        titleLabel.isUserInteractionEnabled = false
+        addSubview(titleLabel)
+
+        NSLayoutConstraint.activate([
+            titleLabel.centerXAnchor.constraint(equalTo: centerXAnchor),
+            titleLabel.centerYAnchor.constraint(equalTo: centerYAnchor),
+        ])
+
+        updateVisualAppearance()
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override func willMove(toWindow newWindow: UIWindow?) {
+        super.willMove(toWindow: newWindow)
+        if newWindow == nil {
+            cancelTracking(notifyEnd: true)
+        }
+    }
+
+    override func accessibilityActivate() -> Bool {
+        guard !isKeyDisabled else { return false }
+        onTapSpace?()
+        return true
+    }
+
+    func applyStyle(
+        isDark: Bool,
+        isHighContrast: Bool,
+        cornerRadius: CGFloat,
+        isDisabled: Bool,
+        canActivateTrackpad: Bool,
+        isTrackpadActive: Bool
+    ) {
+        isDarkAppearance = isDark
+        isHighContrastAppearance = isHighContrast
+        isKeyDisabled = isDisabled
+        allowsTrackpadActivation = canActivateTrackpad
+        isExternalTrackpadActive = isTrackpadActive
+        layer.cornerRadius = cornerRadius
+        isUserInteractionEnabled = !isDisabled
+        accessibilityTraits = isDisabled ? [.button, .notEnabled] : .button
+
+        if isDisabled && activeTouch != nil {
+            cancelTracking(notifyEnd: true)
+        } else if !canActivateTrackpad && !isTrackpadEngaged {
+            cancelHoldTimer()
+        }
+
+        updateVisualAppearance()
+    }
+
+    override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
+        super.touchesBegan(touches, with: event)
+        guard !isKeyDisabled, activeTouch == nil, let touch = touches.first else { return }
+
+        activeTouch = touch
+        let windowPoint = touch.location(in: window)
+        touchStartWindowPoint = windowPoint
+        lastWindowPoint = windowPoint
+        lastEventTimestamp = touch.timestamp
+        isTouchInsideTapBounds = true
+        isTrackpadEngaged = false
+        stepper.reset()
+        updateVisualAppearance()
+
+        onPrepareHaptics?()
+
+        guard allowsTrackpadActivation else { return }
+        scheduleHoldTimer()
+    }
+
+    override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
+        super.touchesMoved(touches, with: event)
+        guard let activeTouch, touches.contains(activeTouch) else { return }
+
+        let windowPoint = activeTouch.location(in: window)
+        let timestamp = activeTouch.timestamp
+
+        if !isTrackpadEngaged {
+            let totalDX = windowPoint.x - touchStartWindowPoint.x
+            let totalDY = windowPoint.y - touchStartWindowPoint.y
+
+            if allowsTrackpadActivation,
+               abs(totalDX) >= Self.swipeActivateHorizontalDistance,
+               abs(totalDX) >= abs(totalDY) * 1.25 {
+                engageTrackpad(at: windowPoint, timestamp: timestamp)
+                // Use 1x precision on the initial activation step so swipe-to-scrub starts with a controlled nudge.
+                let initialSteps = stepper.consume(deltaX: totalDX, deltaTime: 0.1)
+                if initialSteps != 0 {
+                    onMoveCursor?(initialSteps)
+                }
+                return
+            }
+
+            if hypot(totalDX, totalDY) > Self.holdCancelRadius {
+                cancelHoldTimer()
+            }
+
+            lastWindowPoint = windowPoint
+            lastEventTimestamp = timestamp
+            let localPoint = activeTouch.location(in: self)
+            let inside = bounds.insetBy(dx: -Self.tapBoundsOutset, dy: -Self.tapBoundsOutset).contains(localPoint)
+            if isTouchInsideTapBounds != inside {
+                isTouchInsideTapBounds = inside
+                updateVisualAppearance()
+            }
+            return
+        }
+
+        let dx = windowPoint.x - lastWindowPoint.x
+        let dt = timestamp - lastEventTimestamp
+        lastWindowPoint = windowPoint
+        lastEventTimestamp = timestamp
+
+        let steps = stepper.consume(deltaX: dx, deltaTime: dt)
+        if steps != 0 {
+            onMoveCursor?(steps)
+        }
+    }
+
+    override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
+        super.touchesEnded(touches, with: event)
+        guard let activeTouch, touches.contains(activeTouch) else { return }
+
+        let wasTrackpad = isTrackpadEngaged
+        let localPoint = activeTouch.location(in: self)
+        let insideTap = bounds.insetBy(dx: -Self.tapBoundsOutset, dy: -Self.tapBoundsOutset).contains(localPoint)
+
+        resetTouchState()
+
+        if wasTrackpad {
+            onTrackpadEnd?()
+        } else if insideTap && !isKeyDisabled {
+            onTapSpace?()
+        }
+    }
+
+    override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
+        super.touchesCancelled(touches, with: event)
+        guard let activeTouch, touches.contains(activeTouch) else { return }
+        cancelTracking(notifyEnd: true)
+    }
+
+    private func scheduleHoldTimer() {
+        cancelHoldTimer()
+        let item = DispatchWorkItem { [weak self] in
+            guard let self,
+                  self.activeTouch != nil,
+                  !self.isTrackpadEngaged,
+                  !self.isKeyDisabled,
+                  self.allowsTrackpadActivation else {
+                return
+            }
+            self.engageTrackpad(at: self.lastWindowPoint, timestamp: self.lastEventTimestamp)
+        }
+        holdWorkItem = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.holdActivationDelay, execute: item)
+    }
+
+    private func cancelHoldTimer() {
+        holdWorkItem?.cancel()
+        holdWorkItem = nil
+    }
+
+    private func engageTrackpad(at windowPoint: CGPoint, timestamp: TimeInterval) {
+        cancelHoldTimer()
+        isTrackpadEngaged = true
+        lastWindowPoint = windowPoint
+        lastEventTimestamp = timestamp
+        stepper.reset()
+        updateVisualAppearance()
+        onTrackpadBegin?()
+    }
+
+    private func resetTouchState() {
+        cancelHoldTimer()
+        activeTouch = nil
+        isTrackpadEngaged = false
+        isTouchInsideTapBounds = false
+        stepper.reset()
+        updateVisualAppearance()
+    }
+
+    private func cancelTracking(notifyEnd: Bool) {
+        let wasTrackpad = isTrackpadEngaged
+        resetTouchState()
+        if notifyEnd && wasTrackpad {
+            onTrackpadEnd?()
+        }
+    }
+
+    private func updateVisualAppearance() {
+        let pressed = isTrackpadEngaged || isExternalTrackpadActive || (activeTouch != nil && isTouchInsideTapBounds && !isKeyDisabled)
+        if pressed {
+            backgroundColor = isDarkAppearance
+                ? UIColor.white.withAlphaComponent(0.19)
+                : UIColor(white: 0.88, alpha: 1.0)
+        } else if isKeyDisabled {
+            backgroundColor = (isDarkAppearance
+                ? UIColor.white.withAlphaComponent(0.105)
+                : UIColor.white).withAlphaComponent(0.65)
+        } else {
+            backgroundColor = isDarkAppearance
+                ? UIColor.white.withAlphaComponent(0.105)
+                : UIColor.white
+        }
+
+        let shadowAlpha: CGFloat = (isDarkAppearance ? 0.24 : 0.14) * (isKeyDisabled ? 0.5 : 1.0)
+        layer.shadowColor = UIColor.black.withAlphaComponent(shadowAlpha).cgColor
+
+        let mutedToken: ClearDictationPalette.RGBA
+        if isHighContrastAppearance {
+            mutedToken = isDarkAppearance
+                ? ClearDictationPalette.textMutedDarkHighContrast
+                : ClearDictationPalette.textMutedLightHighContrast
+        } else {
+            mutedToken = isDarkAppearance
+                ? ClearDictationPalette.textMutedDark
+                : ClearDictationPalette.textMutedLight
+        }
+        let textAlpha = isKeyDisabled ? mutedToken.a * 0.42 : mutedToken.a
+        titleLabel.textColor = UIColor(
+            red: mutedToken.r,
+            green: mutedToken.g,
+            blue: mutedToken.b,
+            alpha: textAlpha
+        )
+        titleLabel.alpha = (isTrackpadEngaged || isExternalTrackpadActive) ? 0 : 1
     }
 }
 

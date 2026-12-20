@@ -76,6 +76,7 @@ final class KeyboardViewModel {
     private(set) var keyboardAppearance: UIKeyboardAppearance = .default
     private(set) var isPadIdiom: Bool = UIDevice.current.userInterfaceIdiom == .pad
     private(set) var lastInsertedText: String?
+    private(set) var isTrackpadActive: Bool = false
     private(set) var recentAudioLevels = emptyWaveform
     private(set) var canRetryLastCapture: Bool = false
     private(set) var hasStreamedPartialText: Bool = false
@@ -146,9 +147,17 @@ final class KeyboardViewModel {
 
     private static func modelLabel(for config: DictationConfig, result: DictationResult) -> String {
         if result.usedOfflineFallback {
-            return usedOnDeviceFallback(for: config, result: result)
-                ? "Clear Local (Fallback)"
-                : "Raw (On-Device)"
+            guard usedOnDeviceFallback(for: config, result: result) else {
+                return "Raw (On-Device)"
+            }
+            switch result.fallbackProvider {
+            case .localCleanup:
+                return "Clear Local (Fallback)"
+            case .appleIntelligence:
+                return "Apple On-Device (Fallback)"
+            default:
+                return "Apple On-Device (Fallback)"
+            }
         }
         switch config.provider {
         case .applePrivateCloud:
@@ -157,6 +166,8 @@ final class KeyboardViewModel {
             return result.cleanupOutcome == .off
                 ? "Clear Local (Spanish Pass-Through)"
                 : "Clear Local (LFM3-1.7B)"
+        case .appleIntelligence:
+            return "Apple On-Device"
         case .openAIFast:
             return "OpenAI Fast (gpt-6.2-sol)"
         case .openAIAudio:
@@ -223,7 +234,7 @@ final class KeyboardViewModel {
            shouldCheckLocalSpeechModelInstalled,
            !cohereModelInstalledChecker() {
             triggerNotification(.warning)
-            showTransientError("Download Cohere Nano in Clear Dictation Settings", duration: 4.5)
+            showTransientError("Download Cohere Nano or switch to Apple Speech in Settings", duration: 4.5)
             return
         }
 
@@ -520,6 +531,8 @@ final class KeyboardViewModel {
     @ObservationIgnored private let idleWarmupHintDelay: Duration
 
     @ObservationIgnored private var impactGenerators: [UIImpactFeedbackGenerator.FeedbackStyle: UIImpactFeedbackGenerator] = [:]
+    @ObservationIgnored private lazy var selectionGenerator = UISelectionFeedbackGenerator()
+    @ObservationIgnored private var lastTrackpadSelectionHapticAt: ContinuousClock.Instant?
     @ObservationIgnored private lazy var notificationGenerator = UINotificationFeedbackGenerator()
 
     init(
@@ -995,6 +1008,7 @@ final class KeyboardViewModel {
         isKeyboardVisible = false
         hasAutoStartedThisAppearance = false
         isPendingColdWarmup = false
+        endTrackpadCursorMode()
         syncSharedWarmupInProgress()
         autoStartTask?.cancel()
         autoStartTask = nil
@@ -1051,6 +1065,7 @@ final class KeyboardViewModel {
         let wasBusy = state.isActiveCapture || state.isProcessing
         isKeyboardVisible = false
         hasAutoStartedThisAppearance = false
+        endTrackpadCursorMode()
         autoStartTask?.cancel()
         autoStartTask = nil
         startTask?.cancel()
@@ -1386,6 +1401,48 @@ final class KeyboardViewModel {
         triggerImpact(.light)
     }
 
+    func prepareTrackpadHaptics() {
+        guard config.hapticsEnabled else { return }
+        let medium: UIImpactFeedbackGenerator
+        if let cached = impactGenerators[.medium] {
+            medium = cached
+        } else {
+            medium = UIImpactFeedbackGenerator(style: .medium)
+            impactGenerators[.medium] = medium
+        }
+        medium.prepare()
+        selectionGenerator.prepare()
+    }
+
+    func beginTrackpadCursorMode() {
+        guard !hasStreamedPartialText, !state.isActiveCapture, !state.isProcessing else { return }
+        cancelAutoStart()
+        lastInsertedText = nil
+        guard !isTrackpadActive else { return }
+        isTrackpadActive = true
+        lastTrackpadSelectionHapticAt = nil
+        triggerImpact(.medium)
+        if config.hapticsEnabled {
+            selectionGenerator.prepare()
+        }
+        UIAccessibility.post(notification: .announcement, argument: "Cursor mode")
+    }
+
+    func moveCursor(byCharacterOffset offset: Int) {
+        guard offset != 0, !hasStreamedPartialText, let proxy = proxyProvider?() else { return }
+        cancelAutoStart()
+        lastInsertedText = nil
+        proxy.adjustTextPosition(byCharacterOffset: offset)
+        triggerTrackpadSelectionTick()
+    }
+
+    func endTrackpadCursorMode() {
+        if isTrackpadActive {
+            isTrackpadActive = false
+        }
+        lastTrackpadSelectionHapticAt = nil
+    }
+
     func insertReturn() {
         guard !hasStreamedPartialText else { return }
         cancelAutoStart()
@@ -1535,7 +1592,7 @@ final class KeyboardViewModel {
            shouldCheckLocalSpeechModelInstalled,
            !isCohereModelInstalledForDictation() {
             triggerNotification(.warning)
-            showTransientError("Download Cohere Nano in Clear Dictation Settings", duration: 4.5)
+            showTransientError("Download Cohere Nano or switch to Apple Speech in Settings", duration: 4.5)
             return false
         }
         return true
@@ -1564,6 +1621,7 @@ final class KeyboardViewModel {
         pendingReleaseWhileStarting = false
 
         state = .connecting(locked: locked)
+        endTrackpadCursorMode()
         triggerImpact(.soft)
 
         let activeConfig = config
@@ -2051,8 +2109,22 @@ final class KeyboardViewModel {
                 return true
             }
         }
+        if let sttError = error as? AppleOnDeviceTranscriberError {
+            switch sttError {
+            case .unavailableOnPlatform, .unsupportedLanguage:
+                return false
+            case .assetInstallFailed, .timedOut:
+                return true
+            }
+        }
         if let pccError = error as? ApplePrivateCloudCleanupError {
             if case .unavailable = pccError {
+                return false
+            }
+            return true
+        }
+        if let appleError = error as? AppleOnDeviceCleanupError {
+            if case .unavailable = appleError {
                 return false
             }
             return true
@@ -2087,6 +2159,14 @@ final class KeyboardViewModel {
         }
         if let pccError = error as? ApplePrivateCloudCleanupError {
             switch pccError {
+            case .unavailable(let status):
+                return status.shortStatus
+            case .recoverableFallback(let reason):
+                return reason
+            }
+        }
+        if let appleError = error as? AppleOnDeviceCleanupError {
+            switch appleError {
             case .unavailable(let status):
                 return status.shortStatus
             case .recoverableFallback(let reason):
@@ -2139,9 +2219,62 @@ final class KeyboardViewModel {
         generator.prepare()
     }
 
+    private func triggerTrackpadSelectionTick() {
+        guard config.hapticsEnabled else { return }
+        let now = ContinuousClock.now
+        if let last = lastTrackpadSelectionHapticAt, last.duration(to: now) < .milliseconds(28) {
+            return
+        }
+        lastTrackpadSelectionHapticAt = now
+        selectionGenerator.selectionChanged()
+        selectionGenerator.prepare()
+    }
+
     private func triggerNotification(_ type: UINotificationFeedbackGenerator.FeedbackType) {
         guard config.hapticsEnabled else { return }
         notificationGenerator.notificationOccurred(type)
         notificationGenerator.prepare()
+    }
+}
+
+/// Converts horizontal finger drag deltas into smooth, velocity-scaled character cursor steps
+/// for iOS-style spacebar trackpad cursor positioning.
+struct SpacebarTrackpadStepper: Sendable {
+    static let basePointsPerCharacter: CGFloat = 9.0
+    static let slowSpeedThreshold: CGFloat = 220.0
+    static let fastSpeedThreshold: CGFloat = 650.0
+    static let maxVelocityMultiplier: CGFloat = 2.2
+
+    private var remainder: CGFloat = 0
+
+    mutating func reset() {
+        remainder = 0
+    }
+
+    mutating func consume(deltaX: CGFloat, deltaTime: TimeInterval) -> Int {
+        guard deltaX.isFinite, deltaX != 0 else { return 0 }
+
+        // Instant zero-dead-zone response when reversing direction.
+        if (remainder > 0 && deltaX < 0) || (remainder < 0 && deltaX > 0) {
+            remainder = 0
+        }
+
+        let clampedDT = max(0.004, min(0.1, deltaTime.isFinite ? deltaTime : 0.016))
+        let speed = abs(deltaX) / CGFloat(clampedDT)
+        let multiplier: CGFloat
+        if speed <= Self.slowSpeedThreshold {
+            multiplier = 1.0
+        } else if speed >= Self.fastSpeedThreshold {
+            multiplier = Self.maxVelocityMultiplier
+        } else {
+            let progress = (speed - Self.slowSpeedThreshold) / (Self.fastSpeedThreshold - Self.slowSpeedThreshold)
+            multiplier = 1.0 + progress * (Self.maxVelocityMultiplier - 1.0)
+        }
+
+        let pointsPerChar = Self.basePointsPerCharacter / multiplier
+        let total = remainder + deltaX
+        let rawSteps = Int(trunc(total / pointsPerChar))
+        remainder = total - CGFloat(rawSteps) * pointsPerChar
+        return rawSteps
     }
 }

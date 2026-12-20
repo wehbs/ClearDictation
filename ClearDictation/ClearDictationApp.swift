@@ -19,7 +19,12 @@ struct ClearDictationApp: App {
                         viewModel.refreshLiveState()
                         CohereNanoDownloadManager.shared.refreshStatus()
                         LocalCleanupDownloadManager.shared.refreshStatus()
-                        CompanionPronunciationWarmup.shared.prewarmOnAppLaunchIfNeeded()
+                        if viewModel.config.transcriptionEngine == .appleSpeech {
+                            let code = DictationLanguage.resolved(from: viewModel.config.language).rawValue
+                            CohereNanoDownloadManager.shared.refreshAppleSpeechStatus(languageCode: code)
+                        } else {
+                            CompanionPronunciationWarmup.shared.prewarmOnAppLaunchIfNeeded()
+                        }
                     case .inactive, .background:
                         viewModel.flushPendingConfigSave()
                     @unknown default:
@@ -35,7 +40,9 @@ struct ClearDictationApp: App {
                     viewModel.refreshLiveState()
                     CohereNanoDownloadManager.shared.refreshKeyboardWarmupStatus()
                     LocalCleanupDownloadManager.shared.refreshKeyboardWarmupStatus()
-                    CompanionPronunciationWarmup.shared.prewarmOnAppLaunchIfNeeded()
+                    if viewModel.config.transcriptionEngine == .cohereNano {
+                        CompanionPronunciationWarmup.shared.prewarmOnAppLaunchIfNeeded()
+                    }
                 }
         }
     }

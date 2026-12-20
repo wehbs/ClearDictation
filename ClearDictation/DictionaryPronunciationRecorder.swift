@@ -143,18 +143,28 @@ private actor CompanionPronunciationTranscriber {
 
     func transcribe(
         wavURL: URL,
-        engine _: TranscriptionEngine,
+        engine: TranscriptionEngine,
         languageCode: String
     ) async throws -> String {
-        let runtime = try await ensureLoaded()
-        let langToken = CohereNanoModelStore.tokenID(for: languageCode)
-        let text = try runtime.transcribe(
-            audioURL: wavURL,
-            languageTokenID: langToken,
-            transcriptMode: .verbatim
-        )
-        scheduleEviction()
-        return text
+        switch engine {
+        case .cohereNano:
+            let runtime = try await ensureLoaded()
+            let langToken = CohereNanoModelStore.tokenID(for: languageCode)
+            let text = try runtime.transcribe(
+                audioURL: wavURL,
+                languageTokenID: langToken,
+                transcriptMode: .verbatim
+            )
+            scheduleEviction()
+            return text
+
+        case .appleSpeech:
+            return try await AppleOnDeviceTranscriber.transcribe(
+                wavURL: wavURL,
+                languageCode: languageCode,
+                vocabularyTerms: []
+            )
+        }
     }
 
     func evict() {

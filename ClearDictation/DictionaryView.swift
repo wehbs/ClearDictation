@@ -270,7 +270,9 @@ struct DictionaryView: View {
         }
         .onAppear {
             viewModel.refreshLiveState()
-            CompanionPronunciationWarmup.shared.prewarmForDictionary()
+            if viewModel.config.transcriptionEngine == .cohereNano {
+                CompanionPronunciationWarmup.shared.prewarmForDictionary()
+            }
         }
         .onChange(of: viewModel.selectedDictionarySelection) { _, _ in
             searchText = ""
@@ -576,7 +578,8 @@ private struct DictionaryEditorSheet: View {
                         .accessibilityHidden(true)
 
                         VStack(alignment: .leading, spacing: 2) {
-                            if recorder.phase == .transcribing,
+                            if transcriptionEngine == .cohereNano,
+                               recorder.phase == .transcribing,
                                pronunciationWarmup.isWarmingUp,
                                let warmupStart = pronunciationWarmup.warmupStartedAt {
                                 TimelineView(.periodic(from: warmupStart, by: 1.0)) { context in
@@ -595,7 +598,8 @@ private struct DictionaryEditorSheet: View {
                                         .foregroundStyle(AppTheme.textMuted)
                                         .fixedSize(horizontal: false, vertical: true)
                                 }
-                            } else if recorder.phase == .idle,
+                            } else if transcriptionEngine == .cohereNano,
+                                      recorder.phase == .idle,
                                       pronunciationWarmup.isColdCompiling,
                                       let warmupStart = pronunciationWarmup.warmupStartedAt {
                                 Text(micPrimaryLabel)
@@ -697,7 +701,9 @@ private struct DictionaryEditorSheet: View {
             }
         }
         .onAppear {
-            pronunciationWarmup.prewarmForDictionary()
+            if transcriptionEngine == .cohereNano {
+                pronunciationWarmup.prewarmForDictionary()
+            }
             recorder.prepareForInstantHold()
         }
         .onDisappear {

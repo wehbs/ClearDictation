@@ -17,6 +17,15 @@ final class CohereNanoDownloadManager {
         case failed(String)
     }
 
+    enum AppleSpeechStatus: Equatable {
+        case checking(languageCode: String)
+        case needsDownload(languageCode: String)
+        case downloading(languageCode: String)
+        case ready(languageCode: String)
+        case unsupported(languageCode: String)
+        case failed(languageCode: String, message: String)
+    }
+
     static let shared = CohereNanoDownloadManager()
     private static let aneWarmedSHAKey = "cleardictation.cohereNano.aneWarmedSHA"
 
@@ -27,10 +36,23 @@ final class CohereNanoDownloadManager {
     private(set) var wasKeyboardLoadInterrupted = false
     private(set) var keyboardLoadDiagnostic: String?
     private(set) var hasPartialDownload = false
+    private(set) var appleSpeechStatuses: [String: AppleSpeechStatus] = [:]
 
+    var appleSpeechStatus: AppleSpeechStatus {
+        appleSpeechStatuses[lastActiveAppleSpeechLanguage]
+            ?? .checking(languageCode: lastActiveAppleSpeechLanguage)
+    }
+
+    func appleSpeechStatus(for languageCode: String) -> AppleSpeechStatus {
+        appleSpeechStatuses[languageCode] ?? .needsDownload(languageCode: languageCode)
+    }
+
+    @ObservationIgnored private var lastActiveAppleSpeechLanguage: String = "en"
     @ObservationIgnored private var downloadTask: Task<Void, Never>?
     @ObservationIgnored private var pendingCleanupTask: Task<Void, Never>?
     @ObservationIgnored private var statusCheckTask: Task<Void, Never>?
+    @ObservationIgnored private var appleSpeechCheckTasks: [String: Task<Void, Never>] = [:]
+    @ObservationIgnored private var appleSpeechPrepareTasks: [String: Task<Bool, Never>] = [:]
     @ObservationIgnored private var generation: UInt64 = 0
     @ObservationIgnored private var aneWarmupFailedToken: String?
     @ObservationIgnored private let backgroundTaskLock = OSAllocatedUnfairLock<UIBackgroundTaskIdentifier>(initialState: .invalid)
@@ -414,6 +436,65 @@ final class CohereNanoDownloadManager {
                 self.pendingCleanupTask = nil
             }
         }
+    }
+
+    func refreshAppleSpeechStatus(languageCode: String) {
+        lastActiveAppleSpeechLanguage = languageCode
+        if appleSpeechPrepareTasks[languageCode] != nil {
+            appleSpeechStatuses[languageCode] = .downloading(languageCode: languageCode)
+            return
+        }
+        appleSpeechCheckTasks[languageCode]?.cancel()
+        appleSpeechStatuses[languageCode] = .checking(languageCode: languageCode)
+        appleSpeechCheckTasks[languageCode] = Task { [weak self] in
+            let asset = await AppleOnDeviceTranscriber.assetStatus(languageCode: languageCode)
+            guard let self, !Task.isCancelled else { return }
+            self.appleSpeechCheckTasks[languageCode] = nil
+            // Do not overwrite an in-flight download that started while checking.
+            guard self.appleSpeechPrepareTasks[languageCode] == nil else { return }
+            switch asset {
+            case .installed:
+                self.appleSpeechStatuses[languageCode] = .ready(languageCode: languageCode)
+            case .downloading:
+                self.appleSpeechStatuses[languageCode] = .downloading(languageCode: languageCode)
+            case .notInstalled:
+                self.appleSpeechStatuses[languageCode] = .needsDownload(languageCode: languageCode)
+            case .unsupported:
+                self.appleSpeechStatuses[languageCode] = .unsupported(languageCode: languageCode)
+            }
+        }
+    }
+
+    @discardableResult
+    func prepareAppleSpeech(languageCode: String) async -> Bool {
+        lastActiveAppleSpeechLanguage = languageCode
+        if let existingTask = appleSpeechPrepareTasks[languageCode] {
+            return await existingTask.value
+        }
+        appleSpeechCheckTasks[languageCode]?.cancel()
+        appleSpeechCheckTasks[languageCode] = nil
+        appleSpeechStatuses[languageCode] = .downloading(languageCode: languageCode)
+        let task = Task { [weak self] () -> Bool in
+            do {
+                try await AppleOnDeviceTranscriber.prepareAssets(languageCode: languageCode)
+                self?.appleSpeechStatuses[languageCode] = .ready(languageCode: languageCode)
+                self?.appleSpeechPrepareTasks[languageCode] = nil
+                return true
+            } catch is CancellationError {
+                self?.appleSpeechPrepareTasks[languageCode] = nil
+                self?.refreshAppleSpeechStatus(languageCode: languageCode)
+                return false
+            } catch {
+                self?.appleSpeechPrepareTasks[languageCode] = nil
+                self?.appleSpeechStatuses[languageCode] = .failed(
+                    languageCode: languageCode,
+                    message: error.localizedDescription
+                )
+                return false
+            }
+        }
+        appleSpeechPrepareTasks[languageCode] = task
+        return await task.value
     }
 
     nonisolated private static func plansNeuralEngine(_ encoderURL: URL) async -> Bool {

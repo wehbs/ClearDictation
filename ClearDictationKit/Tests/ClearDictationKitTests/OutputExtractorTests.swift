@@ -71,6 +71,14 @@ struct OutputExtractorTests {
         #expect(pccPrompt.contains("code-switches mid-sentence"))
         #expect(pccPrompt.contains("EXAMPLES:"))
 
+        let applePrompt = ClearDictationConstants.systemPrompt(for: .appleIntelligence)
+        #expect(applePrompt == ClearDictationConstants.appleOnDeviceSystemPrompt)
+        #expect(!applePrompt.contains("<output>"))
+        #expect(applePrompt.contains("<transcript>"))
+        #expect(applePrompt.contains("word or short phrase"))
+        #expect(applePrompt.contains("code-switches mid-sentence"))
+        #expect(applePrompt.count < pccPrompt.count / 2)
+
         let localPrompt = ClearDictationConstants.systemPrompt(for: .localCleanup)
         #expect(localPrompt == LocalCleanupPromptBuilder.compactSystemPrompt)
         #expect(!localPrompt.isEmpty)
@@ -174,5 +182,13 @@ struct OutputExtractorTests {
         let instructions = ApplePrivateCloudCleaner.buildInstructions(config: config)
         #expect(instructions.contains("https://cal.com/shamir/30min"))
         #expect(!instructions.contains("https:\\/\\/cal.com"))
+
+        config.provider = .appleIntelligence
+        let onDeviceInstructions = AppleOnDeviceCleaner.buildInstructions(
+            config: config,
+            for: "send my calendar link please"
+        )
+        #expect(onDeviceInstructions.contains("https://cal.com/shamir/30min"))
+        #expect(!onDeviceInstructions.contains("https:\\/\\/cal.com"))
     }
 }

@@ -15,6 +15,7 @@ struct KeyboardViewModelTests {
     private final class MockTextProxy: NSObject, UITextDocumentProxy {
         var insertedTexts: [String] = []
         var deletedCount = 0
+        var adjustedOffsets: [Int] = []
         var documentContextBeforeInput: String? = ""
         var documentContextAfterInput: String? = nil
         var selectedText: String? = nil
@@ -37,7 +38,9 @@ struct KeyboardViewModelTests {
             }
         }
 
-        func adjustTextPosition(byCharacterOffset offset: Int) {}
+        func adjustTextPosition(byCharacterOffset offset: Int) {
+            adjustedOffsets.append(offset)
+        }
         func setMarkedText(_ markedText: String, selectedRange: NSRange) {}
         func unmarkText() {}
     }
@@ -899,10 +902,38 @@ struct KeyboardViewModelTests {
         })
         #expect(onDeviceProxy.insertedTexts == ["Checking weak cell fallback."])
         let onDeviceHistory = store.loadHistory().first
-        #expect(onDeviceHistory?.model == "Clear Local (Fallback)")
+        #expect(onDeviceHistory?.model == "Apple On-Device (Fallback)")
         #expect(onDeviceHistory?.fallbackReason == .timeout)
         #expect(onDeviceHistory?.fallbackDetail == "Private Cloud timed out waiting for first token.")
         #expect(onDeviceHistory?.attemptedCloudMs != nil)
+
+        // When Clear Local runs as the offline fallback, History distinguishes it from Apple On-Device.
+        let clearLocalProxy = MockTextProxy()
+        let clearLocalVM = KeyboardViewModel(
+            settingsStore: store,
+            webCapture: MockAudioCapture(),
+            localTranscriberWithEngine: { _, _ in
+                LocalTranscriptionOutput(text: "um checking clear local fallback", engine: .cohereNano)
+            },
+            localCleanupCleaner: { _, _ in "Checking Clear Local fallback." },
+            privateCloudCleaner: { _, _ in
+                throw ApplePrivateCloudCleanupError.recoverableFallback("No internet connection.")
+            },
+            privateCloudPrewarmer: { _ in }
+        )
+        clearLocalVM.bind(proxyProvider: { clearLocalProxy }, advanceInputMode: {}, handleInputModeList: { _, _ in }, openURL: { _ in })
+        clearLocalVM.handleAppear(hostView: UIView(), hasFullAccess: true, needsInputModeSwitchKey: false)
+
+        clearLocalVM.toggleHandsFreeLock()
+        #expect(await waitUntil { clearLocalVM.state.isRecording })
+        clearLocalVM.finishRecording()
+
+        #expect(await waitUntil {
+            if case .inserted(.onDeviceFallback) = clearLocalVM.state { return true }
+            return false
+        })
+        #expect(clearLocalProxy.insertedTexts == ["Checking Clear Local fallback."])
+        #expect(store.loadHistory().first?.model == "Clear Local (Fallback)")
     }
 
     @Test("Keyboard language switch updates config, persists to App Group store, and cancels auto-start")
@@ -1726,6 +1757,84 @@ struct KeyboardViewModelTests {
             vm.teardown()
         }
     }
+
+    @Test("SpacebarTrackpadStepper maps slow drags at 1x precision, accelerates fast scrubs, and reverses with zero dead zone")
+    func spacebarTrackpadStepperBehavior() {
+        var stepper = SpacebarTrackpadStepper()
+
+        // Slow precision drag: 9 pt per character.
+        #expect(stepper.consume(deltaX: 4.5, deltaTime: 0.05) == 0)
+        #expect(stepper.consume(deltaX: 4.5, deltaTime: 0.05) == 1)
+        #expect(stepper.consume(deltaX: 18.0, deltaTime: 0.1) == 2)
+
+        // Sub-character remainder carries forward until direction reverses, which resets immediately.
+        #expect(stepper.consume(deltaX: 8.0, deltaTime: 0.1) == 0)
+        #expect(stepper.consume(deltaX: -9.0, deltaTime: 0.1) == -1)
+
+        // Fast horizontal scrub (> 650 pt/s) applies max velocity multiplier (~2.2x -> ~4.09 pt/char).
+        stepper.reset()
+        let fastSteps = stepper.consume(deltaX: 25.0, deltaTime: 0.016)
+        #expect(fastSteps >= 5 && fastSteps <= 7)
+
+        // Non-finite or zero deltas are ignored safely.
+        #expect(stepper.consume(deltaX: 0, deltaTime: 0.016) == 0)
+        #expect(stepper.consume(deltaX: .nan, deltaTime: 0.016) == 0)
+        #expect(stepper.consume(deltaX: .infinity, deltaTime: 0.016) == 0)
+    }
+
+    @Test("Spacebar trackpad mode moves cursor via textDocumentProxy, cancels auto-start, clears Undo, and resets cleanly")
+    func spacebarTrackpadCursorLifecycle() async {
+        let (store, suite) = makeIsolatedStore()
+        defer { UserDefaults.standard.removePersistentDomain(forName: suite) }
+
+        var cfg = store.loadConfig()
+        cfg.hapticsEnabled = false
+        cfg.saveHistory = false
+        cfg.autoStartOnOpen = false
+        store.saveConfig(cfg)
+
+        let capture = MockAudioCapture()
+        let proxy = MockTextProxy()
+        let vm = KeyboardViewModel(
+            settingsStore: store,
+            webCapture: capture,
+            localTranscriber: { _, _ in "hello world" },
+            privateCloudCleaner: { _, _ in "Hello world." },
+            privateCloudPrewarmer: { _ in }
+        )
+        vm.bind(proxyProvider: { proxy }, advanceInputMode: {}, handleInputModeList: { _, _ in }, openURL: { _ in })
+        vm.handleAppear(hostView: UIView(), hasFullAccess: true, needsInputModeSwitchKey: true)
+
+        // Insert a dictation so Undo becomes available.
+        vm.toggleHandsFreeLock()
+        #expect(await waitUntil { vm.state.isRecording })
+        vm.finishRecording()
+        #expect(await waitUntil { proxy.insertedTexts == ["Hello world."] })
+        #expect(vm.canUndoLastDictation == true)
+
+        // Engaging trackpad mode clears Undo (cursor is moving away) and forwards offsets cleanly.
+        vm.beginTrackpadCursorMode()
+        #expect(vm.isTrackpadActive == true)
+        #expect(vm.canUndoLastDictation == false)
+
+        vm.moveCursor(byCharacterOffset: -3)
+        vm.moveCursor(byCharacterOffset: 1)
+        vm.moveCursor(byCharacterOffset: 0)
+        #expect(proxy.adjustedOffsets == [-3, 1])
+
+        // Keyboard disappearing cleanly exits trackpad mode so state never sticks.
+        vm.handleDisappear()
+        #expect(vm.isTrackpadActive == false)
+
+        // Trackpad mode cannot activate while actively recording.
+        vm.handleAppear(hostView: UIView(), hasFullAccess: true, needsInputModeSwitchKey: true)
+        vm.toggleHandsFreeLock()
+        #expect(await waitUntil { vm.state.isRecording })
+        vm.beginTrackpadCursorMode()
+        #expect(vm.isTrackpadActive == false)
+        vm.cancelActiveOperation()
+        vm.teardown()
+    }
 }
 
 @Suite("AppViewModel")
@@ -1741,6 +1850,7 @@ struct AppViewModelCompatibilityTests {
             settingsStore: store,
             micPermission: .granted,
             isKeyboardEnabled: true,
+            appleAvailability: .deviceNotEligible,
             pccAvailability: .deviceNotEligible
         )
         #expect(!ineligible.isAppleCleanupSupported)
@@ -1755,6 +1865,7 @@ struct AppViewModelCompatibilityTests {
             settingsStore: store,
             micPermission: .granted,
             isKeyboardEnabled: true,
+            appleAvailability: .appleIntelligenceNotEnabled,
             pccAvailability: .systemNotReady
         )
         #expect(appleOff.isAppleCleanupSupported)

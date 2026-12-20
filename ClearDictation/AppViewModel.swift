@@ -60,6 +60,7 @@ final class AppViewModel {
     private(set) var heldDictation: HeldDictation?
     private(set) var micPermission: AVAudioApplication.recordPermission
     private(set) var isKeyboardEnabled: Bool
+    private(set) var appleAvailability: AppleOnDeviceAvailability
     private(set) var pccAvailability: ApplePrivateCloudAvailability
     private(set) var hasOpenAIAPIKey: Bool
     private(set) var isLocalCleanupInstalled: Bool
@@ -119,6 +120,7 @@ final class AppViewModel {
         },
         micPermission: AVAudioApplication.recordPermission? = nil,
         isKeyboardEnabled: Bool? = nil,
+        appleAvailability: AppleOnDeviceAvailability? = nil,
         pccAvailability: ApplePrivateCloudAvailability? = nil,
         localCleanupInstalledChecker: (@Sendable () -> Bool)? = nil
     ) {
@@ -134,6 +136,7 @@ final class AppViewModel {
         self.heldDictation = settingsStore.loadHeldDictation()
         self.micPermission = micPermission ?? AVAudioApplication.shared.recordPermission
         self.isKeyboardEnabled = isKeyboardEnabled ?? settingsStore.hasVerifiedKeyboardFullAccess()
+        self.appleAvailability = appleAvailability ?? AppleOnDeviceCleaner.availability()
         self.pccAvailability = pccAvailability ?? ApplePrivateCloudCleaner.availability()
         self.hasOpenAIAPIKey = keychain.hasOpenAIAPIKey()
         self.isLocalCleanupInstalled = resolvedLocalCleanupChecker()
@@ -174,6 +177,8 @@ final class AppViewModel {
             pccAvailability.isAvailable
         case .localCleanup:
             isLocalCleanupInstalled && LocalCleanupModelStore.isKeyboardEligible()
+        case .appleIntelligence:
+            appleAvailability.isAvailable
         case .openAIFast, .openAIAudio:
             hasOpenAIAPIKey
         case .off:
@@ -181,8 +186,8 @@ final class AppViewModel {
         }
     }
 
-    /// False when this device's hardware does not support Private Cloud Compute
-    /// and Apple Private Cloud is selected. OpenAI BYOK modes are supported on any device, and
+    /// False when this device's hardware does not support Apple Intelligence / Private Cloud Compute
+    /// and an Apple cleanup mode is selected. OpenAI BYOK modes are supported on any device, and
     /// Clear Local requires an 8 GB+ iPhone.
     var isAppleCleanupSupported: Bool {
         switch config.provider {
@@ -190,10 +195,13 @@ final class AppViewModel {
             pccAvailability != .deviceNotEligible && pccAvailability != .requiresIOS27
         case .localCleanup:
             LocalCleanupModelStore.isKeyboardEligible()
+        case .appleIntelligence:
+            appleAvailability != .deviceNotEligible && appleAvailability != .unsupportedPlatform
         case .openAIFast, .openAIAudio:
             true
         case .off:
             (pccAvailability != .deviceNotEligible && pccAvailability != .requiresIOS27)
+                || (appleAvailability != .deviceNotEligible && appleAvailability != .unsupportedPlatform)
                 || LocalCleanupModelStore.isKeyboardEligible()
         }
     }
@@ -311,6 +319,10 @@ final class AppViewModel {
         let latestKB = settingsStore.hasVerifiedKeyboardFullAccess()
         if isKeyboardEnabled != latestKB {
             isKeyboardEnabled = latestKB
+        }
+        let latestApple = AppleOnDeviceCleaner.availability()
+        if appleAvailability != latestApple {
+            appleAvailability = latestApple
         }
         let latestPCC = ApplePrivateCloudCleaner.availability()
         if pccAvailability != latestPCC {
