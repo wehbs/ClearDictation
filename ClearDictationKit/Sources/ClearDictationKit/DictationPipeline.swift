@@ -202,9 +202,10 @@ public struct DictationPipeline: Sendable {
                 switch pccAvailability {
                 case .quotaLimitReached(let resetDate):
                     let detail: String
-                    if let resetDate {
-                        let formatted = resetDate.formatted(date: .omitted, time: .shortened)
-                        detail = "Private Cloud daily limit reached (resets around \(formatted))."
+                    if let resetDate,
+                       let resetClause = ApplePrivateCloudAvailability.formattedResetClause(for: resetDate)
+                    {
+                        detail = "Private Cloud daily limit reached (\(resetClause))."
                     } else {
                         detail = "Private Cloud daily limit reached."
                     }

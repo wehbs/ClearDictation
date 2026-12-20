@@ -71,8 +71,8 @@ public enum CohereNanoTranscriptMode: String, Equatable, Sendable {
     public static func recommended(
         for config: DictationConfig,
         isDefinitelyOffline: Bool = ApplePrivateCloudCleaner.isDefinitelyOffline,
-        privateCloudAvailability: ApplePrivateCloudAvailability = ApplePrivateCloudCleaner.availability(),
-        onDeviceAvailability: AppleOnDeviceAvailability = AppleOnDeviceCleaner.availability(),
+        privateCloudAvailability: ApplePrivateCloudAvailability? = nil,
+        onDeviceAvailability: AppleOnDeviceAvailability? = nil,
         localCleanupAvailable: Bool? = nil
     ) -> CohereNanoTranscriptMode {
         func isLocalCleanupReady() -> Bool {
@@ -85,38 +85,43 @@ public enum CohereNanoTranscriptMode: String, Equatable, Sendable {
                     && !LocalCleanupModelStore.makeLoadGuard().lastLoadWasInterrupted
             )
         }
+        func resolvedOnDeviceAvailability() -> AppleOnDeviceAvailability {
+            onDeviceAvailability ?? AppleOnDeviceCleaner.availability()
+        }
 
         switch config.provider {
         case .applePrivateCloud:
+            let pccAvailability = privateCloudAvailability ?? ApplePrivateCloudCleaner.availability()
             let pccWillBeSkipped: Bool
             if isDefinitelyOffline {
                 pccWillBeSkipped = true
             } else {
-                switch privateCloudAvailability {
+                switch pccAvailability {
                 case .deviceNotEligible, .requiresIOS27, .quotaLimitReached:
                     pccWillBeSkipped = true
                 case .systemNotReady:
-                    pccWillBeSkipped = (onDeviceAvailability == .appleIntelligenceNotEnabled
-                        || onDeviceAvailability == .deviceNotEligible)
+                    let onDevice = resolvedOnDeviceAvailability()
+                    pccWillBeSkipped = (onDevice == .appleIntelligenceNotEnabled
+                        || onDevice == .deviceNotEligible)
                 case .available:
                     pccWillBeSkipped = false
                 }
             }
             guard pccWillBeSkipped else { return .verbatim }
             let onDeviceFallbackWillRun = config.fallbackToAppleOnDeviceCleanup
-                && (isLocalCleanupReady() || onDeviceAvailability.isAvailable)
+                && (isLocalCleanupReady() || resolvedOnDeviceAvailability().isAvailable)
             return onDeviceFallbackWillRun ? .verbatim : .clean
 
         case .localCleanup:
             return isLocalCleanupReady() ? .verbatim : .clean
 
         case .appleIntelligence:
-            return onDeviceAvailability.isAvailable ? .verbatim : .clean
+            return resolvedOnDeviceAvailability().isAvailable ? .verbatim : .clean
 
         case .chatGPT, .openAIFast:
             guard isDefinitelyOffline else { return .verbatim }
             let onDeviceFallbackWillRun = config.fallbackToAppleOnDeviceCleanup
-                && (isLocalCleanupReady() || onDeviceAvailability.isAvailable)
+                && (isLocalCleanupReady() || resolvedOnDeviceAvailability().isAvailable)
             return onDeviceFallbackWillRun ? .verbatim : .clean
 
         case .openAIAudio, .geminiAudio:

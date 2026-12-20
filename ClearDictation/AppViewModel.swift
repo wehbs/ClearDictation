@@ -48,6 +48,7 @@ final class AppViewModel {
     private let openAIKeyValidator: @Sendable (String) async throws -> Void
     private let geminiKeyValidator: @Sendable (String) async throws -> Void
     private let localCleanupInstalledChecker: @Sendable () -> Bool
+    private let pccAvailabilityProvider: @Sendable () -> ApplePrivateCloudAvailability
     @ObservationIgnored weak var undoManager: UndoManager?
     @ObservationIgnored private var configSaveTask: Task<Void, Never>?
     @ObservationIgnored private var keyValidationTask: Task<Void, Never>?
@@ -133,6 +134,7 @@ final class AppViewModel {
         isKeyboardEnabled: Bool? = nil,
         appleAvailability: AppleOnDeviceAvailability? = nil,
         pccAvailability: ApplePrivateCloudAvailability? = nil,
+        pccAvailabilityProvider: (@Sendable () -> ApplePrivateCloudAvailability)? = nil,
         localCleanupInstalledChecker: (@Sendable () -> Bool)? = nil
     ) {
         self.settingsStore = settingsStore
@@ -141,6 +143,15 @@ final class AppViewModel {
         self.geminiKeyValidator = geminiKeyValidator
         let resolvedLocalCleanupChecker = localCleanupInstalledChecker ?? { LocalCleanupModelStore.installed() != nil }
         self.localCleanupInstalledChecker = resolvedLocalCleanupChecker
+        let resolvedPCCProvider: @Sendable () -> ApplePrivateCloudAvailability
+        if let pccAvailabilityProvider {
+            resolvedPCCProvider = pccAvailabilityProvider
+        } else if let pccAvailability {
+            resolvedPCCProvider = { pccAvailability }
+        } else {
+            resolvedPCCProvider = { ApplePrivateCloudCleaner.availability() }
+        }
+        self.pccAvailabilityProvider = resolvedPCCProvider
         let loadedConfig = settingsStore.loadConfig()
         self.config = loadedConfig
         self.lastPersistedConfig = loadedConfig
@@ -149,7 +160,7 @@ final class AppViewModel {
         self.micPermission = micPermission ?? AVAudioApplication.shared.recordPermission
         self.isKeyboardEnabled = isKeyboardEnabled ?? settingsStore.hasVerifiedKeyboardFullAccess()
         self.appleAvailability = appleAvailability ?? AppleOnDeviceCleaner.availability()
-        self.pccAvailability = pccAvailability ?? ApplePrivateCloudCleaner.availability()
+        self.pccAvailability = resolvedPCCProvider()
         self.hasOpenAIAPIKey = keychain.hasOpenAIAPIKey()
         self.hasGeminiAPIKey = keychain.hasGeminiAPIKey()
         self.isLocalCleanupInstalled = resolvedLocalCleanupChecker()
@@ -341,7 +352,7 @@ final class AppViewModel {
         if appleAvailability != latestApple {
             appleAvailability = latestApple
         }
-        let latestPCC = ApplePrivateCloudCleaner.availability()
+        let latestPCC = pccAvailabilityProvider()
         if pccAvailability != latestPCC {
             pccAvailability = latestPCC
         }
@@ -512,6 +523,9 @@ final class AppViewModel {
         guard config.provider != newProvider else { return }
         config.provider = newProvider
         saveConfig(explicitlyChangedCleanup: true)
+        if newProvider == .applePrivateCloud {
+            pccAvailability = pccAvailabilityProvider()
+        }
         triggerLightHaptic()
         announce("Cleanup: \(newProvider.displayName)")
     }
@@ -532,6 +546,9 @@ final class AppViewModel {
             config.lastActiveProvider = newProvider
         }
         saveConfig(explicitlyChangedCleanup: true)
+        if newProvider == .applePrivateCloud {
+            pccAvailability = pccAvailabilityProvider()
+        }
         triggerLightHaptic()
         announce("Cleanup provider: \(newProvider.displayName)")
     }
@@ -554,6 +571,9 @@ final class AppViewModel {
         guard config.isCleanupEnabled != enabled else { return }
         config.setCleanupEnabled(enabled)
         saveConfig(explicitlyChangedCleanup: true)
+        if enabled && config.provider == .applePrivateCloud {
+            pccAvailability = pccAvailabilityProvider()
+        }
         triggerLightHaptic()
         announce(enabled ? "Cleanup: \(config.provider.displayName)" : "Cleanup: Off")
     }
