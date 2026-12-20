@@ -319,12 +319,13 @@ public final class LocalCleanupRuntime: @unchecked Sendable {
         cursorContext: CursorContext?,
         desiredOutputBudget: Int
     ) -> (ids: [Int32], candidates: [LocalCleanupSpanRetriever.Candidate]) {
-        let attempts: [(dictCap: Int, snipCap: Int, includeCursor: Bool, onlyDifferingDict: Bool)] = [
-            (LocalCleanupPromptBuilder.defaultMaxDictEntries, LocalCleanupPromptBuilder.defaultMaxSnippets, true, false),
-            (LocalCleanupPromptBuilder.defaultMaxDictEntries, LocalCleanupPromptBuilder.defaultMaxSnippets, true, true),
-            (8, 6, true, true),
-            (4, 4, false, true),
-            (0, 0, false, true),
+        let attempts: [(dictCap: Int, snipCap: Int, includeCursor: Bool, onlyDifferingDict: Bool, includeCustomInstructions: Bool)] = [
+            (LocalCleanupPromptBuilder.defaultMaxDictEntries, LocalCleanupPromptBuilder.defaultMaxSnippets, true, false, true),
+            (LocalCleanupPromptBuilder.defaultMaxDictEntries, LocalCleanupPromptBuilder.defaultMaxSnippets, true, true, true),
+            (8, 6, true, true, true),
+            (4, 4, false, true, true),
+            (0, 0, false, true, true),
+            (0, 0, false, true, false),
         ]
         var lastIDs: [Int32] = []
         var lastCandidates: [LocalCleanupSpanRetriever.Candidate] = []
@@ -347,9 +348,13 @@ public final class LocalCleanupRuntime: @unchecked Sendable {
             } else {
                 candidates = []
             }
+            var attemptConfig = config
+            if !attempt.includeCustomInstructions {
+                attemptConfig.customInstructions = ""
+            }
             let prompt = LocalCleanupPromptBuilder.renderChatPrompt(
                 transcript: rawTranscript,
-                config: config,
+                config: attemptConfig,
                 cursorContext: attempt.includeCursor ? cursorContext : nil,
                 filterDictionary: true,
                 maxDictEntries: attempt.dictCap,
@@ -365,9 +370,12 @@ public final class LocalCleanupRuntime: @unchecked Sendable {
                 return (ids, candidates)
             }
         }
-        let hardLimit = Self.maxSeqLen - 16 - (supportsChunkedPrefill ? prefillChunkLen : 0)
-        if lastIDs.count >= hardLimit {
-            return (Array(lastIDs.suffix(hardLimit)), lastCandidates)
+        // Never slice off `<|startoftext|><|im_start|>system` from the front of the prompt: if
+        // even the minimal framing exceeds `maxSeqLen`, let `cleanSingleChunk` fall back cleanly
+        // to returning `rawTranscript`.
+        let finalSlot = self.startSlot(forPromptCount: lastIDs.count)
+        guard finalSlot < Self.maxSeqLen - 16 else {
+            return ([], lastCandidates)
         }
         return (lastIDs, lastCandidates)
     }
@@ -1294,17 +1302,30 @@ public final class LocalCleanupRuntime: @unchecked Sendable {
         return nil
     }
 
-    private static func splitLongTranscript(
+    internal static func splitLongTranscript(
         _ text: String,
         tokenizer: LocalCleanupTokenizer,
         maxTokensPerChunk: Int
     ) -> [String] {
-        // Split at sentence endings first; fall back to word boundaries if a sentence is giant.
+        // Split only at genuine sentence endings (`.` / `?` / `!` at end-of-string or followed by
+        // whitespace, or `\n`) so emails (`a@b.com`), domains (`foo.io`), decimals (`$2.50`), and
+        // version numbers (`iOS 27.2`) are never broken apart.
         var sentences: [String] = []
         var current = ""
-        for ch in text {
+        let chars = Array(text)
+        for idx in chars.indices {
+            let ch = chars[idx]
             current.append(ch)
-            if ch == "." || ch == "?" || ch == "!" || ch == "\n" {
+            let isSentenceBoundary: Bool
+            if ch == "\n" {
+                isSentenceBoundary = true
+            } else if ch == "." || ch == "?" || ch == "!" {
+                let nextIsEndOrWhitespace = (idx + 1 == chars.count) || chars[idx + 1].isWhitespace
+                isSentenceBoundary = nextIsEndOrWhitespace
+            } else {
+                isSentenceBoundary = false
+            }
+            if isSentenceBoundary {
                 let trimmed = current.trimmingCharacters(in: .whitespacesAndNewlines)
                 if !trimmed.isEmpty {
                     sentences.append(trimmed)
@@ -1384,20 +1405,59 @@ public actor LocalCleanupRuntimeCache {
     public static let shared = LocalCleanupRuntimeCache()
     private static let idleTTL: Duration = .seconds(60)
 
+    private struct LoadCoordinationState {
+        var notedLaunch = false
+        var isLoading = false
+    }
+
     private var cachedInstalled: LocalCleanupModelStore.Installed?
     private var cachedRuntime: LocalCleanupRuntime?
     private var evictionTask: Task<Void, Never>?
     private var generation: UInt64 = 0
-    private var notedLaunch = false
+    private let loadCoordination = OSAllocatedUnfairLock(initialState: LoadCoordinationState())
+
+    /// Eagerly evaluates any lingering `loading` flag from a prior process so `lastLoadWasInterrupted`
+    /// is accurate before pre-load mode selection or `markCleanDismissal()`.
+    nonisolated public func noteLaunchIfNeeded() {
+        loadCoordination.withLock { state in
+            guard !state.notedLaunch else { return }
+            state.notedLaunch = true
+            LocalCleanupModelStore.makeLoadGuard().noteLaunch()
+        }
+    }
+
+    /// Marks an **actively running** Core ML load as cleanly dismissed so routine background OS
+    /// reclamation isn't miscounted as a Jetsam OOM strike, without ever erasing an uncounted
+    /// crash flag left over from a previous process.
+    nonisolated public func markCleanDismissal() {
+        loadCoordination.withLock { state in
+            if !state.notedLaunch {
+                state.notedLaunch = true
+                LocalCleanupModelStore.makeLoadGuard().noteLaunch()
+            }
+            guard state.isLoading else { return }
+            LocalCleanupModelStore.makeLoadGuard().markCleanDismissal()
+        }
+    }
 
     /// Pre-loads and compiles the Neural Engine E5RT shader cache inside the active process
     /// sandbox so the user's first dictation completes in sub-second latency.
-    public func prewarm(installed: LocalCleanupModelStore.Installed? = nil) async throws {
+    public func prewarm(
+        installed: LocalCleanupModelStore.Installed? = nil,
+        shouldAbortBeforeLoad: (@Sendable () -> Bool)? = nil
+    ) async throws {
         evictionTask?.cancel()
         evictionTask = nil
+        defer {
+            if cachedRuntime != nil {
+                scheduleEviction()
+            }
+        }
         try Task.checkCancellation()
-        _ = try ensureLoaded(installed: installed)
-        scheduleEviction()
+        _ = try ensureLoaded(
+            installed: installed,
+            shouldAbortBeforeLoad: shouldAbortBeforeLoad
+        )
     }
 
     public func clean(
@@ -1410,6 +1470,11 @@ public actor LocalCleanupRuntimeCache {
     ) async throws -> String {
         evictionTask?.cancel()
         evictionTask = nil
+        defer {
+            if cachedRuntime != nil {
+                scheduleEviction()
+            }
+        }
         try Task.checkCancellation()
 
         let runtime = try ensureLoaded(
@@ -1419,22 +1484,23 @@ public actor LocalCleanupRuntimeCache {
 
         let runMem = CohereNanoModelStore.KeyboardMemorySnapshot.current()
         guard LocalCleanupModelStore.allowsKeyboardCleanup(snapshot: runMem) else {
+            // Release cached runtime immediately under tight headroom instead of pinning it in RAM.
+            evictNow()
             throw LocalCleanupRuntimeError.lowMemoryHeadroom
         }
 
-        let cleaned = try runtime.clean(
+        return try runtime.clean(
             rawTranscript: rawTranscript,
             config: config,
             cursorContext: cursorContext,
             onPartialText: onPartialText
         )
-        scheduleEviction()
-        return cleaned
     }
 
     private func ensureLoaded(
         installed: LocalCleanupModelStore.Installed?,
-        onLoadingChanged: (@Sendable (Bool) -> Void)? = nil
+        onLoadingChanged: (@Sendable (Bool) -> Void)? = nil,
+        shouldAbortBeforeLoad: (@Sendable () -> Bool)? = nil
     ) throws -> LocalCleanupRuntime {
         let resolvedInstalled: LocalCleanupModelStore.Installed
         if let installed {
@@ -1448,15 +1514,17 @@ public actor LocalCleanupRuntimeCache {
         if let existing = cachedRuntime, cachedInstalled == resolvedInstalled {
             return existing
         }
+        if cachedRuntime != nil {
+            // Evict a superseded model version BEFORE measuring memory headroom or loading the replacement.
+            cachedRuntime = nil
+            cachedInstalled = nil
+        }
 
         guard LocalCleanupModelStore.isKeyboardEligible() else {
             throw LocalCleanupRuntimeError.hardwareUnsupported
         }
+        noteLaunchIfNeeded()
         let loadGuard = LocalCleanupModelStore.makeLoadGuard()
-        if !notedLaunch {
-            notedLaunch = true
-            loadGuard.noteLaunch()
-        }
         guard !loadGuard.lastLoadWasInterrupted else {
             throw LocalCleanupRuntimeError.keyboardLoadPaused
         }
@@ -1467,15 +1535,32 @@ public actor LocalCleanupRuntimeCache {
             )
             throw LocalCleanupRuntimeError.lowMemoryHeadroom
         }
-        loadGuard.recordDiagnostic(
-            "Loading (\(preMem.footprint >> 20) MB used, \(preMem.available >> 20) MB free / \(preMem.limit >> 20) MB limit)"
-        )
-        loadGuard.beginLoad()
+
+        // Atomically verify dismissal has not intervened before arming `beginLoad()` so
+        // `handleDisappear()` can never interleave `markCleanDismissal()` ahead of `beginLoad()`.
+        let armed = loadCoordination.withLock { state -> Bool in
+            if shouldAbortBeforeLoad?() == true || Task.isCancelled {
+                return false
+            }
+            loadGuard.recordDiagnostic(
+                "Loading (\(preMem.footprint >> 20) MB used, \(preMem.available >> 20) MB free / \(preMem.limit >> 20) MB limit)"
+            )
+            loadGuard.beginLoad()
+            state.isLoading = true
+            return true
+        }
+        guard armed else {
+            throw CancellationError()
+        }
         var succeeded = false
         onLoadingChanged?(true)
         defer {
+            let didSucceed = succeeded
             onLoadingChanged?(false)
-            loadGuard.finishLoad(succeeded: succeeded)
+            loadCoordination.withLock { state in
+                state.isLoading = false
+                loadGuard.finishLoad(succeeded: didSucceed)
+            }
         }
 
         let loaded = try LocalCleanupRuntime(installed: resolvedInstalled)

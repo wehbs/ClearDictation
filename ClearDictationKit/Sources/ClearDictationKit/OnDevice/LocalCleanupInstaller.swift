@@ -67,15 +67,16 @@ public enum LocalCleanupInstaller {
         let fm = FileManager.default
         try LocalCleanupModelStore.prepareRoot(root)
         let target = root.appendingPathComponent(LocalCleanupModelStore.folderName, isDirectory: true)
+        let activePartialName = "\(release.asset).partial"
         if LocalCleanupModelStore.installed(in: target, release: release, requiresMarker: true) != nil {
             removePartial(release: release, root: root)
-            removeLegacyVersions(in: root)
+            removeLegacyVersions(in: root, keepingPartialNamed: activePartialName)
             return target
         }
 
         // Reclaim older installed versions (e.g. `clear-local-v1`, ~1.35 GB) before checking
         // free space so upgrading on-device doesn't require double disk headroom.
-        removeLegacyVersions(in: root)
+        removeLegacyVersions(in: root, keepingPartialNamed: activePartialName)
 
         let partial = partialURL(for: release, in: root)
         if let size = CohereNanoModelStore.fileSize(of: partial), size > release.bytes {
@@ -136,10 +137,15 @@ public enum LocalCleanupInstaller {
             try Task.checkCancellation()
 
             // Pre-compile `tokenizer.json` into mmap-friendly `tokenizer.bin` so the keyboard
-            // extension never parses 10 MB of JSON under Jetsam constraints.
+            // extension never parses 10 MB of JSON under Jetsam constraints. Fail install if
+            // compilation fails so `.complete` is never written without `tokenizer.bin`.
             let tokenizerJSON = staging.appendingPathComponent(LocalCleanupModelStore.tokenizerName)
             let tokenizerCache = staging.appendingPathComponent(LocalCleanupModelStore.tokenizerCacheName)
-            try? LocalCleanupTokenizer.buildBinaryCache(fromJSONURL: tokenizerJSON, to: tokenizerCache)
+            do {
+                try LocalCleanupTokenizer.buildBinaryCache(fromJSONURL: tokenizerJSON, to: tokenizerCache)
+            } catch {
+                throw InstallError.compileFailed("Could not build tokenizer cache: \(error.localizedDescription)")
+            }
 
             try Data(release.sha256.utf8).write(
                 to: staging.appendingPathComponent(LocalCleanupModelStore.completeMarker),
@@ -151,7 +157,7 @@ public enum LocalCleanupInstaller {
                 try fm.moveItem(at: staging, to: target)
             }
             try? fm.removeItem(at: partial)
-            removeLegacyVersions(in: root)
+            removeLegacyVersions(in: root, keepingPartialNamed: activePartialName)
             LocalCleanupModelStore.clearKeyboardRuntimeWarmup()
             LocalCleanupModelStore.makeLoadGuard().reset()
             return target
@@ -282,7 +288,7 @@ public enum LocalCleanupInstaller {
         for url in [target, staging, partial] {
             try? fm.removeItem(at: url)
         }
-        removeLegacyVersions(in: root)
+        removeLegacyVersions(in: root, keepingPartialNamed: "\(release.asset).partial")
         LocalCleanupModelStore.clearANEPlanVerification()
         LocalCleanupModelStore.clearKeyboardRuntimeWarmup()
         LocalCleanupModelStore.makeLoadGuard().reset()
@@ -291,13 +297,15 @@ public enum LocalCleanupInstaller {
 
     /// Removes older installed local-cleanup versions (e.g. `clear-local-v1`, `clear-local-v2`)
     /// and any stale partial archives so upgrading reclaims ~1.35 GB immediately on the user's iPhone.
-    public static func removeLegacyVersions(in root: URL = LocalCleanupModelStore.modelsRoot) {
+    public static func removeLegacyVersions(
+        in root: URL = LocalCleanupModelStore.modelsRoot,
+        keepingPartialNamed currentPartialName: String = "\(LocalCleanupModelStore.release.asset).partial"
+    ) {
         let fm = FileManager.default
         for legacy in LocalCleanupModelStore.legacyFolderNames {
             try? fm.removeItem(at: root.appendingPathComponent(legacy, isDirectory: true))
             try? fm.removeItem(at: root.appendingPathComponent(".\(legacy).unpacking", isDirectory: true))
         }
-        let currentPartialName = "\(LocalCleanupModelStore.release.asset).partial"
         if let contents = try? fm.contentsOfDirectory(at: root, includingPropertiesForKeys: nil) {
             for item in contents {
                 let name = item.lastPathComponent

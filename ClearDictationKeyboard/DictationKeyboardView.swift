@@ -8,6 +8,15 @@ struct DictationKeyboardView: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.colorSchemeContrast) private var colorSchemeContrast
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @ScaledMetric(relativeTo: .subheadline) private var scaledPairTitle: CGFloat = 14.5
+    @ScaledMetric(relativeTo: .subheadline) private var scaledSingleTitle: CGFloat = 15
+    @ScaledMetric(relativeTo: .caption) private var scaledDetail: CGFloat = 12
+    @ScaledMetric(relativeTo: .body) private var scaledTimer: CGFloat = 18
+
+    private var pairTitleSize: CGFloat { min(17, max(12.5, scaledPairTitle)) }
+    private var singleTitleSize: CGFloat { min(20, max(13, scaledSingleTitle)) }
+    private var detailSize: CGFloat { min(14, max(11, scaledDetail)) }
+    private var timerSize: CGFloat { min(22, max(14, scaledTimer)) }
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
     @State private var showStyleTray = false
@@ -85,6 +94,11 @@ struct DictationKeyboardView: View {
         }
         .onChange(of: viewModel.isTrackpadActive) { _, active in
             if active && showStyleTray {
+                showStyleTray = false
+            }
+        }
+        .onChange(of: viewModel.isBlockingForModelWarmup) { _, blocking in
+            if blocking && showStyleTray {
                 showStyleTray = false
             }
         }
@@ -381,6 +395,7 @@ struct DictationKeyboardView: View {
 
                 if viewModel.setupIssue == nil {
                     let cleanupOn = viewModel.isCleanupEnabled
+                    let warmupLocked = viewModel.isBlockingForModelWarmup
                     let styleLabelText = cleanupOn
                         ? viewModel.config.style.displayName
                         : (compactShortOffLabel ? "Off" : "Cleanup Off")
@@ -400,11 +415,13 @@ struct DictationKeyboardView: View {
                         }
                         .font(.subheadline.weight(.medium))
                         .foregroundStyle(cleanupOn ? p.textBase : p.textMuted)
+                        .opacity(warmupLocked ? 0.45 : 1.0)
                         .frame(minWidth: 44, minHeight: topBarHeight)
                         .padding(.horizontal, 4)
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(KeyboardPillButtonStyle())
+                    .disabled(warmupLocked)
                     .accessibilityLabel("Writing style")
                     .accessibilityValue(
                         cleanupOn
@@ -596,7 +613,7 @@ struct DictationKeyboardView: View {
                         if setup {
                             if !isCancelled { viewModel.openCompanionSettings() }
                         } else {
-                            viewModel.endHoldToTalk()
+                            viewModel.endHoldToTalk(isCancelled: isCancelled)
                         }
                     }
                 )
@@ -1093,7 +1110,7 @@ private struct SpacebarTrackpadKey: UIViewRepresentable {
     let isTrackpadActive: Bool
     let onPrepareHaptics: () -> Void
     let onTapSpace: () -> Void
-    let onTrackpadBegin: () -> Void
+    let onTrackpadBegin: () -> Bool
     let onMoveCursor: (Int) -> Void
     let onTrackpadEnd: () -> Void
 
@@ -1140,7 +1157,7 @@ private final class SpacebarTrackpadView: UIView {
 
     var onPrepareHaptics: (() -> Void)?
     var onTapSpace: (() -> Void)?
-    var onTrackpadBegin: (() -> Void)?
+    var onTrackpadBegin: (() -> Bool)?
     var onMoveCursor: ((Int) -> Void)?
     var onTrackpadEnd: (() -> Void)?
 
@@ -1225,8 +1242,11 @@ private final class SpacebarTrackpadView: UIView {
         isUserInteractionEnabled = !isDisabled
         accessibilityTraits = isDisabled ? [.button, .notEnabled] : .button
 
-        if isDisabled && activeTouch != nil {
+        if (isDisabled || !canActivateTrackpad) && activeTouch != nil {
             cancelTracking(notifyEnd: true)
+        } else if isTrackpadEngaged && !isTrackpadActive {
+            // ViewModel ended trackpad mode externally (e.g. handleDisappear without touchesCancelled).
+            cancelTracking(notifyEnd: false)
         } else if !canActivateTrackpad && !isTrackpadEngaged {
             cancelHoldTimer()
         }
@@ -1349,12 +1369,12 @@ private final class SpacebarTrackpadView: UIView {
 
     private func engageTrackpad(at windowPoint: CGPoint, timestamp: TimeInterval) {
         cancelHoldTimer()
+        guard onTrackpadBegin?() ?? false else { return }
         isTrackpadEngaged = true
         lastWindowPoint = windowPoint
         lastEventTimestamp = timestamp
         stepper.reset()
         updateVisualAppearance()
-        onTrackpadBegin?()
     }
 
     private func resetTouchState() {
@@ -1381,9 +1401,9 @@ private final class SpacebarTrackpadView: UIView {
                 ? UIColor.white.withAlphaComponent(0.19)
                 : UIColor(white: 0.88, alpha: 1.0)
         } else if isKeyDisabled {
-            backgroundColor = (isDarkAppearance
-                ? UIColor.white.withAlphaComponent(0.105)
-                : UIColor.white).withAlphaComponent(0.65)
+            backgroundColor = isDarkAppearance
+                ? UIColor.white.withAlphaComponent(0.105 * 0.65)
+                : UIColor.white.withAlphaComponent(0.65)
         } else {
             backgroundColor = isDarkAppearance
                 ? UIColor.white.withAlphaComponent(0.105)
@@ -1439,6 +1459,9 @@ private struct ImmediateDictateTouchOverlay: UIViewRepresentable {
         uiView.onRelease = onRelease
         if uiView.isUserInteractionEnabled != isEnabled {
             uiView.isUserInteractionEnabled = isEnabled
+            if !isEnabled {
+                uiView.cancelActiveTouchIfNeeded()
+            }
         }
     }
 }
@@ -1448,6 +1471,19 @@ private final class ImmediateDictateTouchView: UIView {
     var onRelease: ((_ isCancelled: Bool) -> Void)?
 
     private weak var activeTouch: UITouch?
+
+    override func willMove(toWindow newWindow: UIWindow?) {
+        super.willMove(toWindow: newWindow)
+        if newWindow == nil {
+            cancelActiveTouchIfNeeded()
+        }
+    }
+
+    func cancelActiveTouchIfNeeded() {
+        guard activeTouch != nil else { return }
+        activeTouch = nil
+        onRelease?(true)
+    }
 
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
         super.touchesBegan(touches, with: event)
@@ -1496,6 +1532,15 @@ private struct ModelWarmupDialsView: View {
     var isCompactInline: Bool = false
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @ScaledMetric(relativeTo: .subheadline) private var scaledPairTitle: CGFloat = 14.5
+    @ScaledMetric(relativeTo: .subheadline) private var scaledSingleTitle: CGFloat = 15
+    @ScaledMetric(relativeTo: .caption) private var scaledDetail: CGFloat = 12
+    @ScaledMetric(relativeTo: .body) private var scaledTimer: CGFloat = 18
+
+    private var pairTitleSize: CGFloat { min(17, max(12.5, scaledPairTitle)) }
+    private var singleTitleSize: CGFloat { min(20, max(13, scaledSingleTitle)) }
+    private var detailSize: CGFloat { min(14, max(11, scaledDetail)) }
+    private var timerSize: CGFloat { min(22, max(14, scaledTimer)) }
 
     var body: some View {
         GeometryReader { proxy in
@@ -1600,13 +1645,13 @@ private struct ModelWarmupDialsView: View {
 
             VStack(alignment: .leading, spacing: 1) {
                 Text(title)
-                    .font(.system(size: compact ? 13 : 15, weight: .semibold))
+                    .font(.system(size: compact ? min(15, singleTitleSize - 1.5) : singleTitleSize, weight: .semibold))
                     .foregroundStyle(palette.textBase)
                     .lineLimit(1)
-                    .minimumScaleFactor(0.85)
+                    .minimumScaleFactor(0.8)
                 if !isAccessibilityText {
                     Text(role)
-                        .font(.system(size: 12, weight: .regular))
+                        .font(.system(size: detailSize, weight: .regular))
                         .foregroundStyle(palette.textMuted)
                         .lineLimit(1)
                 }
@@ -1618,7 +1663,7 @@ private struct ModelWarmupDialsView: View {
                 TimelineView(.periodic(from: presentation.activeStartedAt, by: 1.0)) { context in
                     let elapsed = max(0, Int(context.date.timeIntervalSince(presentation.activeStartedAt)))
                     Text(Self.formatClock(elapsed))
-                        .font(.system(size: compact ? 14 : 18, weight: .regular))
+                        .font(.system(size: compact ? min(16, timerSize - 3) : timerSize, weight: .regular))
                         .tracking(-0.5)
                         .monospacedDigit()
                         .foregroundStyle(palette.textBase)
@@ -1646,11 +1691,11 @@ private struct ModelWarmupDialsView: View {
 
             VStack(alignment: .leading, spacing: 2) {
                 Text(title)
-                    .font(.system(size: compact ? 13 : 14.5, weight: .semibold))
+                    .font(.system(size: compact ? min(15, pairTitleSize - 1.5) : pairTitleSize, weight: .semibold))
                     .tracking(-0.25)
                     .foregroundStyle(status == .waiting ? palette.textMuted : palette.textBase)
                     .lineLimit(1)
-                    .minimumScaleFactor(0.82)
+                    .minimumScaleFactor(0.8)
 
                 switch status {
                 case .active:
@@ -1658,25 +1703,25 @@ private struct ModelWarmupDialsView: View {
                         TimelineView(.periodic(from: startedAt, by: 1.0)) { context in
                             let elapsed = max(0, Int(context.date.timeIntervalSince(startedAt)))
                             Text(Self.formatClock(elapsed))
-                                .font(.system(size: 12, weight: .regular))
+                                .font(.system(size: detailSize, weight: .regular))
                                 .monospacedDigit()
                                 .foregroundStyle(palette.textMuted)
                                 .lineLimit(1)
                         }
                     } else {
                         Text("Preparing")
-                            .font(.system(size: 12, weight: .regular))
+                            .font(.system(size: detailSize, weight: .regular))
                             .foregroundStyle(palette.textMuted)
                             .lineLimit(1)
                     }
                 case .done:
                     Text("Ready")
-                        .font(.system(size: 12, weight: .regular))
+                        .font(.system(size: detailSize, weight: .regular))
                         .foregroundStyle(palette.textMuted)
                         .lineLimit(1)
                 case .waiting:
                     Text("Up next")
-                        .font(.system(size: 12, weight: .regular))
+                        .font(.system(size: detailSize, weight: .regular))
                         .foregroundStyle(palette.textMuted.opacity(0.78))
                         .lineLimit(1)
                 }
@@ -1722,6 +1767,15 @@ private struct ChronoDialView: View {
     let palette: KeyboardChromePalette
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @ScaledMetric(relativeTo: .subheadline) private var scaledPairTitle: CGFloat = 14.5
+    @ScaledMetric(relativeTo: .subheadline) private var scaledSingleTitle: CGFloat = 15
+    @ScaledMetric(relativeTo: .caption) private var scaledDetail: CGFloat = 12
+    @ScaledMetric(relativeTo: .body) private var scaledTimer: CGFloat = 18
+
+    private var pairTitleSize: CGFloat { min(17, max(12.5, scaledPairTitle)) }
+    private var singleTitleSize: CGFloat { min(20, max(13, scaledSingleTitle)) }
+    private var detailSize: CGFloat { min(14, max(11, scaledDetail)) }
+    private var timerSize: CGFloat { min(22, max(14, scaledTimer)) }
 
     var body: some View {
         let scale = dialSize / 36.0

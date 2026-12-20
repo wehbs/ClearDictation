@@ -60,9 +60,21 @@ final class CompanionPronunciationWarmup {
     /// (only when not already cached on disk and when the keyboard isn't awaiting its own ANE setup).
     func prewarmOnAppLaunchIfNeeded() {
         guard !Self.isAppRuntimeWarmed() else { return }
-        guard !CohereNanoDownloadManager.shared.needsKeyboardOptimization,
-              !LocalCleanupDownloadManager.shared.needsKeyboardOptimization,
-              !CohereNanoDownloadManager.shared.isBusy else {
+        guard !CohereNanoDownloadManager.shared.isBusy,
+              !LocalCleanupDownloadManager.shared.isBusy else {
+            return
+        }
+        // Check persisted App Group warmup markers directly rather than relying on async
+        // download-manager `state` (which starts `.notInstalled` on cold launch before disk
+        // inspection resolves) so we never contend with `aned` while the keyboard still needs setup.
+        guard !CohereNanoModelStore.isKeyboardWarmupInProgress(),
+              CohereNanoModelStore.isInstalled(),
+              CohereNanoModelStore.isKeyboardWarmupRecorded() else {
+            return
+        }
+        if LocalCleanupModelStore.isInstalled(),
+           LocalCleanupModelStore.isKeyboardEligible(),
+           !LocalCleanupModelStore.isKeyboardWarmupRecorded() {
             return
         }
         prewarm(priority: .utility)
@@ -345,8 +357,13 @@ final class DictionaryPronunciationRecorder {
                 }
             }.value
             guard let self, !Task.isCancelled, let (rec, url, activated) = prepared else {
-                if let (_, url, _) = prepared {
+                if let (_, url, activated) = prepared {
                     try? FileManager.default.removeItem(at: url)
+                    if activated {
+                        Task.detached(priority: .utility) {
+                            try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+                        }
+                    }
                 }
                 return
             }
@@ -358,6 +375,11 @@ final class DictionaryPronunciationRecorder {
                 }
             } else {
                 try? FileManager.default.removeItem(at: url)
+                if activated && self.phase == .idle && !self.isAudioSessionPrimed {
+                    Task.detached(priority: .utility) {
+                        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+                    }
+                }
             }
         }
     }

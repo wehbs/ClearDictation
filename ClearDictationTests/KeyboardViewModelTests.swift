@@ -1596,23 +1596,36 @@ struct KeyboardViewModelTests {
 
     @Test("Direct audio and Apple Speech modes never gate on Cohere Nano warm-up")
     func nonCohereModesNeverGateOnWarmup() {
-        let suite = "test.cleardictation.kb.noncohere.\(UUID().uuidString)"
-        let store = DictationSettingsStore(suiteName: suite)
-        defer { UserDefaults.standard.removePersistentDomain(forName: suite) }
+        let cases: [(TranscriptionEngine, CleanupProvider)] = [
+            (.cohereNano, .openAIAudio),
+            (.cohereNano, .geminiAudio),
+            (.appleSpeech, .applePrivateCloud),
+        ]
 
-        var cfg = DictationConfig.default
-        cfg.provider = .openAIAudio
-        store.saveConfig(cfg)
+        for (engine, provider) in cases {
+            let suite = "test.cleardictation.kb.noncohere.\(UUID().uuidString)"
+            let store = DictationSettingsStore(suiteName: suite)
+            defer { UserDefaults.standard.removePersistentDomain(forName: suite) }
 
-        let vm = KeyboardViewModel(
-            settingsStore: store,
-            webCapture: MockAudioCapture(),
-            localTranscriber: { _, _ in "ok" }
-        )
-        vm.handleAppear(hostView: UIView(), hasFullAccess: true, needsInputModeSwitchKey: true)
-        vm.updateSpeechModelWarmupState(isLoading: true, startedAt: Date(), isColdCompile: true)
-        #expect(vm.isBlockingForSpeechModelWarmup == false)
-        vm.teardown()
+            var cfg = DictationConfig.default
+            cfg.transcriptionEngine = engine
+            cfg.provider = provider
+            store.saveConfig(cfg)
+
+            let vm = KeyboardViewModel(
+                settingsStore: store,
+                webCapture: MockAudioCapture(),
+                localTranscriber: { _, _ in "ok" }
+            )
+            vm.handleAppear(hostView: UIView(), hasFullAccess: true, needsInputModeSwitchKey: true)
+            vm.updateSpeechModelWarmupState(isLoading: true, startedAt: Date(), isColdCompile: true)
+            #expect(vm.isBlockingForSpeechModelWarmup == false)
+            #expect(vm.isBlockingForModelWarmup == false)
+            vm.updateWarmupSequencePhase(.speech(startedAt: Date(), includesCleanup: false))
+            #expect(vm.isBlockingForModelWarmup == false)
+            vm.updateWarmupSequencePhase(.idle)
+            vm.teardown()
+        }
     }
 
     @Test("Disappearing while idle resets AudioContext, and digital-zero silence reports mic silence instead of No speech detected")
@@ -2103,6 +2116,141 @@ struct KeyboardViewModelTests {
 
         vm.updateSpeechModelWarmupState(isLoading: false, startedAt: nil, isColdCompile: false)
         vm.teardown()
+    }
+
+    @Test("Model warmup gates style, cleanup toggle, and hands-free lock; aborted sequence does not suppress future slow-load hint")
+    func warmupBlocksControlsAndAbortedSequenceDoesNotSuppressHint() async {
+        let (store, suite) = makeIsolatedStore()
+        defer { UserDefaults.standard.removePersistentDomain(forName: suite) }
+
+        var cfg = store.loadConfig()
+        cfg.provider = .localCleanup
+        cfg.transcriptionEngine = .cohereNano
+        cfg.style = .naturalClean
+        cfg.hapticsEnabled = false
+        store.saveConfig(cfg)
+
+        let capture = MockAudioCapture()
+        var postWarmupEngines: [TranscriptionEngine] = []
+        let vm = KeyboardViewModel(
+            settingsStore: store,
+            webCapture: capture,
+            localTranscriber: { _, _ in "ok" },
+            localSTTWarmupHandler: { postWarmupEngines.append($0) },
+            idleWarmupHintDelay: .milliseconds(30)
+        )
+        vm.bind(proxyProvider: { nil }, advanceInputMode: {}, handleInputModeList: { _, _ in }, openURL: { _ in })
+        vm.handleAppear(hostView: UIView(), hasFullAccess: true, needsInputModeSwitchKey: true)
+        postWarmupEngines.removeAll()
+
+        // During Stage 2 Clear Local warmup, hands-free lock, cleanup toggle, and style changes are all blocked.
+        vm.updateWarmupSequencePhase(.cleanup(startedAt: Date(), followedSpeech: true))
+        #expect(vm.isBlockingForModelWarmup == true)
+        vm.toggleHandsFreeLock()
+        #expect(vm.state == .idle)
+        vm.setCleanupEnabled(false)
+        #expect(vm.config.provider == .localCleanup)
+        vm.selectStyle(.polishedEmail)
+        #expect(vm.config.style == .naturalClean)
+
+        // Aborting directly to .idle (without .completed) must NOT run post-warmup reload or suppress slow hints.
+        vm.updateWarmupSequencePhase(.idle)
+        #expect(postWarmupEngines.isEmpty)
+        #expect(vm.suppressSlowWarmupHintAfterSequence == false)
+
+        // Once unlocked, style selection and cleanup toggle work normally.
+        vm.selectStyle(.polishedEmail)
+        #expect(vm.config.style == .polishedEmail)
+        vm.setCleanupEnabled(false)
+        #expect(vm.config.provider == .off)
+        vm.teardown()
+    }
+
+    @Test("Cancelled quick hold-to-talk never locks Hands-Free, and trackpad rejects moves when inactive or recording")
+    func cancelledHoldToTalkAndTrackpadStateGuards() async {
+        let (store, suite) = makeIsolatedStore()
+        defer { UserDefaults.standard.removePersistentDomain(forName: suite) }
+
+        let capture = MockAudioCapture()
+        let proxy = MockTextProxy()
+        proxy.documentContextBeforeInput = "hello world"
+        let vm = KeyboardViewModel(
+            settingsStore: store,
+            webCapture: capture,
+            localTranscriber: { _, _ in "ok" },
+            privateCloudPrewarmer: { _ in }
+        )
+        vm.bind(proxyProvider: { proxy }, advanceInputMode: {}, handleInputModeList: { _, _ in }, openURL: { _ in })
+        vm.handleAppear(hostView: UIView(), hasFullAccess: true, needsInputModeSwitchKey: true)
+
+        // 1. Cancelled touch < 0.35 s must cancel rather than locking Hands-Free.
+        vm.beginHoldToTalk()
+        #expect(await waitUntil { vm.state.isRecording })
+        vm.endHoldToTalk(isCancelled: true)
+        #expect(vm.state == .idle)
+        #expect(capture.cancelCalls == 1)
+
+        // 2. Trackpad cursor moves are ignored when trackpad mode is inactive.
+        vm.moveCursor(byCharacterOffset: -2)
+        #expect(proxy.adjustedOffsets.isEmpty)
+
+        // 3. Starting trackpad while idle succeeds and allows cursor moves.
+        #expect(vm.beginTrackpadCursorMode() == true)
+        vm.moveCursor(byCharacterOffset: -1)
+        #expect(proxy.adjustedOffsets == [-1])
+        vm.endTrackpadCursorMode()
+        vm.moveCursor(byCharacterOffset: -1)
+        #expect(proxy.adjustedOffsets == [-1])
+
+        // 4. Starting trackpad while recording is rejected and moves are blocked.
+        vm.toggleHandsFreeLock()
+        #expect(await waitUntil { vm.state.isRecording })
+        #expect(vm.beginTrackpadCursorMode() == false)
+        vm.moveCursor(byCharacterOffset: 1)
+        #expect(proxy.adjustedOffsets == [-1])
+        vm.cancelActiveOperation()
+        vm.teardown()
+    }
+
+    @Test("Stale KeyboardViewModel teardown does not evict process-wide caches owned by a newer controller")
+    func staleControllerTeardownPreservesNewerControllerCaches() {
+        let (store, suite) = makeIsolatedStore()
+        defer { UserDefaults.standard.removePersistentDomain(forName: suite) }
+
+        final class ClearCounter: @unchecked Sendable {
+            var vm1Clears = 0
+            var vm2Clears = 0
+        }
+        let counter = ClearCounter()
+
+        let sharedOwnership = KeyboardViewModel.SharedCacheOwnership()
+        let vm1 = KeyboardViewModel(
+            settingsStore: store,
+            webCapture: MockAudioCapture(),
+            localTranscriber: { _, _ in "ok" },
+            privateCloudPrewarmer: { _ in },
+            privateCloudCacheClearer: { counter.vm1Clears += 1 },
+            sharedCacheOwnership: sharedOwnership
+        )
+        let vm2 = KeyboardViewModel(
+            settingsStore: store,
+            webCapture: MockAudioCapture(),
+            localTranscriber: { _, _ in "ok" },
+            privateCloudPrewarmer: { _ in },
+            privateCloudCacheClearer: { counter.vm2Clears += 1 },
+            sharedCacheOwnership: sharedOwnership
+        )
+
+        vm1.handleAppear(hostView: UIView(), hasFullAccess: true, needsInputModeSwitchKey: true)
+        vm2.handleAppear(hostView: UIView(), hasFullAccess: true, needsInputModeSwitchKey: true)
+
+        // Outgoing controller deallocates after incoming controller took ownership: must NOT clear shared caches.
+        vm1.teardown()
+        #expect(counter.vm1Clears == 0)
+
+        // Active owner tearing down DOES clear shared caches.
+        vm2.teardown()
+        #expect(counter.vm2Clears == 1)
     }
 }
 

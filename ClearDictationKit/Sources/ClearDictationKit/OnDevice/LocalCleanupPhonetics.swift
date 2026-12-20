@@ -39,8 +39,49 @@ public final class LocalCleanupPhonetics: @unchecked Sendable {
         data != nil && entryCount > 0
     }
 
+    private final class BundleToken {}
+
+    /// Non-fatal lookup for `cmudict.bin` across SPM resource bundles, app targets, and `.appex`
+    /// extensions (never calls SwiftPM's trapping `Bundle.module` accessor, so packaging mismatches
+    /// degrade cleanly to `synthesizeOOV` instead of crashing the keyboard).
+    private static func resolveBundledLexiconURL() -> URL? {
+        let resourceName = "cmudict"
+        let resourceExt = "bin"
+        let spmBundleName = "ClearDictationKit_ClearDictationKit"
+
+        var candidateBundles: [Bundle] = [
+            Bundle(for: BundleToken.self),
+            Bundle.main,
+        ]
+        if Bundle.main.bundleURL.pathExtension == "appex" {
+            let enclosingAppURL = Bundle.main.bundleURL
+                .deletingLastPathComponent()
+                .deletingLastPathComponent()
+            if let appBundle = Bundle(url: enclosingAppURL) {
+                candidateBundles.append(appBundle)
+            }
+        }
+
+        for bundle in candidateBundles {
+            if let direct = bundle.url(forResource: resourceName, withExtension: resourceExt) {
+                return direct
+            }
+            if let nestedURL = bundle.url(forResource: spmBundleName, withExtension: "bundle"),
+               let nested = Bundle(url: nestedURL),
+               let found = nested.url(forResource: resourceName, withExtension: resourceExt) {
+                return found
+            }
+            let rootCandidate = bundle.bundleURL.appendingPathComponent("\(spmBundleName).bundle")
+            if let nested = Bundle(url: rootCandidate),
+               let found = nested.url(forResource: resourceName, withExtension: resourceExt) {
+                return found
+            }
+        }
+        return nil
+    }
+
     public init(lexiconURL: URL? = nil) {
-        let resolvedURL = lexiconURL ?? Bundle.module.url(forResource: "cmudict", withExtension: "bin")
+        let resolvedURL = lexiconURL ?? Self.resolveBundledLexiconURL()
         guard let url = resolvedURL,
               let mapped = try? Data(contentsOf: url, options: .mappedIfSafe),
               mapped.count >= Self.headerSize else {
@@ -429,7 +470,10 @@ public final class LocalCleanupPhonetics: @unchecked Sendable {
     }
 
     private static func extractCleanWords(_ text: String) -> [String] {
-        let folded = LocalCleanupPromptBuilder.foldASCII(text)
+        let normalizedApostrophes = text
+            .replacingOccurrences(of: "\u{2019}", with: "'")
+            .replacingOccurrences(of: "\u{2018}", with: "'")
+        let folded = LocalCleanupPromptBuilder.foldASCII(normalizedApostrophes)
         var words: [String] = []
         var cur = ""
         for byte in folded.utf8 {

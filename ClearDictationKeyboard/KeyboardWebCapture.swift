@@ -1468,7 +1468,7 @@ private extension KeyboardWebCapture {
           };
 
           let activeTrack = bindTrackHandlers(stream);
-          const reusedAudioContext = Boolean(audioCtx && audioCtx.state !== 'closed' && workletModuleLoaded);
+          let reusedAudioContext = Boolean(audioCtx && audioCtx.state !== 'closed' && workletModuleLoaded);
 
           let prepared = await prepareAudioContextAndResume(true);
           let ctx = prepared.ctx;
@@ -1478,6 +1478,7 @@ private extension KeyboardWebCapture {
             return;
           }
           if (!isRunning) {
+            reusedAudioContext = false;
             const closingCtx = ctx;
             if (audioCtx === closingCtx) {
               audioCtx = null;

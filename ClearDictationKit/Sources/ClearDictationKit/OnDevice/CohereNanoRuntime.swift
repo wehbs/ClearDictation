@@ -75,7 +75,7 @@ public enum CohereNanoTranscriptMode: String, Equatable, Sendable {
         onDeviceAvailability: AppleOnDeviceAvailability = AppleOnDeviceCleaner.availability(),
         localCleanupAvailable: Bool? = nil
     ) -> CohereNanoTranscriptMode {
-        let isLocalCleanupReady: Bool = {
+        func isLocalCleanupReady() -> Bool {
             if DictationLanguage.resolved(from: config.language) == .spanish {
                 return false
             }
@@ -84,7 +84,7 @@ public enum CohereNanoTranscriptMode: String, Equatable, Sendable {
                     && LocalCleanupModelStore.isKeyboardEligible()
                     && !LocalCleanupModelStore.makeLoadGuard().lastLoadWasInterrupted
             )
-        }()
+        }
 
         switch config.provider {
         case .applePrivateCloud:
@@ -104,11 +104,11 @@ public enum CohereNanoTranscriptMode: String, Equatable, Sendable {
             }
             guard pccWillBeSkipped else { return .verbatim }
             let onDeviceFallbackWillRun = config.fallbackToAppleOnDeviceCleanup
-                && (isLocalCleanupReady || onDeviceAvailability.isAvailable)
+                && (isLocalCleanupReady() || onDeviceAvailability.isAvailable)
             return onDeviceFallbackWillRun ? .verbatim : .clean
 
         case .localCleanup:
-            return isLocalCleanupReady ? .verbatim : .clean
+            return isLocalCleanupReady() ? .verbatim : .clean
 
         case .appleIntelligence:
             return onDeviceAvailability.isAvailable ? .verbatim : .clean
@@ -116,7 +116,7 @@ public enum CohereNanoTranscriptMode: String, Equatable, Sendable {
         case .chatGPT, .openAIFast:
             guard isDefinitelyOffline else { return .verbatim }
             let onDeviceFallbackWillRun = config.fallbackToAppleOnDeviceCleanup
-                && (isLocalCleanupReady || onDeviceAvailability.isAvailable)
+                && (isLocalCleanupReady() || onDeviceAvailability.isAvailable)
             return onDeviceFallbackWillRun ? .verbatim : .clean
 
         case .openAIAudio, .geminiAudio:

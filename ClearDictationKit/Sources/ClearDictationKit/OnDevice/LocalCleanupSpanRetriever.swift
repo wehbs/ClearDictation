@@ -359,11 +359,12 @@ public enum LocalCleanupSpanRetriever {
             var s = r.location
             let e = r.location + r.length
             var rawSp = nsTranscript.substring(with: r)
-            // Trim leading prose stopwords before " at ".
-            let lowerSp = rawSp.lowercased() as NSString
-            let atRange = lowerSp.range(of: " at ", options: .backwards)
+            // Trim leading prose stopwords before " at " using case-insensitive search directly
+            // on `rawSp` so UTF-16 length-expanding characters (e.g. `İ` -> `i\u{0307}`) never skew indices.
+            let nsRawSp = rawSp as NSString
+            let atRange = nsRawSp.range(of: " at ", options: [.backwards, .caseInsensitive])
             if atRange.location != NSNotFound && atRange.location > 0 {
-                let leftPart = (rawSp as NSString).substring(to: atRange.location)
+                let leftPart = nsRawSp.substring(to: atRange.location)
                 let nsLeft = leftPart as NSString
                 let leftMatches = emailLocalTokenRegex.matches(
                     in: leftPart,
@@ -428,12 +429,12 @@ public enum LocalCleanupSpanRetriever {
                 ) {
                     rawMatches.append(match)
                 }
-            } else if !term.contains(" ") && (term.contains("/") || hasRegexMatch(urlTermTLDRegex, in: term) || (useG2P && domainTLD(of: term) != nil)) {
+            } else if !term.contains(" ") && Self.isURLTerm(term, useG2P: useG2P) {
                 let termTLD = useG2P ? domainTLD(of: term) : nil
                 let hasLiteralOrSpokenURL = hasRegexMatch(urlCueRegex, in: foldedTr)
                     || (termTLD.map { hasDomainCue(forTLD: $0, in: foldedTr) } ?? false)
                 guard hasLiteralOrSpokenURL else { continue }
-                let tClean = cleanAlnum(term)
+                let tClean = cleanAlnum(stripURLSchemeAndWWW(term))
                 var matched = false
                 if let termTLD,
                    let domMatch = scoreDomainEntry(
@@ -642,6 +643,8 @@ public enum LocalCleanupSpanRetriever {
         var out = output
 
         // 1. Glued FirstLast split guard (e.g. "Shamirwehbe" -> "Shamir Wehbe").
+        // Guard against email/URL delimiters (`@`, `.`, `/`, `_`, `%`, `+`, `-`) so valid emails
+        // and domains like `shamirwehbe@gmail.com` or `shamirwehbe.com` are never split.
         let nameTerms = candidates.map(\.term).filter {
             !$0.contains("@") && !$0.contains("/") && !$0.contains(" ") && $0.count >= 3
         }
@@ -650,13 +653,19 @@ public enum LocalCleanupSpanRetriever {
                 let glued = (a + b).lowercased()
                 guard !rawWordsLower.contains(glued) else { continue }
                 let escaped = NSRegularExpression.escapedPattern(for: a + b)
-                if let pat = try? NSRegularExpression(pattern: #"\b"# + escaped + #"\b"#, options: [.caseInsensitive]) {
+                let pattern = #"(?<![@/A-Za-z0-9_%+-])(?<![A-Za-z0-9]\.)"# + escaped + #"(?![@/A-Za-z0-9_%+-])(?!\.[A-Za-z0-9])"#
+                if let pat = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) {
                     let nsOut = out as NSString
-                    out = pat.stringByReplacingMatches(
-                        in: out,
-                        range: NSRange(location: 0, length: nsOut.length),
-                        withTemplate: NSRegularExpression.escapedTemplate(for: "\(a) \(b)")
-                    )
+                    let protected = protectedEmailAndURLRanges(in: out)
+                    let matches = pat.matches(in: out, range: NSRange(location: 0, length: nsOut.length))
+                    if !matches.isEmpty {
+                        let mutable = NSMutableString(string: out)
+                        for m in matches.reversed() {
+                            guard !rangeOverlapsAny(m.range, protected) else { continue }
+                            mutable.replaceCharacters(in: m.range, with: "\(a) \(b)")
+                        }
+                        out = mutable as String
+                    }
                 }
             }
         }
@@ -668,7 +677,7 @@ public enum LocalCleanupSpanRetriever {
             if out.contains(term) { continue }
 
             // 2a. Email / URL near-miss snap (only if the model actually emitted an email/URL token).
-            if term.contains("@") || term.contains("/") {
+            if term.contains("@") || Self.isURLTerm(term, useG2P: true) {
                 let regex = term.contains("@") ? snapEmailRegex : snapURLRegex
                 let tLow = term.lowercased()
                 let tDomain = term.contains("@") ? tLow.split(separator: "@", maxSplits: 1).last.map(String.init) : nil
@@ -698,7 +707,9 @@ public enum LocalCleanupSpanRetriever {
             let tFirstLower = term.first?.lowercased()
 
             let nsOut = out as NSString
+            let protected = protectedEmailAndURLRanges(in: out)
             for m in snapWordRegex.matches(in: out, range: NSRange(location: 0, length: nsOut.length)) {
+                guard !rangeOverlapsAny(m.range, protected) else { continue }
                 let w = nsOut.substring(with: m.range)
                 if candTermsExact.contains(w) || rawWordsLower.contains(w.lowercased()) {
                     continue
@@ -1345,14 +1356,35 @@ public enum LocalCleanupSpanRetriever {
                 let s = r.location
                 let e = r.location + r.length
                 if !spans.contains(where: { !(e <= $0.start || s >= $0.end) }) {
-                    spans.append((nsTr.substring(with: r), s, e))
+                    let fullSpan = nsTr.substring(with: r)
+                    spans.append((fullSpan, s, e))
+                    // Spoken URLs can pull up to 4 preceding prose words (e.g. "Check pinecrestlabs dot io").
+                    // Add suffix slices starting at each word before " dot <tld>" so the tight host span wins.
+                    let nsFull = fullSpan as NSString
+                    let dotRange = nsFull.range(of: " dot ", options: [.backwards, .caseInsensitive])
+                    if dotRange.location != NSNotFound && dotRange.location > 0 {
+                        let leftPart = nsFull.substring(to: dotRange.location)
+                        let nsLeft = leftPart as NSString
+                        let wordMatches = wordSpanRegex.matches(
+                            in: leftPart,
+                            range: NSRange(location: 0, length: nsLeft.length)
+                        )
+                        if wordMatches.count > 1 {
+                            for idx in 1..<wordMatches.count {
+                                let delta = wordMatches[idx].range.location
+                                let subStart = s + delta
+                                let subSpan = nsTr.substring(with: NSRange(location: subStart, length: e - subStart))
+                                spans.append((subSpan, subStart, e))
+                            }
+                        }
+                    }
                 }
             }
         }
         guard !spans.isEmpty else { return nil }
 
-        let tClean = cleanAlnum(term)
-        let tHostPart = term.split(separator: "/").first.map(String.init) ?? term
+        let tClean = cleanAlnum(stripURLSchemeAndWWW(term))
+        let tHostPart = stripURLSchemeAndWWW(term).split(separator: "/").first.map(String.init) ?? stripURLSchemeAndWWW(term)
         let tHostBase = tHostPart.split(separator: ".").dropLast().joined(separator: "")
         let tHostPK1 = LocalCleanupPromptBuilder.phoneticKey(tHostBase)
         let tHostPK2 = secondaryPhoneticKey(tHostBase)
@@ -1365,8 +1397,9 @@ public enum LocalCleanupSpanRetriever {
                 .replacingOccurrences(of: " dot ", with: ".", options: .caseInsensitive)
                 .replacingOccurrences(of: " slash ", with: "/", options: .caseInsensitive)
                 .replacingOccurrences(of: " dash ", with: "-", options: .caseInsensitive)
-            let spClean = cleanAlnum(normalized)
-            let spHostPart = normalized.split(separator: "/").first.map(String.init) ?? normalized
+            let strippedSp = stripURLSchemeAndWWW(normalized)
+            let spClean = cleanAlnum(strippedSp)
+            let spHostPart = strippedSp.split(separator: "/").first.map(String.init) ?? strippedSp
             let spHostBase = cleanAlnum(spHostPart.split(separator: ".").dropLast().joined(separator: ""))
 
             var score = 0
@@ -1387,11 +1420,63 @@ public enum LocalCleanupSpanRetriever {
                 }
             }
             guard score >= 110 else { continue }
-            if best == nil || score > best!.score {
+            if best == nil
+                || score > best!.score
+                || (score == best!.score && (e - s) < (best!.end - best!.start)) {
                 best = RawMatch(start: s, end: e, span: rawSp, term: term, clue: clue, score: score, reason: "url_span")
             }
         }
         return best
+    }
+
+    private static func stripURLSchemeAndWWW(_ text: String) -> String {
+        var s = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        for prefix in ["https://", "http://", "www."] {
+            if s.lowercased().hasPrefix(prefix) {
+                s = String(s.dropFirst(prefix.count))
+            }
+        }
+        return s
+    }
+
+    private static func isURLTerm(_ term: String, useG2P: Bool) -> Bool {
+        let lower = term.lowercased()
+        if lower.hasPrefix("http://") || lower.hasPrefix("https://") {
+            return true
+        }
+        if hasRegexMatch(urlTermTLDRegex, in: term) {
+            return true
+        }
+        if useG2P && domainTLD(of: term) != nil {
+            return true
+        }
+        return false
+    }
+
+    private static func protectedEmailAndURLRanges(in text: String) -> [NSRange] {
+        let ns = text as NSString
+        let full = NSRange(location: 0, length: ns.length)
+        var ranges: [NSRange] = []
+        for m in snapEmailRegex.matches(in: text, range: full) {
+            ranges.append(m.range)
+        }
+        for m in snapURLRegex.matches(in: text, range: full) {
+            ranges.append(m.range)
+        }
+        return ranges
+    }
+
+    private static func rangeOverlapsAny(_ range: NSRange, _ protected: [NSRange]) -> Bool {
+        let start = range.location
+        let end = range.location + range.length
+        for p in protected {
+            let pStart = p.location
+            let pEnd = p.location + p.length
+            if start < pEnd && end > pStart {
+                return true
+            }
+        }
+        return false
     }
 
     // MARK: - Utilities

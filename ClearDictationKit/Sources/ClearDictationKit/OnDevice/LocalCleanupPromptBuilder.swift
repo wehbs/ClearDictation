@@ -159,6 +159,12 @@ public enum LocalCleanupPromptBuilder {
         if arrA == arrB {
             return 0
         }
+        if arrA.isEmpty {
+            return arrB.count
+        }
+        if arrB.isEmpty {
+            return arrA.count
+        }
         var prev = Array(0...arrB.count)
         var curr = [Int](repeating: 0, count: arrB.count + 1)
         for i in 1...arrA.count {
@@ -554,20 +560,35 @@ public enum LocalCleanupPromptBuilder {
             return lhs.trigger.lowercased() < rhs.trigger.lowercased()
         }
 
-        var current = output
+        // Collect all non-overlapping trigger matches against the original `output` (longest
+        // trigger first) and apply them in one reverse pass so one snippet's expansion can never
+        // cascade-trigger another snippet.
+        var planned: [(range: NSRange, expansion: String)] = []
         for item in ordered {
-            if current.contains(item.expansion) {
+            if output.contains(item.expansion) {
                 continue
             }
-            let ranges = matchingSnippetRanges(trigger: item.trigger, in: current)
-            guard !ranges.isEmpty else { continue }
-            let mutable = NSMutableString(string: current)
-            for range in ranges.reversed() {
-                mutable.replaceCharacters(in: range, with: item.expansion)
+            let ranges = matchingSnippetRanges(trigger: item.trigger, in: output)
+            for range in ranges {
+                let start = range.location
+                let end = range.location + range.length
+                let overlaps = planned.contains { existing in
+                    let eStart = existing.range.location
+                    let eEnd = existing.range.location + existing.range.length
+                    return start < eEnd && end > eStart
+                }
+                if !overlaps {
+                    planned.append((range, item.expansion))
+                }
             }
-            current = mutable as String
         }
-        return current
+        guard !planned.isEmpty else { return output }
+        planned.sort { $0.range.location > $1.range.location }
+        let mutable = NSMutableString(string: output)
+        for replacement in planned {
+            mutable.replaceCharacters(in: replacement.range, with: replacement.expansion)
+        }
+        return mutable as String
     }
 
     private static let snippetTokenRegex = try! NSRegularExpression(

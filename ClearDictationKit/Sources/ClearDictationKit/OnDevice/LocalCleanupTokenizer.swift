@@ -112,25 +112,45 @@ public final class LocalCleanupTokenizer: @unchecked Sendable {
         let vocabHashCapacity = Int(Self.readUInt32(binaryData, at: 20))
         let mergeHashCapacity = Int(Self.readUInt32(binaryData, at: 24))
         let addedTokenCount = Int(Self.readUInt32(binaryData, at: 28))
-        let byteToIDOffset = Int(Self.readUInt64(binaryData, at: 32))
-        let vocabHashOffset = Int(Self.readUInt64(binaryData, at: 40))
-        let mergeHashOffset = Int(Self.readUInt64(binaryData, at: 48))
-        let decodeOffsetsOffset = Int(Self.readUInt64(binaryData, at: 56))
-        let decodeBytesOffset = Int(Self.readUInt64(binaryData, at: 64))
-        let decodeBytesLength = Int(Self.readUInt64(binaryData, at: 72))
-        let addedTokensOffset = Int(Self.readUInt64(binaryData, at: 80))
-        let totalByteLength = Int(Self.readUInt64(binaryData, at: 88))
+        guard let byteToIDOffset = Int(exactly: Self.readUInt64(binaryData, at: 32)),
+              let vocabHashOffset = Int(exactly: Self.readUInt64(binaryData, at: 40)),
+              let mergeHashOffset = Int(exactly: Self.readUInt64(binaryData, at: 48)),
+              let decodeOffsetsOffset = Int(exactly: Self.readUInt64(binaryData, at: 56)),
+              let decodeBytesOffset = Int(exactly: Self.readUInt64(binaryData, at: 64)),
+              let decodeBytesLength = Int(exactly: Self.readUInt64(binaryData, at: 72)),
+              let addedTokensOffset = Int(exactly: Self.readUInt64(binaryData, at: 80)),
+              let totalByteLength = Int(exactly: Self.readUInt64(binaryData, at: 88)) else {
+            throw TokenizerError.invalidBinaryCache("section offset overflow")
+        }
+
+        func sectionFits(offset: Int, byteLength: Int, alignment: Int) -> Bool {
+            guard offset >= Self.headerSize,
+                  byteLength >= 0,
+                  (offset % alignment) == 0 else { return false }
+            let (end, overflow) = offset.addingReportingOverflow(byteLength)
+            return !overflow && end <= binaryData.count
+        }
+        func mulFits(_ count: Int, _ stride: Int) -> Int? {
+            guard count >= 0, stride >= 0 else { return nil }
+            let (prod, overflow) = count.multipliedReportingOverflow(by: stride)
+            return overflow ? nil : prod
+        }
 
         guard totalByteLength == binaryData.count,
               vocabSize > 0,
               vocabHashCapacity > 0, (vocabHashCapacity & (vocabHashCapacity - 1)) == 0,
               mergeHashCapacity > 0, (mergeHashCapacity & (mergeHashCapacity - 1)) == 0,
-              byteToIDOffset + 256 * 4 <= binaryData.count,
-              vocabHashOffset + vocabHashCapacity * 4 <= binaryData.count,
-              mergeHashOffset + mergeHashCapacity * 16 <= binaryData.count,
-              decodeOffsetsOffset + (vocabSize + 1) * 4 <= binaryData.count,
-              decodeBytesOffset + decodeBytesLength <= binaryData.count,
-              addedTokensOffset <= binaryData.count else {
+              let vocabHashBytes = mulFits(vocabHashCapacity, 4),
+              let mergeHashBytes = mulFits(mergeHashCapacity, 16),
+              let decodeOffsetsCount = vocabSize.addingReportingOverflow(1).overflow ? nil : vocabSize + 1,
+              let decodeOffsetsBytes = mulFits(decodeOffsetsCount, 4),
+              let minAddedTokenBytes = mulFits(addedTokenCount, 7),
+              sectionFits(offset: byteToIDOffset, byteLength: 256 * 4, alignment: 4),
+              sectionFits(offset: vocabHashOffset, byteLength: vocabHashBytes, alignment: 4),
+              sectionFits(offset: mergeHashOffset, byteLength: mergeHashBytes, alignment: 8),
+              sectionFits(offset: decodeOffsetsOffset, byteLength: decodeOffsetsBytes, alignment: 4),
+              sectionFits(offset: decodeBytesOffset, byteLength: decodeBytesLength, alignment: 1),
+              sectionFits(offset: addedTokensOffset, byteLength: minAddedTokenBytes, alignment: 1) else {
             throw TokenizerError.invalidBinaryCache("section bounds invalid")
         }
 
@@ -395,26 +415,30 @@ public final class LocalCleanupTokenizer: @unchecked Sendable {
     ) -> Int32? {
         let len = bytes.count
         var slot = Self.fnv1a64(bytes) & vocabHashMask
-        while true {
+        let maxProbes = Int(vocabHashMask) + 1
+        for _ in 0..<maxProbes {
             let candidate = Int32(littleEndian: vocabHashPtr[Int(slot)])
             if candidate == Self.emptyVocabSlot {
                 return nil
             }
             let idx = Int(candidate)
-            let start = Int(Int32(littleEndian: offsetsPtr[idx]))
-            let end = Int(Int32(littleEndian: offsetsPtr[idx + 1]))
-            if end - start == len {
-                var same = true
-                for k in 0..<len where bytesPtr[start + k] != bytes[k] {
-                    same = false
-                    break
-                }
-                if same {
-                    return candidate
+            if idx >= 0 && idx < vocabSize {
+                let start = Int(Int32(littleEndian: offsetsPtr[idx]))
+                let end = Int(Int32(littleEndian: offsetsPtr[idx + 1]))
+                if start >= 0 && end >= start && end <= decodeBytesLength && end - start == len {
+                    var same = true
+                    for k in 0..<len where bytesPtr[start + k] != bytes[k] {
+                        same = false
+                        break
+                    }
+                    if same {
+                        return candidate
+                    }
                 }
             }
             slot = (slot &+ 1) & vocabHashMask
         }
+        return nil
     }
 
     @inline(__always)
@@ -425,7 +449,8 @@ public final class LocalCleanupTokenizer: @unchecked Sendable {
     ) -> (rank: UInt32, merged: Int32)? {
         let key = (UInt64(UInt32(bitPattern: a)) << 32) | UInt64(UInt32(bitPattern: b))
         var slot = Self.mix64(key) & mergeHashMask
-        while true {
+        let maxProbes = Int(mergeHashMask) + 1
+        for _ in 0..<maxProbes {
             let baseIdx = Int(slot) * 2
             let storedKey = UInt64(littleEndian: mergeHashPtr[baseIdx])
             if storedKey == Self.emptyMergeKey {
@@ -439,6 +464,7 @@ public final class LocalCleanupTokenizer: @unchecked Sendable {
             }
             slot = (slot &+ 1) & mergeHashMask
         }
+        return nil
     }
 
     // MARK: - JSON -> Compact Binary Compiler

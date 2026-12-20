@@ -1101,7 +1101,248 @@ struct LocalCleanupTests {
         #expect(localA != localB)
     }
 
+    // MARK: - PR #29 Hardening Regressions
+
+    @Test("postDecodeSpellSnap protects emails and URLs while still snapping standalone near-misses")
+    func postDecodeSpellSnapPreservesEmailsAndURLs() {
+        let vocab: [String: String] = [
+            "Shamir": "my name",
+            "Wehbe": "my family last name",
+            "shamirwehbe@gmail.com": "my email address",
+        ]
+        let nameCandidates = LocalCleanupSpanRetriever.retrieveCandidates(
+            vocabulary: vocab,
+            transcript: "My name is Shamir Webby."
+        )
+        let emailCandidates = LocalCleanupSpanRetriever.retrieveCandidates(
+            vocabulary: vocab,
+            transcript: "Send it to Shamir Webby at gmail dot com."
+        )
+        let combined = nameCandidates + emailCandidates
+
+        // Fused email local-part and URL host MUST stay untouched even when constituent name candidates are present.
+        let emailAndURL = LocalCleanupSpanRetriever.postDecodeSpellSnap(
+            output: "Send it to shamirwehbe@gmail.com or visit https://shamirwehbe.com/docs.",
+            rawTranscript: "Send it to Shamir Webby at gmail dot com.",
+            candidates: combined
+        )
+        #expect(emailAndURL == "Send it to shamirwehbe@gmail.com or visit https://shamirwehbe.com/docs.")
+
+        // Near-miss inside an email local-part MUST NOT be rewritten by single-word name candidates.
+        let emailLocalMiss = LocalCleanupSpanRetriever.postDecodeSpellSnap(
+            output: "Reach me at webe@gmail.com.",
+            rawTranscript: "Reach me at Webby.",
+            candidates: nameCandidates
+        )
+        #expect(emailLocalMiss == "Reach me at webe@gmail.com.")
+
+        // Standalone fused and near-miss names outside emails/URLs still snap cleanly.
+        let standaloneFused = LocalCleanupSpanRetriever.postDecodeSpellSnap(
+            output: "My name is Shamirwehbe.",
+            rawTranscript: "My name is Shamir Webby.",
+            candidates: nameCandidates
+        )
+        #expect(standaloneFused == "My name is Shamir Wehbe.")
+
+        let standaloneSingle = LocalCleanupSpanRetriever.postDecodeSpellSnap(
+            output: "My name is Shamir Webe.",
+            rawTranscript: "My name is Shamir Webby.",
+            candidates: nameCandidates
+        )
+        #expect(standaloneSingle == "My name is Shamir Wehbe.")
+    }
+
+    @Test("Retriever handles case-expanding Unicode, URL schemes, slash acronyms, and curly apostrophes")
+    func retrieverHandlesUnicodeURLSchemesSlashAcronymsAndCurlyApostrophe() {
+        // 1. Turkish dotted İ expands UTF-16 length when lowercased; spoken email lookup must not crash.
+        let emailVocab: [String: String] = [
+            "shamirwehbe@gmail.com": "my email address",
+        ]
+        let unicodeEmail = LocalCleanupSpanRetriever.retrieveCandidates(
+            vocabulary: emailVocab,
+            transcript: "İstanbul Shamir Webby at gmail dot com."
+        )
+        #expect(unicodeEmail.map(\.term) == ["shamirwehbe@gmail.com"])
+
+        // 2. Dictionary URLs saved with https:// or www. still match spoken/literal domain spans.
+        let urlVocab: [String: String] = [
+            "https://pinecrestlabs.io/docs": "API documentation",
+            "www.veltrix.ai/status": "status dashboard",
+        ]
+        let schemeMatch = LocalCleanupSpanRetriever.retrieveCandidates(
+            vocabulary: urlVocab,
+            transcript: "Check pinecrestlabs dot io slash docs for the guide."
+        )
+        #expect(schemeMatch.contains(where: { $0.term == "https://pinecrestlabs.io/docs" }))
+        let wwwMatch = LocalCleanupSpanRetriever.retrieveCandidates(
+            vocabulary: urlVocab,
+            transcript: "Check veltrix.ai/status for uptime."
+        )
+        #expect(wwwMatch.contains(where: { $0.term == "www.veltrix.ai/status" }))
+
+        // 3. Slash acronyms (CI/CD, UI/UX) route through normal retrieval without needing URL cues.
+        let acronymVocab: [String: String] = [
+            "CI/CD": "build automation pipeline",
+            "UI/UX": "interface design",
+        ]
+        let acronyms = LocalCleanupSpanRetriever.retrieveCandidates(
+            vocabulary: acronymVocab,
+            transcript: "We updated our CI CD pipeline and UI UX layout.",
+            useG2P: true
+        )
+        #expect(acronyms.contains(where: { $0.term == "CI/CD" }))
+        #expect(acronyms.contains(where: { $0.term == "UI/UX" }))
+
+        // 4. Curly apostrophe inside words matches straight apostrophe identically in G2P & retrieval.
+        #expect(
+            LocalCleanupPhonetics.shared.phonemes(for: "Nick\u{2019}s")
+                == LocalCleanupPhonetics.shared.phonemes(for: "Nick's")
+        )
+        let curlyNyx = LocalCleanupSpanRetriever.retrieveCandidates(
+            vocabulary: ["Nyx": "my cat's name"],
+            transcript: "Can you feed Nick\u{2019}s before we leave?",
+            useG2P: true
+        )
+        #expect(curlyNyx.contains(where: { $0.term == "Nyx" }))
+    }
+
+    @Test("levenshtein handles empty strings safely and expandUnexpandedSnippets never cascades across expansions")
+    func levenshteinEmptyStringsAndSinglePassSnippets() {
+        #expect(LocalCleanupPromptBuilder.levenshtein("", "abc", maxDistance: 3) == 3)
+        #expect(LocalCleanupPromptBuilder.levenshtein("abc", "", maxDistance: 3) == 3)
+        #expect(LocalCleanupPromptBuilder.levenshtein("", "", maxDistance: 3) == 0)
+        #expect(LocalCleanupPromptBuilder.levenshtein("", "abcd", maxDistance: 2) == 3)
+
+        // Single-pass snippet expansion: expanding "my info" to text containing "work email" must NOT
+        // trigger a second expansion of "work email".
+        let snippets: [String: String] = [
+            "my info": "contact work email",
+            "work email": "boss@example.com",
+        ]
+        let expanded = LocalCleanupPromptBuilder.expandUnexpandedSnippets(
+            in: "Please share my info today.",
+            snippets: snippets
+        )
+        #expect(expanded == "Please share contact work email today.")
+    }
+
+    @Test("LocalCleanupTokenizer rejects corrupt binary headers safely and splitLongTranscript preserves emails/decimals")
+    func tokenizerHeaderValidationAndSentenceSplitting() throws {
+        let (tok, binURL, cleanupURLs) = try makeMinimalByteLevelTokenizer()
+        defer {
+            for url in cleanupURLs {
+                try? FileManager.default.removeItem(at: url)
+            }
+        }
+        let validData = try Data(contentsOf: binURL)
+
+        func writeMutated(_ mutate: (inout Data) -> Void) throws -> URL {
+            var copy = validData
+            mutate(&copy)
+            let url = FileManager.default.temporaryDirectory
+                .appendingPathComponent("tok-corrupt-\(UUID().uuidString).bin")
+            try copy.write(to: url)
+            return url
+        }
+
+        // 1. Huge addedTokenCount exceeding file size must fail cleanly before reserveCapacity.
+        let oomURL = try writeMutated { data in
+            var huge = UInt32(100_000_000).littleEndian
+            withUnsafeBytes(of: &huge) { data.replaceSubrange(28..<32, with: $0) }
+        }
+        defer { try? FileManager.default.removeItem(at: oomURL) }
+        #expect(throws: LocalCleanupTokenizer.TokenizerError.self) {
+            _ = try LocalCleanupTokenizer(binaryCacheURL: oomURL)
+        }
+
+        // 2. UInt64 offset overflow (> Int.max) must throw invalidBinaryCache instead of trapping.
+        let overflowURL = try writeMutated { data in
+            var hugeOffset = UInt64.max.littleEndian
+            withUnsafeBytes(of: &hugeOffset) { data.replaceSubrange(40..<48, with: $0) }
+        }
+        defer { try? FileManager.default.removeItem(at: overflowURL) }
+        #expect(throws: LocalCleanupTokenizer.TokenizerError.self) {
+            _ = try LocalCleanupTokenizer(binaryCacheURL: overflowURL)
+        }
+
+        // 3. Unaligned vocabHashOffset (not 4-byte aligned) must throw invalidBinaryCache.
+        let unalignedURL = try writeMutated { data in
+            var badOffset = UInt64(97).littleEndian
+            withUnsafeBytes(of: &badOffset) { data.replaceSubrange(40..<48, with: $0) }
+        }
+        defer { try? FileManager.default.removeItem(at: unalignedURL) }
+        #expect(throws: LocalCleanupTokenizer.TokenizerError.self) {
+            _ = try LocalCleanupTokenizer(binaryCacheURL: unalignedURL)
+        }
+
+        // 4. splitLongTranscript keeps emails, decimals, versions, and URLs intact across chunks.
+        let transcript = "Send $2.50 to shamirwehbe@gmail.com on iOS 27.2. Check pinecrestlabs.io/docs right now! Are we ready?"
+        let chunks = LocalCleanupRuntime.splitLongTranscript(
+            transcript,
+            tokenizer: tok,
+            maxTokensPerChunk: 55
+        )
+        #expect(chunks.count >= 2)
+        let rejoined = chunks.joined(separator: " ")
+        #expect(rejoined == transcript)
+        #expect(chunks.contains(where: { $0.contains("shamirwehbe@gmail.com") }))
+        #expect(chunks.contains(where: { $0.contains("$2.50") }))
+        #expect(chunks.contains(where: { $0.contains("27.2") }))
+        #expect(chunks.contains(where: { $0.contains("pinecrestlabs.io/docs") }))
+    }
+
+    @Test("LocalCleanupInstaller.removeLegacyVersions preserves custom release partial archives")
+    func legacyVersionCleanupPreservesCustomPartial() throws {
+        let fm = FileManager.default
+        let tempRoot = fm.temporaryDirectory.appendingPathComponent("local-cleanup-custom-partial-\(UUID().uuidString)", isDirectory: true)
+        defer { try? fm.removeItem(at: tempRoot) }
+        try fm.createDirectory(at: tempRoot, withIntermediateDirectories: true)
+
+        let customPartial = tempRoot.appendingPathComponent("CustomLocal-v4.zip.partial")
+        let oldPartial = tempRoot.appendingPathComponent("ClearDictationLocal-v2-mixed84-fast.zip.partial")
+        try Data("keep".utf8).write(to: customPartial)
+        try Data("drop".utf8).write(to: oldPartial)
+
+        LocalCleanupInstaller.removeLegacyVersions(in: tempRoot, keepingPartialNamed: "CustomLocal-v4.zip.partial")
+        #expect(fm.fileExists(atPath: customPartial.path))
+        #expect(!fm.fileExists(atPath: oldPartial.path))
+    }
+
     // MARK: - Helpers
+
+    private func makeMinimalByteLevelTokenizer() throws -> (LocalCleanupTokenizer, URL, [URL]) {
+        var bs: [Int] = []
+        bs.append(contentsOf: 33...126)
+        bs.append(contentsOf: 161...172)
+        bs.append(contentsOf: 174...255)
+        var cs = bs
+        var extra = 0
+        for b in 0..<256 where !bs.contains(b) {
+            bs.append(b)
+            cs.append(256 + extra)
+            extra += 1
+        }
+        var vocab: [String: Int] = [:]
+        for (b, c) in zip(bs, cs) {
+            vocab[String(UnicodeScalar(c)!)] = b
+        }
+        let payload: [String: Any] = [
+            "model": [
+                "vocab": vocab,
+                "merges": [] as [String],
+            ],
+            "added_tokens": [] as [[String: Any]],
+        ]
+        let jsonData = try JSONSerialization.data(withJSONObject: payload)
+        let jsonURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("tok-min-\(UUID().uuidString).json")
+        let binURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("tok-min-\(UUID().uuidString).bin")
+        try jsonData.write(to: jsonURL)
+        try LocalCleanupTokenizer.buildBinaryCache(fromJSONURL: jsonURL, to: binURL)
+        let tok = try LocalCleanupTokenizer(binaryCacheURL: binURL)
+        return (tok, binURL, [jsonURL, binURL])
+    }
 
     private func makeAudibleWAV() throws -> URL {
         let url = FileManager.default.temporaryDirectory
