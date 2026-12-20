@@ -9,6 +9,7 @@ struct OnboardingSheetView: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.openURL) private var openURL
     @State private var localModels = CohereNanoDownloadManager.shared
+    @State private var localCleanup = LocalCleanupDownloadManager.shared
 
     private var showsCohereSpeechStep: Bool {
         !viewModel.config.provider.usesDirectAudio
@@ -16,7 +17,8 @@ struct OnboardingSheetView: View {
     }
 
     private var needsKeyboardOptimization: Bool {
-        showsCohereSpeechStep && localModels.needsKeyboardOptimization
+        (showsCohereSpeechStep && localModels.needsKeyboardOptimization)
+            || (viewModel.config.provider == .localCleanup && localCleanup.needsKeyboardOptimization)
     }
 
     var body: some View {
@@ -111,6 +113,7 @@ struct OnboardingSheetView: View {
         .onAppear {
             viewModel.refreshLiveState()
             localModels.refreshStatus()
+            localCleanup.refreshStatus()
         }
     }
 
@@ -126,6 +129,9 @@ struct OnboardingSheetView: View {
     }
 
     private var cleanupStepSubtitle: String {
+        if viewModel.config.provider == .localCleanup {
+            return "Download Clear Local in Settings for offline English cleanup, or switch providers."
+        }
         if viewModel.config.provider == .chatGPT {
             return "Connect your ChatGPT plan in Settings, or choose another provider."
         }

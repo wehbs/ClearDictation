@@ -19,6 +19,7 @@ public struct DictationPipeline: Sendable {
     public typealias LocalTranscriber = @Sendable (URL, DictationConfig) async throws -> String
     public typealias LocalTranscriberWithEngine = @Sendable (URL, DictationConfig) async throws -> LocalTranscriptionOutput
     public typealias LocalCleaner = @Sendable (String, DictationConfig) async throws -> String
+    public typealias LocalCleanupCleaner = @Sendable (String, DictationConfig) async throws -> String
     public typealias PrivateCloudCleaner = @Sendable (String, DictationConfig) async throws -> String
     public typealias OpenAICleaner = @Sendable (String, DictationConfig) async throws -> (text: String, cachedTokens: Int?)
     public typealias OpenAIAudioTranscriber = @Sendable (URL, DictationConfig) async throws -> (text: String, cachedTokens: Int?)
@@ -45,6 +46,19 @@ public struct DictationPipeline: Sendable {
                 config: config,
                 cursorContext: cursorContext
             )
+        case .localCleanup:
+            if LocalCleanupPromptBuilder.shouldBypassForNonEnglish(
+                transcript: trimmedTranscript,
+                languageCode: config.language
+            ) {
+                return (text: trimmedTranscript, cachedTokens: nil)
+            }
+            let cleaned = try await LocalCleanupRuntimeCache.shared.clean(
+                rawTranscript: trimmedTranscript,
+                config: config,
+                cursorContext: cursorContext
+            )
+            return (text: cleaned, cachedTokens: nil)
         case .appleIntelligence:
             let cleaned = try await AppleOnDeviceCleaner.clean(
                 trimmedTranscript,
@@ -81,6 +95,9 @@ public struct DictationPipeline: Sendable {
         localTranscriber: LocalTranscriber? = nil,
         localTranscriberWithEngine: LocalTranscriberWithEngine? = nil,
         localCleaner: LocalCleaner? = nil,
+        localCleanupCleaner: LocalCleanupCleaner? = nil,
+        beforeLocalCleanupLoad: (@Sendable () async -> Void)? = nil,
+        onLocalCleanupLoadingChanged: (@Sendable (Bool) -> Void)? = nil,
         privateCloudCleaner: PrivateCloudCleaner? = nil,
         openAICleaner: OpenAICleaner? = nil,
         openAIAudioTranscriber: OpenAIAudioTranscriber? = nil,
@@ -173,6 +190,9 @@ public struct DictationPipeline: Sendable {
                         transcriptionMs: transcriptionMs,
                         onStage: onStage,
                         localCleaner: localCleaner,
+                        localCleanupCleaner: localCleanupCleaner,
+                        beforeLocalCleanupLoad: beforeLocalCleanupLoad,
+                        onLocalCleanupLoadingChanged: onLocalCleanupLoadingChanged,
                         fallbackReason: .offline,
                         fallbackDetail: "No internet connection.",
                         attemptedCloudMs: nil
@@ -196,6 +216,9 @@ public struct DictationPipeline: Sendable {
                         transcriptionMs: transcriptionMs,
                         onStage: onStage,
                         localCleaner: localCleaner,
+                        localCleanupCleaner: localCleanupCleaner,
+                        beforeLocalCleanupLoad: beforeLocalCleanupLoad,
+                        onLocalCleanupLoadingChanged: onLocalCleanupLoadingChanged,
                         fallbackReason: .quotaLimitReached,
                         fallbackDetail: detail,
                         attemptedCloudMs: nil
@@ -209,6 +232,9 @@ public struct DictationPipeline: Sendable {
                         transcriptionMs: transcriptionMs,
                         onStage: onStage,
                         localCleaner: localCleaner,
+                        localCleanupCleaner: localCleanupCleaner,
+                        beforeLocalCleanupLoad: beforeLocalCleanupLoad,
+                        onLocalCleanupLoadingChanged: onLocalCleanupLoadingChanged,
                         fallbackReason: .unavailable,
                         fallbackDetail: pccAvailability.shortStatus,
                         attemptedCloudMs: nil
@@ -223,6 +249,9 @@ public struct DictationPipeline: Sendable {
                             transcriptionMs: transcriptionMs,
                             onStage: onStage,
                             localCleaner: localCleaner,
+                            localCleanupCleaner: localCleanupCleaner,
+                            beforeLocalCleanupLoad: beforeLocalCleanupLoad,
+                            onLocalCleanupLoadingChanged: onLocalCleanupLoadingChanged,
                             fallbackReason: .unavailable,
                             fallbackDetail: AppleOnDeviceAvailability.appleIntelligenceNotEnabled.shortStatus,
                             attemptedCloudMs: nil
@@ -290,6 +319,9 @@ public struct DictationPipeline: Sendable {
                         transcriptionMs: transcriptionMs,
                         onStage: onStage,
                         localCleaner: localCleaner,
+                        localCleanupCleaner: localCleanupCleaner,
+                        beforeLocalCleanupLoad: beforeLocalCleanupLoad,
+                        onLocalCleanupLoadingChanged: onLocalCleanupLoadingChanged,
                         fallbackReason: .emptyResponse,
                         fallbackDetail: "Private Cloud returned empty text.",
                         attemptedCloudMs: cloudElapsedMs
@@ -310,9 +342,8 @@ public struct DictationPipeline: Sendable {
             } catch let error as ApplePrivateCloudCleanupError {
                 // Any Private Cloud unavailability (ineligible device, Apple Intelligence off,
                 // quota reached, offline, guardrail refusal, or transient error) falls back cleanly
-                // instead of discarding the user's dictated speech. When PCC's stricter server-side
-                // guardrail refuses benign dictation, automatically retry with Apple On-Device
-                // (`.permissiveContentTransformations`) when available even if offline fallback is off.
+                // instead of discarding the user's dictated speech. When PCC's server-side guardrail
+                // refuses benign dictation, automatically retry with Clear Local when installed.
                 let cloudElapsedMs = millisecondsElapsed(since: cleanupStart)
                 let shouldReset = partialGate.withLock { state -> Bool in
                     state.closed = true
@@ -329,10 +360,205 @@ public struct DictationPipeline: Sendable {
                     transcriptionMs: transcriptionMs,
                     onStage: onStage,
                     localCleaner: localCleaner,
+                    localCleanupCleaner: localCleanupCleaner,
+                    beforeLocalCleanupLoad: beforeLocalCleanupLoad,
+                    onLocalCleanupLoadingChanged: onLocalCleanupLoadingChanged,
                     allowOnDeviceForGuardrail: error.isGuardrailRefusal,
                     fallbackReason: error.fallbackReason,
                     fallbackDetail: error.fallbackDetail,
                     attemptedCloudMs: cloudElapsedMs
+                )
+            }
+
+        case .localCleanup:
+            if LocalCleanupPromptBuilder.shouldBypassForNonEnglish(
+                transcript: trimmedRaw,
+                languageCode: config.language
+            ) {
+                return DictationResult(
+                    rawTranscript: trimmedRaw,
+                    cleanedText: trimmedRaw,
+                    transcriptionEngine: actualEngine,
+                    transcriptionMs: transcriptionMs,
+                    cleanupMs: 0,
+                    cachedInputTokens: nil,
+                    usedOfflineFallback: false,
+                    cleanupOutcome: .off,
+                    fallbackReason: nil,
+                    attemptedCloudMs: nil
+                )
+            }
+            if localCleanupCleaner == nil {
+                if !LocalCleanupModelStore.isKeyboardEligible() {
+                    return DictationResult(
+                        rawTranscript: trimmedRaw,
+                        cleanedText: trimmedRaw,
+                        transcriptionEngine: actualEngine,
+                        transcriptionMs: transcriptionMs,
+                        cleanupMs: 0,
+                        cachedInputTokens: nil,
+                        usedOfflineFallback: true,
+                        cleanupOutcome: .rawFallback,
+                        fallbackReason: .unavailable,
+                        fallbackDetail: LocalCleanupRuntimeError.hardwareUnsupported.localizedDescription,
+                        attemptedCloudMs: nil
+                    )
+                }
+                if LocalCleanupModelStore.makeLoadGuard().lastLoadWasInterrupted {
+                    return DictationResult(
+                        rawTranscript: trimmedRaw,
+                        cleanedText: trimmedRaw,
+                        transcriptionEngine: actualEngine,
+                        transcriptionMs: transcriptionMs,
+                        cleanupMs: 0,
+                        cachedInputTokens: nil,
+                        usedOfflineFallback: true,
+                        cleanupOutcome: .rawFallback,
+                        fallbackReason: .unavailable,
+                        fallbackDetail: LocalCleanupRuntimeError.keyboardLoadPaused.localizedDescription,
+                        attemptedCloudMs: nil
+                    )
+                }
+                guard let installed = LocalCleanupModelStore.installed() else {
+                    return DictationResult(
+                        rawTranscript: trimmedRaw,
+                        cleanedText: trimmedRaw,
+                        transcriptionEngine: actualEngine,
+                        transcriptionMs: transcriptionMs,
+                        cleanupMs: 0,
+                        cachedInputTokens: nil,
+                        usedOfflineFallback: true,
+                        cleanupOutcome: .rawFallback,
+                        fallbackReason: .unavailable,
+                        fallbackDetail: LocalCleanupRuntimeError.modelNotInstalled.localizedDescription,
+                        attemptedCloudMs: nil
+                    )
+                }
+                let preMem = CohereNanoModelStore.KeyboardMemorySnapshot.current()
+                let isColdCompile = !LocalCleanupModelStore.isKeyboardRuntimeWarmed(for: installed.marker)
+                if !(preMem.footprint == 0 && preMem.available == 0),
+                   isColdCompile || preMem.available < LocalCleanupModelStore.minimumKeyboardCoResidentHeadroom {
+                    await CohereNanoBatchRuntimeCache.shared.evictNow()
+                    await beforeLocalCleanupLoad?()
+                }
+            }
+            onStage?(.cleaningUp)
+            let cleanupStart = ContinuousClock.now
+            struct LocalCleanupStreamGate: Sendable {
+                var closed = false
+                var emitted = false
+            }
+            let partialGate = OSAllocatedUnfairLock(initialState: LocalCleanupStreamGate())
+            do {
+                let cleanedText: String
+                if let localCleanupCleaner {
+                    cleanedText = try await localCleanupCleaner(trimmedRaw, config)
+                } else {
+                    let partialForwarder: (@Sendable (String) -> Void)? = if let onPartialCleanup {
+                        { partial in
+                            let shouldForward = partialGate.withLock { state -> Bool in
+                                guard !state.closed else { return false }
+                                state.emitted = true
+                                return true
+                            }
+                            if shouldForward {
+                                onPartialCleanup(partial)
+                            }
+                        }
+                    } else {
+                        nil
+                    }
+                    let work = Task.detached(priority: .userInitiated) {
+                        try await LocalCleanupRuntimeCache.shared.clean(
+                            rawTranscript: trimmedRaw,
+                            config: config,
+                            cursorContext: cursorContext,
+                            onPartialText: partialForwarder,
+                            onModelLoadStateChanged: onLocalCleanupLoadingChanged
+                        )
+                    }
+                    cleanedText = try await withTaskCancellationHandler {
+                        try await work.value
+                    } onCancel: {
+                        work.cancel()
+                    }
+                }
+                let finalCleaned = cleanedText.trimmingCharacters(in: .whitespacesAndNewlines)
+                let cleanupMs = millisecondsElapsed(since: cleanupStart)
+                let isEmpty = finalCleaned.isEmpty
+                if isEmpty {
+                    let shouldReset = partialGate.withLock { state -> Bool in
+                        state.closed = true
+                        return state.emitted || onPartialCleanup != nil
+                    }
+                    if shouldReset {
+                        onStreamingReset?()
+                    }
+                }
+                return DictationResult(
+                    rawTranscript: trimmedRaw,
+                    cleanedText: isEmpty ? trimmedRaw : finalCleaned,
+                    transcriptionEngine: actualEngine,
+                    transcriptionMs: transcriptionMs,
+                    cleanupMs: cleanupMs,
+                    cachedInputTokens: nil,
+                    usedOfflineFallback: isEmpty,
+                    cleanupOutcome: isEmpty ? .rawFallback : .cleaned,
+                    fallbackReason: isEmpty ? .emptyResponse : nil,
+                    fallbackDetail: isEmpty ? "Clear Local returned empty text." : nil,
+                    attemptedCloudMs: nil
+                )
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch let error as LocalCleanupRuntimeError {
+                let shouldReset = partialGate.withLock { state -> Bool in
+                    state.closed = true
+                    return state.emitted || onPartialCleanup != nil
+                }
+                if shouldReset {
+                    onStreamingReset?()
+                }
+                let reason: CleanupFallbackReason
+                switch error {
+                case .modelNotInstalled, .hardwareUnsupported, .keyboardLoadPaused, .lowMemoryHeadroom, .neuralEngineUnavailable:
+                    reason = .unavailable
+                case .invalidResourceSize, .invalidTokenizer, .invalidModelShape, .nonFiniteLogits, .missingOutput:
+                    reason = .error
+                }
+                return DictationResult(
+                    rawTranscript: trimmedRaw,
+                    cleanedText: trimmedRaw,
+                    transcriptionEngine: actualEngine,
+                    transcriptionMs: transcriptionMs,
+                    cleanupMs: millisecondsElapsed(since: cleanupStart),
+                    cachedInputTokens: nil,
+                    usedOfflineFallback: true,
+                    cleanupOutcome: .rawFallback,
+                    fallbackReason: reason,
+                    fallbackDetail: Self.normalizedFallbackDetail(error.localizedDescription),
+                    attemptedCloudMs: nil
+                )
+            } catch {
+                let shouldReset = partialGate.withLock { state -> Bool in
+                    state.closed = true
+                    return state.emitted || onPartialCleanup != nil
+                }
+                if shouldReset {
+                    onStreamingReset?()
+                }
+                Self.logger.error("local-cleanup failed: \(error.localizedDescription, privacy: .public)")
+                return DictationResult(
+                    rawTranscript: trimmedRaw,
+                    cleanedText: trimmedRaw,
+                    transcriptionEngine: actualEngine,
+                    transcriptionMs: transcriptionMs,
+                    cleanupMs: millisecondsElapsed(since: cleanupStart),
+                    cachedInputTokens: nil,
+                    usedOfflineFallback: true,
+                    cleanupOutcome: .rawFallback,
+                    fallbackReason: .error,
+                    fallbackDetail: Self.normalizedFallbackDetail(error.localizedDescription),
+                    attemptedCloudMs: nil
                 )
             }
 
@@ -387,7 +613,6 @@ public struct DictationPipeline: Sendable {
             } catch let error as AppleOnDeviceCleanupError {
                 switch error {
                 case .recoverableFallback:
-                    // Guardrail refusal or context overflow: preserve the user's dictated text.
                     return DictationResult(
                         rawTranscript: trimmedRaw,
                         cleanedText: trimmedRaw,
@@ -402,8 +627,6 @@ public struct DictationPipeline: Sendable {
                         attemptedCloudMs: nil
                     )
                 case .unavailable:
-                    // Non-Apple-Intelligence hardware, Apple Intelligence off, or model downloading:
-                    // keep dictation working seamlessly with the raw local transcript.
                     return DictationResult(
                         rawTranscript: trimmedRaw,
                         cleanedText: trimmedRaw,
@@ -437,6 +660,9 @@ public struct DictationPipeline: Sendable {
                         transcriptionMs: transcriptionMs,
                         onStage: onStage,
                         localCleaner: localCleaner,
+                        localCleanupCleaner: localCleanupCleaner,
+                        beforeLocalCleanupLoad: beforeLocalCleanupLoad,
+                        onLocalCleanupLoadingChanged: onLocalCleanupLoadingChanged,
                         fallbackReason: .offline,
                         fallbackDetail: "No internet connection.",
                         attemptedCloudMs: nil
@@ -499,6 +725,9 @@ public struct DictationPipeline: Sendable {
                         transcriptionMs: transcriptionMs,
                         onStage: onStage,
                         localCleaner: localCleaner,
+                        localCleanupCleaner: localCleanupCleaner,
+                        beforeLocalCleanupLoad: beforeLocalCleanupLoad,
+                        onLocalCleanupLoadingChanged: onLocalCleanupLoadingChanged,
                         fallbackReason: .emptyResponse,
                         fallbackDetail: "OpenAI returned empty text.",
                         attemptedCloudMs: cloudElapsedMs
@@ -544,6 +773,9 @@ public struct DictationPipeline: Sendable {
                     transcriptionMs: transcriptionMs,
                     onStage: onStage,
                     localCleaner: localCleaner,
+                    localCleanupCleaner: localCleanupCleaner,
+                    beforeLocalCleanupLoad: beforeLocalCleanupLoad,
+                    onLocalCleanupLoadingChanged: onLocalCleanupLoadingChanged,
                     fallbackReason: openAIError.fallbackReason,
                     fallbackDetail: openAIError.fallbackDetail,
                     attemptedCloudMs: cloudElapsedMs
@@ -565,6 +797,9 @@ public struct DictationPipeline: Sendable {
                     transcriptionMs: transcriptionMs,
                     onStage: onStage,
                     localCleaner: localCleaner,
+                    localCleanupCleaner: localCleanupCleaner,
+                    beforeLocalCleanupLoad: beforeLocalCleanupLoad,
+                    onLocalCleanupLoadingChanged: onLocalCleanupLoadingChanged,
                     fallbackReason: .error,
                     fallbackDetail: error.localizedDescription,
                     attemptedCloudMs: cloudElapsedMs
@@ -599,6 +834,9 @@ public struct DictationPipeline: Sendable {
         transcriptionMs: Int,
         onStage: (@Sendable (PipelineStage) -> Void)?,
         localCleaner: LocalCleaner?,
+        localCleanupCleaner: LocalCleanupCleaner? = nil,
+        beforeLocalCleanupLoad: (@Sendable () async -> Void)? = nil,
+        onLocalCleanupLoadingChanged: (@Sendable (Bool) -> Void)? = nil,
         allowOnDeviceForGuardrail: Bool = false,
         fallbackReason: CleanupFallbackReason,
         fallbackDetail: String? = nil,
@@ -606,29 +844,52 @@ public struct DictationPipeline: Sendable {
     ) async throws -> DictationResult {
         try Task.checkCancellation()
 
-        var secondaryFailureNote: String?
+        var secondaryFailureNotes: [String] = []
 
         if config.fallbackToAppleOnDeviceCleanup || allowOnDeviceForGuardrail {
-            let cleanerClosure: LocalCleaner?
-            if let localCleaner {
-                cleanerClosure = localCleaner
-            } else {
-                let localAvailability = AppleOnDeviceCleaner.availability()
-                if localAvailability.isAvailable {
-                    cleanerClosure = { transcript, cfg in
-                        try await AppleOnDeviceCleaner.clean(transcript, config: cfg, cursorContext: cursorContext)
-                    }
-                } else {
-                    cleanerClosure = nil
-                    secondaryFailureNote = "On-device fallback unavailable (\(localAvailability.shortStatus))."
+            // 1. Prefer Clear Local (custom QAT contextual model) when available for English.
+            let clearLocalClosure: LocalCleaner?
+            if let localCleanupCleaner {
+                clearLocalClosure = localCleanupCleaner
+            } else if localCleaner != nil {
+                // Unit tests injecting only `localCleaner` explicitly target Apple On-Device fallback.
+                clearLocalClosure = nil
+            } else if LocalCleanupPromptBuilder.shouldBypassForNonEnglish(
+                transcript: rawTranscript,
+                languageCode: config.language
+            ) {
+                clearLocalClosure = nil
+            } else if !LocalCleanupModelStore.isKeyboardEligible() {
+                clearLocalClosure = nil
+            } else if LocalCleanupModelStore.makeLoadGuard().lastLoadWasInterrupted {
+                clearLocalClosure = nil
+                secondaryFailureNotes.append("Clear Local fallback unavailable (\(LocalCleanupRuntimeError.keyboardLoadPaused.localizedDescription)).")
+            } else if let installed = LocalCleanupModelStore.installed() {
+                let preMem = CohereNanoModelStore.KeyboardMemorySnapshot.current()
+                let isColdCompile = !LocalCleanupModelStore.isKeyboardRuntimeWarmed(for: installed.marker)
+                if !(preMem.footprint == 0 && preMem.available == 0),
+                   isColdCompile || preMem.available < LocalCleanupModelStore.minimumKeyboardCoResidentHeadroom {
+                    await CohereNanoBatchRuntimeCache.shared.evictNow()
+                    await beforeLocalCleanupLoad?()
                 }
+                clearLocalClosure = { transcript, cfg in
+                    try await LocalCleanupRuntimeCache.shared.clean(
+                        rawTranscript: transcript,
+                        config: cfg,
+                        cursorContext: cursorContext,
+                        installed: installed,
+                        onModelLoadStateChanged: onLocalCleanupLoadingChanged
+                    )
+                }
+            } else {
+                clearLocalClosure = nil
             }
 
-            if let cleanerClosure {
+            if let clearLocalClosure {
                 onStage?(.cleaningUp)
                 let cleanupStart = ContinuousClock.now
                 do {
-                    let cleaned = try await cleanerClosure(rawTranscript, config)
+                    let cleaned = try await clearLocalClosure(rawTranscript, config)
                     let trimmed = cleaned.trimmingCharacters(in: .whitespacesAndNewlines)
                     if !trimmed.isEmpty {
                         return DictationResult(
@@ -640,23 +901,76 @@ public struct DictationPipeline: Sendable {
                             cachedInputTokens: nil,
                             usedOfflineFallback: true,
                             cleanupOutcome: .onDeviceFallback,
+                            fallbackProvider: .localCleanup,
                             fallbackReason: fallbackReason,
                             fallbackDetail: Self.normalizedFallbackDetail(fallbackDetail),
                             attemptedCloudMs: attemptedCloudMs
                         )
                     }
-                    secondaryFailureNote = "On-device fallback returned empty text."
+                    secondaryFailureNotes.append("Clear Local fallback returned empty text.")
+                } catch is CancellationError {
+                    throw CancellationError()
+                } catch {
+                    secondaryFailureNotes.append("Clear Local fallback failed (\(error.localizedDescription)).")
+                }
+            }
+
+            // 2. Fall back to Apple On-Device (`SystemLanguageModel`) if Clear Local wasn't used
+            //    (e.g., not downloaded, Spanish dictation, or Clear Local failed).
+            let appleLocalClosure: LocalCleaner?
+            if let localCleaner {
+                appleLocalClosure = localCleaner
+            } else if localCleanupCleaner != nil {
+                appleLocalClosure = nil
+            } else {
+                let localAvailability = AppleOnDeviceCleaner.availability()
+                if localAvailability.isAvailable {
+                    appleLocalClosure = { transcript, cfg in
+                        try await AppleOnDeviceCleaner.clean(transcript, config: cfg, cursorContext: cursorContext)
+                    }
+                } else {
+                    appleLocalClosure = nil
+                    if secondaryFailureNotes.isEmpty {
+                        secondaryFailureNotes.append("On-device fallback unavailable (\(localAvailability.shortStatus)).")
+                    }
+                }
+            }
+
+            if let appleLocalClosure {
+                onStage?(.cleaningUp)
+                let cleanupStart = ContinuousClock.now
+                do {
+                    let cleaned = try await appleLocalClosure(rawTranscript, config)
+                    let trimmed = cleaned.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !trimmed.isEmpty {
+                        return DictationResult(
+                            rawTranscript: rawTranscript,
+                            cleanedText: trimmed,
+                            transcriptionEngine: transcriptionEngine,
+                            transcriptionMs: transcriptionMs,
+                            cleanupMs: millisecondsElapsed(since: cleanupStart),
+                            cachedInputTokens: nil,
+                            usedOfflineFallback: true,
+                            cleanupOutcome: .onDeviceFallback,
+                            fallbackProvider: .appleIntelligence,
+                            fallbackReason: fallbackReason,
+                            fallbackDetail: Self.normalizedFallbackDetail(fallbackDetail),
+                            attemptedCloudMs: attemptedCloudMs
+                        )
+                    }
+                    secondaryFailureNotes.append("On-device fallback returned empty text.")
                 } catch is CancellationError {
                     throw CancellationError()
                 } catch let onDeviceError as AppleOnDeviceCleanupError {
-                    secondaryFailureNote = "On-device fallback failed (\(onDeviceError.fallbackDetail))."
+                    secondaryFailureNotes.append("On-device fallback failed (\(onDeviceError.fallbackDetail)).")
                 } catch {
-                    secondaryFailureNote = "On-device fallback failed (\(error.localizedDescription))."
+                    secondaryFailureNotes.append("On-device fallback failed (\(error.localizedDescription)).")
                 }
             }
         }
 
         try Task.checkCancellation()
+        let secondaryFailureNote = secondaryFailureNotes.isEmpty ? nil : secondaryFailureNotes.joined(separator: " ")
         return DictationResult(
             rawTranscript: rawTranscript,
             cleanedText: rawTranscript,
@@ -703,11 +1017,12 @@ public struct DictationPipeline: Sendable {
         }
     }
 
-    /// Releases any cached batch `CohereNanoRuntime` held by `DictationPipeline.defaultLocalTranscribe`
-    /// (e.g. on memory warnings).
+    /// Releases any cached batch `CohereNanoRuntime` and `LocalCleanupRuntime` instances
+    /// held by `DictationPipeline` (e.g. on memory warnings or keyboard teardown).
     public static func releaseCachedBatchRuntime() {
         Task {
             await CohereNanoBatchRuntimeCache.shared.evictNow()
+            await LocalCleanupRuntimeCache.shared.evictNow()
         }
     }
 

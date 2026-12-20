@@ -89,12 +89,25 @@ final class KeyboardLocalSTTRunner {
     var isLoadingCohereNano: Bool { loadState.isLoading }
     var cohereLoadStartedAt: Date? { loadState.startedAt }
     var isColdCompilingCohereNano: Bool { loadState.isLoading && loadState.isColdCompile }
-    var onLoadStateChanged: (@MainActor (LoadState) -> Void)?
+    private var loadStateObservers: [UUID: @MainActor (LoadState) -> Void] = [:]
+
+    @discardableResult
+    func addLoadStateObserver(_ observer: @escaping @MainActor (LoadState) -> Void) -> UUID {
+        let id = UUID()
+        loadStateObservers[id] = observer
+        return id
+    }
+
+    func removeLoadStateObserver(_ id: UUID) {
+        loadStateObservers.removeValue(forKey: id)
+    }
 
     private func updateLoadState(_ next: LoadState) {
         guard loadState != next else { return }
         loadState = next
-        onLoadStateChanged?(next)
+        for observer in loadStateObservers.values {
+            observer(next)
+        }
     }
 
     /// True when the keyboard is eligible to load Cohere Nano right now and expects a cold E5RT
@@ -120,7 +133,11 @@ final class KeyboardLocalSTTRunner {
         return CohereNanoModelStore.allowsKeyboardModelLoad()
     }
 
-    func warmUpIfNeeded(for engine: TranscriptionEngine, isUserInitiated: Bool = false) {
+    func warmUpIfNeeded(
+        for engine: TranscriptionEngine,
+        isUserInitiated: Bool = false,
+        releaseAfterColdWarmup: Bool = false
+    ) {
         noteLaunchOnce()
         guard engine == .cohereNano else {
             cancelLoadAndRelease()
@@ -193,6 +210,7 @@ final class KeyboardLocalSTTRunner {
             case notInstalled
             case lowMemory
             case notOnNeuralEngine
+            case warmedOnDisk
             case loaded(CohereNanoRuntime)
         }
 
@@ -263,18 +281,20 @@ final class KeyboardLocalSTTRunner {
             finishedOK = true
             CohereNanoModelStore.markKeyboardRuntimeWarmed()
             guardCopy.recordDiagnostic("Ready (\(after.footprint >> 20) MB used, \(after.available >> 20) MB free, \(after.neural >> 20) MB ANE)")
+            if isColdCompile && releaseAfterColdWarmup {
+                // Stage 2 (Clear Local) is queued immediately next in the 2-stage warmup sequence:
+                // release Cohere Nano's runtime right here on the worker thread so its Core ML
+                // allocations begin reclaiming before Stage 2 measures Jetsam headroom.
+                runtime = nil
+                return .warmedOnDisk
+            }
             return .loaded(readyRuntime)
         }
         lastLoadWorkTask = Task { _ = try? await work.value }
 
         loadTask = Task { [weak self] in
-            defer {
-                if let self, self.loadGeneration == activeGen {
-                    self.loadTask = nil
-                    self.updateLoadState(.idle)
-                    self.resumeAllLoadWaiters()
-                }
-            }
+            // Execute load & outcome consumption in an inner scope so any `CohereNanoRuntime`
+            // held inside `outcome` is released BEFORE notifying observers of `.idle`.
             do {
                 let outcome = try await withTaskCancellationHandler {
                     try await work.value
@@ -286,47 +306,88 @@ final class KeyboardLocalSTTRunner {
                 switch outcome {
                 case .notInstalled:
                     self.lastLoadError = .modelNotInstalled
-                    return
                 case .lowMemory:
                     self.lastLoadError = .lowMemoryHeadroom
-                    return
                 case .notOnNeuralEngine:
                     self.setAsideInProcess = true
                     self.lastLoadError = .neuralEngineUnavailable
                     Self.logger.notice("cohere-nano: model did not land on Neural Engine")
-                    return
-                case .loaded(let readyRuntime):
-                    guard !Task.isCancelled else { return }
-                    let finalMem = CohereNanoModelStore.KeyboardMemorySnapshot.current()
-                    let warnedDuringLoad = self.lastMemoryWarningAt.map { $0 >= startedAt } ?? false
-                    if warnedDuringLoad,
-                       !Self.canRetainRuntimeAfterMemoryWarning(snapshot: finalMem) {
-                        // Cold E5RT compilation already wrote its on-disk cache and marked warmed,
-                        // but live RAM is still tight after the warning: release the runtime now so
-                        // the next user dictation does a fast warm load once memory settles.
-                        self.cachedRuntime = nil
-                        self.lastLoadError = nil
-                        Self.logger.notice(
-                            "cohere-nano: E5RT warmed on disk; releasing runtime after memory warning (footprint=\(finalMem.footprint >> 20, privacy: .public)MB avail=\(finalMem.available >> 20, privacy: .public)MB)"
-                        )
-                        return
-                    }
+                case .warmedOnDisk:
+                    self.cachedRuntime = nil
                     self.lastLoadError = nil
-                    self.cachedRuntime = readyRuntime
+                    let finalMem = CohereNanoModelStore.KeyboardMemorySnapshot.current()
                     let elapsed = Date().timeIntervalSince(startedAt)
                     Self.logger.notice(
-                        "cohere-nano: ready in \(elapsed, format: .fixed(precision: 2), privacy: .public)s (footprint=\(finalMem.footprint >> 20, privacy: .public)MB avail=\(finalMem.available >> 20, privacy: .public)MB neural=\(finalMem.neural >> 20, privacy: .public)MB)"
+                        "cohere-nano: cold E5RT warmed on disk in \(elapsed, format: .fixed(precision: 2), privacy: .public)s; yielded runtime for Clear Local (footprint=\(finalMem.footprint >> 20, privacy: .public)MB avail=\(finalMem.available >> 20, privacy: .public)MB)"
                     )
+                case .loaded(let readyRuntime):
+                    if !Task.isCancelled {
+                        let finalMem = CohereNanoModelStore.KeyboardMemorySnapshot.current()
+                        let warnedDuringLoad = self.lastMemoryWarningAt.map { $0 >= startedAt } ?? false
+                        if warnedDuringLoad,
+                           !Self.canRetainRuntimeAfterMemoryWarning(snapshot: finalMem) {
+                            // Cold E5RT compilation already wrote its on-disk cache and marked warmed,
+                            // but live RAM is still tight after the warning: release the runtime now so
+                            // the next user dictation does a fast warm load once memory settles.
+                            self.cachedRuntime = nil
+                            self.lastLoadError = nil
+                            Self.logger.notice(
+                                "cohere-nano: E5RT warmed on disk; releasing runtime after memory warning (footprint=\(finalMem.footprint >> 20, privacy: .public)MB avail=\(finalMem.available >> 20, privacy: .public)MB)"
+                            )
+                        } else {
+                            self.lastLoadError = nil
+                            self.cachedRuntime = readyRuntime
+                            let elapsed = Date().timeIntervalSince(startedAt)
+                            Self.logger.notice(
+                                "cohere-nano: ready in \(elapsed, format: .fixed(precision: 2), privacy: .public)s (footprint=\(finalMem.footprint >> 20, privacy: .public)MB avail=\(finalMem.available >> 20, privacy: .public)MB neural=\(finalMem.neural >> 20, privacy: .public)MB)"
+                            )
+                        }
+                    }
                 }
             } catch is CancellationError {
-                return
+                // Clean cancellation.
             } catch {
-                guard let self, self.loadGeneration == activeGen else { return }
-                self.setAsideInProcess = true
-                self.lastLoadError = (error as? CohereNanoRuntimeError) ?? .invalidModelShape
-                Self.logger.error("cohere-nano: load failed: \(error.localizedDescription, privacy: .public)")
+                if let self, self.loadGeneration == activeGen {
+                    self.setAsideInProcess = true
+                    self.lastLoadError = (error as? CohereNanoRuntimeError) ?? .invalidModelShape
+                    Self.logger.error("cohere-nano: load failed: \(error.localizedDescription, privacy: .public)")
+                }
+            }
+
+            if let self, self.loadGeneration == activeGen {
+                self.loadTask = nil
+                self.updateLoadState(.idle)
+                self.resumeAllLoadWaiters()
             }
         }
+    }
+
+    /// Runs a cold Cohere Nano E5RT warmup and awaits completion (or attaches to an already
+    /// in-flight load). Returns `true` when Cohere Nano is warmed on disk (or loaded in memory)
+    /// and not dismissed/failed. When `releaseAfterColdWarmup` is `true`, the freshly compiled
+    /// runtime is released immediately on disk cache completion so Stage 2 (`Clear Local`) starts
+    /// with full Jetsam headroom.
+    @discardableResult
+    func runColdWarmup(releaseAfterColdWarmup: Bool) async -> Bool {
+        if loadTask == nil {
+            warmUpIfNeeded(
+                for: .cohereNano,
+                isUserInitiated: false,
+                releaseAfterColdWarmup: releaseAfterColdWarmup
+            )
+        }
+        let targetGen = loadGeneration
+        if loadTask != nil {
+            try? await awaitActiveLoad()
+        }
+        if releaseAfterColdWarmup {
+            releaseCachedRuntimeForLocalCleanupIfNeeded()
+        }
+        let wasDismissed = dismissedLoadGeneration.withLock { $0 >= targetGen }
+        guard !wasDismissed, lastLoadError == nil else {
+            return false
+        }
+        return cachedRuntime != nil || CohereNanoModelStore.isKeyboardRuntimeWarmed()
     }
 
     /// Marks an in-flight Core ML load as a clean dismissal so a routine OS extension termination
@@ -370,9 +431,10 @@ final class KeyboardLocalSTTRunner {
     /// Starts live background transcription while the user is speaking:
     /// - When Cohere Nano is selected and already loaded, observes 16 kHz PCM for overlapped `>= 20 s`
     ///   chunking (keeping `< 20 s` clips 100% single-pass in memory, force-splitting before `30 s`).
-    ///   If Cohere Nano is still warming up, starts/continues warming it without booting Apple Speech.
+    ///   If Cohere Nano is still warming up, starts/continues warming it without booting Apple Speech
+    ///   (unless `deferWarmupUntilLive` is `true`, in which case warm-up waits until `onLive`).
     /// - When Apple Speech is explicitly selected in Settings, streams PCM directly into `SpeechAnalyzer`.
-    func beginLiveTranscription(config: DictationConfig) {
+    func beginLiveTranscription(config: DictationConfig, deferWarmupUntilLive: Bool = false) {
         cancelLiveTranscription()
         let languageCode = DictationLanguage.resolved(from: config.language).rawValue
 
@@ -390,7 +452,7 @@ final class KeyboardLocalSTTRunner {
                     config: config,
                     languageTokenID: tokenID
                 )
-            } else {
+            } else if !deferWarmupUntilLive {
                 warmUpIfNeeded(for: .cohereNano, isUserInitiated: true)
             }
 
@@ -756,6 +818,17 @@ final class KeyboardLocalSTTRunner {
         }
     }
 
+    /// Releases the cached Cohere Nano runtime before loading Clear Local so both models never
+    /// compete for peak keyboard extension memory.
+    func releaseCachedRuntimeForLocalCleanupIfNeeded() {
+        guard cachedRuntime != nil, !isTranscribing, loadTask == nil else { return }
+        let mem = CohereNanoModelStore.KeyboardMemorySnapshot.current()
+        Self.logger.notice(
+            "cohere-nano: yielding cached runtime before Clear Local load (footprint=\(mem.footprint >> 20, privacy: .public)MB avail=\(mem.available >> 20, privacy: .public)MB)"
+        )
+        releaseCachedRuntime()
+    }
+
     private func releaseCachedRuntime() {
         cachedRuntime = nil
     }
@@ -811,5 +884,343 @@ final class KeyboardLocalSTTRunner {
         }
         program.functions.values.forEach { walk($0.block) }
         return total > 0 && neural / total >= 0.5
+    }
+}
+
+/// Process-scoped coordinator for Clear Local's one-time keyboard Neural Engine compilation.
+/// Survives `KeyboardViewController` teardown/recreation cycles, notifies every active
+/// `KeyboardViewModel` observer by token, and retries transient post-Cohere `lowMemoryHeadroom`
+/// spikes while Jetsam reclaims compiler pages instead of silently aborting Stage 2.
+@MainActor
+final class KeyboardLocalCleanupWarmupRunner {
+    static let shared = KeyboardLocalCleanupWarmupRunner()
+
+    private static let logger = Logger(subsystem: "wehbellc.ClearDictation", category: "LocalCleanupWarmup")
+    static let defaultPostSpeechSettleDelay: Duration = .milliseconds(250)
+    static let defaultHeadroomRetryDelay: Duration = .milliseconds(350)
+    static let defaultMaxHeadroomRetries = 10
+
+    struct LoadState: Equatable, Sendable {
+        let isLoading: Bool
+        let startedAt: Date?
+        let followedSpeechWarmup: Bool
+
+        init(isLoading: Bool, startedAt: Date?, followedSpeechWarmup: Bool = false) {
+            self.isLoading = isLoading
+            self.startedAt = startedAt
+            self.followedSpeechWarmup = followedSpeechWarmup
+        }
+
+        static let idle = LoadState(isLoading: false, startedAt: nil, followedSpeechWarmup: false)
+    }
+
+    private(set) var loadState: LoadState = .idle
+    var isWarmingUp: Bool { loadState.isLoading }
+
+    private var warmupTask: Task<Bool, Never>?
+    private var warmupGeneration: UInt64 = 0
+    private let dismissedWarmupGeneration = OSAllocatedUnfairLock<UInt64>(initialState: 0)
+    private var observers: [UUID: @MainActor (LoadState) -> Void] = [:]
+
+    @discardableResult
+    func addObserver(_ observer: @escaping @MainActor (LoadState) -> Void) -> UUID {
+        let id = UUID()
+        observers[id] = observer
+        return id
+    }
+
+    func removeObserver(_ id: UUID) {
+        observers.removeValue(forKey: id)
+    }
+
+    /// Marks any pending settle/retry/load for the current warmup generation as dismissed so
+    /// `LocalCleanupRuntimeCache.prewarm` never arms `loadGuard.beginLoad()` after clean dismissal.
+    func handleDisappear() {
+        guard warmupTask != nil else { return }
+        let gen = warmupGeneration
+        dismissedWarmupGeneration.withLock { dismissedGen in
+            dismissedGen = max(dismissedGen, gen)
+        }
+        LocalCleanupRuntimeCache.shared.markCleanDismissal()
+    }
+
+    func startIfNeeded(
+        followedSpeechWarmup: Bool = false,
+        settleDelay: Duration = defaultPostSpeechSettleDelay,
+        retryDelay: Duration = defaultHeadroomRetryDelay,
+        maxHeadroomRetries: Int = defaultMaxHeadroomRetries,
+        prewarmWork: (@Sendable () async throws -> Void)? = nil
+    ) {
+        guard warmupTask == nil else { return }
+        warmupGeneration &+= 1
+        let activeGen = warmupGeneration
+        let dismissedGenBox = dismissedWarmupGeneration
+        let isDismissed: @Sendable () -> Bool = {
+            dismissedGenBox.withLock { $0 >= activeGen }
+        }
+        let startedAt = Date()
+        updateState(LoadState(isLoading: true, startedAt: startedAt, followedSpeechWarmup: followedSpeechWarmup))
+        let usesDefaultPrewarm = prewarmWork == nil
+        let runPrewarm: @Sendable () async throws -> Void = prewarmWork ?? {
+            try await LocalCleanupRuntimeCache.shared.prewarm(shouldAbortBeforeLoad: isDismissed)
+        }
+        warmupTask = Task { @MainActor [weak self] () -> Bool in
+            defer {
+                self?.warmupTask = nil
+                self?.updateState(.idle)
+            }
+            if usesDefaultPrewarm {
+                KeyboardLocalSTTRunner.shared.releaseCachedRuntimeForLocalCleanupIfNeeded()
+                if followedSpeechWarmup && settleDelay > .zero {
+                    // Brief pause after Cohere Nano's cold E5RT compile so Core ML / Jetsam
+                    // finishes reclaiming temporary compiler pages before Stage 2 measures memory.
+                    try? await Task.sleep(for: settleDelay)
+                }
+            }
+            guard !Task.isCancelled, !isDismissed() else { return false }
+            let totalAttempts = max(1, maxHeadroomRetries + 1)
+            for attempt in 1...totalAttempts {
+                guard !Task.isCancelled, !isDismissed() else { return false }
+                do {
+                    try await runPrewarm()
+                    let elapsed = Date().timeIntervalSince(startedAt)
+                    let mem = CohereNanoModelStore.KeyboardMemorySnapshot.current()
+                    Self.logger.notice(
+                        "clear-local: warmup ready in \(elapsed, format: .fixed(precision: 2), privacy: .public)s on attempt \(attempt, privacy: .public) (footprint=\(mem.footprint >> 20, privacy: .public)MB avail=\(mem.available >> 20, privacy: .public)MB neural=\(mem.neural >> 20, privacy: .public)MB)"
+                    )
+                    return true
+                } catch is CancellationError {
+                    return false
+                } catch LocalCleanupRuntimeError.lowMemoryHeadroom where attempt < totalAttempts {
+                    guard !Task.isCancelled, !isDismissed() else { return false }
+                    let mem = CohereNanoModelStore.KeyboardMemorySnapshot.current()
+                    Self.logger.notice(
+                        "clear-local: waiting for Jetsam headroom before retry \(attempt, privacy: .public)/\(maxHeadroomRetries, privacy: .public) (footprint=\(mem.footprint >> 20, privacy: .public)MB avail=\(mem.available >> 20, privacy: .public)MB)"
+                    )
+                    if usesDefaultPrewarm {
+                        KeyboardLocalSTTRunner.shared.releaseCachedRuntimeForLocalCleanupIfNeeded()
+                    }
+                    if retryDelay > .zero {
+                        try? await Task.sleep(for: retryDelay)
+                    }
+                } catch {
+                    let mem = CohereNanoModelStore.KeyboardMemorySnapshot.current()
+                    Self.logger.error(
+                        "clear-local: warmup failed on attempt \(attempt, privacy: .public): \(error.localizedDescription, privacy: .public) (footprint=\(mem.footprint >> 20, privacy: .public)MB avail=\(mem.available >> 20, privacy: .public)MB)"
+                    )
+                    return false
+                }
+            }
+            return false
+        }
+    }
+
+    @discardableResult
+    func runAndAwait(
+        followedSpeechWarmup: Bool = false,
+        settleDelay: Duration = defaultPostSpeechSettleDelay,
+        retryDelay: Duration = defaultHeadroomRetryDelay,
+        maxHeadroomRetries: Int = defaultMaxHeadroomRetries,
+        prewarmWork: (@Sendable () async throws -> Void)? = nil
+    ) async -> Bool {
+        startIfNeeded(
+            followedSpeechWarmup: followedSpeechWarmup,
+            settleDelay: settleDelay,
+            retryDelay: retryDelay,
+            maxHeadroomRetries: maxHeadroomRetries,
+            prewarmWork: prewarmWork
+        )
+        return await (warmupTask?.value ?? false)
+    }
+
+    func handleMemoryWarning() {
+        // Core ML E5RT compilation is non-interruptible; let an active compile finish writing its
+        // cache rather than falsely unlocking Dictate mid-compile.
+    }
+
+    private func updateState(_ next: LoadState) {
+        guard loadState != next else { return }
+        loadState = next
+        for observer in observers.values {
+            observer(next)
+        }
+    }
+}
+
+/// Process-scoped atomic coordinator for one-time Neural Engine setup across `Cohere Nano`
+/// (Stage 1) and `Clear Local` (Stage 2).
+///
+/// Running both stages inside a single process-level sequence guarantees:
+/// - Stage 1 and Stage 2 never split apart across `viewDidLoad`/`viewWillAppear` timing,
+///   visibility changes, or `KeyboardViewController` teardown/recreation.
+/// - Zero `.idle` gap between Stage 1 and Stage 2 (Cohere Nano checks off while Clear Local
+///   begins sweeping immediately).
+/// - A crisp completion beat where the finished dial(s) display their checkmark + `Ready`
+///   before revealing `Dictate` — and never falsely reports "Ready" when a stage failed or dismissed.
+@MainActor
+final class KeyboardWarmupSequenceCoordinator {
+    static let shared = KeyboardWarmupSequenceCoordinator()
+
+    private static let logger = Logger(subsystem: "wehbellc.ClearDictation", category: "WarmupSequence")
+    static let defaultTwoStageCompletionBeat: Duration = .milliseconds(750)
+    static let defaultSingleStageCompletionBeat: Duration = .milliseconds(550)
+
+    enum Stage: Equatable, Sendable {
+        case speech
+        case cleanup
+    }
+
+    enum Phase: Equatable, Sendable {
+        case idle
+        case speech(startedAt: Date, includesCleanup: Bool)
+        case cleanup(startedAt: Date, followedSpeech: Bool)
+        case completed(includesBothStages: Bool, finalStage: Stage, completedAt: Date)
+
+        var isActive: Bool {
+            self != .idle
+        }
+    }
+
+    private(set) var phase: Phase = .idle
+    private(set) var didCompleteSequenceInProcess: Bool = false
+    var isActive: Bool { phase.isActive }
+
+    private var sequenceTask: Task<Void, Never>?
+    private var sequenceGeneration: UInt64 = 0
+    private let dismissedSequenceGeneration = OSAllocatedUnfairLock<UInt64>(initialState: 0)
+    private var observers: [UUID: @MainActor (Phase) -> Void] = [:]
+
+    @discardableResult
+    func addObserver(_ observer: @escaping @MainActor (Phase) -> Void) -> UUID {
+        let id = UUID()
+        observers[id] = observer
+        return id
+    }
+
+    func removeObserver(_ id: UUID) {
+        observers.removeValue(forKey: id)
+    }
+
+    /// Prevents an active sequence from starting Stage 2 (or arming Clear Local's `beginLoad()`)
+    /// after the keyboard has already dismissed.
+    func handleDisappear() {
+        if sequenceTask != nil {
+            let gen = sequenceGeneration
+            dismissedSequenceGeneration.withLock { dismissedGen in
+                dismissedGen = max(dismissedGen, gen)
+            }
+        }
+        KeyboardLocalCleanupWarmupRunner.shared.handleDisappear()
+    }
+
+    /// Starts a 1-stage or 2-stage one-time Neural Engine warmup sequence if none is active.
+    func startIfNeeded(
+        needsSpeech: Bool,
+        needsCleanup: Bool,
+        twoStageCompletionBeat: Duration = defaultTwoStageCompletionBeat,
+        singleStageCompletionBeat: Duration = defaultSingleStageCompletionBeat,
+        onWarmupInProgressChanged: (@MainActor (Bool) -> Void)? = nil,
+        speechWork: (@MainActor (_ releaseAfterColdWarmup: Bool) async -> Bool)? = nil,
+        cleanupWork: (@MainActor (_ followedSpeechWarmup: Bool) async -> Bool)? = nil
+    ) {
+        guard sequenceTask == nil, needsSpeech || needsCleanup else { return }
+
+        sequenceGeneration &+= 1
+        let activeGen = sequenceGeneration
+        let dismissedGenBox = dismissedSequenceGeneration
+        let isDismissed: @MainActor () -> Bool = {
+            dismissedGenBox.withLock { $0 >= activeGen }
+        }
+
+        let includesBoth = needsSpeech && needsCleanup
+        let updateSharedInProgress: @MainActor (Bool) -> Void = onWarmupInProgressChanged ?? { active in
+            CohereNanoModelStore.setKeyboardWarmupInProgress(active)
+        }
+        let runSpeech: @MainActor (Bool) async -> Bool = speechWork ?? { releaseAfter in
+            await KeyboardLocalSTTRunner.shared.runColdWarmup(releaseAfterColdWarmup: releaseAfter)
+        }
+        let runCleanup: @MainActor (Bool) async -> Bool = cleanupWork ?? { followedSpeech in
+            await KeyboardLocalCleanupWarmupRunner.shared.runAndAwait(followedSpeechWarmup: followedSpeech)
+        }
+
+        Self.logger.notice(
+            "warmup-sequence: starting (speech=\(needsSpeech, privacy: .public), cleanup=\(needsCleanup, privacy: .public))"
+        )
+        updateSharedInProgress(true)
+
+        if needsSpeech {
+            updatePhase(.speech(startedAt: Date(), includesCleanup: needsCleanup))
+        } else {
+            updatePhase(.cleanup(startedAt: Date(), followedSpeech: false))
+        }
+
+        sequenceTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            var completedAllRequiredStages = false
+            defer {
+                self.sequenceTask = nil
+                if completedAllRequiredStages {
+                    self.didCompleteSequenceInProcess = true
+                }
+                updateSharedInProgress(false)
+                self.updatePhase(.idle)
+            }
+
+            if needsSpeech {
+                let speechOK = await runSpeech(needsCleanup)
+                guard speechOK, !isDismissed() else {
+                    Self.logger.notice(
+                        "warmup-sequence: stopping after Stage 1 (speechOK=\(speechOK, privacy: .public), dismissed=\(isDismissed(), privacy: .public))"
+                    )
+                    return
+                }
+                if needsCleanup {
+                    // Transition directly from Stage 1 -> Stage 2 with zero `.idle` gap and
+                    // re-assert the shared in-progress flag (Stage 1's `markKeyboardRuntimeWarmed`
+                    // clears it upon Cohere completion).
+                    updateSharedInProgress(true)
+                    self.updatePhase(.cleanup(startedAt: Date(), followedSpeech: true))
+                    let cleanupOK = await runCleanup(true)
+                    guard cleanupOK, !isDismissed() else {
+                        Self.logger.notice(
+                            "warmup-sequence: Stage 2 incomplete (cleanupOK=\(cleanupOK, privacy: .public), dismissed=\(isDismissed(), privacy: .public))"
+                        )
+                        return
+                    }
+                }
+                completedAllRequiredStages = true
+            } else if needsCleanup {
+                let cleanupOK = await runCleanup(false)
+                guard cleanupOK, !isDismissed() else {
+                    Self.logger.notice(
+                        "warmup-sequence: standalone cleanup incomplete (cleanupOK=\(cleanupOK, privacy: .public), dismissed=\(isDismissed(), privacy: .public))"
+                    )
+                    return
+                }
+                completedAllRequiredStages = true
+            }
+
+            let finalStage: Stage = needsCleanup ? .cleanup : .speech
+            self.updatePhase(.completed(
+                includesBothStages: includesBoth,
+                finalStage: finalStage,
+                completedAt: Date()
+            ))
+            let beat = includesBoth ? twoStageCompletionBeat : singleStageCompletionBeat
+            if beat > .zero {
+                try? await Task.sleep(for: beat)
+            }
+            Self.logger.notice(
+                "warmup-sequence: finished (both=\(includesBoth, privacy: .public), final=\(finalStage == .cleanup ? "cleanup" : "speech", privacy: .public))"
+            )
+        }
+    }
+
+    private func updatePhase(_ next: Phase) {
+        guard phase != next else { return }
+        phase = next
+        for observer in observers.values {
+            observer(next)
+        }
     }
 }

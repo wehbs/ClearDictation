@@ -39,8 +39,8 @@ struct DictationSettingsStoreTests {
         )
 
         let custom = DictationConfig(
-            transcriptionEngine: .appleSpeech,
-            provider: .appleIntelligence,
+            transcriptionEngine: .cohereNano,
+            provider: .localCleanup,
             language: "es",
             vocabulary: ["Oso": "My dog", "Shamir": "My first name"],
             customDictionaries: [workDict],
@@ -278,9 +278,9 @@ struct DictationSettingsStoreTests {
         let second = DictationHistoryItem(
             rawTranscript: "uh second",
             cleanedText: "Second.",
-            transcriptionEngine: .appleSpeech,
-            provider: .appleIntelligence,
-            model: "Apple On-Device",
+            transcriptionEngine: .cohereNano,
+            provider: .localCleanup,
+            model: "Clear Local (Fallback)",
             transcriptionMs: 390,
             cleanupMs: 1120,
             cachedInputTokens: nil,
@@ -295,7 +295,7 @@ struct DictationSettingsStoreTests {
         let loaded = store.loadHistory()
         #expect(loaded.count == 2)
         #expect(loaded[0] == second)
-        #expect(loaded[0].transcriptionEngine == .appleSpeech)
+        #expect(loaded[0].transcriptionEngine == .cohereNano)
         #expect(loaded[0].fallbackReason == .timeout)
         #expect(loaded[0].fallbackDetail == "Private Cloud timed out waiting for first token.")
         #expect(loaded[0].attemptedCloudMs == 3012)
@@ -484,8 +484,15 @@ struct DictationSettingsStoreTests {
         #expect(decoded.provider == .applePrivateCloud)
     }
 
-    @Test("Fresh installs default to Apple Speech on < 8 GB iPhones and Cohere Nano on 8 GB+ devices")
-    func freshInstallEngineDefaultByDeviceEligibility() {
+    @Test("Fresh installs default to Apple Speech on < 8 GB iPhones and Cohere Nano on 8 GB+ devices while preserving saved Apple choices")
+    func freshInstallEngineDefaultByDeviceEligibilityAndUpgradePreservation() throws {
+        // Existing users who chose Apple Speech + Apple On-Device keep their exact offline choices across upgrades.
+        let savedAppleJSON = Data(#"{"transcriptionEngine":"appleSpeech","provider":"appleIntelligence","lastActiveProvider":"appleIntelligence"}"#.utf8)
+        let decoded = try JSONDecoder().decode(DictationConfig.self, from: savedAppleJSON)
+        #expect(decoded.transcriptionEngine == .appleSpeech)
+        #expect(decoded.provider == .appleIntelligence)
+        #expect(decoded.lastActiveProvider == .appleIntelligence)
+
         let ineligibleSuite = "wehbellc.ClearDictation.tests.\(UUID().uuidString)"
         let eligibleSuite = "wehbellc.ClearDictation.tests.\(UUID().uuidString)"
         defer {
@@ -517,6 +524,7 @@ struct DictationSettingsStoreTests {
 
         for activeProvider in [
             CleanupProvider.applePrivateCloud,
+            .localCleanup,
             .appleIntelligence,
             .chatGPT,
             .openAIFast,

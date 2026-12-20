@@ -1,5 +1,6 @@
 import ClearDictationKit
 import SwiftUI
+import UniformTypeIdentifiers
 
 // MARK: - Unified Settings Page (Speech, Cleanup, Style, Keyboard)
 
@@ -7,6 +8,7 @@ struct SettingsPage: View {
     @Bindable var viewModel: AppViewModel
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @State private var localModels = CohereNanoDownloadManager.shared
+    @State private var localCleanup = LocalCleanupDownloadManager.shared
     @Environment(\.openURL) private var openURL
     private enum APIKeyField: Hashable {
         case openAI
@@ -14,6 +16,7 @@ struct SettingsPage: View {
     }
 
     @State private var showRemoveModelConfirmation = false
+    @State private var showRemoveLocalCleanupConfirmation = false
     @State private var showRemoveOpenAIKeyConfirmation = false
     @State private var showRemoveGeminiKeyConfirmation = false
     @State private var openAIKeyDraft = ""
@@ -117,7 +120,10 @@ struct SettingsPage: View {
                     .accessibilityValue(viewModel.config.resolvedActiveProvider.displayName)
                 }
 
-                if viewModel.config.resolvedActiveProvider == .chatGPT {
+                if viewModel.config.resolvedActiveProvider == .localCleanup {
+                    PlainDivider()
+                    localCleanupRow
+                } else if viewModel.config.resolvedActiveProvider == .chatGPT {
                     PlainDivider()
                     ChatGPTAccountSection(viewModel: viewModel)
                 } else if viewModel.config.resolvedActiveProvider.requiresOpenAIAPIKey {
@@ -128,29 +134,34 @@ struct SettingsPage: View {
                     geminiKeySection
                 }
 
+                let supportsAnyOnDeviceFallback = localCleanup.isKeyboardHardwareEligible
+                    || (viewModel.appleAvailability != .deviceNotEligible && viewModel.appleAvailability != .unsupportedPlatform)
                 if viewModel.config.isCleanupEnabled
                     && viewModel.config.provider.supportsOfflineFallback
-                    && viewModel.isAppleCleanupSupported
-                    && viewModel.appleAvailability != .deviceNotEligible
-                    && viewModel.appleAvailability != .unsupportedPlatform
+                    && supportsAnyOnDeviceFallback
                 {
                     PlainDivider()
 
                     settingsToggle("Clean Up Offline on iPhone", isOn: $viewModel.config.fallbackToAppleOnDeviceCleanup)
 
-                    if viewModel.config.fallbackToAppleOnDeviceCleanup && !viewModel.appleAvailability.isAvailable {
-                        PlainDivider()
-                        HStack(spacing: 8) {
-                            Image(systemName: "exclamationmark.triangle")
-                                .font(.footnote)
-                                .foregroundStyle(AppTheme.warning)
-                                .accessibilityHidden(true)
-                            Text("Apple On-Device unavailable: \(viewModel.appleAvailability.shortStatus)")
-                                .font(.footnote)
-                                .foregroundStyle(AppTheme.warning)
+                    if viewModel.config.fallbackToAppleOnDeviceCleanup && !localCleanup.isInstalled {
+                        if localCleanup.isKeyboardHardwareEligible {
+                            PlainDivider()
+                            localCleanupRow
+                        } else if !viewModel.appleAvailability.isAvailable {
+                            PlainDivider()
+                            HStack(spacing: 8) {
+                                Image(systemName: "exclamationmark.triangle")
+                                    .font(.footnote)
+                                    .foregroundStyle(AppTheme.warning)
+                                    .accessibilityHidden(true)
+                                Text("Apple On-Device unavailable: \(viewModel.appleAvailability.shortStatus)")
+                                    .font(.footnote)
+                                    .foregroundStyle(AppTheme.warning)
+                            }
+                            .padding(.horizontal, 16)
+                            .padding(.vertical, 10)
                         }
-                        .padding(.horizontal, 16)
-                        .padding(.vertical, 10)
                     }
                 }
             }
@@ -252,10 +263,19 @@ struct SettingsPage: View {
         .onAppear {
             viewModel.refreshLiveState()
             localModels.refreshStatus()
+            localCleanup.refreshStatus()
             if viewModel.config.transcriptionEngine == .appleSpeech {
                 let code = DictationLanguage.resolved(from: viewModel.config.language).rawValue
                 localModels.refreshAppleSpeechStatus(languageCode: code)
             }
+        }
+        .onChange(of: viewModel.config.resolvedActiveProvider) { _, newProvider in
+            if newProvider == .localCleanup {
+                localCleanup.refreshStatus()
+            }
+        }
+        .onChange(of: localCleanup.isInstalled) { _, _ in
+            viewModel.refreshLiveState()
         }
         .onChange(of: viewModel.config.transcriptionEngine) { _, newEngine in
             if newEngine == .appleSpeech {
@@ -287,6 +307,17 @@ struct SettingsPage: View {
             Button("Cancel", role: .cancel) {}
         } message: {
             Text("Frees ~440 MB of storage. Switch Model to Apple Speech or download Cohere Nano again to dictate.")
+        }
+        .alert(
+            "Remove Clear Local?",
+            isPresented: $showRemoveLocalCleanupConfirmation
+        ) {
+            Button("Remove Model", role: .destructive) {
+                localCleanup.removeModel()
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("Frees ~1.35 GB of storage. Dictations will use raw speech-to-text until you re-download Clear Local or switch providers.")
         }
         .alert(
             "Remove OpenAI API Key?",
@@ -372,6 +403,9 @@ struct SettingsPage: View {
     private var cohereNanoRow: some View {
         VStack(alignment: .leading, spacing: 10) {
             let info = VStack(alignment: .leading, spacing: 3) {
+                Text("Cohere Nano")
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(AppTheme.textBase)
                 Text(cohereNanoStatusSubtitle)
                     .font(.footnote)
                     .foregroundStyle(AppTheme.textMuted)
@@ -656,6 +690,193 @@ struct SettingsPage: View {
         .padding(16)
     }
 
+    private var localCleanupRow: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            let info = VStack(alignment: .leading, spacing: 3) {
+                Text("Clear Local")
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(AppTheme.textBase)
+                Text(localCleanupStatusSubtitle)
+                    .font(.footnote)
+                    .foregroundStyle(AppTheme.textMuted)
+            }
+
+            if dynamicTypeSize.isAccessibilitySize {
+                VStack(alignment: .leading, spacing: 10) {
+                    info
+                    localCleanupActionControl
+                }
+            } else {
+                HStack(spacing: 10) {
+                    info
+                    Spacer(minLength: 8)
+                    localCleanupActionControl
+                }
+            }
+
+            if case .downloading(let received, let total) = localCleanup.state, total > 0 {
+                ProgressView(value: min(1.0, Double(received) / Double(total)))
+                    .tint(nil)
+            }
+
+            if case .failed(let message) = localCleanup.state {
+                Text(message)
+                    .font(.footnote)
+                    .foregroundStyle(AppTheme.danger)
+            }
+
+            if localCleanup.isInstalled && localCleanup.wasKeyboardLoadInterrupted {
+                let interruptedInfo = VStack(alignment: .leading, spacing: 2) {
+                    Text("Paused in keyboard after a recent memory limit. Tap Retry or switch cleanup providers.")
+                        .font(.footnote)
+                        .foregroundStyle(AppTheme.warning)
+                    if let detail = localCleanup.keyboardLoadDiagnostic, !detail.isEmpty {
+                        Text(detail)
+                            .font(.caption)
+                            .foregroundStyle(AppTheme.textFaint)
+                    }
+                }
+                let retryButton = Button {
+                    localCleanup.resetKeyboardCrashGuard()
+                } label: {
+                    Text("Retry")
+                        .font(.footnote.weight(.medium))
+                        .foregroundStyle(AppTheme.textBase)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 7)
+                        .background(AppTheme.layer02, in: Capsule())
+                        .frame(minHeight: 44)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(PlainActionButtonStyle())
+
+                if dynamicTypeSize.isAccessibilitySize {
+                    VStack(alignment: .leading, spacing: 8) {
+                        interruptedInfo
+                        retryButton
+                    }
+                } else {
+                    HStack(spacing: 10) {
+                        interruptedInfo
+                        Spacer(minLength: 6)
+                        retryButton
+                    }
+                }
+            }
+
+            if !localCleanup.isKeyboardHardwareEligible {
+                Text("Clear Local requires an 8 GB+ iPhone. Switch Provider to Apple Private Cloud or Apple On-Device on this device.")
+                    .font(.footnote)
+                    .foregroundStyle(AppTheme.warning)
+            }
+        }
+        .padding(16)
+    }
+
+    @ViewBuilder
+    private var localCleanupActionControl: some View {
+        switch localCleanup.state {
+        case .notInstalled, .failed:
+            if localCleanup.isKeyboardHardwareEligible && localCleanup.isDownloadConfigured {
+                HStack(spacing: 8) {
+                    if case .failed = localCleanup.state, localCleanup.hasPartialDownload {
+                        Button(role: .destructive) {
+                            localCleanup.discardPartialDownload()
+                        } label: {
+                            Text("Discard")
+                                .font(.footnote.weight(.medium))
+                                .foregroundStyle(AppTheme.danger)
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 7)
+                                .background(AppTheme.dangerSurface, in: Capsule())
+                                .frame(minHeight: 44)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(PlainActionButtonStyle())
+                    }
+                    Button {
+                        localCleanup.startDownload()
+                    } label: {
+                        Text("Download")
+                            .font(.footnote.weight(.semibold))
+                            .foregroundStyle(AppTheme.textContrast)
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 7)
+                            .background(AppTheme.bgContrast, in: Capsule())
+                            .frame(minHeight: 44)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(PlainActionButtonStyle())
+                }
+            }
+
+        case .downloading:
+            Button(role: .destructive) {
+                localCleanup.cancelDownload()
+            } label: {
+                Text("Cancel")
+                    .font(.footnote.weight(.medium))
+                    .foregroundStyle(AppTheme.danger)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 7)
+                    .background(AppTheme.dangerSurface, in: Capsule())
+                    .frame(minHeight: 44)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(PlainActionButtonStyle())
+
+        case .preparing, .warmingNeuralEngine:
+            ProgressView()
+                .controlSize(.small)
+
+        case .ready:
+            Button(role: .destructive) {
+                showRemoveLocalCleanupConfirmation = true
+            } label: {
+                Text("Remove")
+                    .font(.footnote.weight(.medium))
+                    .foregroundStyle(AppTheme.danger)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 7)
+                    .background(AppTheme.dangerSurface, in: Capsule())
+                    .frame(minHeight: 44)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(PlainActionButtonStyle())
+        }
+    }
+
+    private var localCleanupStatusSubtitle: String {
+        switch localCleanup.state {
+        case .notInstalled:
+            if !localCleanup.isDownloadConfigured {
+                return "Model release not published yet (\(localCleanup.downloadSizeFormatted))"
+            }
+            return "\(localCleanup.downloadSizeFormatted) download · English + contextual dictionary"
+        case .downloading(let received, let total):
+            let got = ByteCountFormatter.string(fromByteCount: received, countStyle: .file)
+            let exp = ByteCountFormatter.string(fromByteCount: total, countStyle: .file)
+            return "Downloading \(got) of \(exp)…"
+        case .preparing:
+            return "Preparing local cleanup model…"
+        case .warmingNeuralEngine:
+            return "Verifying Neural Engine…"
+        case .ready(let bytesOnDisk, let aneWarmed):
+            let size = ByteCountFormatter.string(
+                fromByteCount: max(bytesOnDisk, LocalCleanupModelStore.release.bytes),
+                countStyle: .file
+            )
+            if !localCleanup.isKeyboardHardwareEligible {
+                return "Installed (\(size) · requires 8 GB+ iPhone)"
+            }
+            return aneWarmed
+                ? "Ready on device (\(size))"
+                : "Installed (\(size))"
+        case .failed:
+            return "Download failed"
+        }
+    }
+
     private var directAudioSpeechNote: String {
         switch viewModel.config.provider {
         case .geminiAudio:
@@ -931,6 +1152,8 @@ struct SettingsPage: View {
                 )
                 return "\(warning) \(contextNote)"
             }
+        case .localCleanup:
+            return "Runs 100% offline on the Neural Engine for English dictation and contextual dictionary corrections. Spanish passes straight through from \(viewModel.config.transcriptionEngine.shortName). \(contextNote)"
         case .appleIntelligence:
             if viewModel.appleAvailability.isAvailable {
                 return contextNote
@@ -939,23 +1162,46 @@ struct SettingsPage: View {
         case .chatGPT:
             return "Audio stays on your iPhone. \(contextNote)"
         case .openAIFast:
-            return "Audio stays on your iPhone. Transcripts are cleaned with OpenAI (gpt-6.2-sol) using your API key, stored in this device's Keychain. \(contextNote)"
+            let offlineNote = viewModel.config.fallbackToAppleOnDeviceCleanup
+                ? "Falls back to Clear Local or Apple On-Device offline when available. "
+                : ""
+            return "Audio stays on your iPhone. Transcripts are cleaned with OpenAI (gpt-6.2-sol) using your API key, stored in this device's Keychain. \(offlineNote)\(contextNote)"
         case .openAIAudio:
             return "Compressed 32 kbps audio is transcribed and cleaned in one pass with OpenAI (gpt-6.3-astra) using your API key, stored in this device's Keychain. \(contextNote)"
         case .geminiAudio:
             return "Compressed 32 kbps audio is transcribed and cleaned in one pass with Google Gemini (gemini-helium) using your API key, stored in this device's Keychain. Paid Google AI Studio keys don’t train on your audio; free-tier keys may. \(contextNote)"
         case .off:
-            return "Styles, snippets and custom instructions are off. Cohere Nano skips dictionary corrections."
+            return "Styles, snippets and custom instructions are off. \(viewModel.config.transcriptionEngine.shortName) skips dictionary corrections."
         }
     }
 }
 
 // MARK: - History Page
 
+private struct ShareableHistoryExport: Transferable {
+    let payload: DictationHistoryExport
+
+    static var transferRepresentation: some TransferRepresentation {
+        FileRepresentation(exportedContentType: .json) { item in
+            let data = try item.payload.encodePrettyJSON()
+            let dir = FileManager.default.temporaryDirectory
+                .appendingPathComponent("ClearDictationHistoryExport", isDirectory: true)
+                .appendingPathComponent(UUID().uuidString, isDirectory: true)
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            let url = dir.appendingPathComponent(item.payload.suggestedFileName)
+            try data.write(to: url, options: .atomic)
+            return SentTransferredFile(url)
+        }
+        .suggestedFileName { $0.payload.suggestedFileName }
+    }
+}
+
 struct HistoryPage: View {
     @Bindable var viewModel: AppViewModel
     @State private var searchText = ""
     @State private var confirmDeleteHistory = false
+    @State private var copiedExportBanner = false
+    @State private var copiedBannerResetTask: Task<Void, Never>?
 
     private var filteredHistory: [DictationHistoryItem] {
         let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -975,7 +1221,14 @@ struct HistoryPage: View {
         guard let reason = item.fallbackReason else {
             return timestamp
         }
-        let mode = item.model == "Apple On-Device (Fallback)" ? "On-Device" : "Raw"
+        let mode: String
+        if item.model == "Clear Local (Fallback)" {
+            mode = "Clear Local"
+        } else if item.model == "Apple On-Device (Fallback)" {
+            mode = "On-Device"
+        } else {
+            mode = "Raw"
+        }
         return "\(timestamp) · \(mode) · \(reason.displayName)"
     }
 
@@ -1031,15 +1284,60 @@ struct HistoryPage: View {
             .listRowSeparatorTint(AppTheme.borderWeak)
         }
         .toolbar {
-            if searchText.isEmpty && !viewModel.history.isEmpty {
+            if !viewModel.history.isEmpty {
                 ToolbarItem(placement: .primaryAction) {
+                    let exportPayload = DictationHistoryExport(
+                        items: recordings,
+                        config: viewModel.config
+                    )
+                    let exportLabel = searchText.isEmpty ? "Export History JSON" : "Export Filtered JSON (\(recordings.count))"
+                    let copyLabel = searchText.isEmpty ? "Copy History JSON" : "Copy Filtered JSON (\(recordings.count))"
                     Menu("History Options", systemImage: "ellipsis") {
-                        Button("Delete All History…", role: .destructive) {
-                            confirmDeleteHistory = true
+                        if !recordings.isEmpty {
+                            ShareLink(
+                                item: ShareableHistoryExport(payload: exportPayload),
+                                preview: SharePreview(
+                                    exportPayload.suggestedFileName,
+                                    image: Image(systemName: "doc.text")
+                                )
+                            ) {
+                                Label(exportLabel, systemImage: "square.and.arrow.up")
+                            }
+                            Button {
+                                if let json = try? exportPayload.encodePrettyJSONString() {
+                                    viewModel.copyToClipboard(json, announcement: "Copied history JSON")
+                                    flashCopiedExport()
+                                }
+                            } label: {
+                                Label(copyLabel, systemImage: "doc.on.doc")
+                            }
+                        }
+                        if searchText.isEmpty {
+                            Divider()
+                            Button("Delete All History…", role: .destructive) {
+                                confirmDeleteHistory = true
+                            }
                         }
                     }
                 }
             }
+        }
+        .overlay(alignment: .bottom) {
+            if copiedExportBanner {
+                Label("Copied History JSON", systemImage: "checkmark")
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(AppTheme.textContrast)
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 10)
+                    .background(AppTheme.accent, in: Capsule())
+                    .padding(.bottom, 20)
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
+        }
+        .animation(.easeInOut(duration: 0.2), value: copiedExportBanner)
+        .onDisappear {
+            copiedBannerResetTask?.cancel()
+            copiedBannerResetTask = nil
         }
         .alert("Delete All History?", isPresented: $confirmDeleteHistory) {
             Button("Delete All History", role: .destructive, action: viewModel.clearHistory)
@@ -1053,6 +1351,16 @@ struct HistoryPage: View {
         }
         .onAppear {
             viewModel.refreshLiveState()
+        }
+    }
+
+    private func flashCopiedExport() {
+        copiedBannerResetTask?.cancel()
+        copiedExportBanner = true
+        copiedBannerResetTask = Task { @MainActor in
+            try? await Task.sleep(for: .seconds(1.8))
+            guard !Task.isCancelled else { return }
+            copiedExportBanner = false
         }
     }
 
@@ -1082,8 +1390,10 @@ struct HistoryDetailDestination: View {
         if let item = viewModel.historyItem(for: itemID) {
             HistoryDetailView(
                 item: item,
+                exportPayload: DictationHistoryExport(items: [item], config: viewModel.config),
                 onCopyCleaned: { UIPasteboard.general.string = item.cleanedText },
                 onCopyRaw: { UIPasteboard.general.string = item.rawTranscript },
+                onCopyJSON: { json in viewModel.copyToClipboard(json, announcement: "Copied dictation details JSON") },
                 onDelete: {
                     viewModel.deleteHistoryItem(item)
                     dismiss()
@@ -1106,11 +1416,14 @@ private struct HistoryDetailView: View {
     private enum CopiedKind: Equatable {
         case cleaned
         case raw
+        case json
     }
 
     let item: DictationHistoryItem
+    let exportPayload: DictationHistoryExport
     let onCopyCleaned: () -> Void
     let onCopyRaw: () -> Void
+    let onCopyJSON: (String) -> Void
     let onDelete: () -> Void
 
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
@@ -1150,6 +1463,9 @@ private struct HistoryDetailView: View {
                             metricRow("Speech Model", engine.shortName)
                         }
                         metricRow("Cleanup Model", item.model)
+                        if let style = item.style {
+                            metricRow("Style", style.displayName)
+                        }
                         if let fallbackReason = item.fallbackReason {
                             metricRow("Provider", item.provider.displayName)
                             metricRow("Fallback Reason", fallbackReason.displayName)
@@ -1231,6 +1547,29 @@ private struct HistoryDetailView: View {
                 HStack(spacing: 12) { secondaryButtons }
             }
         }
+        .toolbar {
+            ToolbarItem(placement: .primaryAction) {
+                Menu("Dictation Options", systemImage: "ellipsis") {
+                    ShareLink(
+                        item: ShareableHistoryExport(payload: exportPayload),
+                        preview: SharePreview(
+                            exportPayload.suggestedFileName,
+                            image: Image(systemName: "doc.text")
+                        )
+                    ) {
+                        Label("Export Details JSON", systemImage: "square.and.arrow.up")
+                    }
+                    Button {
+                        if let json = try? exportPayload.encodePrettyJSONString() {
+                            onCopyJSON(json)
+                            flashCopied(.json)
+                        }
+                    } label: {
+                        Label(copiedKind == .json ? "Copied Details JSON" : "Copy Details JSON", systemImage: copiedKind == .json ? "checkmark" : "doc.on.doc")
+                    }
+                }
+            }
+        }
         .onDisappear {
             resetTask?.cancel()
             resetTask = nil
@@ -1240,7 +1579,11 @@ private struct HistoryDetailView: View {
     private func flashCopied(_ kind: CopiedKind) {
         resetTask?.cancel()
         copiedKind = kind
-        let announcement = kind == .cleaned ? "Copied cleaned text" : "Copied raw transcript"
+        let announcement: String = switch kind {
+        case .cleaned: "Copied cleaned text"
+        case .raw: "Copied raw transcript"
+        case .json: "Copied dictation details JSON"
+        }
         AccessibilityNotification.Announcement(announcement).post()
         resetTask = Task { @MainActor in
             try? await Task.sleep(for: .seconds(1.5))
@@ -1250,9 +1593,14 @@ private struct HistoryDetailView: View {
     }
 
     private func fallbackSummarySection(reason: CleanupFallbackReason) -> some View {
-        let heading = item.model == "Apple On-Device (Fallback)"
-            ? "Used Apple On-Device · \(reason.displayName)"
-            : "Used Raw Transcript · \(reason.displayName)"
+        let heading: String
+        if item.model == "Clear Local (Fallback)" {
+            heading = "Used Clear Local · \(reason.displayName)"
+        } else if item.model == "Apple On-Device (Fallback)" {
+            heading = "Used Apple On-Device · \(reason.displayName)"
+        } else {
+            heading = "Used Raw Transcript · \(reason.displayName)"
+        }
         let detail = item.fallbackDetail ?? reason.defaultSummary
         return VStack(alignment: .leading, spacing: 4) {
             HStack(alignment: .firstTextBaseline, spacing: 7) {
@@ -1325,8 +1673,42 @@ struct ThirdPartyLicensesPage: View {
     Unless required by applicable law or agreed to in writing, software distributed under the License is distributed on an "AS IS" BASIS, WITHOUT WARRANTY OF ANY KIND, either express or implied. See the License for the specific language governing permissions and limitations under the License.
     """
 
+    private static let lfmLicenseNoticeText = """
+    Licensed under the LFM Open License v1.0. Model weights are fine-tuned from LiquidAI/LFM3-1.7B for on-device dictation cleanup and contextual dictionary disambiguation. Full license terms are available at:
+
+    https://www.liquid.ai/lfm-license
+    """
+
+    private static let cmuDictLicenseText = """
+    Copyright (C) 1993-2015 Carnegie Mellon University. All rights reserved.
+
+    Redistribution and use in source and binary forms, with or without modification, are permitted provided that the following conditions are met:
+
+    1. Redistributions of source code must retain the above copyright notice, this list of conditions and the following disclaimer.
+    2. Redistributions in binary form must reproduce the above copyright notice, this list of conditions and the following disclaimer in the documentation and/or other materials provided with the distribution.
+
+    THIS SOFTWARE IS PROVIDED BY CARNEGIE MELLON UNIVERSITY "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE DISCLAIMED.
+    """
+
     var body: some View {
         PlainPageScaffold(title: "Third-Party Licenses") {
+            PlainSectionHeader(title: "Clear Local (Liquid AI LFM3-1.7B)")
+
+            PlainCard {
+                VStack(alignment: .leading, spacing: 10) {
+                    Text("Optional on-device cleanup weights derived from LiquidAI/LFM3-1.7B (LFM Open License v1.0).")
+                        .font(.subheadline)
+                        .foregroundStyle(AppTheme.textBase)
+
+                    Text(Self.lfmLicenseNoticeText)
+                        .font(.caption)
+                        .foregroundStyle(AppTheme.textMuted)
+                        .textSelection(.enabled)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .padding(16)
+            }
+
             PlainSectionHeader(title: "Cohere Transcribe 2.0 Nano")
 
             PlainCard {
@@ -1353,6 +1735,23 @@ struct ThirdPartyLicensesPage: View {
                         .foregroundStyle(AppTheme.textBase)
 
                     Text(Self.hexMITLicenseText)
+                        .font(.caption)
+                        .foregroundStyle(AppTheme.textMuted)
+                        .textSelection(.enabled)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .padding(16)
+            }
+
+            PlainSectionHeader(title: "CMU Pronouncing Dictionary")
+
+            PlainCard {
+                VStack(alignment: .leading, spacing: 10) {
+                    Text("On-device phonetic dictionary retrieval includes pronunciation data derived from the Carnegie Mellon University Pronouncing Dictionary (BSD 2-Clause License).")
+                        .font(.subheadline)
+                        .foregroundStyle(AppTheme.textBase)
+
+                    Text(Self.cmuDictLicenseText)
                         .font(.caption)
                         .foregroundStyle(AppTheme.textMuted)
                         .textSelection(.enabled)

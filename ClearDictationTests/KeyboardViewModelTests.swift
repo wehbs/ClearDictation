@@ -15,6 +15,7 @@ struct KeyboardViewModelTests {
     private final class MockTextProxy: NSObject, UITextDocumentProxy {
         var insertedTexts: [String] = []
         var deletedCount = 0
+        var adjustedOffsets: [Int] = []
         var documentContextBeforeInput: String? = ""
         var documentContextAfterInput: String? = nil
         var selectedText: String? = nil
@@ -37,7 +38,9 @@ struct KeyboardViewModelTests {
             }
         }
 
-        func adjustTextPosition(byCharacterOffset offset: Int) {}
+        func adjustTextPosition(byCharacterOffset offset: Int) {
+            adjustedOffsets.append(offset)
+        }
         func setMarkedText(_ markedText: String, selectedRange: NSRange) {}
         func unmarkText() {}
     }
@@ -465,9 +468,9 @@ struct KeyboardViewModelTests {
         vm.selectStyle(.conciseChat)
         #expect(counter.clearCount == 1)
 
-        // Switching to Apple On-Device must NOT trigger PCC prewarm on record start.
+        // Switching to Clear Local must NOT trigger PCC prewarm on record start.
         var onDeviceCfg = store.loadConfig()
-        onDeviceCfg.provider = .appleIntelligence
+        onDeviceCfg.provider = .localCleanup
         store.saveConfig(onDeviceCfg)
         let vmOnDevice = KeyboardViewModel(
             settingsStore: store,
@@ -512,7 +515,7 @@ struct KeyboardViewModelTests {
         vmAuto.cancelActiveOperation()
     }
 
-    @Test("Saved history records the actual dictation engine used, including Apple Speech fallback")
+    @Test("Saved history records the Cohere Nano transcription engine used")
     func historyRecordsActualTranscriptionEngine() async {
         let (store, suite) = makeIsolatedStore()
         defer { UserDefaults.standard.removePersistentDomain(forName: suite) }
@@ -526,14 +529,13 @@ struct KeyboardViewModelTests {
         let capture = MockAudioCapture()
         let proxy = MockTextProxy()
 
-        // Simulate Cohere Nano configured, but runner fell back to Apple Speech for this clip.
         let vm = KeyboardViewModel(
             settingsStore: store,
             webCapture: capture,
             localTranscriberWithEngine: { _, _ in
-                LocalTranscriptionOutput(text: "um fallback check", engine: .appleSpeech)
+                LocalTranscriptionOutput(text: "um engine check", engine: .cohereNano)
             },
-            privateCloudCleaner: { _, _ in "Fallback check." },
+            privateCloudCleaner: { _, _ in "Engine check." },
             privateCloudPrewarmer: { _ in }
         )
         vm.bind(proxyProvider: { proxy }, advanceInputMode: {}, handleInputModeList: { _, _ in }, openURL: { _ in })
@@ -543,10 +545,10 @@ struct KeyboardViewModelTests {
         #expect(await waitUntil { vm.state.isRecording })
         vm.finishRecording()
 
-        #expect(await waitUntil { proxy.insertedTexts == ["Fallback check."] })
+        #expect(await waitUntil { proxy.insertedTexts == ["Engine check."] })
         let saved = store.loadHistory()
         #expect(saved.count == 1)
-        #expect(saved[0].transcriptionEngine == .appleSpeech)
+        #expect(saved[0].transcriptionEngine == .cohereNano)
         #expect(saved[0].model == "Apple Private Cloud")
     }
 
@@ -827,7 +829,7 @@ struct KeyboardViewModelTests {
             settingsStore: store,
             webCapture: capture,
             localTranscriberWithEngine: { _, _ in
-                LocalTranscriptionOutput(text: "Quick note from iPhone 15", engine: .appleSpeech)
+                LocalTranscriptionOutput(text: "Quick note from iPhone 15", engine: .cohereNano)
             },
             privateCloudCleaner: { _, _ in
                 throw ApplePrivateCloudCleanupError.unavailable(.deviceNotEligible)
@@ -852,7 +854,7 @@ struct KeyboardViewModelTests {
 
         let saved = store.loadHistory()
         #expect(saved.count == 1)
-        #expect(saved[0].transcriptionEngine == .appleSpeech)
+        #expect(saved[0].transcriptionEngine == .cohereNano)
         #expect(saved[0].model == "Raw (On-Device)")
         #expect(saved[0].cleanupMs == 0)
         #expect(saved[0].fallbackReason == .unavailable)
@@ -937,6 +939,34 @@ struct KeyboardViewModelTests {
         #expect(onDeviceHistory?.fallbackReason == .timeout)
         #expect(onDeviceHistory?.fallbackDetail == "Private Cloud timed out waiting for first token.")
         #expect(onDeviceHistory?.attemptedCloudMs != nil)
+
+        // When Clear Local runs as the offline fallback, History distinguishes it from Apple On-Device.
+        let clearLocalProxy = MockTextProxy()
+        let clearLocalVM = KeyboardViewModel(
+            settingsStore: store,
+            webCapture: MockAudioCapture(),
+            localTranscriberWithEngine: { _, _ in
+                LocalTranscriptionOutput(text: "um checking clear local fallback", engine: .cohereNano)
+            },
+            localCleanupCleaner: { _, _ in "Checking Clear Local fallback." },
+            privateCloudCleaner: { _, _ in
+                throw ApplePrivateCloudCleanupError.recoverableFallback("No internet connection.")
+            },
+            privateCloudPrewarmer: { _ in }
+        )
+        clearLocalVM.bind(proxyProvider: { clearLocalProxy }, advanceInputMode: {}, handleInputModeList: { _, _ in }, openURL: { _ in })
+        clearLocalVM.handleAppear(hostView: UIView(), hasFullAccess: true, needsInputModeSwitchKey: false)
+
+        clearLocalVM.toggleHandsFreeLock()
+        #expect(await waitUntil { clearLocalVM.state.isRecording })
+        clearLocalVM.finishRecording()
+
+        #expect(await waitUntil {
+            if case .inserted(.onDeviceFallback) = clearLocalVM.state { return true }
+            return false
+        })
+        #expect(clearLocalProxy.insertedTexts == ["Checking Clear Local fallback."])
+        #expect(store.loadHistory().first?.model == "Clear Local (Fallback)")
     }
 
     @Test("Keyboard language switch updates config, persists to App Group store, and cancels auto-start")
@@ -1193,7 +1223,7 @@ struct KeyboardViewModelTests {
 
         var cfg = DictationConfig.default
         cfg.provider = .off
-        cfg.transcriptionEngine = .appleSpeech
+        cfg.transcriptionEngine = .cohereNano
         cfg.hapticsEnabled = false
         cfg.saveHistory = false
         cfg.autoStartOnOpen = false
@@ -1205,7 +1235,7 @@ struct KeyboardViewModelTests {
             settingsStore: store,
             webCapture: capture,
             localTranscriber: { _, _ in
-                throw AppleOnDeviceTranscriberError.timedOut
+                throw CohereNanoRuntimeError.lowMemoryHeadroom
             },
             retryableAudioTTL: .milliseconds(80)
         )
@@ -1237,7 +1267,7 @@ struct KeyboardViewModelTests {
             settingsStore: store,
             webCapture: capture,
             localTranscriber: { _, _ in
-                throw AppleOnDeviceTranscriberError.timedOut
+                throw CohereNanoRuntimeError.lowMemoryHeadroom
             },
             retryableAudioTTL: .seconds(30)
         )
@@ -1566,29 +1596,36 @@ struct KeyboardViewModelTests {
 
     @Test("Direct audio and Apple Speech modes never gate on Cohere Nano warm-up")
     func nonCohereModesNeverGateOnWarmup() {
-        let suite = "test.cleardictation.kb.noncohere.\(UUID().uuidString)"
-        let store = DictationSettingsStore(suiteName: suite)
-        defer { UserDefaults.standard.removePersistentDomain(forName: suite) }
+        let cases: [(TranscriptionEngine, CleanupProvider)] = [
+            (.cohereNano, .openAIAudio),
+            (.cohereNano, .geminiAudio),
+            (.appleSpeech, .applePrivateCloud),
+        ]
 
-        var cfg = DictationConfig.default
-        cfg.provider = .openAIAudio
-        store.saveConfig(cfg)
+        for (engine, provider) in cases {
+            let suite = "test.cleardictation.kb.noncohere.\(UUID().uuidString)"
+            let store = DictationSettingsStore(suiteName: suite)
+            defer { UserDefaults.standard.removePersistentDomain(forName: suite) }
 
-        let vm = KeyboardViewModel(
-            settingsStore: store,
-            webCapture: MockAudioCapture(),
-            localTranscriber: { _, _ in "ok" }
-        )
-        vm.handleAppear(hostView: UIView(), hasFullAccess: true, needsInputModeSwitchKey: true)
-        vm.updateSpeechModelWarmupState(isLoading: true, startedAt: Date(), isColdCompile: true)
-        #expect(vm.isBlockingForSpeechModelWarmup == false)
+            var cfg = DictationConfig.default
+            cfg.transcriptionEngine = engine
+            cfg.provider = provider
+            store.saveConfig(cfg)
 
-        cfg.provider = .applePrivateCloud
-        cfg.transcriptionEngine = .appleSpeech
-        store.saveConfig(cfg)
-        vm.refreshEnvironment()
-        #expect(vm.isBlockingForSpeechModelWarmup == false)
-        vm.teardown()
+            let vm = KeyboardViewModel(
+                settingsStore: store,
+                webCapture: MockAudioCapture(),
+                localTranscriber: { _, _ in "ok" }
+            )
+            vm.handleAppear(hostView: UIView(), hasFullAccess: true, needsInputModeSwitchKey: true)
+            vm.updateSpeechModelWarmupState(isLoading: true, startedAt: Date(), isColdCompile: true)
+            #expect(vm.isBlockingForSpeechModelWarmup == false)
+            #expect(vm.isBlockingForModelWarmup == false)
+            vm.updateWarmupSequencePhase(.speech(startedAt: Date(), includesCleanup: false))
+            #expect(vm.isBlockingForModelWarmup == false)
+            vm.updateWarmupSequencePhase(.idle)
+            vm.teardown()
+        }
     }
 
     @Test("Disappearing while idle resets AudioContext, and digital-zero silence reports mic silence instead of No speech detected")
@@ -1869,6 +1906,359 @@ struct KeyboardViewModelTests {
             vm.teardown()
         }
     }
+
+    @Test("SpacebarTrackpadStepper maps slow drags at 1x precision, accelerates fast scrubs, and reverses with zero dead zone")
+    func spacebarTrackpadStepperBehavior() {
+        var stepper = SpacebarTrackpadStepper()
+
+        // Slow precision drag: 9 pt per character.
+        #expect(stepper.consume(deltaX: 4.5, deltaTime: 0.05) == 0)
+        #expect(stepper.consume(deltaX: 4.5, deltaTime: 0.05) == 1)
+        #expect(stepper.consume(deltaX: 18.0, deltaTime: 0.1) == 2)
+
+        // Sub-character remainder carries forward until direction reverses, which resets immediately.
+        #expect(stepper.consume(deltaX: 8.0, deltaTime: 0.1) == 0)
+        #expect(stepper.consume(deltaX: -9.0, deltaTime: 0.1) == -1)
+
+        // Fast horizontal scrub (> 650 pt/s) applies max velocity multiplier (~2.2x -> ~4.09 pt/char).
+        stepper.reset()
+        let fastSteps = stepper.consume(deltaX: 25.0, deltaTime: 0.016)
+        #expect(fastSteps >= 5 && fastSteps <= 7)
+
+        // Non-finite or zero deltas are ignored safely.
+        #expect(stepper.consume(deltaX: 0, deltaTime: 0.016) == 0)
+        #expect(stepper.consume(deltaX: .nan, deltaTime: 0.016) == 0)
+        #expect(stepper.consume(deltaX: .infinity, deltaTime: 0.016) == 0)
+    }
+
+    @Test("Spacebar trackpad mode moves cursor via textDocumentProxy, cancels auto-start, clears Undo, and resets cleanly")
+    func spacebarTrackpadCursorLifecycle() async {
+        let (store, suite) = makeIsolatedStore()
+        defer { UserDefaults.standard.removePersistentDomain(forName: suite) }
+
+        var cfg = store.loadConfig()
+        cfg.hapticsEnabled = false
+        cfg.saveHistory = false
+        cfg.autoStartOnOpen = false
+        store.saveConfig(cfg)
+
+        let capture = MockAudioCapture()
+        let proxy = MockTextProxy()
+        let vm = KeyboardViewModel(
+            settingsStore: store,
+            webCapture: capture,
+            localTranscriber: { _, _ in "hello world" },
+            privateCloudCleaner: { _, _ in "Hello world." },
+            privateCloudPrewarmer: { _ in }
+        )
+        vm.bind(proxyProvider: { proxy }, advanceInputMode: {}, handleInputModeList: { _, _ in }, openURL: { _ in })
+        vm.handleAppear(hostView: UIView(), hasFullAccess: true, needsInputModeSwitchKey: true)
+
+        // Insert a dictation so Undo becomes available.
+        vm.toggleHandsFreeLock()
+        #expect(await waitUntil { vm.state.isRecording })
+        vm.finishRecording()
+        #expect(await waitUntil { proxy.insertedTexts == ["Hello world."] })
+        #expect(vm.canUndoLastDictation == true)
+
+        // Engaging trackpad mode clears Undo (cursor is moving away) and forwards offsets cleanly.
+        vm.beginTrackpadCursorMode()
+        #expect(vm.isTrackpadActive == true)
+        #expect(vm.canUndoLastDictation == false)
+
+        vm.moveCursor(byCharacterOffset: -3)
+        vm.moveCursor(byCharacterOffset: 1)
+        vm.moveCursor(byCharacterOffset: 0)
+        #expect(proxy.adjustedOffsets == [-3, 1])
+
+        // Keyboard disappearing cleanly exits trackpad mode so state never sticks.
+        vm.handleDisappear()
+        #expect(vm.isTrackpadActive == false)
+
+        // Trackpad mode cannot activate while actively recording.
+        vm.handleAppear(hostView: UIView(), hasFullAccess: true, needsInputModeSwitchKey: true)
+        vm.toggleHandsFreeLock()
+        #expect(await waitUntil { vm.state.isRecording })
+        vm.beginTrackpadCursorMode()
+        #expect(vm.isTrackpadActive == false)
+        vm.cancelActiveOperation()
+        vm.teardown()
+    }
+
+    @Test("Model warmup presentation tracks single-stage and chained two-stage Twin Dials state cleanly")
+    func modelWarmupPresentationTracksStages() {
+        let (store, suite) = makeIsolatedStore()
+        defer { UserDefaults.standard.removePersistentDomain(forName: suite) }
+
+        var cfg = store.loadConfig()
+        cfg.provider = .localCleanup
+        cfg.transcriptionEngine = .cohereNano
+        cfg.hapticsEnabled = false
+        store.saveConfig(cfg)
+
+        let vm = KeyboardViewModel(
+            settingsStore: store,
+            webCapture: MockAudioCapture(),
+            localTranscriber: { _, _ in "" }
+        )
+        vm.bind(proxyProvider: { nil }, advanceInputMode: {}, handleInputModeList: { _, _ in }, openURL: { _ in })
+        vm.handleAppear(hostView: UIView(), hasFullAccess: true, needsInputModeSwitchKey: true)
+
+        // Idle -> no warmup presentation.
+        #expect(vm.activeModelWarmupPresentation == nil)
+
+        // 1-stage Speech cold warmup.
+        let t1 = Date().addingTimeInterval(-3)
+        vm.updateSpeechModelWarmupState(isLoading: true, startedAt: t1, isColdCompile: true)
+        let speechStage = vm.activeModelWarmupPresentation
+        #expect(speechStage?.activeStage == .speech)
+        #expect(speechStage?.speechCompletedInSequence == false)
+        #expect(speechStage?.activeStartedAt == t1)
+        #expect(speechStage?.topBarText == "One-time setup")
+
+        // Chained Clear Local warmup after Speech -> 2 of 2 with Speech checked off.
+        vm.updateSpeechModelWarmupState(isLoading: false, startedAt: nil, isColdCompile: false)
+        let t2 = Date().addingTimeInterval(-2)
+        vm.updateLocalCleanupWarmupState(.init(isLoading: true, startedAt: t2, followedSpeechWarmup: true))
+        let chainedCleanup = vm.activeModelWarmupPresentation
+        #expect(chainedCleanup?.activeStage == .cleanup)
+        #expect(chainedCleanup?.includesBothStages == true)
+        #expect(chainedCleanup?.speechCompletedInSequence == true)
+        #expect(chainedCleanup?.topBarText == "One-time setup · 2 of 2")
+
+        // Completion clears presentation cleanly.
+        vm.updateLocalCleanupWarmupState(.idle)
+        #expect(vm.activeModelWarmupPresentation == nil)
+
+        // Standalone Clear Local warmup -> single stage without 2-of-2 prefix.
+        vm.updateLocalCleanupWarmupState(.init(isLoading: true, startedAt: t2, followedSpeechWarmup: false))
+        let standaloneCleanup = vm.activeModelWarmupPresentation
+        #expect(standaloneCleanup?.activeStage == .cleanup)
+        #expect(standaloneCleanup?.includesBothStages == false)
+        #expect(standaloneCleanup?.speechCompletedInSequence == false)
+        #expect(standaloneCleanup?.topBarText == "One-time setup")
+
+        vm.updateLocalCleanupWarmupState(.idle)
+        vm.teardown()
+    }
+
+    @Test("Unified Twin Dials warmup sequence shows Stage 1 -> Stage 2 -> both checked off -> Ready without re-triggering slow warmup")
+    func unifiedTwinDialsSequenceLifecycleAndNoSecondPopup() async {
+        let (store, suite) = makeIsolatedStore()
+        defer { UserDefaults.standard.removePersistentDomain(forName: suite) }
+
+        var cfg = store.loadConfig()
+        cfg.provider = .localCleanup
+        cfg.transcriptionEngine = .cohereNano
+        cfg.hapticsEnabled = false
+        store.saveConfig(cfg)
+
+        let capture = MockAudioCapture()
+        var postWarmupEngines: [TranscriptionEngine] = []
+        let vm = KeyboardViewModel(
+            settingsStore: store,
+            webCapture: capture,
+            localTranscriber: { _, _ in "" },
+            localSTTWarmupHandler: { engine in postWarmupEngines.append(engine) },
+            idleWarmupHintDelay: .milliseconds(30)
+        )
+        vm.bind(proxyProvider: { nil }, advanceInputMode: {}, handleInputModeList: { _, _ in }, openURL: { _ in })
+        vm.handleAppear(hostView: UIView(), hasFullAccess: true, needsInputModeSwitchKey: true)
+        postWarmupEngines.removeAll()
+
+        // Stage 1: Cohere Nano active, Clear Local waiting ("Up next"), connector dim.
+        let t1 = Date()
+        vm.updateWarmupSequencePhase(.speech(startedAt: t1, includesCleanup: true))
+        let stage1 = vm.activeModelWarmupPresentation
+        #expect(stage1?.activeStage == .speech)
+        #expect(stage1?.includesBothStages == true)
+        #expect(stage1?.speechDialStatus == .active)
+        #expect(stage1?.cleanupDialStatus == .waiting)
+        #expect(stage1?.connectorFilled == false)
+        #expect(stage1?.isCompleted == false)
+        #expect(stage1?.topBarText == "One-time setup · 1 of 2")
+
+        // Stage 2: seamless handoff — Cohere Nano stays checked off, connector fills, Clear Local sweeps.
+        let t2 = Date()
+        vm.updateWarmupSequencePhase(.cleanup(startedAt: t2, followedSpeech: true))
+        let stage2 = vm.activeModelWarmupPresentation
+        #expect(stage2?.activeStage == .cleanup)
+        #expect(stage2?.includesBothStages == true)
+        #expect(stage2?.speechDialStatus == .done)
+        #expect(stage2?.cleanupDialStatus == .active)
+        #expect(stage2?.connectorFilled == true)
+        #expect(stage2?.isCompleted == false)
+        #expect(stage2?.topBarText == "One-time setup · 2 of 2")
+
+        // Completion beat: BOTH dials checked off ("Ready") with bright connector before Dictate appears.
+        let t3 = Date()
+        vm.updateWarmupSequencePhase(.completed(includesBothStages: true, finalStage: .cleanup, completedAt: t3))
+        let doneBeat = vm.activeModelWarmupPresentation
+        #expect(doneBeat?.includesBothStages == true)
+        #expect(doneBeat?.speechDialStatus == .done)
+        #expect(doneBeat?.cleanupDialStatus == .done)
+        #expect(doneBeat?.connectorFilled == true)
+        #expect(doneBeat?.isCompleted == true)
+        #expect(doneBeat?.topBarText == "One-time setup · 2 of 2")
+
+        // Transition to idle reveals Dictate and triggers silent Cohere Nano warm reload.
+        vm.updateWarmupSequencePhase(.idle)
+        #expect(vm.activeModelWarmupPresentation == nil)
+        #expect(vm.isBlockingForModelWarmup == false)
+        #expect(postWarmupEngines == [.cohereNano])
+
+        // Post-sequence routine warm reload exceeding idleWarmupHintDelay must NEVER pop up "One-time setup" again.
+        vm.updateSpeechModelWarmupState(isLoading: true, startedAt: Date(), isColdCompile: false)
+        try? await Task.sleep(for: .milliseconds(80))
+        #expect(vm.isSlowWarmupDetected == false)
+        #expect(vm.isBlockingForModelWarmup == false)
+        #expect(vm.activeModelWarmupPresentation == nil)
+
+        vm.updateSpeechModelWarmupState(isLoading: false, startedAt: nil, isColdCompile: false)
+        vm.teardown()
+    }
+
+    @Test("Model warmup gates style, cleanup toggle, and hands-free lock; aborted sequence does not suppress future slow-load hint")
+    func warmupBlocksControlsAndAbortedSequenceDoesNotSuppressHint() async {
+        let (store, suite) = makeIsolatedStore()
+        defer { UserDefaults.standard.removePersistentDomain(forName: suite) }
+
+        var cfg = store.loadConfig()
+        cfg.provider = .localCleanup
+        cfg.transcriptionEngine = .cohereNano
+        cfg.style = .naturalClean
+        cfg.hapticsEnabled = false
+        store.saveConfig(cfg)
+
+        let capture = MockAudioCapture()
+        var postWarmupEngines: [TranscriptionEngine] = []
+        let vm = KeyboardViewModel(
+            settingsStore: store,
+            webCapture: capture,
+            localTranscriber: { _, _ in "ok" },
+            localSTTWarmupHandler: { postWarmupEngines.append($0) },
+            idleWarmupHintDelay: .milliseconds(30)
+        )
+        vm.bind(proxyProvider: { nil }, advanceInputMode: {}, handleInputModeList: { _, _ in }, openURL: { _ in })
+        vm.handleAppear(hostView: UIView(), hasFullAccess: true, needsInputModeSwitchKey: true)
+        postWarmupEngines.removeAll()
+
+        // During Stage 2 Clear Local warmup, hands-free lock, cleanup toggle, and style changes are all blocked.
+        vm.updateWarmupSequencePhase(.cleanup(startedAt: Date(), followedSpeech: true))
+        #expect(vm.isBlockingForModelWarmup == true)
+        vm.toggleHandsFreeLock()
+        #expect(vm.state == .idle)
+        vm.setCleanupEnabled(false)
+        #expect(vm.config.provider == .localCleanup)
+        vm.selectStyle(.polishedEmail)
+        #expect(vm.config.style == .naturalClean)
+
+        // Aborting directly to .idle (without .completed) must NOT run post-warmup reload or suppress slow hints.
+        vm.updateWarmupSequencePhase(.idle)
+        #expect(postWarmupEngines.isEmpty)
+        #expect(vm.suppressSlowWarmupHintAfterSequence == false)
+
+        // Once unlocked, style selection and cleanup toggle work normally.
+        vm.selectStyle(.polishedEmail)
+        #expect(vm.config.style == .polishedEmail)
+        vm.setCleanupEnabled(false)
+        #expect(vm.config.provider == .off)
+        vm.teardown()
+    }
+
+    @Test("Cancelled quick hold-to-talk never locks Hands-Free, and trackpad rejects moves when inactive or recording")
+    func cancelledHoldToTalkAndTrackpadStateGuards() async {
+        let (store, suite) = makeIsolatedStore()
+        defer { UserDefaults.standard.removePersistentDomain(forName: suite) }
+
+        let capture = MockAudioCapture()
+        let proxy = MockTextProxy()
+        proxy.documentContextBeforeInput = "hello world"
+        let vm = KeyboardViewModel(
+            settingsStore: store,
+            webCapture: capture,
+            localTranscriber: { _, _ in "ok" },
+            privateCloudPrewarmer: { _ in }
+        )
+        vm.bind(proxyProvider: { proxy }, advanceInputMode: {}, handleInputModeList: { _, _ in }, openURL: { _ in })
+        vm.handleAppear(hostView: UIView(), hasFullAccess: true, needsInputModeSwitchKey: true)
+
+        // 1. Cancelled touch (< 0.35 s or >= 0.35 s) must cancel rather than locking Hands-Free or transcribing.
+        vm.beginHoldToTalk()
+        #expect(await waitUntil { vm.state.isRecording })
+        vm.endHoldToTalk(isCancelled: true)
+        #expect(vm.state == .idle)
+        #expect(capture.cancelCalls == 1)
+
+        vm.beginHoldToTalk()
+        #expect(await waitUntil { vm.state.isRecording })
+        try? await Task.sleep(for: .milliseconds(380))
+        vm.endHoldToTalk(isCancelled: true)
+        #expect(vm.state == .idle)
+        #expect(capture.cancelCalls == 2)
+
+        // 2. Trackpad cursor moves are ignored when trackpad mode is inactive.
+        vm.moveCursor(byCharacterOffset: -2)
+        #expect(proxy.adjustedOffsets.isEmpty)
+
+        // 3. Starting trackpad while idle succeeds and allows cursor moves.
+        #expect(vm.beginTrackpadCursorMode() == true)
+        vm.moveCursor(byCharacterOffset: -1)
+        #expect(proxy.adjustedOffsets == [-1])
+        vm.endTrackpadCursorMode()
+        vm.moveCursor(byCharacterOffset: -1)
+        #expect(proxy.adjustedOffsets == [-1])
+
+        // 4. Starting trackpad while recording is rejected and moves are blocked.
+        vm.toggleHandsFreeLock()
+        #expect(await waitUntil { vm.state.isRecording })
+        #expect(vm.beginTrackpadCursorMode() == false)
+        vm.moveCursor(byCharacterOffset: 1)
+        #expect(proxy.adjustedOffsets == [-1])
+        vm.cancelActiveOperation()
+        vm.teardown()
+    }
+
+    @Test("Stale KeyboardViewModel teardown does not evict process-wide caches owned by a newer controller")
+    func staleControllerTeardownPreservesNewerControllerCaches() {
+        let (store, suite) = makeIsolatedStore()
+        defer { UserDefaults.standard.removePersistentDomain(forName: suite) }
+
+        final class ClearCounter: @unchecked Sendable {
+            var vm1Clears = 0
+            var vm2Clears = 0
+        }
+        let counter = ClearCounter()
+
+        let sharedOwnership = KeyboardViewModel.SharedCacheOwnership()
+        let vm1 = KeyboardViewModel(
+            settingsStore: store,
+            webCapture: MockAudioCapture(),
+            localTranscriber: { _, _ in "ok" },
+            privateCloudPrewarmer: { _ in },
+            privateCloudCacheClearer: { counter.vm1Clears += 1 },
+            sharedCacheOwnership: sharedOwnership
+        )
+        let vm2 = KeyboardViewModel(
+            settingsStore: store,
+            webCapture: MockAudioCapture(),
+            localTranscriber: { _, _ in "ok" },
+            privateCloudPrewarmer: { _ in },
+            privateCloudCacheClearer: { counter.vm2Clears += 1 },
+            sharedCacheOwnership: sharedOwnership
+        )
+
+        vm1.handleAppear(hostView: UIView(), hasFullAccess: true, needsInputModeSwitchKey: true)
+        vm2.handleAppear(hostView: UIView(), hasFullAccess: true, needsInputModeSwitchKey: true)
+
+        // Outgoing controller deallocates after incoming controller took ownership: must NOT clear shared caches.
+        vm1.teardown()
+        #expect(counter.vm1Clears == 0)
+
+        // Active owner tearing down DOES clear shared caches.
+        vm2.teardown()
+        #expect(counter.vm2Clears == 1)
+    }
 }
 
 @Suite("AppViewModel")
@@ -1914,7 +2304,6 @@ struct AppViewModelCompatibilityTests {
             settingsStore: store,
             micPermission: .granted,
             isKeyboardEnabled: true,
-            appleAvailability: .available,
             pccAvailability: .available(approachingLimit: false)
         )
         #expect(eligibleReady.isAppleCleanupSupported)
@@ -1935,7 +2324,6 @@ struct AppViewModelCompatibilityTests {
             settingsStore: store,
             micPermission: .granted,
             isKeyboardEnabled: true,
-            appleAvailability: .available,
             pccAvailability: .available(approachingLimit: false)
         )
 
@@ -1974,7 +2362,6 @@ struct AppViewModelCompatibilityTests {
             settingsStore: store,
             micPermission: .granted,
             isKeyboardEnabled: true,
-            appleAvailability: .appleIntelligenceNotEnabled,
             pccAvailability: .systemNotReady
         )
         #expect(vm.isAppleCleanupSupported)
@@ -1993,7 +2380,6 @@ struct AppViewModelCompatibilityTests {
             settingsStore: store,
             micPermission: .granted,
             isKeyboardEnabled: true,
-            appleAvailability: .available,
             pccAvailability: .available(approachingLimit: false)
         )
 
@@ -2037,7 +2423,6 @@ struct AppViewModelCompatibilityTests {
             settingsStore: store,
             micPermission: .granted,
             isKeyboardEnabled: true,
-            appleAvailability: .available,
             pccAvailability: .available(approachingLimit: false)
         )
 
@@ -2108,7 +2493,6 @@ struct AppViewModelCompatibilityTests {
             settingsStore: store,
             micPermission: .granted,
             isKeyboardEnabled: true,
-            appleAvailability: .available,
             pccAvailability: .available(approachingLimit: false)
         )
 
@@ -2175,7 +2559,6 @@ struct AppViewModelCompatibilityTests {
             settingsStore: store,
             micPermission: .granted,
             isKeyboardEnabled: true,
-            appleAvailability: .available,
             pccAvailability: .available(approachingLimit: false)
         )
         let undoManager = UndoManager()
@@ -2243,7 +2626,6 @@ struct AppViewModelCompatibilityTests {
             },
             micPermission: .granted,
             isKeyboardEnabled: true,
-            appleAvailability: .deviceNotEligible,
             pccAvailability: .deviceNotEligible
         )
 
@@ -2389,7 +2771,6 @@ struct AppViewModelCompatibilityTests {
             settingsStore: store,
             micPermission: .granted,
             isKeyboardEnabled: true,
-            appleAvailability: .available,
             pccAvailability: .available(approachingLimit: false)
         )
 
@@ -2423,21 +2804,58 @@ struct AppViewModelCompatibilityTests {
         #expect(appVM.config.provider == .off)
         #expect(appVM.config.lastActiveProvider == .openAIFast)
 
-        appVM.selectActiveProvider(.appleIntelligence)
+        appVM.selectActiveProvider(.localCleanup)
         #expect(appVM.config.provider == .off)
-        #expect(appVM.config.lastActiveProvider == .appleIntelligence)
+        #expect(appVM.config.lastActiveProvider == .localCleanup)
         #expect(store.loadConfig().provider == .off)
-        #expect(store.loadConfig().lastActiveProvider == .appleIntelligence)
+        #expect(store.loadConfig().lastActiveProvider == .localCleanup)
 
-        // Turning Settings Cleanup switch back on restores the updated remembered provider (.appleIntelligence).
+        // Turning Settings Cleanup switch back on restores the updated remembered provider (.localCleanup).
         appVM.setCleanupEnabled(true)
-        #expect(appVM.config.provider == .appleIntelligence)
-        #expect(store.loadConfig().provider == .appleIntelligence)
+        #expect(appVM.config.provider == .localCleanup)
+        #expect(store.loadConfig().provider == .localCleanup)
 
         // Changing Provider while Cleanup is On updates provider immediately.
         appVM.selectActiveProvider(.applePrivateCloud)
         #expect(appVM.config.provider == .applePrivateCloud)
         #expect(appVM.config.lastActiveProvider == .applePrivateCloud)
         #expect(store.loadConfig().provider == .applePrivateCloud)
+    }
+
+    @Test("AppViewModel tracks Clear Local readiness and remembers localCleanup across toggle")
+    func appViewModelLocalCleanupReadiness() {
+        let suiteName = "cleardictation.test.localcleanup.appvm.\(UUID().uuidString)"
+        let store = DictationSettingsStore(suiteName: suiteName)
+        defer { UserDefaults(suiteName: suiteName)?.removePersistentDomain(forName: suiteName) }
+
+        var initial = DictationConfig.default
+        initial.provider = .localCleanup
+        store.saveConfig(initial)
+
+        let notInstalledVM = AppViewModel(
+            settingsStore: store,
+            micPermission: .granted,
+            isKeyboardEnabled: true,
+            pccAvailability: .deviceNotEligible,
+            localCleanupInstalledChecker: { false }
+        )
+        #expect(notInstalledVM.config.provider == .localCleanup)
+        #expect(notInstalledVM.isCleanupReady == false)
+
+        let installedVM = AppViewModel(
+            settingsStore: store,
+            micPermission: .granted,
+            isKeyboardEnabled: true,
+            pccAvailability: .deviceNotEligible,
+            localCleanupInstalledChecker: { true }
+        )
+        #expect(installedVM.isCleanupReady == LocalCleanupModelStore.isKeyboardEligible())
+
+        installedVM.setCleanupEnabled(false)
+        #expect(installedVM.config.provider == .off)
+        #expect(installedVM.config.lastActiveProvider == .localCleanup)
+
+        installedVM.setCleanupEnabled(true)
+        #expect(installedVM.config.provider == .localCleanup)
     }
 }

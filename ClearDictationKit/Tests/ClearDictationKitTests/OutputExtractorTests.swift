@@ -61,7 +61,7 @@ struct OutputExtractorTests {
         #expect(OutputExtractor.extract(from: raw) == "Cleaned text here.")
     }
 
-    @Test("Provider-tailored prompts match Apple Private Cloud and Apple On-Device contracts")
+    @Test("Provider-tailored prompts match Apple Private Cloud, Clear Local, and OpenAI contracts")
     func providerTailoredPrompts() {
         let pccPrompt = ClearDictationConstants.systemPrompt(for: .applePrivateCloud)
         #expect(pccPrompt == ClearDictationConstants.applePrivateCloudSystemPrompt)
@@ -78,6 +78,10 @@ struct OutputExtractorTests {
         #expect(applePrompt.contains("word or short phrase"))
         #expect(applePrompt.contains("code-switches mid-sentence"))
         #expect(applePrompt.count < pccPrompt.count / 2)
+
+        let localPrompt = ClearDictationConstants.systemPrompt(for: .localCleanup)
+        #expect(localPrompt == LocalCleanupPromptBuilder.compactSystemPrompt)
+        #expect(!localPrompt.isEmpty)
 
         let openAIPrompt = ClearDictationConstants.systemPrompt(for: .openAIFast)
         #expect(openAIPrompt.contains("code-switches mid-sentence"))
@@ -168,18 +172,23 @@ struct OutputExtractorTests {
         #expect(cache.take(matching: "inst-A", now: t0.advanced(by: .seconds(1)), maxAge: .seconds(90)) == nil)
     }
 
-    @Test("AppleOnDeviceCleaner preserves multiline URL snippets without escaping forward slashes")
-    func onDeviceMultilineSnippetPreservesUnescapedSlashes() {
+    @Test("ApplePrivateCloudCleaner preserves multiline URL snippets without escaping forward slashes")
+    func pccMultilineSnippetPreservesUnescapedSlashes() {
         var config = DictationConfig.default
-        config.provider = .appleIntelligence
+        config.provider = .applePrivateCloud
         config.snippets = [
             DictationSnippet(trigger: "calendar link", expansion: "Book here:\nhttps://cal.com/shamir/30min")
         ]
-        let instructions = AppleOnDeviceCleaner.buildInstructions(
+        let instructions = ApplePrivateCloudCleaner.buildInstructions(config: config)
+        #expect(instructions.contains("https://cal.com/shamir/30min"))
+        #expect(!instructions.contains("https:\\/\\/cal.com"))
+
+        config.provider = .appleIntelligence
+        let onDeviceInstructions = AppleOnDeviceCleaner.buildInstructions(
             config: config,
             for: "send my calendar link please"
         )
-        #expect(instructions.contains("https://cal.com/shamir/30min"))
-        #expect(!instructions.contains("https:\\/\\/cal.com"))
+        #expect(onDeviceInstructions.contains("https://cal.com/shamir/30min"))
+        #expect(!onDeviceInstructions.contains("https:\\/\\/cal.com"))
     }
 }

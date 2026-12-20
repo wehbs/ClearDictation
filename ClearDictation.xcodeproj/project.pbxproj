@@ -10,6 +10,7 @@
 		0F957A34A6E1C382D88EF1E1 /* ClearDictationKit in Frameworks */ = {isa = PBXBuildFile; productRef = 6F5E42F2FAC0E3F54170EAB2 /* ClearDictationKit */; };
 		1512D7B10073A96163DE1FD4 /* ClearDictationKit in Frameworks */ = {isa = PBXBuildFile; productRef = 659435B8F11D5F657B898AC5 /* ClearDictationKit */; };
 		1844E7DC3ECF4EE7F57E985A /* ClearDictationApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = 298A21FEB154EE9D86BDDA9D /* ClearDictationApp.swift */; };
+		1CC135A56E0B78EDAA5D1DC7 /* LocalCleanupDownloadManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = 119A628AE9473F404A90FC62 /* LocalCleanupDownloadManager.swift */; };
 		1E8AD07803662BE1289193D9 /* KeyboardWebCaptureTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = E2FD42708BCE5FDD7747721A /* KeyboardWebCaptureTests.swift */; };
 		21500C4F7A9C409F7DB2FEE0 /* DictationKeyboardView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 935007DDF1803DD8D425AF69 /* DictationKeyboardView.swift */; };
 		34306842B61ED33D1BA3AACE /* KeyboardViewModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = F83398C899F69E0166A396B5 /* KeyboardViewModel.swift */; };
@@ -20,6 +21,7 @@
 		633C8C636CE0242104A6DFB0 /* AppViewModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4FF2A961AB5EC266ED4BEDFF /* AppViewModel.swift */; };
 		69392A7F7D2018D131554A9A /* ContentView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6B95BD9A6D7FF744AB27751A /* ContentView.swift */; };
 		743E0FAA9E8922CDB50F8D59 /* DictionaryView.swift in Sources */ = {isa = PBXBuildFile; fileRef = AC92545C3E83B3E990A8039C /* DictionaryView.swift */; };
+		7524372E561812CD08CDF028 /* DictionaryPronunciationRecorder.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8464E7D226531519E9D54F7B /* DictionaryPronunciationRecorder.swift */; };
 		7609C8ACC30207994E5EC63A /* HomeView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 49C2D4FF34CF5632F983AF1B /* HomeView.swift */; };
 		7B140E32FDFD9575090B1953 /* ChatGPTAuthorization.swift in Sources */ = {isa = PBXBuildFile; fileRef = BFFDC7702CC1ED7AC0D42413 /* ChatGPTAuthorization.swift */; };
 		7C4865349C4DA273278545B3 /* SnippetsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5691E554FE619829A67A604A /* SnippetsView.swift */; };
@@ -86,6 +88,7 @@
 		02771491D57A209C303CB350 /* FeedbackTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FeedbackTests.swift; sourceTree = "<group>"; };
 		0E3571BEECBCF7C5F85DDEA2 /* ChatGPTIdentity.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ChatGPTIdentity.swift; sourceTree = "<group>"; };
 		0F58ABAABBED0A0B87B8DC0A /* PrivacyInfo.xcprivacy */ = {isa = PBXFileReference; path = PrivacyInfo.xcprivacy; sourceTree = "<group>"; };
+		119A628AE9473F404A90FC62 /* LocalCleanupDownloadManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LocalCleanupDownloadManager.swift; sourceTree = "<group>"; };
 		19799691C2A9B0630323AF10 /* ChatGPTSignInTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ChatGPTSignInTests.swift; sourceTree = "<group>"; };
 		1A53D720B305B1D01B69E275 /* DesignSystem.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DesignSystem.swift; sourceTree = "<group>"; };
 		1E9978E716679662E442C8CE /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
@@ -104,6 +107,7 @@
 		626DB0EB1769A3D546EB4873 /* KeyboardViewModelTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KeyboardViewModelTests.swift; sourceTree = "<group>"; };
 		6B95BD9A6D7FF744AB27751A /* ContentView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ContentView.swift; sourceTree = "<group>"; };
 		6C32CA55A2339963D520FDC0 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist; path = Info.plist; sourceTree = "<group>"; };
+		8464E7D226531519E9D54F7B /* DictionaryPronunciationRecorder.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DictionaryPronunciationRecorder.swift; sourceTree = "<group>"; };
 		850E9875EAB45B02CE76FDDC /* ClearDictation.app */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.application; path = ClearDictation.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		8A308B629D332C1E6BA7D79B /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist; path = Info.plist; sourceTree = "<group>"; };
 		90DB29B0FF52903E667E305D /* CohereNanoDownloadManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CohereNanoDownloadManager.swift; sourceTree = "<group>"; };
@@ -210,9 +214,11 @@
 				90DB29B0FF52903E667E305D /* CohereNanoDownloadManager.swift */,
 				6B95BD9A6D7FF744AB27751A /* ContentView.swift */,
 				1A53D720B305B1D01B69E275 /* DesignSystem.swift */,
+				8464E7D226531519E9D54F7B /* DictionaryPronunciationRecorder.swift */,
 				AC92545C3E83B3E990A8039C /* DictionaryView.swift */,
 				49C2D4FF34CF5632F983AF1B /* HomeView.swift */,
 				8A308B629D332C1E6BA7D79B /* Info.plist */,
+				119A628AE9473F404A90FC62 /* LocalCleanupDownloadManager.swift */,
 				BD1A398BB062A70D42D32894 /* OnboardingSheetView.swift */,
 				5C71475D965ABCC395A29E34 /* PrivacyInfo.xcprivacy */,
 				FAA9160597E860572230C438 /* ScratchpadView.swift */,
@@ -417,8 +423,10 @@
 				55F273F217574D8A40B9718D /* CohereNanoDownloadManager.swift in Sources */,
 				69392A7F7D2018D131554A9A /* ContentView.swift in Sources */,
 				F296A8336AF38CDE834805DA /* DesignSystem.swift in Sources */,
+				7524372E561812CD08CDF028 /* DictionaryPronunciationRecorder.swift in Sources */,
 				743E0FAA9E8922CDB50F8D59 /* DictionaryView.swift in Sources */,
 				7609C8ACC30207994E5EC63A /* HomeView.swift in Sources */,
+				1CC135A56E0B78EDAA5D1DC7 /* LocalCleanupDownloadManager.swift in Sources */,
 				ABAB475038AEFE8DDBE365AF /* OnboardingSheetView.swift in Sources */,
 				8E9CF672F3A827F83F164802 /* ScratchpadView.swift in Sources */,
 				48A2522815C1194FFAE48DF9 /* SettingsView.swift in Sources */,

@@ -17,6 +17,9 @@ let package = Package(
     targets: [
         .target(
             name: "ClearDictationKit",
+            resources: [
+                .copy("Resources/cmudict.bin"),
+            ],
             swiftSettings: [
                 .swiftLanguageMode(.v6),
             ]

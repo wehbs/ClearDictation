@@ -117,6 +117,8 @@ Output ONLY the final cleaned dictation text — never translate, never echo <su
             return appleOnDeviceSystemPrompt
         case .applePrivateCloud:
             return applePrivateCloudSystemPrompt
+        case .localCleanup:
+            return LocalCleanupPromptBuilder.compactSystemPrompt
         case .chatGPT, .openAIFast, .openAIAudio, .geminiAudio:
             return openAISystemPrompt
         case .off:

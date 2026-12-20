@@ -13,7 +13,6 @@ struct ScratchpadLayoutTests {
             settingsStore: DictationSettingsStore(suiteName: suite),
             micPermission: .granted,
             isKeyboardEnabled: true,
-            appleAvailability: .available,
             pccAvailability: .available(approachingLimit: false)
         )
 

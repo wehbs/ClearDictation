@@ -37,7 +37,7 @@ public enum ApplePrivateCloudAvailability: Equatable, Sendable {
 
     public func detailMessage(fallbackToOnDevice: Bool) -> String {
         let fallbackLabel = fallbackToOnDevice
-            ? "falls back to Apple On-Device"
+            ? "falls back to on-device cleanup"
             : "inserts your raw local transcript"
 
         switch self {
@@ -49,15 +49,15 @@ public enum ApplePrivateCloudAvailability: Equatable, Sendable {
         case .quotaLimitReached(let resetDate):
             if let resetDate {
                 let formatted = resetDate.formatted(date: .omitted, time: .shortened)
-                return "Daily Private Cloud limit reached (resets around \(formatted)). Dictations will \(fallbackToOnDevice ? "fall back to Apple On-Device" : "insert your raw local transcript") until reset."
+                return "Daily Private Cloud limit reached (resets around \(formatted)). Dictations will \(fallbackToOnDevice ? "fall back to on-device cleanup" : "insert your raw local transcript") until reset."
             }
-            return "Daily Private Cloud limit reached. Dictations will \(fallbackToOnDevice ? "fall back to Apple On-Device" : "insert your raw local transcript") until your quota resets."
+            return "Daily Private Cloud limit reached. Dictations will \(fallbackToOnDevice ? "fall back to on-device cleanup" : "insert your raw local transcript") until your quota resets."
         case .deviceNotEligible:
-            return "AI cleanup requires an Apple Intelligence–compatible iPhone (iPhone 15 Pro or newer). Clear Dictation still works on this iPhone using raw on-device transcription."
+            return "Apple Private Cloud requires an Apple Intelligence–compatible iPhone (iPhone 15 Pro or newer). Use Clear Local or raw on-device transcription instead."
         case .systemNotReady:
             return "Apple Intelligence / Private Cloud Compute isn't ready yet. Check iOS Settings → Apple Intelligence & Siri and your internet connection. Until then, Clear Dictation \(fallbackLabel)."
         case .requiresIOS27:
-            return "Apple Private Cloud Compute requires iOS 27 or later. Clear Dictation still works using raw on-device transcription."
+            return "Apple Private Cloud Compute requires iOS 27 or later. Clear Dictation still works using Clear Local or raw on-device transcription."
         }
     }
 }
@@ -288,6 +288,18 @@ public enum ApplePrivateCloudCleaner {
         return .requiresIOS27
     }
 
+    /// Returns `true` when Apple Intelligence is explicitly turned off in iOS Settings.
+    public static func isAppleIntelligenceDisabled() -> Bool {
+        #if canImport(FoundationModels)
+        if #available(iOS 26.0, macOS 26.0, *) {
+            if case .unavailable(.appleIntelligenceNotEnabled) = SystemLanguageModel.default.availability {
+                return true
+            }
+        }
+        #endif
+        return false
+    }
+
     /// Prewarms a single-use Private Cloud Compute session with the active instructions and
     /// `<transcript>\n` prompt prefix so server KV-cache prefill overlaps with speech capture.
     ///
@@ -305,7 +317,7 @@ public enum ApplePrivateCloudCleaner {
             case .deviceNotEligible, .requiresIOS27, .quotaLimitReached:
                 return
             case .systemNotReady:
-                if AppleOnDeviceCleaner.availability() == .appleIntelligenceNotEnabled {
+                if isAppleIntelligenceDisabled() {
                     return
                 }
             case .available:

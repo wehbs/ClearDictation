@@ -1368,4 +1368,146 @@ struct KeyboardWebCaptureTests {
         let energy = try AudioWAVWriter.analyzeEnergy(at: result.wavURL)
         #expect(energy.hasAudibleAudio == true)
     }
+
+    @Test("Detaching and re-attaching a shared capture preserves the loaded WKWebView and records startup telemetry")
+    func sharedCaptureReattachPreservesLoadedWebViewAndRecordsMetrics() async throws {
+        let host1 = makeHostContainer()
+        let host2 = makeHostContainer()
+        defer {
+            host1.removeFromSuperview()
+            host2.removeFromSuperview()
+        }
+
+        let capture = KeyboardWebCapture()
+        capture.debugAtDocumentStartScript = syntheticMicScript(disableAudioWorklet: false)
+        defer { capture.teardown() }
+
+        capture.attach(to: host1)
+        var loaded = false
+        capture.prewarmIfPermitted(hasFullAccess: true) { loaded = true }
+        #expect(await waitUntil(timeout: .seconds(6)) { loaded && capture.debugIsPageLoaded })
+        let originalWebView = try #require(capture.debugWebView)
+
+        var live1 = false
+        try await capture.startCapture(onLive: { live1 = true }, onLevel: { _ in }, onError: { _ in })
+        #expect(await waitUntil(timeout: .seconds(3)) { live1 })
+        try? await Task.sleep(for: .milliseconds(250))
+        let result1 = try #require(await capture.stopCapture())
+        defer { try? FileManager.default.removeItem(at: result1.wavURL) }
+        let metrics1 = try #require(result1.startupMetrics)
+        #expect(metrics1.reusedWebView == true)
+        #expect(metrics1.pageWaitMs == 0)
+        #expect(metrics1.watchdogRecovered == false)
+        #expect((metrics1.getUserMediaMs ?? -1) >= 0)
+        #expect((metrics1.audioGraphMs ?? -1) >= 0)
+        #expect((metrics1.firstAudioMs ?? -1) >= 0)
+
+        // Detach from outgoing controller host1: must keep WKWebView loaded in memory.
+        capture.detach(from: host1)
+        #expect(capture.debugIsPageLoaded == true)
+        #expect(capture.debugWebView === originalWebView)
+        #expect(originalWebView.superview == nil)
+
+        // Attach to incoming controller host2 and start capture immediately without page reload.
+        capture.attach(to: host2)
+        #expect(originalWebView.superview === host2)
+
+        var live2 = false
+        var error2: String?
+        try await capture.startCapture(
+            onLive: { live2 = true },
+            onLevel: { _ in },
+            onError: { error2 = $0 }
+        )
+        #expect(await waitUntil(timeout: .seconds(3)) { live2 })
+
+        // Stale host1 teardown / idle-reset must be ignored once host2 owns the shared capture.
+        capture.resetAudioContextIfIdle(ifAttachedTo: host1)
+        capture.detach(from: host1)
+        #expect(originalWebView.superview === host2)
+        #expect(capture.isBusy == true)
+
+        try? await Task.sleep(for: .milliseconds(250))
+        #expect(error2 == nil)
+
+        let result2 = try #require(await capture.stopCapture())
+        defer { try? FileManager.default.removeItem(at: result2.wavURL) }
+        let metrics2 = try #require(result2.startupMetrics)
+        #expect(metrics2.reusedWebView == true)
+        #expect(metrics2.pageWaitMs == 0)
+        #expect(metrics2.reusedAudioContext == true)
+        let energy = try AudioWAVWriter.analyzeEnergy(at: result2.wavURL)
+        #expect(energy.hasAudibleAudio == true)
+    }
+
+    @Test("Recreating a wedged AudioContext on resume reports reusedAudioContext as false")
+    func wedgedAudioContextRecreationReportsReusedFalse() async throws {
+        let host = makeHostContainer()
+        defer { host.removeFromSuperview() }
+
+        // Allow the first capture AudioContext to run normally, then stall resume() on that exact
+        // context instance during Session 2 so capture must close and recreate a fresh AudioContext.
+        let wedgeSecondResumePatch = """
+        (function () {
+          const AC = window.AudioContext || window.webkitAudioContext;
+          if (!AC || !AC.prototype.resume) return;
+          const origResume = AC.prototype.resume;
+          let captureCtx = null;
+          let resumeCount = 0;
+          AC.prototype.resume = function () {
+            if (!this.__isSyntheticMicCtx) {
+              if (!captureCtx) {
+                captureCtx = this;
+              }
+              if (this === captureCtx) {
+                resumeCount += 1;
+                if (resumeCount >= 2) {
+                  return new Promise(() => {});
+                }
+              }
+            }
+            return origResume.call(this);
+          };
+        })();
+        """
+
+        let capture = KeyboardWebCapture()
+        capture.debugAtDocumentStartScript = syntheticMicScript(disableAudioWorklet: false) + "\n" + wedgeSecondResumePatch
+        defer { capture.teardown() }
+
+        capture.attach(to: host)
+        var loaded = false
+        capture.prewarmIfPermitted(hasFullAccess: true) { loaded = true }
+        #expect(await waitUntil(timeout: .seconds(6)) { loaded && capture.debugIsPageLoaded })
+
+        // Session 1 creates and warms the reusable AudioContext.
+        var live1 = false
+        try await capture.startCapture(onLive: { live1 = true }, onLevel: { _ in }, onError: { _ in })
+        #expect(await waitUntil(timeout: .seconds(3)) { live1 })
+        try? await Task.sleep(for: .milliseconds(200))
+        let result1 = try #require(await capture.stopCapture())
+        defer { try? FileManager.default.removeItem(at: result1.wavURL) }
+
+        // Wait briefly for Session 1's suspended context to settle so Session 2 attempts reuse,
+        // hits the wedged resume() timeout, closes the wedged context, and builds a fresh one.
+        try? await Task.sleep(for: .milliseconds(120))
+        var live2 = false
+        var error2: String?
+        try await capture.startCapture(
+            onLive: { live2 = true },
+            onLevel: { _ in },
+            onError: { error2 = $0 }
+        )
+        #expect(await waitUntil(timeout: .seconds(5)) { live2 })
+        try? await Task.sleep(for: .milliseconds(250))
+        #expect(error2 == nil)
+
+        let result2 = try #require(await capture.stopCapture())
+        defer { try? FileManager.default.removeItem(at: result2.wavURL) }
+        let metrics2 = try #require(result2.startupMetrics)
+        #expect(metrics2.reusedWebView == true)
+        #expect(metrics2.reusedAudioContext == false)
+        let energy = try AudioWAVWriter.analyzeEnergy(at: result2.wavURL)
+        #expect(energy.hasAudibleAudio == true)
+    }
 }

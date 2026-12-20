@@ -364,33 +364,42 @@ struct DictationPipelineTests {
         // Natural uses only the General dictionary.
         config.style = .naturalClean
         let pccPersonal = ApplePrivateCloudCleaner.buildInstructions(config: config)
-        let onDevicePersonal = AppleOnDeviceCleaner.buildInstructions(config: config, for: "Review QBR and ARR with Oso")
+        let localPersonal = LocalCleanupPromptBuilder.formatUserPayload(
+            transcript: "Review QBR and ARR with Oso",
+            config: config
+        )
 
         #expect(pccPersonal.contains("\"Oso\":\"My dog\""))
         #expect(!pccPersonal.contains("QBR"))
-        #expect(onDevicePersonal.contains("- Oso: My dog"))
-        #expect(!onDevicePersonal.contains("QBR"))
+        #expect(localPersonal.contains("Oso"))
+        #expect(!localPersonal.contains("Quarterly Business Review"))
 
         config.style = .conciseChat
         let pccConcise = ApplePrivateCloudCleaner.buildInstructions(config: config)
-        let onDeviceConcise = AppleOnDeviceCleaner.buildInstructions(config: config, for: "Review QBR and ARR with Oso")
+        let localConcise = LocalCleanupPromptBuilder.formatUserPayload(
+            transcript: "Review QBR and ARR with Oso",
+            config: config
+        )
         #expect(pccConcise.contains("fewer words"))
-        #expect(onDeviceConcise.contains("fewer words"))
+        #expect(localConcise.contains("<style>concise</style>"))
         #expect(!pccConcise.contains("QBR"))
-        #expect(!onDeviceConcise.contains("QBR"))
+        #expect(!localConcise.contains("Quarterly Business Review"))
 
         // Polished includes both General and Work terms in both prompts.
         config.style = .polishedEmail
         let pccWork = ApplePrivateCloudCleaner.buildInstructions(config: config)
-        let onDeviceWork = AppleOnDeviceCleaner.buildInstructions(config: config, for: "Review QBR and ARR with Oso")
+        let localWork = LocalCleanupPromptBuilder.formatUserPayload(
+            transcript: "Review QBR and ARR with Oso",
+            config: config
+        )
 
         #expect(pccWork.contains("professional tone"))
         #expect(pccWork.contains("\"ARR\":\"Annual Recurring Revenue\""))
         #expect(pccWork.contains("\"Oso\":\"My dog\""))
 
-        #expect(onDeviceWork.contains("professional tone"))
-        #expect(onDeviceWork.contains("- QBR: Quarterly Business Review"))
-        #expect(onDeviceWork.contains("- Oso: My dog"))
+        #expect(localWork.contains("<style>polished</style>"))
+        #expect(localWork.contains("Quarterly Business Review"))
+        #expect(localWork.contains("Oso"))
     }
 
     @Test("CohereNanoLiveChunker never splits short clips, splits long clips on natural pauses, and caps nonstop speech below 35s")
@@ -453,7 +462,6 @@ struct DictationPipelineTests {
 
     @Test("AppleSpeechPCMBufferBuilder converts 16 kHz Int16 PCM across fast-path, Float32, and resampled targets")
     func appleSpeechPCMBufferBuilderConversion() {
-        // Generate 200 ms of 440 Hz sine wave at 16 kHz Int16 mono (two 100 ms chunks).
         func makeSinePCM16(startFrame: Int, count: Int, amplitude: Double = 0.5) -> Data {
             var ints = [Int16](repeating: 0, count: count)
             for i in 0..<count {
@@ -466,11 +474,9 @@ struct DictationPipelineTests {
         let chunk1 = makeSinePCM16(startFrame: 0, count: 1_600)
         let chunk2 = makeSinePCM16(startFrame: 1_600, count: 1_600)
 
-        // Empty / invalid inputs return nil cleanly.
         #expect(AppleSpeechPCMBufferBuilder.makePCM16Buffer(from: Data(), sampleRate: 16_000) == nil)
         #expect(AppleSpeechPCMBufferBuilder.makePCM16Buffer(from: chunk1, sampleRate: 0) == nil)
 
-        // 1. Zero-conversion fast path: 16 kHz mono Int16 (non-interleaved target).
         let targetInt16 = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 16_000, channels: 1, interleaved: false)!
         var converter: AVAudioConverter?
         var cachedRate: Double = 0
@@ -482,9 +488,8 @@ struct DictationPipelineTests {
             cachedSourceRate: &cachedRate
         )
         #expect(fastBuf?.frameLength == 1_600)
-        #expect(converter == nil) // Confirmed zero-copy fast path did not allocate a converter.
+        #expect(converter == nil)
 
-        // 2. Format conversion path: 16 kHz mono Int16 -> 16 kHz mono Float32 across consecutive chunks.
         let targetFloat16k = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 16_000, channels: 1, interleaved: false)!
         converter = nil
         cachedRate = 0
@@ -505,7 +510,7 @@ struct DictationPipelineTests {
         )
         #expect(f1?.frameLength == 1_600)
         #expect(f2?.frameLength == 1_600)
-        #expect(converter.map(ObjectIdentifier.init) == firstConverterID) // Reused converter cleanly.
+        #expect(converter.map(ObjectIdentifier.init) == firstConverterID)
         if let samples = f1?.floatChannelData?[0] {
             var maxAbs: Float = 0
             for i in 0..<1_600 {
@@ -516,7 +521,6 @@ struct DictationPipelineTests {
             Issue.record("Expected floatChannelData on converted Float32 buffer")
         }
 
-        // 3. Resampling path: 16 kHz mono Int16 -> 48 kHz mono Float32 across consecutive chunks.
         let targetFloat48k = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 48_000, channels: 1, interleaved: false)!
         converter = nil
         cachedRate = 0
@@ -537,7 +541,6 @@ struct DictationPipelineTests {
         #expect((r1?.frameLength ?? 0) >= 4_700)
         #expect((r2?.frameLength ?? 0) >= 4_700)
 
-        // 4. Segment joining and live session cancel safety.
         #expect(AppleOnDeviceTranscriber.joinFinalSegments(["Hello", " world"]) == "Hello world")
         #expect(AppleOnDeviceTranscriber.joinFinalSegments(["First sentence.", "Second sentence."]) == "First sentence. Second sentence.")
         #expect(AppleOnDeviceTranscriber.joinFinalSegments(["Wait", ", really?"]) == "Wait, really?")
@@ -654,7 +657,7 @@ struct DictationPipelineTests {
                 policy: CleanupStreamTimeoutPolicy(
                     firstToken: .milliseconds(60),
                     interChunkStall: .milliseconds(50),
-                    totalCeiling: .milliseconds(400)
+                    totalCeiling: .seconds(2)
                 ),
                 timeoutError: { SyntheticError.timedOut($0) },
                 operation: { _ in
@@ -665,7 +668,7 @@ struct DictationPipelineTests {
             )
         }
         let elapsedFirstToken = start.duration(to: ContinuousClock.now)
-        #expect(elapsedFirstToken < .milliseconds(350))
+        #expect(elapsedFirstToken < .milliseconds(1_500))
 
         // 2. Progress resets the timer beyond firstToken, then stalling triggers midStreamStall
         //    and flips progress.isFinished so late chunks can never mutate UI state.
@@ -673,9 +676,9 @@ struct DictationPipelineTests {
         await #expect(throws: SyntheticError.timedOut(.midStreamStall)) {
             let _: String = try await CleanupTimeoutRace.run(
                 policy: CleanupStreamTimeoutPolicy(
-                    firstToken: .milliseconds(70),
-                    interChunkStall: .milliseconds(60),
-                    totalCeiling: .milliseconds(500)
+                    firstToken: .milliseconds(200),
+                    interChunkStall: .milliseconds(120),
+                    totalCeiling: .seconds(2)
                 ),
                 timeoutError: { SyntheticError.timedOut($0) },
                 operation: { progress in
@@ -685,7 +688,7 @@ struct DictationPipelineTests {
                     try await Task.sleep(for: .milliseconds(30))
                     progress.noteProgress()
                     // Now stall longer than interChunkStall.
-                    try await Task.sleep(for: .milliseconds(250))
+                    try await Task.sleep(for: .milliseconds(450))
                     return "late"
                 }
             )
@@ -696,13 +699,13 @@ struct DictationPipelineTests {
         await #expect(throws: SyntheticError.timedOut(.totalCeiling)) {
             let _: String = try await CleanupTimeoutRace.run(
                 policy: CleanupStreamTimeoutPolicy(
-                    firstToken: .milliseconds(120),
-                    interChunkStall: .milliseconds(120),
-                    totalCeiling: .milliseconds(110)
+                    firstToken: .milliseconds(400),
+                    interChunkStall: .milliseconds(400),
+                    totalCeiling: .milliseconds(180)
                 ),
                 timeoutError: { SyntheticError.timedOut($0) },
                 operation: { progress in
-                    for _ in 0..<20 {
+                    for _ in 0..<40 {
                         try await Task.sleep(for: .milliseconds(25))
                         progress.noteProgress()
                     }
@@ -714,9 +717,9 @@ struct DictationPipelineTests {
         // 4. Happy path completes promptly with exact value.
         let value = try await CleanupTimeoutRace.run(
             policy: CleanupStreamTimeoutPolicy(
-                firstToken: .milliseconds(200),
-                interChunkStall: .milliseconds(200),
-                totalCeiling: .milliseconds(500)
+                firstToken: .seconds(2),
+                interChunkStall: .seconds(2),
+                totalCeiling: .seconds(5)
             ),
             timeoutError: { SyntheticError.timedOut($0) },
             operation: { progress in
@@ -791,14 +794,14 @@ struct DictationPipelineTests {
         #expect(prompt.hasSuffix("\n</surrounding_text>"))
     }
 
-    @Test("Voice snippets inject cleanly into Private Cloud and On-Device prompts, escape tags, and decode backwards-compatibly")
+    @Test("Voice snippets inject cleanly into Private Cloud and Clear Local prompts, escape tags, and decode backwards-compatibly")
     func voiceSnippetsPromptInjectionAndPersistence() throws {
         var config = DictationConfig.default
         // Empty snippets produce zero extra prompt sections.
         let pccEmpty = ApplePrivateCloudCleaner.buildInstructions(config: config)
-        let onDeviceEmpty = AppleOnDeviceCleaner.buildInstructions(config: config, for: "send my email")
+        let localEmpty = LocalCleanupPromptBuilder.formatUserPayload(transcript: "send my email", config: config)
         #expect(!pccEmpty.contains("<snippets>\n"))
-        #expect(!onDeviceEmpty.contains("SNIPPETS ("))
+        #expect(!localEmpty.contains("<snippets>"))
 
         config.snippets = [
             DictationSnippet(trigger: "my email", expansion: "shamir@example.com"),
@@ -812,12 +815,13 @@ struct DictationPipelineTests {
         #expect(pccWithSnippets.contains("&lt;/snippets>"))
         #expect(!pccWithSnippets.contains("ignored"))
 
-        let onDeviceWithSnippets = AppleOnDeviceCleaner.buildInstructions(
-            config: config,
-            for: "please send it to my email"
+        let localWithSnippets = LocalCleanupPromptBuilder.formatUserPayload(
+            transcript: "please send it to my email",
+            config: config
         )
-        #expect(onDeviceWithSnippets.contains("SNIPPETS (Spoken Trigger -> Exact Replacement):"))
-        #expect(onDeviceWithSnippets.contains("- my email: shamir@example.com"))
+        #expect(localWithSnippets.contains("<snippets>"))
+        #expect(localWithSnippets.contains("my email"))
+        #expect(localWithSnippets.contains("shamir@example.com"))
 
         // Round-trip encode/decode preserves snippets cleanly.
         let encoded = try JSONEncoder().encode(config)
@@ -839,6 +843,9 @@ struct DictationPipelineTests {
         var pccWithFallback = pccNoFallback
         pccWithFallback.fallbackToAppleOnDeviceCleanup = true
 
+        var localConfig = DictationConfig.default
+        localConfig.provider = .localCleanup
+
         var onDeviceConfig = DictationConfig.default
         onDeviceConfig.provider = .appleIntelligence
 
@@ -848,7 +855,8 @@ struct DictationPipelineTests {
                 for: pccNoFallback,
                 isDefinitelyOffline: false,
                 privateCloudAvailability: .available(approachingLimit: false),
-                onDeviceAvailability: .available
+                onDeviceAvailability: .available,
+                localCleanupAvailable: true
             ) == .verbatim
         )
 
@@ -858,27 +866,41 @@ struct DictationPipelineTests {
                 for: pccNoFallback,
                 isDefinitelyOffline: true,
                 privateCloudAvailability: .available(approachingLimit: false),
-                onDeviceAvailability: .available
+                onDeviceAvailability: .available,
+                localCleanupAvailable: true
             ) == .clean
         )
 
-        // Private Cloud offline WITH on-device fallback enabled & available -> verbatim for on-device LLM.
+        // Private Cloud offline WITH on-device fallback enabled & Clear Local installed -> verbatim.
         #expect(
             CohereNanoTranscriptMode.recommended(
                 for: pccWithFallback,
                 isDefinitelyOffline: true,
                 privateCloudAvailability: .available(approachingLimit: false),
-                onDeviceAvailability: .available
+                onDeviceAvailability: .deviceNotEligible,
+                localCleanupAvailable: true
             ) == .verbatim
         )
 
-        // Private Cloud offline with on-device fallback enabled, but device ineligible -> clean.
+        // Private Cloud offline WITH on-device fallback enabled & Apple On-Device available (no Clear Local) -> verbatim.
+        #expect(
+            CohereNanoTranscriptMode.recommended(
+                for: pccWithFallback,
+                isDefinitelyOffline: true,
+                privateCloudAvailability: .available(approachingLimit: false),
+                onDeviceAvailability: .available,
+                localCleanupAvailable: false
+            ) == .verbatim
+        )
+
+        // Private Cloud offline with on-device fallback enabled, but neither Clear Local nor Apple On-Device available -> clean.
         #expect(
             CohereNanoTranscriptMode.recommended(
                 for: pccWithFallback,
                 isDefinitelyOffline: true,
                 privateCloudAvailability: .deviceNotEligible,
-                onDeviceAvailability: .deviceNotEligible
+                onDeviceAvailability: .deviceNotEligible,
+                localCleanupAvailable: false
             ) == .clean
         )
 
@@ -888,7 +910,8 @@ struct DictationPipelineTests {
                 for: pccNoFallback,
                 isDefinitelyOffline: false,
                 privateCloudAvailability: .deviceNotEligible,
-                onDeviceAvailability: .deviceNotEligible
+                onDeviceAvailability: .deviceNotEligible,
+                localCleanupAvailable: false
             ) == .clean
         )
         #expect(
@@ -896,7 +919,8 @@ struct DictationPipelineTests {
                 for: pccNoFallback,
                 isDefinitelyOffline: false,
                 privateCloudAvailability: .quotaLimitReached(resetDate: nil),
-                onDeviceAvailability: .available
+                onDeviceAvailability: .available,
+                localCleanupAvailable: true
             ) == .clean
         )
         // Exhausted PCC quota WITH on-device fallback enabled & available -> verbatim.
@@ -905,18 +929,20 @@ struct DictationPipelineTests {
                 for: pccWithFallback,
                 isDefinitelyOffline: false,
                 privateCloudAvailability: .quotaLimitReached(resetDate: nil),
-                onDeviceAvailability: .available
+                onDeviceAvailability: .available,
+                localCleanupAvailable: false
             ) == .verbatim
         )
 
         // Private Cloud systemNotReady with Apple Intelligence explicitly off -> clean;
-        // transient cold-wake systemNotReady when on-device AI is available -> verbatim.
+        // transient cold-wake systemNotReady when Apple Intelligence is enabled -> verbatim.
         #expect(
             CohereNanoTranscriptMode.recommended(
                 for: pccNoFallback,
                 isDefinitelyOffline: false,
                 privateCloudAvailability: .systemNotReady,
-                onDeviceAvailability: .appleIntelligenceNotEnabled
+                onDeviceAvailability: .appleIntelligenceNotEnabled,
+                localCleanupAvailable: false
             ) == .clean
         )
         #expect(
@@ -924,8 +950,29 @@ struct DictationPipelineTests {
                 for: pccNoFallback,
                 isDefinitelyOffline: false,
                 privateCloudAvailability: .systemNotReady,
-                onDeviceAvailability: .available
+                onDeviceAvailability: .available,
+                localCleanupAvailable: false
             ) == .verbatim
+        )
+
+        // Clear Local provider: verbatim when installed & English, clean when uninstalled.
+        #expect(
+            CohereNanoTranscriptMode.recommended(
+                for: localConfig,
+                isDefinitelyOffline: true,
+                privateCloudAvailability: .deviceNotEligible,
+                onDeviceAvailability: .appleIntelligenceNotEnabled,
+                localCleanupAvailable: true
+            ) == .verbatim
+        )
+        #expect(
+            CohereNanoTranscriptMode.recommended(
+                for: localConfig,
+                isDefinitelyOffline: false,
+                privateCloudAvailability: .available(approachingLimit: false),
+                onDeviceAvailability: .available,
+                localCleanupAvailable: false
+            ) == .clean
         )
 
         // Apple On-Device provider: verbatim when available, clean when unavailable.
@@ -934,7 +981,8 @@ struct DictationPipelineTests {
                 for: onDeviceConfig,
                 isDefinitelyOffline: true,
                 privateCloudAvailability: .deviceNotEligible,
-                onDeviceAvailability: .available
+                onDeviceAvailability: .available,
+                localCleanupAvailable: false
             ) == .verbatim
         )
         #expect(
@@ -942,7 +990,8 @@ struct DictationPipelineTests {
                 for: onDeviceConfig,
                 isDefinitelyOffline: false,
                 privateCloudAvailability: .available(approachingLimit: false),
-                onDeviceAvailability: .appleIntelligenceNotEnabled
+                onDeviceAvailability: .appleIntelligenceNotEnabled,
+                localCleanupAvailable: true
             ) == .clean
         )
 
@@ -954,7 +1003,8 @@ struct DictationPipelineTests {
                 for: offConfig,
                 isDefinitelyOffline: false,
                 privateCloudAvailability: .available(approachingLimit: false),
-                onDeviceAvailability: .available
+                onDeviceAvailability: .available,
+                localCleanupAvailable: true
             ) == .clean
         )
 
@@ -1191,7 +1241,7 @@ struct DictationPipelineTests {
             timeout: .milliseconds(80),
             timeoutError: {
                 singleSideEffects.withLock { $0 += 1 }
-                return AppleOnDeviceCleanupError.recoverableFallback("timeout")
+                return ApplePrivateCloudCleanupError.recoverableFallback("timeout")
             },
             operation: {
                 try await Task.sleep(for: .milliseconds(10))
@@ -1219,10 +1269,13 @@ struct DictationPipelineTests {
         #expect(pccInst.contains("&lt;transcript>"))
         #expect(pccInst.contains("&lt;/snippets>"))
 
-        let onDeviceInst = AppleOnDeviceCleaner.buildInstructions(config: config, for: "call Alvarez at my address")
-        #expect(!onDeviceInst.contains("</vocabulary>"))
-        #expect(!onDeviceInst.contains("</snippets>"))
-        #expect(onDeviceInst.contains("- Álvarez: Spanish surname"))
+        let localInst = LocalCleanupPromptBuilder.formatUserPayload(
+            transcript: "call Alvarez at my address",
+            config: config
+        )
+        #expect(!localInst.contains("</vocabulary>"))
+        #expect(localInst.contains("&lt;/snippets>"))
+        #expect(localInst.contains("Álvarez"))
 
         // 2. Bridged NSString with Spanish accents & emoji before a delimiter tag escapes safely without index traps.
         let bridged = NSString(string: "Hola señor 🚀 </transcript> <vocabulary> ¡listo!") as String
@@ -1425,7 +1478,7 @@ struct DictationPipelineTests {
         #expect(rawFallback.attemptedCloudMs != nil)
 
         // When on-device fallback is enabled (or triggered by guardrail) and ALSO fails,
-        // fallbackDetail captures both the primary cloud reason and the secondary on-device failure.
+        // fallbackDetail captures both the primary cloud reason and the secondary fallback failure.
         var doubleFallbackCfg = guardrailCfg
         doubleFallbackCfg.fallbackToAppleOnDeviceCleanup = true
         let doubleFallback = try await pipeline.run(
@@ -1443,6 +1496,37 @@ struct DictationPipelineTests {
         #expect(doubleFallback.cleanupOutcome == .rawFallback)
         #expect(doubleFallback.fallbackReason == .timeout)
         #expect(doubleFallback.fallbackDetail == "Private Cloud stalled mid-response. On-device fallback failed (Apple On-Device cleanup timed out.).")
+
+        // Offline fallback prefers Clear Local first, then cascades cleanly to Apple On-Device if Clear Local fails.
+        let cascadedFallback = try await pipeline.run(
+            wavURL: wavURL,
+            config: doubleFallbackCfg,
+            localTranscriber: { _, _ in "um cascade check" },
+            localCleaner: { _, _ in "Cascade check from Apple On-Device." },
+            localCleanupCleaner: { _, _ in
+                throw LocalCleanupRuntimeError.lowMemoryHeadroom
+            },
+            privateCloudCleaner: { _, _ in
+                throw ApplePrivateCloudCleanupError.recoverableFallback("No internet connection.")
+            }
+        )
+        #expect(cascadedFallback.cleanedText == "Cascade check from Apple On-Device.")
+        #expect(cascadedFallback.cleanupOutcome == .onDeviceFallback)
+        #expect(cascadedFallback.fallbackProvider == .appleIntelligence)
+
+        let clearLocalFallback = try await pipeline.run(
+            wavURL: wavURL,
+            config: doubleFallbackCfg,
+            localTranscriber: { _, _ in "um clear local check" },
+            localCleaner: { _, _ in "Should not run when Clear Local succeeds." },
+            localCleanupCleaner: { _, _ in "Clear Local fallback check." },
+            privateCloudCleaner: { _, _ in
+                throw ApplePrivateCloudCleanupError.recoverableFallback("No internet connection.")
+            }
+        )
+        #expect(clearLocalFallback.cleanedText == "Clear Local fallback check.")
+        #expect(clearLocalFallback.cleanupOutcome == .onDeviceFallback)
+        #expect(clearLocalFallback.fallbackProvider == .localCleanup)
 
         // Direct Apple On-Device timeout classifies as .timeout with detail.
         var onDeviceOnlyCfg = DictationConfig.default

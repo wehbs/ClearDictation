@@ -30,7 +30,7 @@ public enum CohereNanoRuntimeError: Error, LocalizedError, Equatable {
         case .lowMemoryHeadroom:
             "Keyboard memory is tight — tap Retry or try again."
         case .neuralEngineUnavailable:
-            "Cohere Nano requires the Neural Engine. Switch Model to Apple Speech in Settings."
+            "Cohere Nano requires the Apple Neural Engine. Switch Model to Apple Speech in Settings."
         case .invalidResourceSize:
             "The Cohere Nano speech model files are damaged."
         case .invalidTokenizer:
@@ -63,16 +63,29 @@ public enum CohereNanoTranscriptMode: String, Equatable, Sendable {
         }
     }
 
-    /// Selects `.verbatim` when an Apple AI cleanup pass is expected to process the transcript,
-    /// or `.clean` when the transcript will be inserted raw without LLM cleanup (offline without
+    /// Selects `.verbatim` when an AI cleanup pass is expected to process the transcript,
+    /// or `.clean` when the transcript will be inserted raw without LLM cleanup (`.off`, Spanish
+    /// bypass on English-only `.localCleanup`, uninstalled/ineligible local cleanup, offline without
     /// on-device cleanup fallback, exhausted daily PCC quota without fallback, non-Apple-Intelligence
     /// hardware, or Apple Intelligence disabled).
     public static func recommended(
         for config: DictationConfig,
         isDefinitelyOffline: Bool = ApplePrivateCloudCleaner.isDefinitelyOffline,
         privateCloudAvailability: ApplePrivateCloudAvailability = ApplePrivateCloudCleaner.availability(),
-        onDeviceAvailability: AppleOnDeviceAvailability = AppleOnDeviceCleaner.availability()
+        onDeviceAvailability: AppleOnDeviceAvailability = AppleOnDeviceCleaner.availability(),
+        localCleanupAvailable: Bool? = nil
     ) -> CohereNanoTranscriptMode {
+        func isLocalCleanupReady() -> Bool {
+            if DictationLanguage.resolved(from: config.language) == .spanish {
+                return false
+            }
+            return localCleanupAvailable ?? (
+                LocalCleanupModelStore.installed() != nil
+                    && LocalCleanupModelStore.isKeyboardEligible()
+                    && !LocalCleanupModelStore.makeLoadGuard().lastLoadWasInterrupted
+            )
+        }
+
         switch config.provider {
         case .applePrivateCloud:
             let pccWillBeSkipped: Bool
@@ -90,15 +103,20 @@ public enum CohereNanoTranscriptMode: String, Equatable, Sendable {
                 }
             }
             guard pccWillBeSkipped else { return .verbatim }
-            let onDeviceFallbackWillRun = config.fallbackToAppleOnDeviceCleanup && onDeviceAvailability.isAvailable
+            let onDeviceFallbackWillRun = config.fallbackToAppleOnDeviceCleanup
+                && (isLocalCleanupReady() || onDeviceAvailability.isAvailable)
             return onDeviceFallbackWillRun ? .verbatim : .clean
+
+        case .localCleanup:
+            return isLocalCleanupReady() ? .verbatim : .clean
 
         case .appleIntelligence:
             return onDeviceAvailability.isAvailable ? .verbatim : .clean
 
         case .chatGPT, .openAIFast:
             guard isDefinitelyOffline else { return .verbatim }
-            let onDeviceFallbackWillRun = config.fallbackToAppleOnDeviceCleanup && onDeviceAvailability.isAvailable
+            let onDeviceFallbackWillRun = config.fallbackToAppleOnDeviceCleanup
+                && (isLocalCleanupReady() || onDeviceAvailability.isAvailable)
             return onDeviceFallbackWillRun ? .verbatim : .clean
 
         case .openAIAudio, .geminiAudio:

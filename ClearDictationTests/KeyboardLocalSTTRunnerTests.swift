@@ -307,4 +307,252 @@ struct KeyboardLocalSTTRunnerTests {
             #expect(error == .modelNotInstalled)
         }
     }
+
+    @Test("Tearing down an older KeyboardViewModel never drops warmup completion for a newer active observer")
+    @MainActor
+    func multiObserverWarmupSurvivesViewControllerTeardown() async {
+        let cleanupRunner = KeyboardLocalCleanupWarmupRunner()
+        var observed2: [Bool] = []
+
+        let id1 = cleanupRunner.addObserver { _ in }
+        let id2 = cleanupRunner.addObserver { state in
+            observed2.append(state.isLoading)
+        }
+        defer { cleanupRunner.removeObserver(id2) }
+
+        cleanupRunner.startIfNeeded {
+            try? await Task.sleep(for: .milliseconds(40))
+        }
+        #expect(cleanupRunner.isWarmingUp == true)
+
+        // Simulate VC #1 deallocating mid-compile: removing observer 1 must not clobber observer 2.
+        cleanupRunner.removeObserver(id1)
+
+        let deadline = ContinuousClock.now + .seconds(2)
+        while cleanupRunner.isWarmingUp && ContinuousClock.now < deadline {
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+
+        #expect(cleanupRunner.isWarmingUp == false)
+        #expect(observed2 == [true, false])
+    }
+
+    @Test("KeyboardLocalCleanupWarmupRunner retries transient lowMemoryHeadroom before succeeding")
+    @MainActor
+    func cleanupWarmupRunnerRetriesLowMemoryHeadroom() async {
+        let runner = KeyboardLocalCleanupWarmupRunner()
+        final class Counter: @unchecked Sendable {
+            var attempts = 0
+        }
+        let counter = Counter()
+
+        await runner.runAndAwait(
+            followedSpeechWarmup: true,
+            settleDelay: .zero,
+            retryDelay: .milliseconds(5),
+            maxHeadroomRetries: 4
+        ) {
+            counter.attempts += 1
+            if counter.attempts < 3 {
+                throw LocalCleanupRuntimeError.lowMemoryHeadroom
+            }
+        }
+
+        #expect(counter.attempts == 3)
+        #expect(runner.isWarmingUp == false)
+    }
+
+    @Test("KeyboardWarmupSequenceCoordinator runs 2-stage warmup atomically with zero idle gap and survives observer teardown")
+    @MainActor
+    func warmupSequenceCoordinatorAtomicTwoStageFlow() async {
+        let coordinator = KeyboardWarmupSequenceCoordinator()
+        var recordedPhases: [String] = []
+        var sharedInProgressHistory: [Bool] = []
+        var speechReleaseArg: Bool?
+        var cleanupFollowedArg: Bool?
+
+        let vc1Observer = coordinator.addObserver { _ in }
+        let vc2Observer = coordinator.addObserver { phase in
+            switch phase {
+            case .idle:
+                recordedPhases.append("idle")
+            case .speech(_, let includesCleanup):
+                recordedPhases.append("speech(both:\(includesCleanup))")
+            case .cleanup(_, let followedSpeech):
+                recordedPhases.append("cleanup(followed:\(followedSpeech))")
+            case .completed(let includesBoth, let finalStage, _):
+                recordedPhases.append("completed(both:\(includesBoth),final:\(finalStage == .cleanup ? "cleanup" : "speech"))")
+            }
+        }
+        defer { coordinator.removeObserver(vc2Observer) }
+
+        coordinator.startIfNeeded(
+            needsSpeech: true,
+            needsCleanup: true,
+            twoStageCompletionBeat: .milliseconds(30),
+            singleStageCompletionBeat: .milliseconds(20),
+            onWarmupInProgressChanged: { active in
+                sharedInProgressHistory.append(active)
+            },
+            speechWork: { releaseAfter in
+                speechReleaseArg = releaseAfter
+                // Simulate VC #1 deallocating mid-Stage-1; VC #2 must still receive Stage 2 -> completed -> idle.
+                coordinator.removeObserver(vc1Observer)
+                try? await Task.sleep(for: .milliseconds(20))
+                return true
+            },
+            cleanupWork: { followedSpeech in
+                cleanupFollowedArg = followedSpeech
+                try? await Task.sleep(for: .milliseconds(20))
+                return true
+            }
+        )
+
+        #expect(coordinator.isActive == true)
+
+        let deadline = ContinuousClock.now + .seconds(2)
+        while coordinator.isActive && ContinuousClock.now < deadline {
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+
+        #expect(coordinator.isActive == false)
+        #expect(coordinator.didCompleteSequenceInProcess == true)
+        #expect(speechReleaseArg == true)
+        #expect(cleanupFollowedArg == true)
+        #expect(recordedPhases == [
+            "speech(both:true)",
+            "cleanup(followed:true)",
+            "completed(both:true,final:cleanup)",
+            "idle",
+        ])
+        // Shared in-progress flag stayed true through both stages and cleared only at the very end.
+        #expect(sharedInProgressHistory == [true, true, false])
+    }
+
+    @Test("KeyboardWarmupSequenceCoordinator never reports Ready or enters Stage 2 when Stage 1 fails or keyboard dismisses")
+    @MainActor
+    func warmupSequenceCoordinatorAbortsOnFailureOrDismissal() async {
+        func label(_ phase: KeyboardWarmupSequenceCoordinator.Phase) -> String {
+            switch phase {
+            case .idle: "idle"
+            case .speech(_, let both): "speech(both:\(both))"
+            case .cleanup(_, let followed): "cleanup(followed:\(followed))"
+            case .completed: "completed"
+            }
+        }
+
+        // 1. Stage 1 failure skips Stage 2 and never emits .completed.
+        do {
+            let coordinator = KeyboardWarmupSequenceCoordinator()
+            var phases: [String] = []
+            var inProgress: [Bool] = []
+            var cleanupCalls = 0
+            let obs = coordinator.addObserver { phases.append(label($0)) }
+            defer { coordinator.removeObserver(obs) }
+
+            coordinator.startIfNeeded(
+                needsSpeech: true,
+                needsCleanup: true,
+                twoStageCompletionBeat: .milliseconds(10),
+                singleStageCompletionBeat: .milliseconds(10),
+                onWarmupInProgressChanged: { inProgress.append($0) },
+                speechWork: { _ in false },
+                cleanupWork: { _ in
+                    cleanupCalls += 1
+                    return true
+                }
+            )
+            let deadline = ContinuousClock.now + .seconds(2)
+            while coordinator.isActive && ContinuousClock.now < deadline {
+                try? await Task.sleep(for: .milliseconds(10))
+            }
+            #expect(cleanupCalls == 0)
+            #expect(coordinator.didCompleteSequenceInProcess == false)
+            #expect(phases == ["speech(both:true)", "idle"])
+            #expect(inProgress == [true, false])
+        }
+
+        // 2. Stage 2 failure exits straight to .idle without .completed.
+        do {
+            let coordinator = KeyboardWarmupSequenceCoordinator()
+            var phases: [String] = []
+            let obs = coordinator.addObserver { phases.append(label($0)) }
+            defer { coordinator.removeObserver(obs) }
+
+            coordinator.startIfNeeded(
+                needsSpeech: true,
+                needsCleanup: true,
+                twoStageCompletionBeat: .milliseconds(10),
+                singleStageCompletionBeat: .milliseconds(10),
+                onWarmupInProgressChanged: { _ in },
+                speechWork: { _ in true },
+                cleanupWork: { _ in false }
+            )
+            let deadline = ContinuousClock.now + .seconds(2)
+            while coordinator.isActive && ContinuousClock.now < deadline {
+                try? await Task.sleep(for: .milliseconds(10))
+            }
+            #expect(coordinator.didCompleteSequenceInProcess == false)
+            #expect(phases == ["speech(both:true)", "cleanup(followed:true)", "idle"])
+        }
+
+        // 3. handleDisappear() during Stage 1 prevents Stage 2 from ever starting.
+        do {
+            let coordinator = KeyboardWarmupSequenceCoordinator()
+            var phases: [String] = []
+            var cleanupCalls = 0
+            let obs = coordinator.addObserver { phases.append(label($0)) }
+            defer { coordinator.removeObserver(obs) }
+
+            coordinator.startIfNeeded(
+                needsSpeech: true,
+                needsCleanup: true,
+                twoStageCompletionBeat: .milliseconds(10),
+                singleStageCompletionBeat: .milliseconds(10),
+                onWarmupInProgressChanged: { _ in },
+                speechWork: { _ in
+                    coordinator.handleDisappear()
+                    try? await Task.sleep(for: .milliseconds(15))
+                    return true
+                },
+                cleanupWork: { _ in
+                    cleanupCalls += 1
+                    return true
+                }
+            )
+            let deadline = ContinuousClock.now + .seconds(2)
+            while coordinator.isActive && ContinuousClock.now < deadline {
+                try? await Task.sleep(for: .milliseconds(10))
+            }
+            #expect(cleanupCalls == 0)
+            #expect(coordinator.didCompleteSequenceInProcess == false)
+            #expect(phases == ["speech(both:true)", "idle"])
+        }
+    }
+
+    @Test("KeyboardLocalCleanupWarmupRunner stops retrying and returns false after handleDisappear")
+    @MainActor
+    func cleanupWarmupRunnerAbortsRetryOnDisappear() async {
+        let runner = KeyboardLocalCleanupWarmupRunner()
+        final class Counter: @unchecked Sendable {
+            var attempts = 0
+        }
+        let counter = Counter()
+
+        let succeeded = await runner.runAndAwait(
+            followedSpeechWarmup: true,
+            settleDelay: .zero,
+            retryDelay: .milliseconds(200),
+            maxHeadroomRetries: 4
+        ) {
+            counter.attempts += 1
+            await MainActor.run {
+                runner.handleDisappear()
+            }
+            throw LocalCleanupRuntimeError.lowMemoryHeadroom
+        }
+        #expect(succeeded == false)
+        #expect(counter.attempts == 1)
+        #expect(runner.isWarmingUp == false)
+    }
 }

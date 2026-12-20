@@ -47,6 +47,7 @@ final class AppViewModel {
     private let keychain: SharedKeychain
     private let openAIKeyValidator: @Sendable (String) async throws -> Void
     private let geminiKeyValidator: @Sendable (String) async throws -> Void
+    private let localCleanupInstalledChecker: @Sendable () -> Bool
     @ObservationIgnored weak var undoManager: UndoManager?
     @ObservationIgnored private var configSaveTask: Task<Void, Never>?
     @ObservationIgnored private var keyValidationTask: Task<Void, Never>?
@@ -68,6 +69,7 @@ final class AppViewModel {
     private(set) var pccAvailability: ApplePrivateCloudAvailability
     private(set) var chatGPTStatus = ChatGPTSessionStore.shared.status
     private(set) var hasOpenAIAPIKey: Bool
+    private(set) var isLocalCleanupInstalled: Bool
     private(set) var openAIKeyValidationState: OpenAIKeyValidationState = .idle
     private(set) var hasGeminiAPIKey: Bool
     private(set) var geminiKeyValidationState: GeminiKeyValidationState = .idle
@@ -130,12 +132,15 @@ final class AppViewModel {
         micPermission: AVAudioApplication.recordPermission? = nil,
         isKeyboardEnabled: Bool? = nil,
         appleAvailability: AppleOnDeviceAvailability? = nil,
-        pccAvailability: ApplePrivateCloudAvailability? = nil
+        pccAvailability: ApplePrivateCloudAvailability? = nil,
+        localCleanupInstalledChecker: (@Sendable () -> Bool)? = nil
     ) {
         self.settingsStore = settingsStore
         self.keychain = keychain
         self.openAIKeyValidator = openAIKeyValidator
         self.geminiKeyValidator = geminiKeyValidator
+        let resolvedLocalCleanupChecker = localCleanupInstalledChecker ?? { LocalCleanupModelStore.installed() != nil }
+        self.localCleanupInstalledChecker = resolvedLocalCleanupChecker
         let loadedConfig = settingsStore.loadConfig()
         self.config = loadedConfig
         self.lastPersistedConfig = loadedConfig
@@ -147,6 +152,7 @@ final class AppViewModel {
         self.pccAvailability = pccAvailability ?? ApplePrivateCloudCleaner.availability()
         self.hasOpenAIAPIKey = keychain.hasOpenAIAPIKey()
         self.hasGeminiAPIKey = keychain.hasGeminiAPIKey()
+        self.isLocalCleanupInstalled = resolvedLocalCleanupChecker()
     }
 
     func presentRootSheet(_ sheet: RootSheet) {
@@ -182,6 +188,8 @@ final class AppViewModel {
         switch config.provider {
         case .applePrivateCloud:
             pccAvailability.isAvailable
+        case .localCleanup:
+            isLocalCleanupInstalled && LocalCleanupModelStore.isKeyboardEligible()
         case .appleIntelligence:
             appleAvailability.isAvailable
         case .chatGPT:
@@ -196,11 +204,14 @@ final class AppViewModel {
     }
 
     /// False when this device's hardware does not support Apple Intelligence / Private Cloud Compute
-    /// and an Apple cleanup mode is selected. BYOK modes (OpenAI and Gemini) are supported on any device.
+    /// and an Apple cleanup mode is selected. ChatGPT and BYOK modes (OpenAI and Gemini) are
+    /// supported on any device, and Clear Local requires an 8 GB+ iPhone.
     var isAppleCleanupSupported: Bool {
         switch config.provider {
         case .applePrivateCloud:
             pccAvailability != .deviceNotEligible && pccAvailability != .requiresIOS27
+        case .localCleanup:
+            LocalCleanupModelStore.isKeyboardEligible()
         case .appleIntelligence:
             appleAvailability != .deviceNotEligible && appleAvailability != .unsupportedPlatform
         case .chatGPT, .openAIFast, .openAIAudio, .geminiAudio:
@@ -208,6 +219,7 @@ final class AppViewModel {
         case .off:
             (pccAvailability != .deviceNotEligible && pccAvailability != .requiresIOS27)
                 || (appleAvailability != .deviceNotEligible && appleAvailability != .unsupportedPlatform)
+                || LocalCleanupModelStore.isKeyboardEligible()
         }
     }
 
@@ -347,6 +359,10 @@ final class AppViewModel {
             if !latestHasGeminiKey {
                 geminiKeyValidationState = .idle
             }
+        }
+        let latestLocalCleanupInstalled = localCleanupInstalledChecker()
+        if isLocalCleanupInstalled != latestLocalCleanupInstalled {
+            isLocalCleanupInstalled = latestLocalCleanupInstalled
         }
         flushPendingConfigSave()
         let latestConfig = settingsStore.loadConfig()
