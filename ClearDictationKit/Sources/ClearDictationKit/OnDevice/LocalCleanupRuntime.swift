@@ -299,7 +299,8 @@ public final class LocalCleanupRuntime: @unchecked Sendable {
         if !effectiveSnippets.isEmpty {
             postProcessed = LocalCleanupPromptBuilder.expandUnexpandedSnippets(
                 in: spellSnapped,
-                snippets: effectiveSnippets
+                snippets: effectiveSnippets,
+                rawTranscript: rawTranscript
             )
         } else {
             postProcessed = spellSnapped

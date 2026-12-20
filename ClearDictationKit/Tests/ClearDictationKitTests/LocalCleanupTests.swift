@@ -1224,6 +1224,15 @@ struct LocalCleanupTests {
             snippets: snippets
         )
         #expect(expanded == "Please share contact work email today.")
+
+        // Even when the LLM itself already expanded "my info" -> "contact work email", post-decode
+        // fallback scoped by rawTranscript must NEVER cascade-expand "work email" which was never spoken.
+        let postLLM = LocalCleanupPromptBuilder.expandUnexpandedSnippets(
+            in: "Please share contact work email with the vendor.",
+            snippets: snippets,
+            rawTranscript: "Please share my info with the vendor."
+        )
+        #expect(postLLM == "Please share contact work email with the vendor.")
     }
 
     @Test("LocalCleanupTokenizer rejects corrupt binary headers safely and splitLongTranscript preserves emails/decimals")

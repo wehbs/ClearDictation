@@ -2183,12 +2183,19 @@ struct KeyboardViewModelTests {
         vm.bind(proxyProvider: { proxy }, advanceInputMode: {}, handleInputModeList: { _, _ in }, openURL: { _ in })
         vm.handleAppear(hostView: UIView(), hasFullAccess: true, needsInputModeSwitchKey: true)
 
-        // 1. Cancelled touch < 0.35 s must cancel rather than locking Hands-Free.
+        // 1. Cancelled touch (< 0.35 s or >= 0.35 s) must cancel rather than locking Hands-Free or transcribing.
         vm.beginHoldToTalk()
         #expect(await waitUntil { vm.state.isRecording })
         vm.endHoldToTalk(isCancelled: true)
         #expect(vm.state == .idle)
         #expect(capture.cancelCalls == 1)
+
+        vm.beginHoldToTalk()
+        #expect(await waitUntil { vm.state.isRecording })
+        try? await Task.sleep(for: .milliseconds(380))
+        vm.endHoldToTalk(isCancelled: true)
+        #expect(vm.state == .idle)
+        #expect(capture.cancelCalls == 2)
 
         // 2. Trackpad cursor moves are ignored when trackpad mode is inactive.
         vm.moveCursor(byCharacterOffset: -2)

@@ -543,10 +543,14 @@ public enum LocalCleanupPromptBuilder {
     /// Expands any saved Voice Snippet trigger left unexpanded in `output`, matching strictly on
     /// whole-word token boundaries while tolerating case and hyphen/space boundary differences
     /// (e.g. saved `"office wifi"` matching `"office Wi-Fi"`, or `"check-in"` matching `"check in"`).
-    /// Skips snippets whose verbatim expansion already appears in `output` to avoid double-expansion.
+    /// Skips snippets whose verbatim expansion already appears in `output` to avoid double-expansion,
+    /// and when `rawTranscript` is supplied, only expands triggers that actually appeared in the
+    /// spoken transcript (preventing post-decode cascade expansion of text introduced by another
+    /// snippet the LLM already expanded).
     public static func expandUnexpandedSnippets(
         in output: String,
-        snippets: [String: String]
+        snippets: [String: String],
+        rawTranscript: String? = nil
     ) -> String {
         guard !output.isEmpty, !snippets.isEmpty else { return output }
         let ordered = snippets.compactMap { trigger, expansion -> (trigger: String, expansion: String, key: String)? in
@@ -566,6 +570,10 @@ public enum LocalCleanupPromptBuilder {
         var planned: [(range: NSRange, expansion: String)] = []
         for item in ordered {
             if output.contains(item.expansion) {
+                continue
+            }
+            if let rawTranscript,
+               matchingSnippetRanges(trigger: item.trigger, in: rawTranscript).isEmpty {
                 continue
             }
             let ranges = matchingSnippetRanges(trigger: item.trigger, in: output)

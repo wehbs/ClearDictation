@@ -1525,13 +1525,14 @@ final class KeyboardViewModel {
 
         case .recording(let startedAt, let locked):
             guard !locked else { return }
+            if isCancelled {
+                // System interruption (e.g. mic permission sheet, Control Center, host scroll)
+                // or view detach cancelled the touch — abort cleanly instead of locking Hands-Free
+                // or transcribing an interrupted hold.
+                cancelActiveRecording()
+                return
+            }
             if elapsed < Self.quickTapLockThreshold {
-                if isCancelled {
-                    // System interruption (e.g. mic permission sheet, Control Center, host scroll)
-                    // cancelled the touch early — abort cleanly instead of locking Hands-Free.
-                    cancelActiveRecording()
-                    return
-                }
                 // Quick tap seamlessly transitions into Hands-Free recording instead of erroring.
                 pendingReleaseWhileStarting = false
                 state = .recording(startedAt: startedAt, locked: true)
