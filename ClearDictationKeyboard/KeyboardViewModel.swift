@@ -63,6 +63,23 @@ final class KeyboardViewModel {
         }
     }
 
+    struct ModelWarmupPresentation: Equatable {
+        enum Stage: Equatable {
+            case speech
+            case cleanup
+        }
+
+        let activeStage: Stage
+        let includesBothStages: Bool
+        let speechCompletedInSequence: Bool
+        let activeStartedAt: Date
+
+        var topBarText: String {
+            guard includesBothStages else { return "One-time setup" }
+            return activeStage == .speech ? "One-time setup · 1 of 2" : "One-time setup · 2 of 2"
+        }
+    }
+
     private static let quickTapLockThreshold: TimeInterval = 0.35
     private static let emptyWaveform = [Float](repeating: 0, count: 24)
     private static let staleTempAudioAge: TimeInterval = 300
@@ -88,6 +105,8 @@ final class KeyboardViewModel {
     private(set) var isLocalCleanupColdCompiling: Bool = false
     private(set) var isLoadingLocalCleanupModel: Bool = false
     private(set) var isLocalCleanupLoadingColdCompile: Bool = false
+    private(set) var expectsLocalCleanupAfterSpeechWarmup: Bool = false
+    private(set) var didCompleteSpeechWarmupInCurrentSequence: Bool = false
 
     /// True while the keyboard should hold recording and show the one-time speech-model
     /// optimization state (cold E5RT compile after install/update/cache purge, or an unexpectedly
@@ -119,6 +138,28 @@ final class KeyboardViewModel {
 
     var isBlockingForModelWarmup: Bool {
         isBlockingForSpeechModelWarmup || isBlockingForLocalCleanupWarmup
+    }
+
+    var activeModelWarmupPresentation: ModelWarmupPresentation? {
+        if isBlockingForSpeechModelWarmup {
+            let includesBoth = expectsLocalCleanupAfterSpeechWarmup || willPerformColdLocalCleanupWarmup()
+            return ModelWarmupPresentation(
+                activeStage: .speech,
+                includesBothStages: includesBoth,
+                speechCompletedInSequence: false,
+                activeStartedAt: speechModelWarmupStartedAt ?? Date()
+            )
+        }
+        if isBlockingForLocalCleanupWarmup {
+            let followedSpeech = didCompleteSpeechWarmupInCurrentSequence
+            return ModelWarmupPresentation(
+                activeStage: .cleanup,
+                includesBothStages: followedSpeech,
+                speechCompletedInSequence: followedSpeech,
+                activeStartedAt: localCleanupWarmupStartedAt ?? Date()
+            )
+        }
+        return nil
     }
 
     var showIdleWarmupHint: Bool {
@@ -639,17 +680,23 @@ final class KeyboardViewModel {
         }
     }
 
-    private func updateLocalCleanupWarmupState(_ loadState: KeyboardLocalCleanupWarmupRunner.LoadState) {
+    func updateLocalCleanupWarmupState(_ loadState: KeyboardLocalCleanupWarmupRunner.LoadState) {
         let wasBlocking = isBlockingForLocalCleanupWarmup
         if loadState.isLoading {
             isLocalCleanupColdCompiling = true
             localCleanupWarmupStartedAt = loadState.startedAt ?? Date()
+            if loadState.followedSpeechWarmup {
+                didCompleteSpeechWarmupInCurrentSequence = true
+                expectsLocalCleanupAfterSpeechWarmup = true
+            }
             syncSharedWarmupInProgress()
             if isBlockingForLocalCleanupWarmup {
                 cancelAutoStart()
             }
         } else {
             isLocalCleanupColdCompiling = false
+            expectsLocalCleanupAfterSpeechWarmup = false
+            didCompleteSpeechWarmupInCurrentSequence = false
             if !state.isProcessing {
                 localCleanupWarmupStartedAt = nil
             }
@@ -685,13 +732,21 @@ final class KeyboardViewModel {
             isSpeechModelColdCompiling = false
             isSlowWarmupDetected = false
             isPendingColdWarmup = false
+            let willChainCleanup = isKeyboardVisible && willPerformColdLocalCleanupWarmup()
+            if willChainCleanup && wasBlocking {
+                expectsLocalCleanupAfterSpeechWarmup = true
+                didCompleteSpeechWarmupInCurrentSequence = true
+            } else if !isLocalCleanupColdCompiling {
+                expectsLocalCleanupAfterSpeechWarmup = false
+                didCompleteSpeechWarmupInCurrentSequence = false
+            }
             syncSharedWarmupInProgress()
             if wasBlocking && isKeyboardVisible {
                 triggerImpact(.light)
                 UIAccessibility.post(notification: .announcement, argument: "Speech model ready")
             }
-            if isKeyboardVisible && willPerformColdLocalCleanupWarmup() {
-                prewarmLocalCleanupIfNeeded()
+            if willChainCleanup {
+                prewarmLocalCleanupIfNeeded(followedSpeechWarmup: wasBlocking)
             } else if wasBlocking && isKeyboardVisible && hasFullAccess {
                 webCapture.prewarmIfPermitted(hasFullAccess: true, onReady: nil)
             }
@@ -700,6 +755,8 @@ final class KeyboardViewModel {
         isPendingColdWarmup = false
         let anchor = startedAt ?? Date()
         speechModelWarmupStartedAt = anchor
+        expectsLocalCleanupAfterSpeechWarmup = willPerformColdLocalCleanupWarmup()
+        didCompleteSpeechWarmupInCurrentSequence = false
         if isColdCompile {
             isSpeechModelColdCompiling = true
             isSlowWarmupDetected = false
@@ -906,7 +963,7 @@ final class KeyboardViewModel {
         return true
     }
 
-    private func prewarmLocalCleanupIfNeeded() {
+    private func prewarmLocalCleanupIfNeeded(followedSpeechWarmup: Bool = false) {
         guard !KeyboardLocalCleanupWarmupRunner.shared.isWarmingUp,
               isKeyboardVisible,
               !state.isActiveCapture,
@@ -917,7 +974,7 @@ final class KeyboardViewModel {
         guard !KeyboardLocalSTTRunner.shared.isLoadingCohereNano else {
             return
         }
-        KeyboardLocalCleanupWarmupRunner.shared.startIfNeeded()
+        KeyboardLocalCleanupWarmupRunner.shared.startIfNeeded(followedSpeechWarmup: followedSpeechWarmup)
     }
 
     func handleKeyboardAppearanceChanged(_ appearance: UIKeyboardAppearance) {
@@ -1086,6 +1143,8 @@ final class KeyboardViewModel {
         isLocalCleanupColdCompiling = false
         isLoadingLocalCleanupModel = false
         isLocalCleanupLoadingColdCompile = false
+        expectsLocalCleanupAfterSpeechWarmup = false
+        didCompleteSpeechWarmupInCurrentSequence = false
         if wasVisible {
             syncSharedWarmupInProgress()
         }

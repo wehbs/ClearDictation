@@ -1835,6 +1835,63 @@ struct KeyboardViewModelTests {
         vm.cancelActiveOperation()
         vm.teardown()
     }
+
+    @Test("Model warmup presentation tracks single-stage and chained two-stage Twin Dials state cleanly")
+    func modelWarmupPresentationTracksStages() {
+        let (store, suite) = makeIsolatedStore()
+        defer { UserDefaults.standard.removePersistentDomain(forName: suite) }
+
+        var cfg = store.loadConfig()
+        cfg.provider = .localCleanup
+        cfg.transcriptionEngine = .cohereNano
+        cfg.hapticsEnabled = false
+        store.saveConfig(cfg)
+
+        let vm = KeyboardViewModel(
+            settingsStore: store,
+            webCapture: MockAudioCapture(),
+            localTranscriber: { _, _ in "" }
+        )
+        vm.bind(proxyProvider: { nil }, advanceInputMode: {}, handleInputModeList: { _, _ in }, openURL: { _ in })
+        vm.handleAppear(hostView: UIView(), hasFullAccess: true, needsInputModeSwitchKey: true)
+
+        // Idle -> no warmup presentation.
+        #expect(vm.activeModelWarmupPresentation == nil)
+
+        // 1-stage Speech cold warmup.
+        let t1 = Date().addingTimeInterval(-3)
+        vm.updateSpeechModelWarmupState(isLoading: true, startedAt: t1, isColdCompile: true)
+        let speechStage = vm.activeModelWarmupPresentation
+        #expect(speechStage?.activeStage == .speech)
+        #expect(speechStage?.speechCompletedInSequence == false)
+        #expect(speechStage?.activeStartedAt == t1)
+        #expect(speechStage?.topBarText == "One-time setup")
+
+        // Chained Clear Local warmup after Speech -> 2 of 2 with Speech checked off.
+        vm.updateSpeechModelWarmupState(isLoading: false, startedAt: nil, isColdCompile: false)
+        let t2 = Date().addingTimeInterval(-2)
+        vm.updateLocalCleanupWarmupState(.init(isLoading: true, startedAt: t2, followedSpeechWarmup: true))
+        let chainedCleanup = vm.activeModelWarmupPresentation
+        #expect(chainedCleanup?.activeStage == .cleanup)
+        #expect(chainedCleanup?.includesBothStages == true)
+        #expect(chainedCleanup?.speechCompletedInSequence == true)
+        #expect(chainedCleanup?.topBarText == "One-time setup · 2 of 2")
+
+        // Completion clears presentation cleanly.
+        vm.updateLocalCleanupWarmupState(.idle)
+        #expect(vm.activeModelWarmupPresentation == nil)
+
+        // Standalone Clear Local warmup -> single stage without 2-of-2 prefix.
+        vm.updateLocalCleanupWarmupState(.init(isLoading: true, startedAt: t2, followedSpeechWarmup: false))
+        let standaloneCleanup = vm.activeModelWarmupPresentation
+        #expect(standaloneCleanup?.activeStage == .cleanup)
+        #expect(standaloneCleanup?.includesBothStages == false)
+        #expect(standaloneCleanup?.speechCompletedInSequence == false)
+        #expect(standaloneCleanup?.topBarText == "One-time setup")
+
+        vm.updateLocalCleanupWarmupState(.idle)
+        vm.teardown()
+    }
 }
 
 @Suite("AppViewModel")

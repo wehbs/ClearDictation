@@ -169,8 +169,8 @@ struct DictationKeyboardView: View {
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(KeyboardPillButtonStyle())
-            } else if viewModel.isBlockingForModelWarmup {
-                Text("One-time setup")
+            } else if let warmup = viewModel.activeModelWarmupPresentation {
+                Text(warmup.topBarText)
                     .font(.footnote.weight(.medium))
                     .foregroundStyle(p.textMuted)
                     .lineLimit(1)
@@ -605,38 +605,13 @@ struct DictationKeyboardView: View {
             .allowsHitTesting(!hideIdleStage || isPressingDictate)
             .accessibilityHidden(hideIdleStage)
 
-            if optimizing {
-                HStack(spacing: 8) {
-                    ProgressView()
-                        .controlSize(.small)
-                        .tint(nil)
-                    if viewModel.isBlockingForLocalCleanupWarmup,
-                       let start = viewModel.localCleanupWarmupStartedAt {
-                        TimelineView(.periodic(from: start, by: 1.0)) { context in
-                            let elapsed = max(0, Int(context.date.timeIntervalSince(start)))
-                            Text(elapsed >= 2 ? "Optimizing Clear Local (one-time)… \(elapsed)s" : "Optimizing Clear Local (one-time)…")
-                                .font(.subheadline.weight(.medium))
-                                .monospacedDigit()
-                                .foregroundStyle(p.textMuted)
-                                .lineLimit(1)
-                                .minimumScaleFactor(0.85)
-                        }
-                    } else {
-                        Text("Optimizing speech model…")
-                            .font(.subheadline.weight(.medium))
-                            .foregroundStyle(p.textMuted)
-                            .lineLimit(1)
-                            .minimumScaleFactor(0.85)
-                    }
-                }
-                .padding(.horizontal, 16)
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .accessibilityElement(children: .combine)
-                .accessibilityLabel(
-                    viewModel.isBlockingForLocalCleanupWarmup
-                        ? "Optimizing Clear Local, one-time setup"
-                        : "Optimizing speech model, one-time setup"
+            if let warmup = viewModel.activeModelWarmupPresentation {
+                ModelWarmupDialsView(
+                    presentation: warmup,
+                    palette: p,
+                    isAccessibilityText: isAccessibilityText
                 )
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
 
             if isStageActive {
@@ -660,13 +635,18 @@ struct DictationKeyboardView: View {
                             let elapsed = max(0, Int(context.date.timeIntervalSince(warmupStart)))
                             let showOneTime = viewModel.isLocalCleanupLoadingColdCompile || elapsed >= 2
                             if showOneTime {
-                                Text(elapsed >= 1 ? "Optimizing Clear Local (one-time)… \(elapsed)s" : "Optimizing Clear Local (one-time)…")
-                                    .font(.subheadline.weight(.medium))
-                                    .monospacedDigit()
-                                    .foregroundStyle(p.textMuted)
-                                    .lineLimit(1)
-                                    .minimumScaleFactor(0.82)
-                                    .frame(maxWidth: .infinity)
+                                ModelWarmupDialsView(
+                                    presentation: KeyboardViewModel.ModelWarmupPresentation(
+                                        activeStage: .cleanup,
+                                        includesBothStages: false,
+                                        speechCompletedInSequence: false,
+                                        activeStartedAt: warmupStart
+                                    ),
+                                    palette: p,
+                                    isAccessibilityText: isAccessibilityText,
+                                    isCompactInline: true
+                                )
+                                .frame(maxWidth: .infinity, maxHeight: .infinity)
                             } else {
                                 LiveTrace(viewModel: viewModel)
                                     .frame(height: 39)
@@ -1491,5 +1471,342 @@ private struct LiveTrace: View {
             phase: viewModel.state.isRecording ? .listening : .processing,
             levels: viewModel.recentAudioLevels
         )
+    }
+}
+
+// MARK: - Twin Dials Model Initiation Display
+
+/// Chronograph-inspired model warmup indicator for one-time Neural Engine setup.
+/// Displays twin dials (`Cohere Nano` -> `Clear Local`) when both models optimize sequentially,
+/// or a single instrument with a live elapsed readout when only one model is warming.
+private struct ModelWarmupDialsView: View {
+    let presentation: KeyboardViewModel.ModelWarmupPresentation
+    let palette: KeyboardChromePalette
+    let isAccessibilityText: Bool
+    var isCompactInline: Bool = false
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        GeometryReader { proxy in
+            let width = proxy.size.width
+            let showPair = presentation.includesBothStages && !isAccessibilityText && !isCompactInline && width >= 292
+            let compactPair = width < 332
+
+            Group {
+                if showPair {
+                    twoStageLayout(compact: compactPair)
+                } else {
+                    singleStageLayout(compact: isCompactInline || width < 260)
+                }
+            }
+            .frame(width: proxy.size.width, height: proxy.size.height)
+        }
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel(accessibilityDescription)
+    }
+
+    private var accessibilityDescription: String {
+        if presentation.includesBothStages {
+            return presentation.activeStage == .speech
+                ? "One-time setup, step 1 of 2, optimizing Cohere Nano speech model"
+                : "One-time setup, step 2 of 2, Cohere Nano ready, optimizing Clear Local cleanup model"
+        }
+        return presentation.activeStage == .speech
+            ? "One-time setup, optimizing Cohere Nano speech model"
+            : "One-time setup, optimizing Clear Local cleanup model"
+    }
+
+    private func twoStageLayout(compact: Bool) -> some View {
+        let speechStatus: ChronoDialView.Status = presentation.speechCompletedInSequence ? .done : .active
+        let cleanupStatus: ChronoDialView.Status = presentation.activeStage == .cleanup ? .active : .waiting
+        let dialSize: CGFloat = compact ? 28 : 34
+
+        return HStack(spacing: compact ? 6 : 10) {
+            instrument(
+                title: "Cohere Nano",
+                status: speechStatus,
+                startedAt: presentation.activeStartedAt,
+                dialSize: dialSize,
+                compact: compact
+            )
+
+            // Connector hairline that illuminates left-to-right on speech -> cleanup handoff.
+            ZStack(alignment: .leading) {
+                Rectangle()
+                    .fill(palette.wellBorder)
+                    .frame(height: 1)
+                Rectangle()
+                    .fill(palette.textBase.opacity(0.85))
+                    .frame(height: 1)
+                    .scaleEffect(
+                        x: presentation.speechCompletedInSequence ? 1 : 0,
+                        y: 1,
+                        anchor: .leading
+                    )
+                    .animation(
+                        reduceMotion ? nil : .easeInOut(duration: 0.42),
+                        value: presentation.speechCompletedInSequence
+                    )
+            }
+            .frame(minWidth: 8, maxWidth: compact ? 22 : 38, maxHeight: 1)
+            .accessibilityHidden(true)
+
+            instrument(
+                title: "Clear Local",
+                status: cleanupStatus,
+                startedAt: presentation.activeStartedAt,
+                dialSize: dialSize,
+                compact: compact
+            )
+        }
+        .padding(.horizontal, compact ? 10 : 14)
+    }
+
+    private func singleStageLayout(compact: Bool) -> some View {
+        let title = presentation.activeStage == .speech ? "Cohere Nano" : "Clear Local"
+        let role = presentation.activeStage == .speech ? "Speech" : "Cleanup"
+        let dialSize: CGFloat = (compact || isAccessibilityText) ? 28 : 34
+
+        return HStack(spacing: compact ? 8 : 10) {
+            ChronoDialView(
+                status: .active,
+                startedAt: presentation.activeStartedAt,
+                dialSize: dialSize,
+                palette: palette
+            )
+
+            VStack(alignment: .leading, spacing: 1) {
+                Text(title)
+                    .font(.system(size: compact ? 13 : 14, weight: .semibold))
+                    .foregroundStyle(palette.textBase)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.85)
+                if !isAccessibilityText {
+                    Text(role)
+                        .font(.system(size: 11, weight: .regular))
+                        .foregroundStyle(palette.textMuted)
+                        .lineLimit(1)
+                }
+            }
+
+            Spacer(minLength: 6)
+
+            TimelineView(.periodic(from: presentation.activeStartedAt, by: 1.0)) { context in
+                let elapsed = max(0, Int(context.date.timeIntervalSince(presentation.activeStartedAt)))
+                HStack(spacing: 4) {
+                    if !compact && !isAccessibilityText {
+                        Image(systemName: "clock")
+                            .font(.system(size: 10.5, weight: .medium))
+                            .accessibilityHidden(true)
+                    }
+                    Text(Self.formatClock(elapsed))
+                        .font(.system(size: 12, weight: .medium))
+                        .monospacedDigit()
+                }
+                .foregroundStyle(palette.textMuted)
+                .lineLimit(1)
+            }
+        }
+        .padding(.horizontal, compact ? 4 : 14)
+    }
+
+    private func instrument(
+        title: String,
+        status: ChronoDialView.Status,
+        startedAt: Date,
+        dialSize: CGFloat,
+        compact: Bool
+    ) -> some View {
+        HStack(spacing: compact ? 6 : 9) {
+            ChronoDialView(
+                status: status,
+                startedAt: startedAt,
+                dialSize: dialSize,
+                palette: palette
+            )
+
+            VStack(alignment: .leading, spacing: 1) {
+                Text(title)
+                    .font(.system(size: compact ? 12 : 13, weight: .semibold))
+                    .foregroundStyle(status == .waiting ? palette.textMuted : palette.textBase)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.82)
+
+                switch status {
+                case .active:
+                    TimelineView(.periodic(from: startedAt, by: 1.0)) { context in
+                        let elapsed = max(0, Int(context.date.timeIntervalSince(startedAt)))
+                        Text(Self.formatClock(elapsed))
+                            .font(.system(size: 11, weight: .regular))
+                            .monospacedDigit()
+                            .foregroundStyle(palette.textMuted)
+                            .lineLimit(1)
+                    }
+                case .done:
+                    Text("Ready")
+                        .font(.system(size: 11, weight: .regular))
+                        .foregroundStyle(palette.textMuted)
+                        .lineLimit(1)
+                case .waiting:
+                    Text("Up next")
+                        .font(.system(size: 11, weight: .regular))
+                        .foregroundStyle(palette.textMuted.opacity(0.75))
+                        .lineLimit(1)
+                }
+            }
+            .frame(minWidth: compact ? 68 : 78, alignment: .leading)
+        }
+    }
+
+    private static func formatClock(_ seconds: Int) -> String {
+        String(format: "%d:%02d", seconds / 60, seconds % 60)
+    }
+}
+
+/// Pure SwiftUI `Path` 40-tick chronograph dial (never uses `Canvas`, which can blank out on
+/// iOS keyboard extension resume). Radial ticks brighten exponentially behind a continuous sweep
+/// hand while active, rest dimmed while waiting, and morph into a crisp checkmark when ready.
+private struct ChronoDialView: View {
+    enum Status: Equatable {
+        case waiting
+        case active
+        case done
+    }
+
+    private static let tickCount = 40
+    private static let trailTickCount = 12
+    private static let radiansPerSecond: Double = 1.79
+    private static let baseAngleOffset: Double = 0.8
+
+    let status: Status
+    let startedAt: Date
+    let dialSize: CGFloat
+    let palette: KeyboardChromePalette
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        Group {
+            if status == .active && !reduceMotion {
+                TimelineView(.animation(minimumInterval: 1.0 / 30)) { context in
+                    let elapsed = max(0, context.date.timeIntervalSince(startedAt))
+                    dialContent(angle: elapsed * Self.radiansPerSecond + Self.baseAngleOffset)
+                }
+            } else {
+                dialContent(angle: Self.baseAngleOffset)
+            }
+        }
+        .frame(width: dialSize, height: dialSize)
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.28), value: status)
+        .accessibilityHidden(true)
+    }
+
+    private func dialContent(angle: Double) -> some View {
+        let scale = dialSize / 36.0
+        let center = dialSize / 2.0
+        let ink = palette.textBase
+
+        let minorBaseOpacity: Double = switch status {
+        case .active: 0.40
+        case .done: 0.42
+        case .waiting: 0.22
+        }
+        let majorBaseOpacity: Double = switch status {
+        case .active: 0.48
+        case .done: 0.48
+        case .waiting: 0.26
+        }
+
+        let normalizedTurn = (angle / (2.0 * .pi)).truncatingRemainder(dividingBy: 1.0)
+        let positiveTurn = normalizedTurn < 0 ? normalizedTurn + 1.0 : normalizedTurn
+        let leadTickIndex = Int(floor(positiveTurn * Double(Self.tickCount))) % Self.tickCount
+
+        return ZStack {
+            // Base minor ticks (32 radial marks in one Path).
+            Self.ticksPath(center: center, scale: scale, majorOnly: false)
+                .stroke(ink.opacity(minorBaseOpacity), style: StrokeStyle(lineWidth: 1.0 * scale, lineCap: .round))
+
+            // Base major ticks (8 cardinal/sub-cardinal marks in one Path).
+            Self.ticksPath(center: center, scale: scale, majorOnly: true)
+                .stroke(ink.opacity(majorBaseOpacity), style: StrokeStyle(lineWidth: 1.55 * scale, lineCap: .round))
+
+            // Exponential luminous trail behind the sweeping chrono hand.
+            if status == .active && !reduceMotion {
+                ForEach(0..<Self.trailTickCount, id: \.self) { step in
+                    let idx = (leadTickIndex - step + Self.tickCount) % Self.tickCount
+                    let tickFrac = Double(idx) / Double(Self.tickCount)
+                    let rawDelta = positiveTurn - tickFrac
+                    let delta = rawDelta < 0 ? rawDelta + 1.0 : rawDelta
+                    let boost = 0.60 * exp(-delta * 8.0)
+                    let isMajor = idx % 5 == 0
+                    Self.singleTickPath(index: idx, center: center, scale: scale)
+                        .stroke(
+                            ink.opacity(min(1.0, boost)),
+                            style: StrokeStyle(lineWidth: (isMajor ? 1.55 : 1.0) * scale, lineCap: .round)
+                        )
+                }
+            }
+
+            switch status {
+            case .waiting:
+                Circle()
+                    .stroke(ink.opacity(0.45), lineWidth: 1.1 * scale)
+                    .frame(width: 3.3 * scale, height: 3.3 * scale)
+
+            case .active:
+                Path { path in
+                    path.move(to: Self.polar(angle: angle, radius: -3.1, center: center, scale: scale))
+                    path.addLine(to: Self.polar(angle: angle, radius: 11.0, center: center, scale: scale))
+                }
+                .stroke(ink, style: StrokeStyle(lineWidth: 1.6 * scale, lineCap: .round))
+
+                Circle()
+                    .fill(ink)
+                    .frame(width: 4.4 * scale, height: 4.4 * scale)
+
+                Circle()
+                    .fill(palette.stageFill)
+                    .frame(width: 1.7 * scale, height: 1.7 * scale)
+
+            case .done:
+                Path { path in
+                    path.move(to: CGPoint(x: 11.3 * scale, y: 18.4 * scale))
+                    path.addLine(to: CGPoint(x: 16.1 * scale, y: 23.1 * scale))
+                    path.addLine(to: CGPoint(x: 24.8 * scale, y: 13.2 * scale))
+                }
+                .stroke(ink, style: StrokeStyle(lineWidth: 2.25 * scale, lineCap: .round, lineJoin: .round))
+                .transition(.scale(scale: 0.72).combined(with: .opacity))
+            }
+        }
+    }
+
+    private static func polar(angle: Double, radius: Double, center: CGFloat, scale: CGFloat) -> CGPoint {
+        CGPoint(
+            x: center + CGFloat(radius * sin(angle)) * scale,
+            y: center - CGFloat(radius * cos(angle)) * scale
+        )
+    }
+
+    private static func singleTickPath(index: Int, center: CGFloat, scale: CGFloat) -> Path {
+        let angle = (2.0 * .pi * Double(index)) / Double(tickCount)
+        let inner: Double = (index % 5 == 0) ? 12.6 : 14.4
+        var path = Path()
+        path.move(to: polar(angle: angle, radius: inner, center: center, scale: scale))
+        path.addLine(to: polar(angle: angle, radius: 16.5, center: center, scale: scale))
+        return path
+    }
+
+    private static func ticksPath(center: CGFloat, scale: CGFloat, majorOnly: Bool) -> Path {
+        var path = Path()
+        for index in 0..<tickCount {
+            let isMajor = (index % 5 == 0)
+            guard isMajor == majorOnly else { continue }
+            let angle = (2.0 * .pi * Double(index)) / Double(tickCount)
+            let inner: Double = isMajor ? 12.6 : 14.4
+            path.move(to: polar(angle: angle, radius: inner, center: center, scale: scale))
+            path.addLine(to: polar(angle: angle, radius: 16.5, center: center, scale: scale))
+        }
+        return path
     }
 }

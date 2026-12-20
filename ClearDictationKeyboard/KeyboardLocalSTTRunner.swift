@@ -851,8 +851,15 @@ final class KeyboardLocalCleanupWarmupRunner {
     struct LoadState: Equatable, Sendable {
         let isLoading: Bool
         let startedAt: Date?
+        let followedSpeechWarmup: Bool
 
-        static let idle = LoadState(isLoading: false, startedAt: nil)
+        init(isLoading: Bool, startedAt: Date?, followedSpeechWarmup: Bool = false) {
+            self.isLoading = isLoading
+            self.startedAt = startedAt
+            self.followedSpeechWarmup = followedSpeechWarmup
+        }
+
+        static let idle = LoadState(isLoading: false, startedAt: nil, followedSpeechWarmup: false)
     }
 
     private(set) var loadState: LoadState = .idle
@@ -872,9 +879,12 @@ final class KeyboardLocalCleanupWarmupRunner {
         observers.removeValue(forKey: id)
     }
 
-    func startIfNeeded(prewarmWork: (@Sendable () async throws -> Void)? = nil) {
+    func startIfNeeded(
+        followedSpeechWarmup: Bool = false,
+        prewarmWork: (@Sendable () async throws -> Void)? = nil
+    ) {
         guard warmupTask == nil else { return }
-        updateState(LoadState(isLoading: true, startedAt: Date()))
+        updateState(LoadState(isLoading: true, startedAt: Date(), followedSpeechWarmup: followedSpeechWarmup))
         let runPrewarm: @Sendable () async throws -> Void = prewarmWork ?? {
             try await LocalCleanupRuntimeCache.shared.prewarm()
         }
