@@ -426,6 +426,39 @@ public struct DictationConfig: Codable, Equatable, Sendable {
     }
 }
 
+/// Phase-by-phase microphone startup telemetry captured from Dictate touch-down until
+/// the first live hardware audio frame arrives in the keyboard extension.
+public struct CaptureStartupMetrics: Codable, Equatable, Sendable {
+    public let totalMs: Int
+    public let pageWaitMs: Int
+    public let getUserMediaMs: Int?
+    public let audioGraphMs: Int?
+    public let firstAudioMs: Int?
+    public let reusedWebView: Bool
+    public let reusedAudioContext: Bool
+    public let watchdogRecovered: Bool
+
+    public init(
+        totalMs: Int,
+        pageWaitMs: Int = 0,
+        getUserMediaMs: Int? = nil,
+        audioGraphMs: Int? = nil,
+        firstAudioMs: Int? = nil,
+        reusedWebView: Bool = false,
+        reusedAudioContext: Bool = false,
+        watchdogRecovered: Bool = false
+    ) {
+        self.totalMs = max(0, totalMs)
+        self.pageWaitMs = max(0, pageWaitMs)
+        self.getUserMediaMs = getUserMediaMs.map { max(0, $0) }
+        self.audioGraphMs = audioGraphMs.map { max(0, $0) }
+        self.firstAudioMs = firstAudioMs.map { max(0, $0) }
+        self.reusedWebView = reusedWebView
+        self.reusedAudioContext = reusedAudioContext
+        self.watchdogRecovered = watchdogRecovered
+    }
+}
+
 public struct DictationHistoryItem: Codable, Identifiable, Equatable, Sendable {
     public let id: UUID
     public let createdAt: Date
@@ -442,6 +475,7 @@ public struct DictationHistoryItem: Codable, Identifiable, Equatable, Sendable {
     public let fallbackReason: CleanupFallbackReason?
     public let fallbackDetail: String?
     public let attemptedCloudMs: Int?
+    public let micStart: CaptureStartupMetrics?
 
     public init(
         id: UUID = UUID(),
@@ -458,7 +492,8 @@ public struct DictationHistoryItem: Codable, Identifiable, Equatable, Sendable {
         cachedInputTokens: Int? = nil,
         fallbackReason: CleanupFallbackReason? = nil,
         fallbackDetail: String? = nil,
-        attemptedCloudMs: Int? = nil
+        attemptedCloudMs: Int? = nil,
+        micStart: CaptureStartupMetrics? = nil
     ) {
         self.id = id
         self.createdAt = createdAt
@@ -476,6 +511,7 @@ public struct DictationHistoryItem: Codable, Identifiable, Equatable, Sendable {
         let trimmedDetail = fallbackDetail?.trimmingCharacters(in: .whitespacesAndNewlines)
         self.fallbackDetail = (trimmedDetail?.isEmpty == false) ? trimmedDetail : nil
         self.attemptedCloudMs = attemptedCloudMs
+        self.micStart = micStart
     }
 
     public init(from decoder: Decoder) throws {
@@ -509,6 +545,7 @@ public struct DictationHistoryItem: Codable, Identifiable, Equatable, Sendable {
         let trimmedDetail = rawDetail?.trimmingCharacters(in: .whitespacesAndNewlines)
         self.fallbackDetail = (trimmedDetail?.isEmpty == false) ? trimmedDetail : nil
         self.attemptedCloudMs = try? container.decodeIfPresent(Int.self, forKey: .attemptedCloudMs)
+        self.micStart = try? container.decodeIfPresent(CaptureStartupMetrics.self, forKey: .micStart)
     }
 }
 
@@ -529,6 +566,7 @@ public struct DictationHistoryExport: Codable, Equatable, Sendable {
         public let totalItems: Int
         public let changedCount: Int
         public let fallbackCount: Int
+        public let averageMicStartMs: Int?
         public let averageTranscriptionMs: Int
         public let averageCleanupMs: Int
         public let p50CleanupMs: Int
@@ -564,6 +602,7 @@ public struct DictationHistoryExport: Codable, Equatable, Sendable {
         public let fallbackReason: String?
         public let fallbackDetail: String?
         public let attemptedCloudMs: Int?
+        public let micStart: CaptureStartupMetrics?
     }
 
     public let formatVersion: Int
@@ -609,7 +648,8 @@ public struct DictationHistoryExport: Codable, Equatable, Sendable {
                 cachedInputTokens: item.cachedInputTokens,
                 fallbackReason: item.fallbackReason?.rawValue,
                 fallbackDetail: item.fallbackDetail,
-                attemptedCloudMs: item.attemptedCloudMs
+                attemptedCloudMs: item.attemptedCloudMs,
+                micStart: item.micStart
             )
         }
         self.items = mapped
@@ -632,10 +672,12 @@ public struct DictationHistoryExport: Codable, Equatable, Sendable {
 
         let allSTT = historyItems.map(\.transcriptionMs)
         let allClean = historyItems.map(\.cleanupMs).sorted()
+        let micStarts = historyItems.compactMap { $0.micStart?.totalMs }
         self.summary = Summary(
             totalItems: historyItems.count,
             changedCount: historyItems.filter { $0.cleanedText != $0.rawTranscript }.count,
             fallbackCount: historyItems.filter { $0.fallbackReason != nil }.count,
+            averageMicStartMs: micStarts.isEmpty ? nil : Self.mean(micStarts),
             averageTranscriptionMs: Self.mean(allSTT),
             averageCleanupMs: Self.mean(allClean),
             p50CleanupMs: Self.percentile(allClean, 0.50),

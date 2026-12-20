@@ -367,7 +367,9 @@ final class KeyboardLocalSTTRunner {
     /// Starts live background transcription while the user is speaking:
     /// when Cohere Nano is loaded, observes 16 kHz PCM for overlapped `>= 20 s` chunking
     /// (keeping `< 20 s` clips 100% single-pass in memory, force-splitting before `30 s`).
-    func beginLiveTranscription(config: DictationConfig) {
+    /// Pass `deferWarmupUntilLive: true` when starting mic capture so Core ML loading waits
+    /// until the microphone is live instead of competing for CPU/I/O during `getUserMedia`.
+    func beginLiveTranscription(config: DictationConfig, deferWarmupUntilLive: Bool = false) {
         cancelLiveTranscription()
         let languageCode = DictationLanguage.resolved(from: config.language).rawValue
 
@@ -383,7 +385,7 @@ final class KeyboardLocalSTTRunner {
                 config: config,
                 languageTokenID: tokenID
             )
-        } else {
+        } else if !deferWarmupUntilLive {
             warmUpIfNeeded(for: .cohereNano, isUserInitiated: true)
         }
     }

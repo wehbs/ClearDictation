@@ -11,7 +11,7 @@ struct DictationKeyboardView: View {
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
     @State private var showStyleTray = false
-    @GestureState private var isPressingDictate = false
+    @State private var isPressingDictate = false
 
     private static let standardTopBarHeight: CGFloat = 40
     private static let accessibilityTopBarHeight: CGFloat = 56
@@ -85,6 +85,7 @@ struct DictationKeyboardView: View {
         }
         .onDisappear {
             showStyleTray = false
+            isPressingDictate = false
         }
     }
 
@@ -536,32 +537,41 @@ struct DictationKeyboardView: View {
         return ZStack {
             shape.fill(p.stageFill)
 
-            // Keep the touch target mounted until the drag ends, even when
-            // recording controls replace the idle label beneath the finger.
-            HStack(spacing: 14) {
-                VoiceTrace()
-                    .frame(height: 30)
-                Label(setup ? "Set Up" : "Dictate", systemImage: setup ? "gearshape" : "mic.fill")
-                    .font(.body.weight(.semibold))
-                    .foregroundStyle(p.textBase)
-                    .fixedSize()
-            }
-            .padding(.horizontal, 16)
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .contentShape(Rectangle())
-            .gesture(
-                DragGesture(minimumDistance: 0)
-                    .updating($isPressingDictate) { _, pressing, _ in pressing = true }
-            )
-            .onChange(of: isPressingDictate) { _, pressed in
-                if setup {
-                    if !pressed { viewModel.openCompanionSettings() }
-                } else if pressed {
-                    viewModel.beginHoldToTalk()
-                } else {
-                    viewModel.endHoldToTalk()
+            // Keep the UIKit touch target mounted at full opacity until the touch ends so
+            // Hold-to-Talk starts synchronously on `touchesBegan` (0 ms SwiftUI gesture delay)
+            // and never drops the active touch when recording controls appear beneath the finger.
+            ZStack {
+                HStack(spacing: 14) {
+                    VoiceTrace()
+                        .frame(height: 30)
+                    Label(setup ? "Set Up" : "Dictate", systemImage: setup ? "gearshape" : "mic.fill")
+                        .font(.body.weight(.semibold))
+                        .foregroundStyle(p.textBase)
+                        .fixedSize()
                 }
+                .padding(.horizontal, 16)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .opacity(hideIdleStage ? 0 : 1)
+
+                ImmediateDictateTouchOverlay(
+                    isEnabled: !hideIdleStage || isPressingDictate,
+                    onPress: {
+                        isPressingDictate = true
+                        if !setup {
+                            viewModel.beginHoldToTalk()
+                        }
+                    },
+                    onRelease: { isCancelled in
+                        isPressingDictate = false
+                        if setup {
+                            if !isCancelled { viewModel.openCompanionSettings() }
+                        } else {
+                            viewModel.endHoldToTalk()
+                        }
+                    }
+                )
             }
+            .contentShape(Rectangle())
             .accessibilityElement(children: .ignore)
             .accessibilityAddTraits(.isButton)
             .accessibilityLabel(setup ? "Set up Clear Dictation" : "Dictate")
@@ -569,7 +579,6 @@ struct DictationKeyboardView: View {
                 if setup { viewModel.openCompanionSettings() }
                 else { viewModel.toggleHandsFreeLock() }
             }
-            .opacity(hideIdleStage ? 0 : 1)
             .allowsHitTesting(!hideIdleStage || isPressingDictate)
             .accessibilityHidden(hideIdleStage)
 
@@ -1032,6 +1041,63 @@ private struct RepeatingBackspaceKey: View {
                     onDelete(false)
                 }
             }
+    }
+}
+
+/// Zero-delay UIKit touch overlay for the primary Dictate stage. Fires `onPress` synchronously
+/// inside `touchesBegan` (skipping SwiftUI `DragGesture` / `@GestureState` frame latency) while
+/// tracking a single active finger through `touchesEnded` / `touchesCancelled`.
+private struct ImmediateDictateTouchOverlay: UIViewRepresentable {
+    let isEnabled: Bool
+    let onPress: () -> Void
+    let onRelease: (_ isCancelled: Bool) -> Void
+
+    func makeUIView(context: Context) -> ImmediateDictateTouchView {
+        let view = ImmediateDictateTouchView()
+        view.backgroundColor = .clear
+        view.isOpaque = false
+        view.isMultipleTouchEnabled = false
+        view.isAccessibilityElement = false
+        view.onPress = onPress
+        view.onRelease = onRelease
+        view.isUserInteractionEnabled = isEnabled
+        return view
+    }
+
+    func updateUIView(_ uiView: ImmediateDictateTouchView, context: Context) {
+        uiView.onPress = onPress
+        uiView.onRelease = onRelease
+        if uiView.isUserInteractionEnabled != isEnabled {
+            uiView.isUserInteractionEnabled = isEnabled
+        }
+    }
+}
+
+private final class ImmediateDictateTouchView: UIView {
+    var onPress: (() -> Void)?
+    var onRelease: ((_ isCancelled: Bool) -> Void)?
+
+    private weak var activeTouch: UITouch?
+
+    override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
+        super.touchesBegan(touches, with: event)
+        guard activeTouch == nil, let touch = touches.first else { return }
+        activeTouch = touch
+        onPress?()
+    }
+
+    override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
+        super.touchesEnded(touches, with: event)
+        guard let activeTouch, touches.contains(activeTouch) else { return }
+        self.activeTouch = nil
+        onRelease?(false)
+    }
+
+    override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
+        super.touchesCancelled(touches, with: event)
+        guard let activeTouch, touches.contains(activeTouch) else { return }
+        self.activeTouch = nil
+        onRelease?(true)
     }
 }
 

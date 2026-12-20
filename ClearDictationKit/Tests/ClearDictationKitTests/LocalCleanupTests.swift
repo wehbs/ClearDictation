@@ -649,7 +649,17 @@ struct LocalCleanupTests {
                 style: .veryCasual,
                 language: "en",
                 transcriptionMs: 140,
-                cleanupMs: 420
+                cleanupMs: 420,
+                micStart: CaptureStartupMetrics(
+                    totalMs: 240,
+                    pageWaitMs: 0,
+                    getUserMediaMs: 165,
+                    audioGraphMs: 42,
+                    firstAudioMs: 28,
+                    reusedWebView: true,
+                    reusedAudioContext: false,
+                    watchdogRecovered: false
+                )
             ),
             DictationHistoryItem(
                 rawTranscript: "Connor is ready.",
@@ -660,13 +670,24 @@ struct LocalCleanupTests {
                 style: .veryCasual,
                 language: "en",
                 transcriptionMs: 120,
-                cleanupMs: 680
+                cleanupMs: 680,
+                micStart: CaptureStartupMetrics(
+                    totalMs: 180,
+                    pageWaitMs: 0,
+                    getUserMediaMs: 140,
+                    audioGraphMs: 12,
+                    firstAudioMs: 22,
+                    reusedWebView: true,
+                    reusedAudioContext: true,
+                    watchdogRecovered: false
+                )
             ),
         ]
 
         let export = DictationHistoryExport(items: items, config: cfg, appVersion: "1.0.2", buildNumber: "119.10")
         #expect(export.itemCount == 2)
         #expect(export.summary.changedCount == 2)
+        #expect(export.summary.averageMicStartMs == 210)
         #expect(export.summary.averageTranscriptionMs == 130)
         #expect(export.summary.averageCleanupMs == 550)
         #expect(export.summary.p50CleanupMs == 420)
@@ -674,10 +695,13 @@ struct LocalCleanupTests {
         #expect(export.summary.byModel.count == 1)
         #expect(export.currentSettings?.effectiveVocabulary["Oso"] == "my dog (sounds like 'also')")
         #expect(export.items.first?.totalMs == 560)
+        #expect(export.items.first?.micStart?.totalMs == 240)
         #expect(export.items.first?.style == DictationStyle.veryCasual.displayName)
 
         let jsonStr = try export.encodePrettyJSONString()
         #expect(jsonStr.contains("\"localCleanupRelease\" : \"clear-local-v3\""))
+        #expect(jsonStr.contains("\"averageMicStartMs\" : 210"))
+        #expect(jsonStr.contains("\"getUserMediaMs\" : 165"))
         #expect(jsonStr.contains("\"cleanupMs\" : 420"))
         #expect(jsonStr.contains("\"rawTranscript\" : \"Should we bring also with us?\""))
         #expect(jsonStr.contains("\"cleanedText\" : \"should we bring Oso with us?\""))

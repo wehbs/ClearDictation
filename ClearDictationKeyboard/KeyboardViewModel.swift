@@ -302,6 +302,7 @@ final class KeyboardViewModel {
     private let openAIKeyChecker: @Sendable () -> Bool
     private let shouldCheckOpenAIKey: Bool
     private let cohereModelInstalledChecker: @Sendable () -> Bool
+    private let usesDefaultCohereInstalledChecker: Bool
     private let shouldCheckLocalSpeechModelInstalled: Bool
     private let localSTTWarmupHandler: (@MainActor (TranscriptionEngine) -> Void)?
     private let autoStartDelay: Duration
@@ -310,6 +311,8 @@ final class KeyboardViewModel {
     @ObservationIgnored private var advanceInputModeHandler: (() -> Void)?
     @ObservationIgnored private var handleInputModeListHandler: ((UIView, UIEvent) -> Void)?
     @ObservationIgnored private var openURLHandler: ((URL) -> Void)?
+    @ObservationIgnored private weak var attachedHostView: UIView?
+    @ObservationIgnored private var cachedCohereInstalled: Bool?
 
     @ObservationIgnored private var isKeyboardVisible = false
     @ObservationIgnored private var hasAutoStartedThisAppearance = false
@@ -522,7 +525,7 @@ final class KeyboardViewModel {
     init(
         settingsStore: DictationSettingsStore = .shared,
         pipeline: DictationPipeline = DictationPipeline(),
-        webCapture: any KeyboardAudioCapturing = KeyboardWebCapture(),
+        webCapture: any KeyboardAudioCapturing = KeyboardWebCapture.shared,
         localTranscriber: (@Sendable (URL, DictationConfig) async throws -> String)? = nil,
         localTranscriberWithEngine: (@Sendable (URL, DictationConfig) async throws -> LocalTranscriptionOutput)? = nil,
         localCleaner: (@Sendable (String, DictationConfig) async throws -> String)? = nil,
@@ -573,6 +576,7 @@ final class KeyboardViewModel {
         self.openAIKeyChecker = openAIKeyChecker ?? { SharedKeychain.shared.hasOpenAIAPIKey() }
         self.shouldCheckOpenAIKey = openAIKeyChecker != nil || (openAICleaner == nil && openAIAudioTranscriber == nil)
         self.cohereModelInstalledChecker = cohereModelInstalledChecker ?? { CohereNanoModelStore.installed() != nil }
+        self.usesDefaultCohereInstalledChecker = cohereModelInstalledChecker == nil
         self.shouldCheckLocalSpeechModelInstalled = cohereModelInstalledChecker != nil || self.usesDefaultLocalSTTRunner
         self.localSTTWarmupHandler = localSTTWarmupHandler
         self.autoStartDelay = autoStartDelay
@@ -735,6 +739,7 @@ final class KeyboardViewModel {
     }
 
     func handleLoad(hostView: UIView, hasFullAccess: Bool) {
+        attachedHostView = hostView
         if self.hasFullAccess != hasFullAccess {
             self.hasFullAccess = hasFullAccess
         }
@@ -742,6 +747,7 @@ final class KeyboardViewModel {
             settingsStore.recordKeyboardFullAccessVerified()
             ApplePrivateCloudCleaner.startNetworkMonitoring()
         }
+        refreshCohereInstalledCacheIfNeeded()
         webCapture.attach(to: hostView)
         prewarmCaptureAndLocalSTT(hasFullAccess: hasFullAccess, requireVisible: false)
     }
@@ -751,6 +757,7 @@ final class KeyboardViewModel {
         hasFullAccess: Bool,
         needsInputModeSwitchKey: Bool
     ) {
+        attachedHostView = hostView
         isKeyboardVisible = true
         hasAutoStartedThisAppearance = false
         autoStartTask?.cancel()
@@ -766,7 +773,9 @@ final class KeyboardViewModel {
             self.needsInputModeSwitchKey = needsInputModeSwitchKey
         }
         refreshEnvironment()
+        refreshCohereInstalledCacheIfNeeded()
         syncRunnerWarmupStates()
+        prepareDictationHaptics()
         webCapture.attach(to: hostView)
         prewarmCaptureAndLocalSTT(hasFullAccess: hasFullAccess, requireVisible: true)
         prewarmLocalCleanupIfNeeded()
@@ -781,6 +790,7 @@ final class KeyboardViewModel {
         hasFullAccess: Bool,
         needsInputModeSwitchKey: Bool
     ) {
+        attachedHostView = hostView
         isKeyboardVisible = true
         if self.hasFullAccess != hasFullAccess {
             self.hasFullAccess = hasFullAccess
@@ -793,7 +803,9 @@ final class KeyboardViewModel {
             self.needsInputModeSwitchKey = needsInputModeSwitchKey
         }
         refreshEnvironment()
+        refreshCohereInstalledCacheIfNeeded()
         syncRunnerWarmupStates()
+        prepareDictationHaptics()
         webCapture.attach(to: hostView)
         prewarmCaptureAndLocalSTT(hasFullAccess: hasFullAccess, requireVisible: true)
         prewarmLocalCleanupIfNeeded()
@@ -847,10 +859,10 @@ final class KeyboardViewModel {
            engine == .cohereNano,
            (localSTTWarmupHandler != nil || CohereNanoModelStore.allowsParallelKeyboardWarmup()) {
             isPendingColdWarmup = false
-            // Ample Jetsam headroom (>= 72 MB free): start routine warm load immediately
-            // alongside WKWebView boot instead of waiting for page load.
-            invokeLocalSTTWarmup(for: engine)
+            // Ample Jetsam headroom (>= 72 MB free): ensure WKWebView is prewarmed first so
+            // Dictate is ready immediately, then kick off routine Cohere Nano warm load alongside it.
             webCapture.prewarmIfPermitted(hasFullAccess: hasFullAccess, onReady: nil)
+            invokeLocalSTTWarmup(for: engine)
             return
         }
         isPendingColdWarmup = false
@@ -1003,7 +1015,7 @@ final class KeyboardViewModel {
         // Close any suspended JS AudioContext while idle so app switches / screen locks never leave
         // a stale CoreAudio graph that feeds digital zeros on the next appearance.
         if !state.isActiveCapture && !webCapture.isBusy {
-            webCapture.resetAudioContextIfIdle()
+            webCapture.resetAudioContextIfIdle(ifAttachedTo: attachedHostView)
         }
         // Delete any failed retryable WAV as soon as the user leaves this keyboard session so
         // temporary audio is never retained across apps or retried into a different field.
@@ -1078,7 +1090,8 @@ final class KeyboardViewModel {
             }
         }
         clearRetryableAudio()
-        webCapture.teardown()
+        webCapture.detach(from: attachedHostView)
+        attachedHostView = nil
     }
 
     func refreshEnvironment() {
@@ -1490,6 +1503,22 @@ final class KeyboardViewModel {
 
     // MARK: - Private Recording & Pipeline Flow
 
+    private func refreshCohereInstalledCacheIfNeeded() {
+        guard usesDefaultCohereInstalledChecker, shouldCheckLocalSpeechModelInstalled else { return }
+        cachedCohereInstalled = cohereModelInstalledChecker()
+    }
+
+    private func isCohereModelInstalledForDictation() -> Bool {
+        if usesDefaultCohereInstalledChecker, cachedCohereInstalled == true {
+            return true
+        }
+        let installed = cohereModelInstalledChecker()
+        if usesDefaultCohereInstalledChecker {
+            cachedCohereInstalled = installed
+        }
+        return installed
+    }
+
     private func ensureReadyForDictation() -> Bool {
         if let issue = setupIssue {
             triggerNotification(.warning)
@@ -1504,7 +1533,7 @@ final class KeyboardViewModel {
         if !config.provider.usesDirectAudio,
            config.transcriptionEngine == .cohereNano,
            shouldCheckLocalSpeechModelInstalled,
-           !cohereModelInstalledChecker() {
+           !isCohereModelInstalledForDictation() {
             triggerNotification(.warning)
             showTransientError("Download Cohere Nano in Clear Dictation Settings", duration: 4.5)
             return false
@@ -1545,7 +1574,9 @@ final class KeyboardViewModel {
         }
         let useLiveTranscription = usesDefaultLocalSTTRunner && !activeConfig.provider.usesDirectAudio
         if useLiveTranscription {
-            KeyboardLocalSTTRunner.shared.beginLiveTranscription(config: activeConfig)
+            // Defer Core ML reload until `onLive` so disk/CPU model loading never contends with
+            // `WKWebView` / `getUserMedia` mic activation during the press-to-listening window.
+            KeyboardLocalSTTRunner.shared.beginLiveTranscription(config: activeConfig, deferWarmupUntilLive: true)
         }
 
         let pcmChunkHandler: (@MainActor (Data, Double) -> Void)? = if useLiveTranscription {
@@ -1685,7 +1716,8 @@ final class KeyboardViewModel {
                 wavURL: captureResult.wavURL,
                 config: activeConfig,
                 sessionID: currentSession,
-                captureMaxPeak: captureResult.maxPeak
+                captureMaxPeak: captureResult.maxPeak,
+                captureStartupMetrics: captureResult.startupMetrics
             )
         }
     }
@@ -1694,7 +1726,8 @@ final class KeyboardViewModel {
         wavURL: URL,
         config activeConfig: DictationConfig,
         sessionID currentSession: UInt64,
-        captureMaxPeak: Float = 1
+        captureMaxPeak: Float = 1,
+        captureStartupMetrics: CaptureStartupMetrics? = nil
     ) {
         pipelineTask?.cancel()
         activeStreamingSession?.rollback(on: proxyProvider?())
@@ -1882,7 +1915,8 @@ final class KeyboardViewModel {
                         cachedInputTokens: result.cachedInputTokens,
                         fallbackReason: result.usedOfflineFallback ? result.fallbackReason : nil,
                         fallbackDetail: result.usedOfflineFallback ? result.fallbackDetail : nil,
-                        attemptedCloudMs: result.usedOfflineFallback ? result.attemptedCloudMs : nil
+                        attemptedCloudMs: result.usedOfflineFallback ? result.attemptedCloudMs : nil,
+                        micStart: captureStartupMetrics
                     )
                     self.settingsStore.appendHistory(historyItem)
                 }
@@ -2077,6 +2111,20 @@ final class KeyboardViewModel {
     }
 
     // MARK: - Haptics
+
+    private func prepareDictationHaptics() {
+        guard config.hapticsEnabled else { return }
+        for style: UIImpactFeedbackGenerator.FeedbackStyle in [.soft, .rigid] {
+            let generator: UIImpactFeedbackGenerator
+            if let cached = impactGenerators[style] {
+                generator = cached
+            } else {
+                generator = UIImpactFeedbackGenerator(style: style)
+                impactGenerators[style] = generator
+            }
+            generator.prepare()
+        }
+    }
 
     private func triggerImpact(_ style: UIImpactFeedbackGenerator.FeedbackStyle) {
         guard config.hapticsEnabled else { return }
