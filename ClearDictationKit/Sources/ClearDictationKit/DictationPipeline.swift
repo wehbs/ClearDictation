@@ -112,10 +112,12 @@ public struct DictationPipeline: Sendable {
             onStage?(.transcribing)
             let start = ContinuousClock.now
             let response: (text: String, cachedTokens: Int?)
+            let appliedClientSnippetFallback: Bool
             switch config.provider {
             case .openAIAudio:
                 if let openAIAudioTranscriber {
                     response = try await openAIAudioTranscriber(wavURL, config)
+                    appliedClientSnippetFallback = false
                 } else {
                     let res = try await OpenAIResponsesClient.transcribeAndCleanAudioStreaming(
                         wavURL: wavURL,
@@ -124,10 +126,12 @@ public struct DictationPipeline: Sendable {
                         onPartialText: onPartialCleanup
                     )
                     response = (text: res.text, cachedTokens: res.cachedTokens)
+                    appliedClientSnippetFallback = true
                 }
             case .geminiAudio:
                 if let geminiAudioTranscriber {
                     response = try await geminiAudioTranscriber(wavURL, config)
+                    appliedClientSnippetFallback = false
                 } else {
                     let res = try await GeminiAudioClient.transcribeAndCleanAudioStreaming(
                         wavURL: wavURL,
@@ -136,15 +140,19 @@ public struct DictationPipeline: Sendable {
                         onPartialText: onPartialCleanup
                     )
                     response = (text: res.text, cachedTokens: res.cachedTokens)
+                    appliedClientSnippetFallback = true
                 }
             default:
                 throw DictationPipelineError.emptyTranscript
             }
-            let finalCleaned = response.text.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !finalCleaned.isEmpty else {
+            let trimmedOutput = response.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmedOutput.isEmpty else {
                 onStreamingReset?()
                 throw DictationPipelineError.emptyTranscript
             }
+            let finalCleaned = appliedClientSnippetFallback
+                ? trimmedOutput
+                : Self.applySnippetFallback(to: trimmedOutput, config: config, rawTranscript: nil)
             let elapsedMs = millisecondsElapsed(since: start)
             return DictationResult(
                 rawTranscript: finalCleaned,
@@ -272,9 +280,11 @@ public struct DictationPipeline: Sendable {
             do {
                 let cleanedText: String
                 let cachedTokens: Int?
+                let appliedClientSnippetFallback: Bool
                 if let privateCloudCleaner {
                     cleanedText = try await privateCloudCleaner(trimmedRaw, config)
                     cachedTokens = nil
+                    appliedClientSnippetFallback = false
                 } else if let onPartialCleanup {
                     let pccResult = try await ApplePrivateCloudCleaner.cleanStreaming(
                         trimmedRaw,
@@ -293,6 +303,7 @@ public struct DictationPipeline: Sendable {
                     )
                     cleanedText = pccResult.text
                     cachedTokens = pccResult.cachedTokens
+                    appliedClientSnippetFallback = true
                 } else {
                     let pccResult = try await ApplePrivateCloudCleaner.cleanWithUsage(
                         trimmedRaw,
@@ -301,10 +312,11 @@ public struct DictationPipeline: Sendable {
                     )
                     cleanedText = pccResult.text
                     cachedTokens = pccResult.cachedTokens
+                    appliedClientSnippetFallback = true
                 }
-                let finalCleaned = cleanedText.trimmingCharacters(in: .whitespacesAndNewlines)
+                let trimmedCleaned = cleanedText.trimmingCharacters(in: .whitespacesAndNewlines)
                 let cloudElapsedMs = millisecondsElapsed(since: cleanupStart)
-                guard !finalCleaned.isEmpty else {
+                guard !trimmedCleaned.isEmpty else {
                     let shouldReset = partialGate.withLock { state -> Bool in
                         state.closed = true
                         return state.emitted || onPartialCleanup != nil
@@ -328,6 +340,9 @@ public struct DictationPipeline: Sendable {
                         attemptedCloudMs: cloudElapsedMs
                     )
                 }
+                let finalCleaned = appliedClientSnippetFallback
+                    ? trimmedCleaned
+                    : Self.applySnippetFallback(to: trimmedCleaned, config: config, rawTranscript: trimmedRaw)
                 return DictationResult(
                     rawTranscript: trimmedRaw,
                     cleanedText: finalCleaned,
@@ -452,8 +467,10 @@ public struct DictationPipeline: Sendable {
             let partialGate = OSAllocatedUnfairLock(initialState: LocalCleanupStreamGate())
             do {
                 let cleanedText: String
+                let appliedClientSnippetFallback: Bool
                 if let localCleanupCleaner {
                     cleanedText = try await localCleanupCleaner(trimmedRaw, config)
+                    appliedClientSnippetFallback = false
                 } else {
                     let partialForwarder: (@Sendable (String) -> Void)? = if let onPartialCleanup {
                         { partial in
@@ -483,10 +500,11 @@ public struct DictationPipeline: Sendable {
                     } onCancel: {
                         work.cancel()
                     }
+                    appliedClientSnippetFallback = true
                 }
-                let finalCleaned = cleanedText.trimmingCharacters(in: .whitespacesAndNewlines)
+                let trimmedCleaned = cleanedText.trimmingCharacters(in: .whitespacesAndNewlines)
                 let cleanupMs = millisecondsElapsed(since: cleanupStart)
-                let isEmpty = finalCleaned.isEmpty
+                let isEmpty = trimmedCleaned.isEmpty
                 if isEmpty {
                     let shouldReset = partialGate.withLock { state -> Bool in
                         state.closed = true
@@ -496,9 +514,14 @@ public struct DictationPipeline: Sendable {
                         onStreamingReset?()
                     }
                 }
+                let finalCleaned = isEmpty
+                    ? trimmedRaw
+                    : (appliedClientSnippetFallback
+                        ? trimmedCleaned
+                        : Self.applySnippetFallback(to: trimmedCleaned, config: config, rawTranscript: trimmedRaw))
                 return DictationResult(
                     rawTranscript: trimmedRaw,
-                    cleanedText: isEmpty ? trimmedRaw : finalCleaned,
+                    cleanedText: finalCleaned,
                     transcriptionEngine: actualEngine,
                     transcriptionMs: transcriptionMs,
                     cleanupMs: cleanupMs,
@@ -586,21 +609,29 @@ public struct DictationPipeline: Sendable {
             let cleanupStart = ContinuousClock.now
             do {
                 let cleanedText: String
+                let appliedClientSnippetFallback: Bool
                 if let localCleaner {
                     cleanedText = try await localCleaner(trimmedRaw, config)
+                    appliedClientSnippetFallback = false
                 } else {
                     cleanedText = try await AppleOnDeviceCleaner.clean(
                         trimmedRaw,
                         config: config,
                         cursorContext: cursorContext
                     )
+                    appliedClientSnippetFallback = true
                 }
-                let finalCleaned = cleanedText.trimmingCharacters(in: .whitespacesAndNewlines)
+                let trimmedCleaned = cleanedText.trimmingCharacters(in: .whitespacesAndNewlines)
                 let cleanupMs = millisecondsElapsed(since: cleanupStart)
-                let isEmpty = finalCleaned.isEmpty
+                let isEmpty = trimmedCleaned.isEmpty
+                let finalCleaned = isEmpty
+                    ? trimmedRaw
+                    : (appliedClientSnippetFallback
+                        ? trimmedCleaned
+                        : Self.applySnippetFallback(to: trimmedCleaned, config: config, rawTranscript: trimmedRaw))
                 return DictationResult(
                     rawTranscript: trimmedRaw,
-                    cleanedText: isEmpty ? trimmedRaw : finalCleaned,
+                    cleanedText: finalCleaned,
                     transcriptionEngine: actualEngine,
                     transcriptionMs: transcriptionMs,
                     cleanupMs: cleanupMs,
@@ -680,10 +711,12 @@ public struct DictationPipeline: Sendable {
             do {
                 let cleanedText: String
                 let cachedTokens: Int?
+                let appliedClientSnippetFallback: Bool
                 if let openAICleaner {
                     let res = try await openAICleaner(trimmedRaw, config)
                     cleanedText = res.text
                     cachedTokens = res.cachedTokens
+                    appliedClientSnippetFallback = false
                 } else {
                     let partialForwarder: (@Sendable (String) -> Void)? = if let onPartialCleanup {
                         { partial in
@@ -707,10 +740,11 @@ public struct DictationPipeline: Sendable {
                     )
                     cleanedText = res.text
                     cachedTokens = res.cachedTokens
+                    appliedClientSnippetFallback = true
                 }
-                let finalCleaned = cleanedText.trimmingCharacters(in: .whitespacesAndNewlines)
+                let trimmedCleaned = cleanedText.trimmingCharacters(in: .whitespacesAndNewlines)
                 let cloudElapsedMs = millisecondsElapsed(since: cleanupStart)
-                guard !finalCleaned.isEmpty else {
+                guard !trimmedCleaned.isEmpty else {
                     let shouldReset = partialGate.withLock { state -> Bool in
                         state.closed = true
                         return state.emitted || onPartialCleanup != nil
@@ -734,6 +768,9 @@ public struct DictationPipeline: Sendable {
                         attemptedCloudMs: cloudElapsedMs
                     )
                 }
+                let finalCleaned = appliedClientSnippetFallback
+                    ? trimmedCleaned
+                    : Self.applySnippetFallback(to: trimmedCleaned, config: config, rawTranscript: trimmedRaw)
                 return DictationResult(
                     rawTranscript: trimmedRaw,
                     cleanedText: finalCleaned,
@@ -850,20 +887,26 @@ public struct DictationPipeline: Sendable {
         if config.fallbackToAppleOnDeviceCleanup || allowOnDeviceForGuardrail {
             // 1. Prefer Clear Local (custom QAT contextual model) when available for English.
             let clearLocalClosure: LocalCleaner?
+            let clearLocalAppliesSnippetFallback: Bool
             if let localCleanupCleaner {
                 clearLocalClosure = localCleanupCleaner
+                clearLocalAppliesSnippetFallback = false
             } else if localCleaner != nil {
                 // Unit tests injecting only `localCleaner` explicitly target Apple On-Device fallback.
                 clearLocalClosure = nil
+                clearLocalAppliesSnippetFallback = false
             } else if LocalCleanupPromptBuilder.shouldBypassForNonEnglish(
                 transcript: rawTranscript,
                 languageCode: config.language
             ) {
                 clearLocalClosure = nil
+                clearLocalAppliesSnippetFallback = false
             } else if !LocalCleanupModelStore.isKeyboardEligible() {
                 clearLocalClosure = nil
+                clearLocalAppliesSnippetFallback = false
             } else if LocalCleanupModelStore.makeLoadGuard().lastLoadWasInterrupted {
                 clearLocalClosure = nil
+                clearLocalAppliesSnippetFallback = false
                 secondaryFailureNotes.append("Clear Local fallback unavailable (\(LocalCleanupRuntimeError.keyboardLoadPaused.localizedDescription)).")
             } else if let installed = LocalCleanupModelStore.installed() {
                 let preMem = CohereNanoModelStore.KeyboardMemorySnapshot.current()
@@ -882,8 +925,10 @@ public struct DictationPipeline: Sendable {
                         onModelLoadStateChanged: onLocalCleanupLoadingChanged
                     )
                 }
+                clearLocalAppliesSnippetFallback = true
             } else {
                 clearLocalClosure = nil
+                clearLocalAppliesSnippetFallback = false
             }
 
             if let clearLocalClosure {
@@ -893,9 +938,12 @@ public struct DictationPipeline: Sendable {
                     let cleaned = try await clearLocalClosure(rawTranscript, config)
                     let trimmed = cleaned.trimmingCharacters(in: .whitespacesAndNewlines)
                     if !trimmed.isEmpty {
+                        let finalCleaned = clearLocalAppliesSnippetFallback
+                            ? trimmed
+                            : Self.applySnippetFallback(to: trimmed, config: config, rawTranscript: rawTranscript)
                         return DictationResult(
                             rawTranscript: rawTranscript,
-                            cleanedText: trimmed,
+                            cleanedText: finalCleaned,
                             transcriptionEngine: transcriptionEngine,
                             transcriptionMs: transcriptionMs,
                             cleanupMs: millisecondsElapsed(since: cleanupStart),
@@ -919,18 +967,23 @@ public struct DictationPipeline: Sendable {
             // 2. Fall back to Apple On-Device (`SystemLanguageModel`) if Clear Local wasn't used
             //    (e.g., not downloaded, Spanish dictation, or Clear Local failed).
             let appleLocalClosure: LocalCleaner?
+            let appleLocalAppliesSnippetFallback: Bool
             if let localCleaner {
                 appleLocalClosure = localCleaner
+                appleLocalAppliesSnippetFallback = false
             } else if localCleanupCleaner != nil {
                 appleLocalClosure = nil
+                appleLocalAppliesSnippetFallback = false
             } else {
                 let localAvailability = AppleOnDeviceCleaner.availability()
                 if localAvailability.isAvailable {
                     appleLocalClosure = { transcript, cfg in
                         try await AppleOnDeviceCleaner.clean(transcript, config: cfg, cursorContext: cursorContext)
                     }
+                    appleLocalAppliesSnippetFallback = true
                 } else {
                     appleLocalClosure = nil
+                    appleLocalAppliesSnippetFallback = false
                     if secondaryFailureNotes.isEmpty {
                         secondaryFailureNotes.append("On-device fallback unavailable (\(localAvailability.shortStatus)).")
                     }
@@ -944,9 +997,12 @@ public struct DictationPipeline: Sendable {
                     let cleaned = try await appleLocalClosure(rawTranscript, config)
                     let trimmed = cleaned.trimmingCharacters(in: .whitespacesAndNewlines)
                     if !trimmed.isEmpty {
+                        let finalCleaned = appleLocalAppliesSnippetFallback
+                            ? trimmed
+                            : Self.applySnippetFallback(to: trimmed, config: config, rawTranscript: rawTranscript)
                         return DictationResult(
                             rawTranscript: rawTranscript,
-                            cleanedText: trimmed,
+                            cleanedText: finalCleaned,
                             transcriptionEngine: transcriptionEngine,
                             transcriptionMs: transcriptionMs,
                             cleanupMs: millisecondsElapsed(since: cleanupStart),
@@ -984,6 +1040,22 @@ public struct DictationPipeline: Sendable {
             fallbackReason: fallbackReason,
             fallbackDetail: Self.combineFallbackDetail(primary: fallbackDetail, secondary: secondaryFailureNote),
             attemptedCloudMs: attemptedCloudMs
+        )
+    }
+
+    private static func applySnippetFallback(
+        to cleanedText: String,
+        config: DictationConfig,
+        rawTranscript: String?
+    ) -> String {
+        let snippets = config.effectiveSnippets
+        guard !snippets.isEmpty, !cleanedText.isEmpty else {
+            return cleanedText
+        }
+        return LocalCleanupPromptBuilder.expandUnexpandedSnippets(
+            in: cleanedText,
+            snippets: snippets,
+            rawTranscript: rawTranscript
         )
     }
 

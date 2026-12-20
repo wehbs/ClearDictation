@@ -564,6 +564,20 @@ public enum LocalCleanupPromptBuilder {
             return lhs.trigger.lowercased() < rhs.trigger.lowercased()
         }
 
+        // Record boundary-aligned spans of any snippet expansion already present in `output`
+        // (scoped to triggers spoken in `rawTranscript` when available) so another snippet whose
+        // trigger appears inside an already-expanded snippet never cascade-expands into it
+        // (including in direct-audio modes where `rawTranscript == nil`).
+        var protectedRanges: [NSRange] = []
+        for item in ordered {
+            guard output.contains(item.expansion) else { continue }
+            if let rawTranscript,
+               matchingSnippetRanges(trigger: item.trigger, in: rawTranscript).isEmpty {
+                continue
+            }
+            protectedRanges.append(contentsOf: boundaryAlignedOccurrences(of: item.expansion, in: output))
+        }
+
         // Collect all non-overlapping trigger matches against the original `output` (longest
         // trigger first) and apply them in one reverse pass so one snippet's expansion can never
         // cascade-trigger another snippet.
@@ -580,6 +594,14 @@ public enum LocalCleanupPromptBuilder {
             for range in ranges {
                 let start = range.location
                 let end = range.location + range.length
+                let insideProtected = protectedRanges.contains { protected in
+                    let pStart = protected.location
+                    let pEnd = protected.location + protected.length
+                    return start >= pStart && end <= pEnd
+                }
+                if insideProtected {
+                    continue
+                }
                 let overlaps = planned.contains { existing in
                     let eStart = existing.range.location
                     let eEnd = existing.range.location + existing.range.length
@@ -597,6 +619,33 @@ public enum LocalCleanupPromptBuilder {
             mutable.replaceCharacters(in: replacement.range, with: replacement.expansion)
         }
         return mutable as String
+    }
+
+    private static func boundaryAlignedOccurrences(of substring: String, in text: String) -> [NSRange] {
+        guard !substring.isEmpty, text.contains(substring) else { return [] }
+        let firstIsWord = substring.first.map { $0.isLetter || $0.isNumber } ?? false
+        let lastIsWord = substring.last.map { $0.isLetter || $0.isNumber } ?? false
+        var ranges: [NSRange] = []
+        var searchStart = text.startIndex
+        while let match = text.range(of: substring, range: searchStart..<text.endIndex) {
+            let leadingOK = !firstIsWord
+                || match.lowerBound == text.startIndex
+                || {
+                    let prev = text[text.index(before: match.lowerBound)]
+                    return !(prev.isLetter || prev.isNumber)
+                }()
+            let trailingOK = !lastIsWord
+                || match.upperBound == text.endIndex
+                || {
+                    let next = text[match.upperBound]
+                    return !(next.isLetter || next.isNumber)
+                }()
+            if leadingOK && trailingOK {
+                ranges.append(NSRange(match, in: text))
+            }
+            searchStart = match.upperBound
+        }
+        return ranges
     }
 
     private static let snippetTokenRegex = try! NSRegularExpression(

@@ -1528,6 +1528,58 @@ struct LocalCleanupTests {
             rawTranscript: "Please share my info with the vendor."
         )
         #expect(postLLM == "Please share contact work email with the vendor.")
+
+        // Direct-audio mode (`rawTranscript == nil`): when the model already expanded "my info" to
+        // "contact work email", the protected already-present expansion span must STILL block
+        // cascading "work email" inside it, while still expanding a separate standalone trigger.
+        let postLLMDirectAudio = LocalCleanupPromptBuilder.expandUnexpandedSnippets(
+            in: "Please share contact work email with the vendor.",
+            snippets: snippets,
+            rawTranscript: nil
+        )
+        #expect(postLLMDirectAudio == "Please share contact work email with the vendor.")
+
+        let postLLMMixedDirectAudio = LocalCleanupPromptBuilder.expandUnexpandedSnippets(
+            in: "Please share contact work email and CC work email.",
+            snippets: snippets,
+            rawTranscript: nil
+        )
+        #expect(postLLMMixedDirectAudio == "Please share contact work email and CC boss@example.com.")
+
+        // URL/token inside an already-expanded snippet must not be corrupted by a shorter trigger,
+        // both with and without `rawTranscript`, while a standalone occurrence outside still expands.
+        let urlSnippets: [String: String] = [
+            "my cal": "https://cal.com/shamir",
+            "cal": "California",
+        ]
+        #expect(
+            LocalCleanupPromptBuilder.expandUnexpandedSnippets(
+                in: "Book at https://cal.com/shamir.",
+                snippets: urlSnippets,
+                rawTranscript: "Book at my cal."
+            ) == "Book at https://cal.com/shamir."
+        )
+        #expect(
+            LocalCleanupPromptBuilder.expandUnexpandedSnippets(
+                in: "Book at https://cal.com/shamir and visit cal.",
+                snippets: urlSnippets,
+                rawTranscript: nil
+            ) == "Book at https://cal.com/shamir and visit California."
+        )
+
+        // A shorter already-present expansion ("hello") must NOT block a longer unexpanded trigger
+        // ("hello world") that strictly encompasses it.
+        let encompassingSnippets: [String: String] = [
+            "hi": "hello",
+            "hello world": "Hello, World!",
+        ]
+        #expect(
+            LocalCleanupPromptBuilder.expandUnexpandedSnippets(
+                in: "Say hello world today.",
+                snippets: encompassingSnippets,
+                rawTranscript: nil
+            ) == "Say Hello, World! today."
+        )
     }
 
     @Test("LocalCleanupTokenizer rejects corrupt binary headers safely and splitLongTranscript preserves emails/decimals")
