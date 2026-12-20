@@ -23,6 +23,7 @@ public struct DictationPipeline: Sendable {
     public typealias PrivateCloudCleaner = @Sendable (String, DictationConfig) async throws -> String
     public typealias OpenAICleaner = @Sendable (String, DictationConfig) async throws -> (text: String, cachedTokens: Int?)
     public typealias OpenAIAudioTranscriber = @Sendable (URL, DictationConfig) async throws -> (text: String, cachedTokens: Int?)
+    public typealias GeminiAudioTranscriber = @Sendable (URL, DictationConfig) async throws -> (text: String, cachedTokens: Int?)
 
     private static let logger = Logger(subsystem: "wehbellc.ClearDictation", category: "Pipeline")
 
@@ -65,8 +66,15 @@ public struct DictationPipeline: Sendable {
                 cursorContext: cursorContext
             )
             return (text: cleaned, cachedTokens: nil)
-        case .openAIFast, .openAIAudio:
+        case .chatGPT, .openAIFast, .openAIAudio:
             let result = try await OpenAIResponsesClient.cleanTextStreaming(
+                trimmedTranscript,
+                config: config,
+                cursorContext: cursorContext
+            )
+            return (text: result.text, cachedTokens: result.cachedTokens)
+        case .geminiAudio:
+            let result = try await GeminiAudioClient.cleanTextStreaming(
                 trimmedTranscript,
                 config: config,
                 cursorContext: cursorContext
@@ -92,26 +100,45 @@ public struct DictationPipeline: Sendable {
         onLocalCleanupLoadingChanged: (@Sendable (Bool) -> Void)? = nil,
         privateCloudCleaner: PrivateCloudCleaner? = nil,
         openAICleaner: OpenAICleaner? = nil,
-        openAIAudioTranscriber: OpenAIAudioTranscriber? = nil
+        openAIAudioTranscriber: OpenAIAudioTranscriber? = nil,
+        geminiAudioTranscriber: GeminiAudioTranscriber? = nil
     ) async throws -> DictationResult {
         // Local PCM16 energy gate before invoking on-device STT or uploading audio.
         try validateAudibleWAV(at: wavURL)
 
-        // Direct single-pass OpenAI native audio (`gpt-6.3-astra`) skips local STT completely.
-        if config.provider == .openAIAudio {
+        // Direct single-pass native audio modes (OpenAI Audio `gpt-6.3-astra`, Gemini Audio `gemini-helium`)
+        // skip local STT completely.
+        if config.provider.usesDirectAudio {
             onStage?(.transcribing)
             let start = ContinuousClock.now
             let response: (text: String, cachedTokens: Int?)
-            if let openAIAudioTranscriber {
-                response = try await openAIAudioTranscriber(wavURL, config)
-            } else {
-                let res = try await OpenAIResponsesClient.transcribeAndCleanAudioStreaming(
-                    wavURL: wavURL,
-                    config: config,
-                    cursorContext: cursorContext,
-                    onPartialText: onPartialCleanup
-                )
-                response = (text: res.text, cachedTokens: res.cachedTokens)
+            switch config.provider {
+            case .openAIAudio:
+                if let openAIAudioTranscriber {
+                    response = try await openAIAudioTranscriber(wavURL, config)
+                } else {
+                    let res = try await OpenAIResponsesClient.transcribeAndCleanAudioStreaming(
+                        wavURL: wavURL,
+                        config: config,
+                        cursorContext: cursorContext,
+                        onPartialText: onPartialCleanup
+                    )
+                    response = (text: res.text, cachedTokens: res.cachedTokens)
+                }
+            case .geminiAudio:
+                if let geminiAudioTranscriber {
+                    response = try await geminiAudioTranscriber(wavURL, config)
+                } else {
+                    let res = try await GeminiAudioClient.transcribeAndCleanAudioStreaming(
+                        wavURL: wavURL,
+                        config: config,
+                        cursorContext: cursorContext,
+                        onPartialText: onPartialCleanup
+                    )
+                    response = (text: res.text, cachedTokens: res.cachedTokens)
+                }
+            default:
+                throw DictationPipelineError.emptyTranscript
             }
             let finalCleaned = response.text.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !finalCleaned.isEmpty else {
@@ -616,9 +643,12 @@ public struct DictationPipeline: Sendable {
                 }
             }
 
-        case .openAIFast:
+        case .chatGPT, .openAIFast:
             if openAICleaner == nil {
-                guard SharedKeychain.shared.hasOpenAIAPIKey() else {
+                if config.provider == .chatGPT, let issue = ChatGPTSessionStore.shared.status.issue {
+                    throw OpenAIClientError.chatGPT(issue)
+                }
+                if config.provider.requiresOpenAIAPIKey && !SharedKeychain.shared.hasOpenAIAPIKey() {
                     throw OpenAIClientError.missingAPIKey
                 }
                 if ApplePrivateCloudCleaner.isDefinitelyOffline {
@@ -776,7 +806,7 @@ public struct DictationPipeline: Sendable {
                 )
             }
 
-        case .openAIAudio:
+        case .openAIAudio, .geminiAudio:
             // Handled above before local STT.
             throw DictationPipelineError.emptyTranscript
 

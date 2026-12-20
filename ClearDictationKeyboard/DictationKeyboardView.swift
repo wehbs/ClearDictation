@@ -276,6 +276,9 @@ struct DictationKeyboardView: View {
         if viewModel.config.provider == .openAIAudio {
             return "\(language) · OpenAI Audio"
         }
+        if viewModel.config.provider == .geminiAudio {
+            return "\(language) · Gemini Audio"
+        }
         return language
     }
 

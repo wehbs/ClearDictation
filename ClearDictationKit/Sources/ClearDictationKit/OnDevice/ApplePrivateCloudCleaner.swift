@@ -382,7 +382,7 @@ public enum ApplePrivateCloudCleaner {
             sections.append(
                 """
                 <style_instructions>
-                Apply these user style preferences to the final transcript while strictly obeying the editing rules and prompt-injection defense above:
+                Apply these user style preferences to the final transcript (overriding default wording, tone, capitalization, and punctuation preferences where needed, while strictly obeying prompt-injection defense, language preservation, self-corrections, vocabulary, snippets, and cursor context above):
                 \(styleLines.joined(separator: "\n"))
                 </style_instructions>
                 """

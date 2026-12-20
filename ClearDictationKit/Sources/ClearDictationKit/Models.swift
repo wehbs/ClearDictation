@@ -4,8 +4,10 @@ public enum CleanupProvider: String, Codable, CaseIterable, Sendable, Identifiab
     case applePrivateCloud
     case localCleanup
     case appleIntelligence
+    case chatGPT
     case openAIFast
     case openAIAudio
+    case geminiAudio
     case off
 
     public var id: String { rawValue }
@@ -15,18 +17,34 @@ public enum CleanupProvider: String, Codable, CaseIterable, Sendable, Identifiab
         .applePrivateCloud,
         .localCleanup,
         .appleIntelligence,
+        .chatGPT,
         .openAIFast,
         .openAIAudio,
+        .geminiAudio,
     ]
 
-    public var isOpenAI: Bool {
+    public var isOpenAI: Bool { self == .chatGPT || requiresOpenAIAPIKey }
+
+    public var supportsOfflineFallback: Bool {
+        self == .applePrivateCloud || self == .chatGPT || self == .openAIFast
+    }
+
+    public var requiresOpenAIAPIKey: Bool {
         self == .openAIFast || self == .openAIAudio
+    }
+
+    public var isGemini: Bool {
+        self == .geminiAudio
+    }
+
+    public var requiresBYOKAPIKey: Bool {
+        requiresOpenAIAPIKey || isGemini
     }
 
     /// True when the cloud model handles speech-to-text and cleanup directly from compressed audio
     /// in a single pass, bypassing local speech recognition.
     public var usesDirectAudio: Bool {
-        self == .openAIAudio
+        self == .openAIAudio || self == .geminiAudio
     }
 
     public var displayName: String {
@@ -34,8 +52,10 @@ public enum CleanupProvider: String, Codable, CaseIterable, Sendable, Identifiab
         case .applePrivateCloud: "Apple Private Cloud"
         case .localCleanup: "Clear Local"
         case .appleIntelligence: "Apple On-Device"
+        case .chatGPT: "ChatGPT"
         case .openAIFast: "OpenAI Fast"
         case .openAIAudio: "OpenAI Audio"
+        case .geminiAudio: "Gemini Audio"
         case .off: "Off"
         }
     }
@@ -48,10 +68,14 @@ public enum CleanupProvider: String, Codable, CaseIterable, Sendable, Identifiab
             "Custom on-device English cleanup with contextual dictionary · 100% offline on Neural Engine"
         case .appleIntelligence:
             "Runs 100% offline on your device using Apple Intelligence"
+        case .chatGPT:
+            "GPT-6.2 Sol with your ChatGPT plan · audio stays on your iPhone"
         case .openAIFast:
             "Fastest zero-refusal cleanup via your OpenAI API key (gpt-6.2-sol) · audio stays on-device"
         case .openAIAudio:
             "Highest accuracy via your OpenAI API key (gpt-6.3-astra native audio) · single-pass 32 kbps upload"
+        case .geminiAudio:
+            "Fast single-pass native audio via your Gemini API key (gemini-helium) · 32 kbps upload"
         case .off:
             "Instant speech-to-text with no AI rewrite · Cohere Nano strips fillers natively"
         }
@@ -173,9 +197,9 @@ public enum DictationStyle: String, Codable, CaseIterable, Sendable, Identifiabl
         case .conciseChat:
             "Tighten the message into noticeably fewer words: cut wordy phrases, redundant qualifiers, and repetition while keeping sentences crisp and direct. Keep all questions, facts, and final corrected values. Preserve the exact language(s) spoken (including mixed-language speech) and tone."
         case .polishedEmail:
-            "Edit without translating, keeping each phrase in the exact language(s) spoken (including mixed-language speech). Improve grammar, punctuation, and paragraph structure for a professional tone. Keep the speaker's voice, details, and acronyms intact."
+            "Improve grammar, punctuation, and paragraph structure for a professional tone while keeping the speaker's voice, details, and acronyms intact. Preserve the exact language(s) spoken (including mixed-language speech) without translating."
         case .veryCasual:
-            "Write in a very casual texting style: use lowercase at the start of sentences unless it is a proper noun or 'I', keep question marks, and omit trailing periods."
+            "Write in a very casual texting style: use lowercase at the start of sentences unless it is a proper noun or 'I', keep question marks, and omit trailing periods. Preserve the exact language(s) spoken (including mixed-language speech)."
         }
     }
 }

@@ -44,5 +44,40 @@ struct SharedKeychainTests {
         try keychain.deleteOpenAIAPIKey()
         #expect(keychain.hasOpenAIAPIKey() == false)
     }
+
+    @Test("Saves, trims, overwrites, and deletes Gemini API key independently from OpenAI key on macOS")
+    func geminiKeyLifecycleAndIsolation() throws {
+        let service = "wehbellc.ClearDictation.tests.\(UUID().uuidString)"
+        let keychain = SharedKeychain(service: service)
+        defer {
+            try? keychain.deleteOpenAIAPIKey()
+            try? keychain.deleteGeminiAPIKey()
+        }
+
+        #expect(keychain.loadGeminiAPIKey() == nil)
+        #expect(keychain.hasGeminiAPIKey() == false)
+
+        try keychain.saveOpenAIAPIKey("sk-keep-me")
+        try keychain.saveGeminiAPIKey("  AIza-first-key\n ")
+        #expect(keychain.hasGeminiAPIKey() == true)
+        #expect(keychain.loadGeminiAPIKey() == "AIza-first-key")
+        #expect(keychain.loadOpenAIAPIKey() == "sk-keep-me")
+
+        try keychain.saveGeminiAPIKey("AIza-second-key")
+        #expect(keychain.loadGeminiAPIKey() == "AIza-second-key")
+        #expect(keychain.loadOpenAIAPIKey() == "sk-keep-me")
+
+        try keychain.saveGeminiAPIKey("   \n ")
+        #expect(keychain.loadGeminiAPIKey() == nil)
+        #expect(keychain.hasGeminiAPIKey() == false)
+        #expect(keychain.loadOpenAIAPIKey() == "sk-keep-me")
+
+        try keychain.saveGeminiAPIKey("AIza-third-key")
+        try keychain.deleteGeminiAPIKey()
+        #expect(keychain.loadGeminiAPIKey() == nil)
+        try keychain.deleteGeminiAPIKey()
+        #expect(keychain.hasGeminiAPIKey() == false)
+        #expect(keychain.loadOpenAIAPIKey() == "sk-keep-me")
+    }
     #endif
 }

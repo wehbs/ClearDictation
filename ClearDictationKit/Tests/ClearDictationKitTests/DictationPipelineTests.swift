@@ -1591,14 +1591,15 @@ struct DictationPipelineTests {
         #expect(!tailChunkerB.flushTail().isEmpty)
     }
 
-    @Test("OpenAI Fast runs local STT + OpenAI cleanup, falls back on transient errors, and surfaces config errors")
-    func openAIFastPipelineLifecycle() async throws {
-        let wavURL = try makeAudibleWAV(name: "openai-fast")
+    @Test("Text providers use local STT and only fall back on transient errors",
+          arguments: [CleanupProvider.openAIFast, .chatGPT])
+    func openAITextPipelineLifecycle(provider: CleanupProvider) async throws {
+        let wavURL = try makeAudibleWAV(name: provider.rawValue)
         defer { try? FileManager.default.removeItem(at: wavURL) }
 
         var config = DictationConfig.default
         config.transcriptionEngine = .cohereNano
-        config.provider = .openAIFast
+        config.provider = provider
         config.fallbackToAppleOnDeviceCleanup = false
 
         let stages = OSAllocatedUnfairLock<[PipelineStage]>(initialState: [])
@@ -1651,7 +1652,10 @@ struct DictationPipelineTests {
         #expect(onDeviceFallback.fallbackDetail == "No internet connection.")
 
         // Configuration errors (missing/invalid API key, quota exceeded) must propagate instead of silently falling back.
-        for configError in [OpenAIClientError.missingAPIKey, .invalidAPIKey, .quotaExceeded] {
+        let errors: [OpenAIClientError] = provider == .chatGPT
+            ? [.chatGPT(.usageLimit), .chatGPT(.signIn), .chatGPT(.unavailable)]
+            : [.missingAPIKey, .invalidAPIKey, .quotaExceeded]
+        for configError in errors {
             await #expect(throws: configError) {
                 _ = try await pipeline.run(
                     wavURL: wavURL,
@@ -1719,6 +1723,66 @@ struct DictationPipelineTests {
                 config: config,
                 openAIAudioTranscriber: { _, _ in throw OpenAIClientError.missingAPIKey }
             )
+        }
+    }
+
+    @Test("Gemini Audio runs single-pass native audio and skips local STT completely")
+    func geminiAudioSinglePassSkipsLocalSTT() async throws {
+        let wavURL = try makeAudibleWAV(name: "gemini-audio")
+        defer { try? FileManager.default.removeItem(at: wavURL) }
+
+        var config = DictationConfig.default
+        config.provider = .geminiAudio
+
+        let localCalled = OSAllocatedUnfairLock<Bool>(initialState: false)
+        let stages = OSAllocatedUnfairLock<[PipelineStage]>(initialState: [])
+        let pipeline = DictationPipeline()
+
+        let result = try await pipeline.run(
+            wavURL: wavURL,
+            config: config,
+            onStage: { stage in stages.withLock { $0.append(stage) } },
+            localTranscriber: { _, _ in
+                localCalled.withLock { $0 = true }
+                return "Should never run"
+            },
+            geminiAudioTranscriber: { url, _ in
+                #expect(url == wavURL)
+                return (text: "See you Thursday at 2 PM.", cachedTokens: nil)
+            }
+        )
+
+        #expect(localCalled.withLock { $0 } == false)
+        #expect(stages.withLock { $0 } == [.transcribing])
+        #expect(result.transcriptionEngine == nil)
+        #expect(result.transcriptionMs == 0)
+        #expect(result.rawTranscript == "See you Thursday at 2 PM.")
+        #expect(result.cleanedText == "See you Thursday at 2 PM.")
+        #expect(result.cachedInputTokens == nil)
+        #expect(result.cleanupOutcome == .cleaned)
+        #expect(result.usedOfflineFallback == false)
+
+        // Empty response resets streaming and throws emptyTranscript.
+        let resetCalled = OSAllocatedUnfairLock<Bool>(initialState: false)
+        await #expect(throws: DictationPipelineError.emptyTranscript) {
+            _ = try await pipeline.run(
+                wavURL: wavURL,
+                config: config,
+                onStreamingReset: { resetCalled.withLock { $0 = true } },
+                geminiAudioTranscriber: { _, _ in (text: "   ", cachedTokens: nil) }
+            )
+        }
+        #expect(resetCalled.withLock { $0 } == true)
+
+        // Configuration errors propagate cleanly without silent fallback.
+        for error in [GeminiClientError.missingAPIKey, .invalidAPIKey, .quotaExceeded] {
+            await #expect(throws: error) {
+                _ = try await pipeline.run(
+                    wavURL: wavURL,
+                    config: config,
+                    geminiAudioTranscriber: { _, _ in throw error }
+                )
+            }
         }
     }
 }

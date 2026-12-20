@@ -24,11 +24,7 @@ struct OnboardingSheetView: View {
     var body: some View {
         PlainPageScaffold(title: "Set Up Keyboard", onClose: { dismiss() }) {
             SetupStep(title: "Microphone", complete: viewModel.isMicGranted) {
-                Text(
-                    viewModel.config.provider.usesDirectAudio
-                        ? "Audio is transcribed and cleaned via OpenAI using your API key."
-                        : "Audio is transcribed on your iPhone."
-                )
+                Text(microphoneStepSubtitle)
                 Button(viewModel.isMicDenied ? "Open iOS Settings" : "Allow Microphone") {
                     if viewModel.isMicDenied { openAppSettings() }
                     else { Task { await viewModel.requestMicrophonePermission() } }
@@ -93,13 +89,7 @@ struct OnboardingSheetView: View {
             if viewModel.isAppleCleanupSupported {
                 PlainDivider(leading: 36)
                 SetupStep(title: "Text Cleanup", complete: viewModel.isCleanupReady) {
-                    Text(
-                        viewModel.config.provider.isOpenAI
-                            ? "Add your OpenAI API key in Settings, or switch to Apple cleanup."
-                            : viewModel.config.provider == .localCleanup
-                                ? "Download Clear Local in Settings for offline English cleanup, or switch providers."
-                                : "\(viewModel.config.provider.displayName) is unavailable. You can still dictate without cleanup."
-                    )
+                    Text(cleanupStepSubtitle)
                     Button("Review Cleanup") { onOpenSettings() }
                 }
             }
@@ -125,6 +115,33 @@ struct OnboardingSheetView: View {
             localModels.refreshStatus()
             localCleanup.refreshStatus()
         }
+    }
+
+    private var microphoneStepSubtitle: String {
+        switch viewModel.config.provider {
+        case .openAIAudio:
+            "Audio is transcribed and cleaned via OpenAI using your API key."
+        case .geminiAudio:
+            "Audio is transcribed and cleaned via Google Gemini using your API key."
+        default:
+            "Audio is transcribed on your iPhone."
+        }
+    }
+
+    private var cleanupStepSubtitle: String {
+        if viewModel.config.provider == .localCleanup {
+            return "Download Clear Local in Settings for offline English cleanup, or switch providers."
+        }
+        if viewModel.config.provider == .chatGPT {
+            return "Connect your ChatGPT plan in Settings, or choose another provider."
+        }
+        if viewModel.config.provider.requiresOpenAIAPIKey {
+            return "Add your OpenAI API key in Settings, or switch to Apple cleanup."
+        }
+        if viewModel.config.provider.isGemini {
+            return "Add your Gemini API key in Settings, or switch to Apple cleanup."
+        }
+        return "\(viewModel.config.provider.displayName) is unavailable. You can still dictate without cleanup."
     }
 
     private func openAppSettings() {
