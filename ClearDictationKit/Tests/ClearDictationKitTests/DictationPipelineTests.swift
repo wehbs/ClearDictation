@@ -1785,4 +1785,121 @@ struct DictationPipelineTests {
             }
         }
     }
+
+    @Test("ApplePrivateCloudCleaner clears stale cached quota lockouts once resetDate has passed")
+    func resolveQuotaAvailabilityClearsExpiredLockout() {
+        let now = Date(timeIntervalSince1970: 1_797_780_000) // 2026-12-20T15:20:00Z
+        let pastReset = now.addingTimeInterval(-60)
+        let futureReset = now.addingTimeInterval(3_600)
+
+        // Past or exact-now resetDate indicates a stale local OS daemon cache -> unblock PCC.
+        #expect(
+            ApplePrivateCloudCleaner.resolveQuotaAvailability(
+                isLimitReached: true,
+                isApproachingLimit: false,
+                resetDate: pastReset,
+                now: now
+            ) == .available(approachingLimit: false)
+        )
+        #expect(
+            ApplePrivateCloudCleaner.resolveQuotaAvailability(
+                isLimitReached: true,
+                isApproachingLimit: false,
+                resetDate: now,
+                now: now
+            ) == .available(approachingLimit: false)
+        )
+
+        // Future or unknown resetDate preserves the lockout.
+        #expect(
+            ApplePrivateCloudCleaner.resolveQuotaAvailability(
+                isLimitReached: true,
+                isApproachingLimit: false,
+                resetDate: futureReset,
+                now: now
+            ) == .quotaLimitReached(resetDate: futureReset)
+        )
+        #expect(
+            ApplePrivateCloudCleaner.resolveQuotaAvailability(
+                isLimitReached: true,
+                isApproachingLimit: false,
+                resetDate: nil,
+                now: now
+            ) == .quotaLimitReached(resetDate: nil)
+        )
+
+        // Below-limit preserves approachingLimit flag.
+        #expect(
+            ApplePrivateCloudCleaner.resolveQuotaAvailability(
+                isLimitReached: false,
+                isApproachingLimit: true,
+                resetDate: futureReset,
+                now: now
+            ) == .available(approachingLimit: true)
+        )
+        #expect(
+            ApplePrivateCloudCleaner.resolveQuotaAvailability(
+                isLimitReached: false,
+                isApproachingLimit: false,
+                resetDate: nil,
+                now: now
+            ) == .available(approachingLimit: false)
+        )
+    }
+
+    @Test("ApplePrivateCloudAvailability formats calendar-aware reset clauses and hides expired timestamps")
+    func formattedResetClauseAndDetailMessages() throws {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = try #require(TimeZone(secondsFromGMT: 0))
+
+        let now = try #require(calendar.date(from: DateComponents(year: 2026, month: 12, day: 20, hour: 10, minute: 23)))
+        let sameDay = try #require(calendar.date(from: DateComponents(year: 2026, month: 12, day: 20, hour: 22, minute: 20)))
+        let tomorrow = try #require(calendar.date(from: DateComponents(year: 2026, month: 12, day: 21, hour: 22, minute: 20)))
+        let twoDaysOut = try #require(calendar.date(from: DateComponents(year: 2026, month: 12, day: 22, hour: 22, minute: 20)))
+        let yesterday = try #require(calendar.date(from: DateComponents(year: 2026, month: 12, day: 19, hour: 22, minute: 20)))
+
+        let sameDayClause = try #require(
+            ApplePrivateCloudAvailability.formattedResetClause(for: sameDay, now: now, calendar: calendar)
+        )
+        #expect(sameDayClause.hasPrefix("resets around "))
+        #expect(!sameDayClause.contains("tomorrow"))
+
+        let tomorrowClause = try #require(
+            ApplePrivateCloudAvailability.formattedResetClause(for: tomorrow, now: now, calendar: calendar)
+        )
+        #expect(tomorrowClause.hasPrefix("resets tomorrow around "))
+
+        let laterClause = try #require(
+            ApplePrivateCloudAvailability.formattedResetClause(for: twoDaysOut, now: now, calendar: calendar)
+        )
+        #expect(laterClause.hasPrefix("resets "))
+        #expect(laterClause.contains(" around "))
+        #expect(!laterClause.contains("tomorrow"))
+        #expect(laterClause.contains("22"))
+
+        // Past or equal resetDate must return nil and never render a misleading clock time.
+        #expect(ApplePrivateCloudAvailability.formattedResetClause(for: yesterday, now: now, calendar: calendar) == nil)
+        #expect(ApplePrivateCloudAvailability.formattedResetClause(for: now, now: now, calendar: calendar) == nil)
+
+        let tomorrowDetail = ApplePrivateCloudAvailability.quotaLimitReached(resetDate: tomorrow)
+            .detailMessage(fallbackToOnDevice: false, now: now, calendar: calendar)
+        #expect(tomorrowDetail.contains("(\(tomorrowClause))"))
+
+        let expiredDetail = ApplePrivateCloudAvailability.quotaLimitReached(resetDate: yesterday)
+            .detailMessage(fallbackToOnDevice: true, now: now, calendar: calendar)
+        #expect(expiredDetail == "Daily Private Cloud limit reached. Dictations will fall back to on-device cleanup until your quota resets.")
+
+        // Error metadata preserves future reset clause and falls back cleanly on expired/nil dates.
+        let futureError = ApplePrivateCloudCleanupError.unavailable(
+            .quotaLimitReached(resetDate: Date().addingTimeInterval(3_600))
+        )
+        #expect(futureError.fallbackReason == .quotaLimitReached)
+        #expect(futureError.fallbackDetail.contains("Private Cloud daily limit reached (resets "))
+
+        let expiredError = ApplePrivateCloudCleanupError.unavailable(
+            .quotaLimitReached(resetDate: Date().addingTimeInterval(-3_600))
+        )
+        #expect(expiredError.fallbackReason == .quotaLimitReached)
+        #expect(expiredError.fallbackDetail == "Private Cloud daily limit reached.")
+    }
 }

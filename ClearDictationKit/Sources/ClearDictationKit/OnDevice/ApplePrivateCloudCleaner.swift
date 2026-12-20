@@ -35,7 +35,41 @@ public enum ApplePrivateCloudAvailability: Equatable, Sendable {
         detailMessage(fallbackToOnDevice: false)
     }
 
+    /// Formats a human-readable reset clause (including the day when `resetDate` is not today),
+    /// returning `nil` if `resetDate` is already in the past.
+    public static func formattedResetClause(
+        for resetDate: Date,
+        now: Date = Date(),
+        calendar: Calendar = .current
+    ) -> String? {
+        guard resetDate > now else { return nil }
+        var timeStyle = Date.FormatStyle(date: .omitted, time: .shortened, calendar: calendar)
+        timeStyle.timeZone = calendar.timeZone
+        let timeStr = resetDate.formatted(timeStyle)
+        if calendar.isDate(resetDate, inSameDayAs: now) {
+            return "resets around \(timeStr)"
+        }
+        if let tomorrow = calendar.date(byAdding: .day, value: 1, to: now),
+           calendar.isDate(resetDate, inSameDayAs: tomorrow)
+        {
+            return "resets tomorrow around \(timeStr)"
+        }
+        var dayStyle = Date.FormatStyle.dateTime.month(.abbreviated).day()
+        dayStyle.calendar = calendar
+        dayStyle.timeZone = calendar.timeZone
+        let dayStr = resetDate.formatted(dayStyle)
+        return "resets \(dayStr) around \(timeStr)"
+    }
+
     public func detailMessage(fallbackToOnDevice: Bool) -> String {
+        detailMessage(fallbackToOnDevice: fallbackToOnDevice, now: Date(), calendar: .current)
+    }
+
+    public func detailMessage(
+        fallbackToOnDevice: Bool,
+        now: Date,
+        calendar: Calendar = .current
+    ) -> String {
         let fallbackLabel = fallbackToOnDevice
             ? "falls back to on-device cleanup"
             : "inserts your raw local transcript"
@@ -47,9 +81,10 @@ public enum ApplePrivateCloudAvailability: Equatable, Sendable {
             }
             return "Uses Apple Private Cloud Compute with your Dictionary and Style. \(fallbackLabel.prefix(1).uppercased() + fallbackLabel.dropFirst()) when offline."
         case .quotaLimitReached(let resetDate):
-            if let resetDate {
-                let formatted = resetDate.formatted(date: .omitted, time: .shortened)
-                return "Daily Private Cloud limit reached (resets around \(formatted)). Dictations will \(fallbackToOnDevice ? "fall back to on-device cleanup" : "insert your raw local transcript") until reset."
+            if let resetDate,
+               let resetClause = Self.formattedResetClause(for: resetDate, now: now, calendar: calendar)
+            {
+                return "Daily Private Cloud limit reached (\(resetClause)). Dictations will \(fallbackToOnDevice ? "fall back to on-device cleanup" : "insert your raw local transcript") until reset."
             }
             return "Daily Private Cloud limit reached. Dictations will \(fallbackToOnDevice ? "fall back to on-device cleanup" : "insert your raw local transcript") until your quota resets."
         case .deviceNotEligible:
@@ -119,9 +154,17 @@ public enum ApplePrivateCloudCleanupError: LocalizedError, Equatable, Sendable {
     public var fallbackDetail: String {
         switch self {
         case .unavailable(let status):
-            status.shortStatus
+            if case .quotaLimitReached(let resetDate) = status {
+                if let resetDate,
+                   let resetClause = ApplePrivateCloudAvailability.formattedResetClause(for: resetDate)
+                {
+                    return "Private Cloud daily limit reached (\(resetClause))."
+                }
+                return "Private Cloud daily limit reached."
+            }
+            return status.shortStatus
         case .recoverableFallback(let reason):
-            reason
+            return reason
         }
     }
 
@@ -338,17 +381,56 @@ public enum ApplePrivateCloudCleaner {
         #endif
     }
 
+    /// Resolves Apple's synchronous `quotaUsage` state into availability, clearing stale cached
+    /// `.limitReached` snapshots once `resetDate` has passed so the next real PCC request can talk
+    /// to Apple's servers and refresh the OS daemon cache.
+    static func resolveQuotaAvailability(
+        isLimitReached: Bool,
+        isApproachingLimit: Bool,
+        resetDate: Date?,
+        now: Date = Date()
+    ) -> ApplePrivateCloudAvailability {
+        if isLimitReached {
+            if let resetDate, resetDate <= now {
+                return .available(approachingLimit: false)
+            }
+            return .quotaLimitReached(resetDate: resetDate)
+        }
+        return .available(approachingLimit: isApproachingLimit)
+    }
+
     #if canImport(FoundationModels)
     @available(iOS 27.0, macOS 27.0, *)
     private static func availability(for model: PrivateCloudComputeLanguageModel) -> ApplePrivateCloudAvailability {
         switch model.availability {
         case .available:
             let quota = model.quotaUsage
+            let now = Date()
             switch quota.status {
             case .limitReached:
-                return .quotaLimitReached(resetDate: quota.resetDate)
+                let resolved = resolveQuotaAvailability(
+                    isLimitReached: true,
+                    isApproachingLimit: false,
+                    resetDate: quota.resetDate,
+                    now: now
+                )
+                let isoReset = quota.resetDate?.ISO8601Format() ?? "nil"
+                let expired = quota.resetDate.map { $0 <= now } ?? false
+                Self.logger.notice(
+                    "pcc quotaUsage=limitReached resetDate=\(isoReset, privacy: .public) expired=\(expired, privacy: .public)"
+                )
+                return resolved
             case .belowLimit(let info):
-                return .available(approachingLimit: info.isApproachingLimit)
+                let isoReset = quota.resetDate?.ISO8601Format() ?? "nil"
+                Self.logger.info(
+                    "pcc quotaUsage=belowLimit approaching=\(info.isApproachingLimit, privacy: .public) resetDate=\(isoReset, privacy: .public)"
+                )
+                return resolveQuotaAvailability(
+                    isLimitReached: false,
+                    isApproachingLimit: info.isApproachingLimit,
+                    resetDate: quota.resetDate,
+                    now: now
+                )
             @unknown default:
                 return .available(approachingLimit: false)
             }
@@ -515,7 +597,7 @@ public enum ApplePrivateCloudCleaner {
             case .available:
                 break
             case .quotaLimitReached:
-                throw ApplePrivateCloudCleanupError.recoverableFallback("Private Cloud daily limit reached.")
+                throw ApplePrivateCloudCleanupError.unavailable(status)
             case .systemNotReady:
                 throw ApplePrivateCloudCleanupError.recoverableFallback("Private Cloud is temporarily unavailable.")
             case .deviceNotEligible, .requiresIOS27:
@@ -617,6 +699,17 @@ public enum ApplePrivateCloudCleaner {
                 throw CancellationError()
             } catch let error as ApplePrivateCloudCleanupError {
                 throw error
+            } catch let pccError as PrivateCloudComputeLanguageModel.Error {
+                switch pccError {
+                case .quotaLimitReached(let info):
+                    let isoReset = info.resetDate?.ISO8601Format() ?? "nil"
+                    Self.logger.notice("pcc server returned quotaLimitReached resetDate=\(isoReset, privacy: .public)")
+                    throw ApplePrivateCloudCleanupError.unavailable(.quotaLimitReached(resetDate: info.resetDate))
+                case .networkFailure, .serviceUnavailable:
+                    throw ApplePrivateCloudCleanupError.recoverableFallback(pccError.localizedDescription)
+                @unknown default:
+                    throw ApplePrivateCloudCleanupError.recoverableFallback(pccError.localizedDescription)
+                }
             } catch {
                 if isGuardrailOrRefusal(error) {
                     throw ApplePrivateCloudCleanupError.recoverableFallback(

@@ -2858,4 +2858,41 @@ struct AppViewModelCompatibilityTests {
         installedVM.setCleanupEnabled(true)
         #expect(installedVM.config.provider == .localCleanup)
     }
+
+    @Test("AppViewModel refreshes Private Cloud availability when switching back to Apple Private Cloud")
+    func appViewModelRefreshesPCCAvailabilityOnProviderSelect() {
+        let suiteName = "cleardictation.test.pccrefresh.appvm.\(UUID().uuidString)"
+        let store = DictationSettingsStore(suiteName: suiteName)
+        defer { UserDefaults(suiteName: suiteName)?.removePersistentDomain(forName: suiteName) }
+
+        var initial = DictationConfig.default
+        initial.provider = .localCleanup
+        initial.hapticsEnabled = false
+        store.saveConfig(initial)
+
+        let state = OSAllocatedUnfairLock<ApplePrivateCloudAvailability>(
+            initialState: .quotaLimitReached(resetDate: Date().addingTimeInterval(3_600))
+        )
+        let vm = AppViewModel(
+            settingsStore: store,
+            micPermission: .granted,
+            isKeyboardEnabled: true,
+            pccAvailabilityProvider: { state.withLock { $0 } }
+        )
+
+        #expect(vm.pccAvailability != .available(approachingLimit: false))
+
+        // Quota clears while user was on Clear Local -> switching to Private Cloud refreshes immediately.
+        state.withLock { $0 = .available(approachingLimit: false) }
+        vm.selectActiveProvider(.applePrivateCloud)
+        #expect(vm.config.provider == .applePrivateCloud)
+        #expect(vm.pccAvailability == .available(approachingLimit: false))
+
+        // Turning cleanup off, then back on when PCC is remembered, also refreshes PCC availability.
+        vm.setCleanupEnabled(false)
+        state.withLock { $0 = .available(approachingLimit: true) }
+        vm.setCleanupEnabled(true)
+        #expect(vm.config.provider == .applePrivateCloud)
+        #expect(vm.pccAvailability == .available(approachingLimit: true))
+    }
 }
