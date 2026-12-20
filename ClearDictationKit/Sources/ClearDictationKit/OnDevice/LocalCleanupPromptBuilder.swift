@@ -387,10 +387,17 @@ public enum LocalCleanupPromptBuilder {
             var snipLines: [String] = []
             snipLines.reserveCapacity(selectedSnippets.count)
             for (trigger, expansion) in selectedSnippets {
-                let tr = escapeDelimiterTags(
-                    trigger.trimmingCharacters(in: .whitespacesAndNewlines)
-                        .replacingOccurrences(of: "\n", with: " ")
-                )
+                let rawTrigger = trigger.trimmingCharacters(in: .whitespacesAndNewlines)
+                    .replacingOccurrences(of: "\n", with: " ")
+                let effectiveTrigger: String
+                if contract == .spanDirect,
+                   let matchedRange = matchingSnippetRanges(trigger: rawTrigger, in: transcript).first {
+                    let matchedSpan = (transcript as NSString).substring(with: matchedRange)
+                    effectiveTrigger = matchedSpan.replacingOccurrences(of: "\n", with: " ")
+                } else {
+                    effectiveTrigger = rawTrigger
+                }
+                let tr = escapeDelimiterTags(effectiveTrigger)
                 let rp = escapeDelimiterTags(expansion.trimmingCharacters(in: .whitespacesAndNewlines))
                 if !tr.isEmpty && !rp.isEmpty {
                     snipLines.append("\(tr) => \(rp)")
@@ -509,7 +516,7 @@ public enum LocalCleanupPromptBuilder {
         let scored = sortedAll.map { trigger -> (score: Int, trigger: String, expansion: String) in
             let foldedTrigger = foldASCII(trigger)
             var score = 0
-            if foldedTranscript.contains(foldedTrigger) {
+            if foldedTranscript.contains(foldedTrigger) || !matchingSnippetRanges(trigger: trigger, in: transcript).isEmpty {
                 score += 100
             } else {
                 let triggerWords = alphanumericWords(in: foldedTrigger)
@@ -525,6 +532,109 @@ public enum LocalCleanupPromptBuilder {
             }
             .prefix(maxEntries)
             .map { (trigger: $0.trigger, expansion: $0.expansion) }
+    }
+
+    /// Expands any saved Voice Snippet trigger left unexpanded in `output`, matching strictly on
+    /// whole-word token boundaries while tolerating case and hyphen/space boundary differences
+    /// (e.g. saved `"office wifi"` matching `"office Wi-Fi"`, or `"check-in"` matching `"check in"`).
+    /// Skips snippets whose verbatim expansion already appears in `output` to avoid double-expansion.
+    public static func expandUnexpandedSnippets(
+        in output: String,
+        snippets: [String: String]
+    ) -> String {
+        guard !output.isEmpty, !snippets.isEmpty else { return output }
+        let ordered = snippets.compactMap { trigger, expansion -> (trigger: String, expansion: String, key: String)? in
+            let t = trigger.trimmingCharacters(in: .whitespacesAndNewlines)
+            let e = expansion.trimmingCharacters(in: .whitespacesAndNewlines)
+            let k = stripNonAlphanumericASCII(foldASCII(t))
+            guard !t.isEmpty, !e.isEmpty, !k.isEmpty else { return nil }
+            return (t, e, k)
+        }.sorted { lhs, rhs in
+            if lhs.key.count != rhs.key.count { return lhs.key.count > rhs.key.count }
+            return lhs.trigger.lowercased() < rhs.trigger.lowercased()
+        }
+
+        var current = output
+        for item in ordered {
+            if current.contains(item.expansion) {
+                continue
+            }
+            let ranges = matchingSnippetRanges(trigger: item.trigger, in: current)
+            guard !ranges.isEmpty else { continue }
+            let mutable = NSMutableString(string: current)
+            for range in ranges.reversed() {
+                mutable.replaceCharacters(in: range, with: item.expansion)
+            }
+            current = mutable as String
+        }
+        return current
+    }
+
+    private static let snippetTokenRegex = try! NSRegularExpression(
+        pattern: #"[A-Za-z0-9\u00C0-\u024F]+(?:[-'\u2019][A-Za-z0-9\u00C0-\u024F]+)*"#
+    )
+
+    /// Finds non-overlapping whole-token ranges in `text` whose collapsed alphanumeric sequence
+    /// equals `trigger`'s collapsed alphanumeric sequence (case- and hyphen/space-insensitive,
+    /// without crossing sentence punctuation or splitting inside a word).
+    static func matchingSnippetRanges(trigger: String, in text: String) -> [NSRange] {
+        let targetKey = stripNonAlphanumericASCII(foldASCII(trigger))
+        guard targetKey.count >= 2 else { return [] }
+
+        let nsText = text as NSString
+        let matches = snippetTokenRegex.matches(
+            in: text,
+            range: NSRange(location: 0, length: nsText.length)
+        )
+        guard !matches.isEmpty else { return [] }
+
+        struct Tok {
+            let range: NSRange
+            let clean: String
+        }
+        let tokens: [Tok] = matches.map { m in
+            let raw = nsText.substring(with: m.range)
+            return Tok(range: m.range, clean: stripNonAlphanumericASCII(foldASCII(raw)))
+        }
+
+        var found: [NSRange] = []
+        var i = 0
+        while i < tokens.count {
+            var combined = ""
+            var matchedEnd: Int?
+            var j = i
+            while j < tokens.count && j < i + 8 {
+                if j > i {
+                    let gapStart = tokens[j - 1].range.location + tokens[j - 1].range.length
+                    let gapLen = tokens[j].range.location - gapStart
+                    if gapLen > 0 {
+                        let gap = nsText.substring(with: NSRange(location: gapStart, length: gapLen))
+                        // Do not match across sentence punctuation (periods, commas, colons, etc.).
+                        if gap.contains(where: { !($0.isWhitespace || $0 == "-" || $0 == "\u{2013}" || $0 == "\u{2014}") }) {
+                            break
+                        }
+                    }
+                }
+                combined += tokens[j].clean
+                if combined == targetKey {
+                    matchedEnd = j
+                    break
+                }
+                if combined.count >= targetKey.count || !targetKey.hasPrefix(combined) {
+                    break
+                }
+                j += 1
+            }
+            if let endIdx = matchedEnd {
+                let startLoc = tokens[i].range.location
+                let endLoc = tokens[endIdx].range.location + tokens[endIdx].range.length
+                found.append(NSRange(location: startLoc, length: endLoc - startLoc))
+                i = endIdx + 1
+            } else {
+                i += 1
+            }
+        }
+        return found
     }
 
     private static func stripNonAlphanumericASCII(_ text: String) -> String {

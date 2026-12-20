@@ -283,15 +283,26 @@ public final class LocalCleanupRuntime: @unchecked Sendable {
             )
         }
 
-        let postProcessed: String
+        let spellSnapped: String
         if promptContract == .spanDirect && !retrievedCandidates.isEmpty {
-            postProcessed = LocalCleanupSpanRetriever.postDecodeSpellSnap(
+            spellSnapped = LocalCleanupSpanRetriever.postDecodeSpellSnap(
                 output: generatedText,
                 rawTranscript: rawTranscript,
                 candidates: retrievedCandidates
             )
         } else {
-            postProcessed = generatedText
+            spellSnapped = generatedText
+        }
+
+        let effectiveSnippets = config.effectiveSnippets
+        let postProcessed: String
+        if !effectiveSnippets.isEmpty {
+            postProcessed = LocalCleanupPromptBuilder.expandUnexpandedSnippets(
+                in: spellSnapped,
+                snippets: effectiveSnippets
+            )
+        } else {
+            postProcessed = spellSnapped
         }
 
         return Self.normalizeOutput(

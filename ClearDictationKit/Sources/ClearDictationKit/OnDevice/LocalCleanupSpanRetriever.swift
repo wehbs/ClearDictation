@@ -526,6 +526,7 @@ public enum LocalCleanupSpanRetriever {
             }
             let hasStrongEmail = cl.contains(where: { $0.reason == "email_span" && $0.score >= 110 })
             let hasStrongURL = useG2P && cl.contains(where: { $0.reason == "url_span" && $0.score >= 110 })
+            let exactFullMatches = useG2P ? cl.filter { $0.reason == "exact" && $0.score == 100 } : []
             let topScore = cl[0].score
             var kept: [RawMatch] = []
             for item in cl {
@@ -533,6 +534,15 @@ public enum LocalCleanupSpanRetriever {
                     continue
                 }
                 if hasStrongURL && item.reason != "url_span" {
+                    continue
+                }
+                // Drop non-exact partial sub-span noise inside an exact multi-word/hyphenated match
+                // (e.g. 'Jean' -> John/Jon inside 'Jean-Luc' -> Jean-Luc exact:100).
+                if useG2P && item.reason != "exact" && exactFullMatches.contains(where: { exact in
+                    exact.start <= item.start
+                        && item.end <= exact.end
+                        && (exact.end - exact.start) > (item.end - item.start)
+                }) {
                     continue
                 }
                 let isWeakFuzzy = item.reason == "phonetic_d1"
@@ -1059,9 +1069,16 @@ public enum LocalCleanupSpanRetriever {
     ) -> [RawMatch] {
         let tClean = cleanAlnum(term)
         guard !tClean.isEmpty else { return [] }
-        let tPK1 = LocalCleanupPromptBuilder.phoneticKey(term)
-        let tPK2 = secondaryPhoneticKey(term)
-        let tVPK = vowelPhoneticKey(term)
+        // For ampersand terms ("AT&T", "P&L", "R&D") in G2P mode, compute phonetic keys against the
+        // spoken "and" expansion ("AT and T", "P and L") so stripping "&" doesn't collapse "AT&T"
+        // into "AT" and falsely match the ordinary preposition "at".
+        let phoneticTerm = (useG2P && term.contains("&"))
+            ? term.replacingOccurrences(of: "&", with: " and ")
+            : term
+        let tPhoneticCleanLen = cleanAlnum(phoneticTerm).count
+        let tPK1 = LocalCleanupPromptBuilder.phoneticKey(phoneticTerm)
+        let tPK2 = secondaryPhoneticKey(phoneticTerm)
+        let tVPK = vowelPhoneticKey(phoneticTerm)
         let tPhonemes = useG2P ? LocalCleanupPhonetics.shared.phonemes(for: term) : []
         let hints = extractPronunciationHints(from: clue)
         let hintData: [(hc: String, hpk1: String, hpk2: String, hph: [UInt8])] = hints.compactMap { h in
@@ -1139,16 +1156,16 @@ public enum LocalCleanupSpanRetriever {
 
             // 3b. Primary phonetic skeleton exact match.
             if bestScore < 85 && tPK1.count >= 2 && tPK1 == sp.pk1 {
-                if abs(tClean.count - sp.clean.count) <= max(3, tClean.count / 2) {
+                if abs(tPhoneticCleanLen - sp.clean.count) <= max(3, tPhoneticCleanLen / 2) {
                     bestScore = 85
                     reason = "phonetic_exact"
                 }
             }
 
             // 3c. Vowel-preserving phonetic match for short vowel-heavy names (Leah <-> Lia).
-            if bestScore < 82 && tPK1.count <= 2 && tClean.count >= 2 && sp.clean.count >= 2 {
+            if bestScore < 82 && tPK1.count <= 2 && tPhoneticCleanLen >= 2 && sp.clean.count >= 2 {
                 let spVPK = vowelPhoneticKey(sp.raw)
-                if !tVPK.isEmpty && spVPK == tVPK && abs(tClean.count - sp.clean.count) <= 2 {
+                if !tVPK.isEmpty && spVPK == tVPK && abs(tPhoneticCleanLen - sp.clean.count) <= 2 {
                     bestScore = 82
                     reason = "vowel_phonetic_exact"
                 }
@@ -1156,7 +1173,7 @@ public enum LocalCleanupSpanRetriever {
 
             // 4. Secondary American-English phonological key match (also <-> Oso, Sean <-> Shawn).
             if bestScore < 75 && tPK2.count >= 2 && tPK2 == sp.pk2 {
-                if abs(tClean.count - sp.clean.count) <= max(4, tClean.count / 2 + 1) {
+                if abs(tPhoneticCleanLen - sp.clean.count) <= max(4, tPhoneticCleanLen / 2 + 1) {
                     bestScore = 75
                     reason = "phonetic2_exact"
                 }

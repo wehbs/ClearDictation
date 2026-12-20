@@ -412,6 +412,78 @@ struct LocalCleanupTests {
         #expect(!sloaneCands.contains(where: { $0.term == "Siobhan" }))
     }
 
+    @Test("Snippets expand across hyphen/space differences, ampersand brands don't match 'at', and exact multi-word spans drop sub-token noise")
+    func snippetHyphenNormalizationAndAmpersandSubspanRegression() {
+        // 1. Saved "office wifi" matches hyphenated "office Wi-Fi" without false-matching bare "wifi" or crossing punctuation.
+        let snippets: [String: String] = [
+            "office wifi": "VeltrixGuest / Pass: Clear2026!",
+            "check-in link": "https://example.com/checkin",
+        ]
+        let expandedWifi = LocalCleanupPromptBuilder.expandUnexpandedSnippets(
+            in: "Hey Jean-Luc, here's the office Wi-Fi for when you get here.",
+            snippets: snippets
+        )
+        #expect(expandedWifi == "Hey Jean-Luc, here's the VeltrixGuest / Pass: Clear2026! for when you get here.")
+        // Calling again must never double-expand.
+        #expect(LocalCleanupPromptBuilder.expandUnexpandedSnippets(in: expandedWifi, snippets: snippets) == expandedWifi)
+
+        // Reverse direction: hyphenated saved trigger "check-in link" matches spoken "check in link".
+        let expandedCheckin = LocalCleanupPromptBuilder.expandUnexpandedSnippets(
+            in: "Send over the check in link before noon.",
+            snippets: snippets
+        )
+        #expect(expandedCheckin == "Send over the https://example.com/checkin before noon.")
+
+        // Punctuation boundary guard: "office. Wi-Fi" must NOT trigger "office wifi".
+        let acrossSentence = LocalCleanupPromptBuilder.expandUnexpandedSnippets(
+            in: "I am at the office. Wi-Fi is down.",
+            snippets: snippets
+        )
+        #expect(acrossSentence == "I am at the office. Wi-Fi is down.")
+
+        // Prompt builder passes exact matched transcript span ("office Wi-Fi") in spanDirect mode.
+        var cfg = DictationConfig.default
+        cfg.snippets = [DictationSnippet(trigger: "office wifi", expansion: "VeltrixGuest / Pass: Clear2026!")]
+        let payload = LocalCleanupPromptBuilder.formatUserPayload(
+            transcript: "Here's the office Wi-Fi.",
+            config: cfg,
+            contract: .spanDirect
+        )
+        #expect(payload.contains("office Wi-Fi => VeltrixGuest / Pass: Clear2026!"))
+
+        // 2. Ampersand brand ("AT&T") matches "AT&T" and "AT and T", NOT the preposition "at".
+        let brandVocab: [String: String] = [
+            "AT&T": "our internet provider",
+            "P&L": "monthly profit and loss report",
+            "Jean-Luc": "our French design lead",
+            "John": "our plumber",
+            "Jon": "my brother",
+        ]
+        let atOrdinary = LocalCleanupSpanRetriever.retrieveCandidates(
+            vocabulary: brandVocab,
+            transcript: "We stopped at six to meet at the entrance.",
+            useG2P: true
+        )
+        #expect(!atOrdinary.contains(where: { $0.term == "AT&T" }))
+
+        let attSpoken = LocalCleanupSpanRetriever.retrieveCandidates(
+            vocabulary: brandVocab,
+            transcript: "Call AT and T about our router and review the P and L.",
+            useG2P: true
+        )
+        #expect(attSpoken.contains(where: { $0.term == "AT&T" }))
+        #expect(attSpoken.contains(where: { $0.term == "P&L" }))
+
+        // 3. Exact multi-word/hyphenated match ("Jean-Luc") suppresses sub-token noise ('Jean' -> John/Jon).
+        let hyphenated = LocalCleanupSpanRetriever.retrieveCandidates(
+            vocabulary: brandVocab,
+            transcript: "Jean-Luc sent the deck from Paris.",
+            useG2P: true
+        )
+        #expect(hyphenated.contains(where: { $0.span == "Jean-Luc" && $0.term == "Jean-Luc" }))
+        #expect(!hyphenated.contains(where: { $0.term == "John" || $0.term == "Jon" }))
+    }
+
     @Test("Dictionary pronunciation rule parser/formatter round-trips aliases cleanly and detects exact speech captures")
     func dictionaryPronunciationRuleHelpers() {
         // Parses existing user rule seamlessly into clean context + alias pills.
