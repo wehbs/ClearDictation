@@ -79,7 +79,7 @@ final class CohereNanoDownloadManager {
         if isKeyboardRuntimeWarmed != warmed {
             isKeyboardRuntimeWarmed = warmed
         }
-        let active = !warmed && CohereNanoModelStore.isKeyboardWarmupInProgress()
+        let active = CohereNanoModelStore.isKeyboardWarmupInProgress()
         if isKeyboardWarmupInProgress != active {
             isKeyboardWarmupInProgress = active
         }

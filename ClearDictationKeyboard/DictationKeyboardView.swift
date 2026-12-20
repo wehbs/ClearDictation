@@ -145,6 +145,7 @@ struct DictationKeyboardView: View {
         }
         .padding(.horizontal, horizontalInset)
         .frame(height: topBarHeight)
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.28), value: viewModel.isBlockingForModelWarmup)
     }
 
     @ViewBuilder
@@ -175,9 +176,11 @@ struct DictationKeyboardView: View {
                     .foregroundStyle(p.textMuted)
                     .lineLimit(1)
                     .minimumScaleFactor(0.8)
+                    .transition(.opacity)
             } else {
                 languageSegmentedSwitch(palette: p, closesStyleTray: false)
                     .layoutPriority(2)
+                    .transition(.opacity)
             }
 
         case .connecting:
@@ -575,6 +578,7 @@ struct DictationKeyboardView: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .opacity(hideIdleStage ? 0 : (viewModel.isTrackpadActive ? 0.14 : 1))
                 .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: viewModel.isTrackpadActive)
+                .animation(reduceMotion ? nil : .easeInOut(duration: 0.28), value: optimizing)
 
                 ImmediateDictateTouchOverlay(
                     isEnabled: (!hideIdleStage || isPressingDictate) && !viewModel.isTrackpadActive,
@@ -612,6 +616,7 @@ struct DictationKeyboardView: View {
                     isAccessibilityText: isAccessibilityText
                 )
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .transition(.opacity)
             }
 
             if isStageActive {
@@ -681,6 +686,7 @@ struct DictationKeyboardView: View {
             }
         }
         .frame(height: Self.stageHeight)
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.28), value: optimizing)
         .overlay {
             if p.isHighContrast || (isPressingDictate && !optimizing) {
                 shape.strokeBorder(p.accent, lineWidth: 1)
@@ -1477,8 +1483,9 @@ private struct LiveTrace: View {
 // MARK: - Twin Dials Model Initiation Display
 
 /// Chronograph-inspired model warmup indicator for one-time Neural Engine setup.
-/// Displays twin dials (`Cohere Nano` -> `Clear Local`) when both models optimize sequentially,
-/// or a single instrument with a live elapsed readout when only one model is warming.
+/// Displays twin dials (`Cohere Nano` -> `Clear Local`) when both models optimize sequentially
+/// (keeping Dial 1 checked off while Dial 2 sweeps, then showing both checked off before revealing
+/// Dictate), or a single instrument with a clean digital elapsed readout when only one model warms.
 private struct ModelWarmupDialsView: View {
     let presentation: KeyboardViewModel.ModelWarmupPresentation
     let palette: KeyboardChromePalette
@@ -1508,9 +1515,17 @@ private struct ModelWarmupDialsView: View {
 
     private var accessibilityDescription: String {
         if presentation.includesBothStages {
+            if presentation.isCompleted {
+                return "One-time setup complete, Cohere Nano and Clear Local ready"
+            }
             return presentation.activeStage == .speech
                 ? "One-time setup, step 1 of 2, optimizing Cohere Nano speech model"
                 : "One-time setup, step 2 of 2, Cohere Nano ready, optimizing Clear Local cleanup model"
+        }
+        if presentation.isCompleted {
+            return presentation.activeStage == .speech
+                ? "One-time setup complete, Cohere Nano ready"
+                : "One-time setup complete, Clear Local ready"
         }
         return presentation.activeStage == .speech
             ? "One-time setup, optimizing Cohere Nano speech model"
@@ -1518,11 +1533,11 @@ private struct ModelWarmupDialsView: View {
     }
 
     private func twoStageLayout(compact: Bool) -> some View {
-        let speechStatus: ChronoDialView.Status = presentation.speechCompletedInSequence ? .done : .active
-        let cleanupStatus: ChronoDialView.Status = presentation.activeStage == .cleanup ? .active : .waiting
+        let speechStatus = Self.dialStatus(for: presentation.speechDialStatus)
+        let cleanupStatus = Self.dialStatus(for: presentation.cleanupDialStatus)
         let dialSize: CGFloat = compact ? 28 : 34
 
-        return HStack(spacing: compact ? 6 : 10) {
+        return HStack(spacing: compact ? 7 : 12) {
             instrument(
                 title: "Cohere Nano",
                 status: speechStatus,
@@ -1537,19 +1552,19 @@ private struct ModelWarmupDialsView: View {
                     .fill(palette.wellBorder)
                     .frame(height: 1)
                 Rectangle()
-                    .fill(palette.textBase.opacity(0.85))
+                    .fill(palette.textBase.opacity(0.87))
                     .frame(height: 1)
                     .scaleEffect(
-                        x: presentation.speechCompletedInSequence ? 1 : 0,
+                        x: presentation.connectorFilled ? 1 : 0,
                         y: 1,
                         anchor: .leading
                     )
                     .animation(
                         reduceMotion ? nil : .easeInOut(duration: 0.42),
-                        value: presentation.speechCompletedInSequence
+                        value: presentation.connectorFilled
                     )
             }
-            .frame(minWidth: 8, maxWidth: compact ? 22 : 38, maxHeight: 1)
+            .frame(minWidth: 8, maxWidth: compact ? 24 : 41, maxHeight: 1)
             .accessibilityHidden(true)
 
             instrument(
@@ -1560,17 +1575,21 @@ private struct ModelWarmupDialsView: View {
                 compact: compact
             )
         }
-        .padding(.horizontal, compact ? 10 : 14)
+        .padding(.horizontal, compact ? 10 : 16)
+        .frame(maxWidth: 420)
     }
 
     private func singleStageLayout(compact: Bool) -> some View {
         let title = presentation.activeStage == .speech ? "Cohere Nano" : "Clear Local"
-        let role = presentation.activeStage == .speech ? "Speech" : "Cleanup"
+        let role = presentation.isCompleted
+            ? "Ready"
+            : (presentation.activeStage == .speech ? "Speech" : "Cleanup")
         let dialSize: CGFloat = (compact || isAccessibilityText) ? 28 : 34
+        let dialStatus: ChronoDialView.Status = presentation.isCompleted ? .done : .active
 
-        return HStack(spacing: compact ? 8 : 10) {
+        return HStack(spacing: compact ? 8 : 12) {
             ChronoDialView(
-                status: .active,
+                status: dialStatus,
                 startedAt: presentation.activeStartedAt,
                 dialSize: dialSize,
                 palette: palette
@@ -1578,13 +1597,13 @@ private struct ModelWarmupDialsView: View {
 
             VStack(alignment: .leading, spacing: 1) {
                 Text(title)
-                    .font(.system(size: compact ? 13 : 14, weight: .semibold))
+                    .font(.system(size: compact ? 13 : 15, weight: .semibold))
                     .foregroundStyle(palette.textBase)
                     .lineLimit(1)
                     .minimumScaleFactor(0.85)
                 if !isAccessibilityText {
                     Text(role)
-                        .font(.system(size: 11, weight: .regular))
+                        .font(.system(size: 12, weight: .regular))
                         .foregroundStyle(palette.textMuted)
                         .lineLimit(1)
                 }
@@ -1592,23 +1611,19 @@ private struct ModelWarmupDialsView: View {
 
             Spacer(minLength: 6)
 
-            TimelineView(.periodic(from: presentation.activeStartedAt, by: 1.0)) { context in
-                let elapsed = max(0, Int(context.date.timeIntervalSince(presentation.activeStartedAt)))
-                HStack(spacing: 4) {
-                    if !compact && !isAccessibilityText {
-                        Image(systemName: "clock")
-                            .font(.system(size: 10.5, weight: .medium))
-                            .accessibilityHidden(true)
-                    }
+            if !presentation.isCompleted {
+                TimelineView(.periodic(from: presentation.activeStartedAt, by: 1.0)) { context in
+                    let elapsed = max(0, Int(context.date.timeIntervalSince(presentation.activeStartedAt)))
                     Text(Self.formatClock(elapsed))
-                        .font(.system(size: 12, weight: .medium))
+                        .font(.system(size: compact ? 14 : 18, weight: .regular))
+                        .tracking(-0.5)
                         .monospacedDigit()
+                        .foregroundStyle(palette.textBase)
+                        .lineLimit(1)
                 }
-                .foregroundStyle(palette.textMuted)
-                .lineLimit(1)
             }
         }
-        .padding(.horizontal, compact ? 4 : 14)
+        .padding(.horizontal, compact ? 6 : 16)
     }
 
     private func instrument(
@@ -1618,7 +1633,7 @@ private struct ModelWarmupDialsView: View {
         dialSize: CGFloat,
         compact: Bool
     ) -> some View {
-        HStack(spacing: compact ? 6 : 9) {
+        HStack(spacing: compact ? 7 : 10) {
             ChronoDialView(
                 status: status,
                 startedAt: startedAt,
@@ -1626,36 +1641,54 @@ private struct ModelWarmupDialsView: View {
                 palette: palette
             )
 
-            VStack(alignment: .leading, spacing: 1) {
+            VStack(alignment: .leading, spacing: 2) {
                 Text(title)
-                    .font(.system(size: compact ? 12 : 13, weight: .semibold))
+                    .font(.system(size: compact ? 13 : 14.5, weight: .semibold))
+                    .tracking(-0.25)
                     .foregroundStyle(status == .waiting ? palette.textMuted : palette.textBase)
                     .lineLimit(1)
                     .minimumScaleFactor(0.82)
 
                 switch status {
                 case .active:
-                    TimelineView(.periodic(from: startedAt, by: 1.0)) { context in
-                        let elapsed = max(0, Int(context.date.timeIntervalSince(startedAt)))
-                        Text(Self.formatClock(elapsed))
-                            .font(.system(size: 11, weight: .regular))
-                            .monospacedDigit()
+                    if reduceMotion {
+                        TimelineView(.periodic(from: startedAt, by: 1.0)) { context in
+                            let elapsed = max(0, Int(context.date.timeIntervalSince(startedAt)))
+                            Text(Self.formatClock(elapsed))
+                                .font(.system(size: 12, weight: .regular))
+                                .monospacedDigit()
+                                .foregroundStyle(palette.textMuted)
+                                .lineLimit(1)
+                        }
+                    } else {
+                        Text("Preparing")
+                            .font(.system(size: 12, weight: .regular))
                             .foregroundStyle(palette.textMuted)
                             .lineLimit(1)
                     }
                 case .done:
                     Text("Ready")
-                        .font(.system(size: 11, weight: .regular))
+                        .font(.system(size: 12, weight: .regular))
                         .foregroundStyle(palette.textMuted)
                         .lineLimit(1)
                 case .waiting:
                     Text("Up next")
-                        .font(.system(size: 11, weight: .regular))
-                        .foregroundStyle(palette.textMuted.opacity(0.75))
+                        .font(.system(size: 12, weight: .regular))
+                        .foregroundStyle(palette.textMuted.opacity(0.78))
                         .lineLimit(1)
                 }
             }
-            .frame(minWidth: compact ? 68 : 78, alignment: .leading)
+            .frame(minWidth: compact ? 74 : 82, alignment: .leading)
+        }
+    }
+
+    private static func dialStatus(
+        for status: KeyboardViewModel.ModelWarmupPresentation.DialStatus
+    ) -> ChronoDialView.Status {
+        switch status {
+        case .waiting: .waiting
+        case .active: .active
+        case .done: .done
         }
     }
 
@@ -1665,8 +1698,9 @@ private struct ModelWarmupDialsView: View {
 }
 
 /// Pure SwiftUI `Path` 40-tick chronograph dial (never uses `Canvas`, which can blank out on
-/// iOS keyboard extension resume). Radial ticks brighten exponentially behind a continuous sweep
-/// hand while active, rest dimmed while waiting, and morph into a crisp checkmark when ready.
+/// iOS keyboard extension resume). Maintains a single persistent view hierarchy across
+/// `.waiting -> .active -> .done` so the sweeping hand cross-fades cleanly into the checkmark
+/// without identity teardown.
 private struct ChronoDialView: View {
     enum Status: Equatable {
         case waiting
@@ -1687,77 +1721,104 @@ private struct ChronoDialView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
-        Group {
-            if status == .active && !reduceMotion {
-                TimelineView(.animation(minimumInterval: 1.0 / 30)) { context in
-                    let elapsed = max(0, context.date.timeIntervalSince(startedAt))
-                    dialContent(angle: elapsed * Self.radiansPerSecond + Self.baseAngleOffset)
-                }
-            } else {
-                dialContent(angle: Self.baseAngleOffset)
-            }
-        }
-        .frame(width: dialSize, height: dialSize)
-        .animation(reduceMotion ? nil : .easeInOut(duration: 0.28), value: status)
-        .accessibilityHidden(true)
-    }
-
-    private func dialContent(angle: Double) -> some View {
         let scale = dialSize / 36.0
         let center = dialSize / 2.0
         let ink = palette.textBase
-
-        let minorBaseOpacity: Double = switch status {
-        case .active: 0.40
-        case .done: 0.42
-        case .waiting: 0.22
+        let baseOpacity: Double = switch status {
+        case .active: 0.44
+        case .done: 0.43
+        case .waiting: 0.24
         }
-        let majorBaseOpacity: Double = switch status {
-        case .active: 0.48
-        case .done: 0.48
-        case .waiting: 0.26
-        }
-
-        let normalizedTurn = (angle / (2.0 * .pi)).truncatingRemainder(dividingBy: 1.0)
-        let positiveTurn = normalizedTurn < 0 ? normalizedTurn + 1.0 : normalizedTurn
-        let leadTickIndex = Int(floor(positiveTurn * Double(Self.tickCount))) % Self.tickCount
 
         return ZStack {
-            // Base minor ticks (32 radial marks in one Path).
+            // Persistent base minor ticks (32 radial marks in one Path).
             Self.ticksPath(center: center, scale: scale, majorOnly: false)
-                .stroke(ink.opacity(minorBaseOpacity), style: StrokeStyle(lineWidth: 1.0 * scale, lineCap: .round))
+                .stroke(ink.opacity(baseOpacity), style: StrokeStyle(lineWidth: 1.0 * scale, lineCap: .round))
 
-            // Base major ticks (8 cardinal/sub-cardinal marks in one Path).
+            // Persistent base major ticks (8 cardinal/sub-cardinal marks in one Path).
             Self.ticksPath(center: center, scale: scale, majorOnly: true)
-                .stroke(ink.opacity(majorBaseOpacity), style: StrokeStyle(lineWidth: 1.55 * scale, lineCap: .round))
+                .stroke(ink.opacity(min(1.0, baseOpacity + 0.05)), style: StrokeStyle(lineWidth: 1.55 * scale, lineCap: .round))
 
-            // Exponential luminous trail behind the sweeping chrono hand.
-            if status == .active && !reduceMotion {
-                ForEach(0..<Self.trailTickCount, id: \.self) { step in
-                    let idx = (leadTickIndex - step + Self.tickCount) % Self.tickCount
-                    let tickFrac = Double(idx) / Double(Self.tickCount)
-                    let rawDelta = positiveTurn - tickFrac
-                    let delta = rawDelta < 0 ? rawDelta + 1.0 : rawDelta
-                    let boost = 0.60 * exp(-delta * 8.0)
-                    let isMajor = idx % 5 == 0
-                    Self.singleTickPath(index: idx, center: center, scale: scale)
-                        .stroke(
-                            ink.opacity(min(1.0, boost)),
-                            style: StrokeStyle(lineWidth: (isMajor ? 1.55 : 1.0) * scale, lineCap: .round)
-                        )
-                }
+            // Waiting center ring (fades smoothly out when active or done).
+            Circle()
+                .stroke(ink.opacity(0.45), lineWidth: 1.1 * scale)
+                .frame(width: 3.3 * scale, height: 3.3 * scale)
+                .opacity(status == .waiting ? 1 : 0)
+
+            // Active sweeping hand + luminous trail (fades smoothly out into checkmark on done).
+            if status == .active {
+                ActiveChronoSweepOverlay(
+                    startedAt: startedAt,
+                    center: center,
+                    scale: scale,
+                    ink: ink,
+                    hubFill: palette.stageFill,
+                    reduceMotion: reduceMotion
+                )
+                .transition(.opacity)
             }
 
-            switch status {
-            case .waiting:
-                Circle()
-                    .stroke(ink.opacity(0.45), lineWidth: 1.1 * scale)
-                    .frame(width: 3.3 * scale, height: 3.3 * scale)
+            // Crisp persistent checkmark (morphs in smoothly on `.done`).
+            Path { path in
+                path.move(to: CGPoint(x: 11.3 * scale, y: 18.4 * scale))
+                path.addLine(to: CGPoint(x: 16.1 * scale, y: 23.1 * scale))
+                path.addLine(to: CGPoint(x: 24.8 * scale, y: 13.2 * scale))
+            }
+            .stroke(ink, style: StrokeStyle(lineWidth: 2.25 * scale, lineCap: .round, lineJoin: .round))
+            .opacity(status == .done ? 1 : 0)
+            .scaleEffect(status == .done ? 1.0 : 0.78)
+        }
+        .frame(width: dialSize, height: dialSize)
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.32), value: status)
+        .accessibilityHidden(true)
+    }
 
-            case .active:
+    private struct ActiveChronoSweepOverlay: View {
+        let startedAt: Date
+        let center: CGFloat
+        let scale: CGFloat
+        let ink: Color
+        let hubFill: Color
+        let reduceMotion: Bool
+
+        var body: some View {
+            if reduceMotion {
+                handView(angle: ChronoDialView.baseAngleOffset, showTrail: false)
+            } else {
+                TimelineView(.animation(minimumInterval: 1.0 / 30)) { context in
+                    let elapsed = max(0, context.date.timeIntervalSince(startedAt))
+                    let angle = elapsed * ChronoDialView.radiansPerSecond + ChronoDialView.baseAngleOffset
+                    handView(angle: angle, showTrail: true)
+                }
+            }
+        }
+
+        @ViewBuilder
+        private func handView(angle: Double, showTrail: Bool) -> some View {
+            let normalizedTurn = (angle / (2.0 * .pi)).truncatingRemainder(dividingBy: 1.0)
+            let positiveTurn = normalizedTurn < 0 ? normalizedTurn + 1.0 : normalizedTurn
+            let leadTickIndex = Int(floor(positiveTurn * Double(ChronoDialView.tickCount))) % ChronoDialView.tickCount
+
+            ZStack {
+                if showTrail {
+                    ForEach(0..<ChronoDialView.trailTickCount, id: \.self) { step in
+                        let idx = (leadTickIndex - step + ChronoDialView.tickCount) % ChronoDialView.tickCount
+                        let tickFrac = Double(idx) / Double(ChronoDialView.tickCount)
+                        let rawDelta = positiveTurn - tickFrac
+                        let delta = rawDelta < 0 ? rawDelta + 1.0 : rawDelta
+                        let boost = 0.56 * exp(-delta * 8.0)
+                        let isMajor = idx % 5 == 0
+                        ChronoDialView.singleTickPath(index: idx, center: center, scale: scale)
+                            .stroke(
+                                ink.opacity(min(1.0, boost)),
+                                style: StrokeStyle(lineWidth: (isMajor ? 1.55 : 1.0) * scale, lineCap: .round)
+                            )
+                    }
+                }
+
                 Path { path in
-                    path.move(to: Self.polar(angle: angle, radius: -3.1, center: center, scale: scale))
-                    path.addLine(to: Self.polar(angle: angle, radius: 11.0, center: center, scale: scale))
+                    path.move(to: ChronoDialView.polar(angle: angle, radius: -3.1, center: center, scale: scale))
+                    path.addLine(to: ChronoDialView.polar(angle: angle, radius: 11.0, center: center, scale: scale))
                 }
                 .stroke(ink, style: StrokeStyle(lineWidth: 1.6 * scale, lineCap: .round))
 
@@ -1766,29 +1827,20 @@ private struct ChronoDialView: View {
                     .frame(width: 4.4 * scale, height: 4.4 * scale)
 
                 Circle()
-                    .fill(palette.stageFill)
+                    .fill(hubFill)
                     .frame(width: 1.7 * scale, height: 1.7 * scale)
-
-            case .done:
-                Path { path in
-                    path.move(to: CGPoint(x: 11.3 * scale, y: 18.4 * scale))
-                    path.addLine(to: CGPoint(x: 16.1 * scale, y: 23.1 * scale))
-                    path.addLine(to: CGPoint(x: 24.8 * scale, y: 13.2 * scale))
-                }
-                .stroke(ink, style: StrokeStyle(lineWidth: 2.25 * scale, lineCap: .round, lineJoin: .round))
-                .transition(.scale(scale: 0.72).combined(with: .opacity))
             }
         }
     }
 
-    private static func polar(angle: Double, radius: Double, center: CGFloat, scale: CGFloat) -> CGPoint {
+    fileprivate static func polar(angle: Double, radius: Double, center: CGFloat, scale: CGFloat) -> CGPoint {
         CGPoint(
             x: center + CGFloat(radius * sin(angle)) * scale,
             y: center - CGFloat(radius * cos(angle)) * scale
         )
     }
 
-    private static func singleTickPath(index: Int, center: CGFloat, scale: CGFloat) -> Path {
+    fileprivate static func singleTickPath(index: Int, center: CGFloat, scale: CGFloat) -> Path {
         let angle = (2.0 * .pi * Double(index)) / Double(tickCount)
         let inner: Double = (index % 5 == 0) ? 12.6 : 14.4
         var path = Path()

@@ -1892,6 +1892,82 @@ struct KeyboardViewModelTests {
         vm.updateLocalCleanupWarmupState(.idle)
         vm.teardown()
     }
+
+    @Test("Unified Twin Dials warmup sequence shows Stage 1 -> Stage 2 -> both checked off -> Ready without re-triggering slow warmup")
+    func unifiedTwinDialsSequenceLifecycleAndNoSecondPopup() async {
+        let (store, suite) = makeIsolatedStore()
+        defer { UserDefaults.standard.removePersistentDomain(forName: suite) }
+
+        var cfg = store.loadConfig()
+        cfg.provider = .localCleanup
+        cfg.transcriptionEngine = .cohereNano
+        cfg.hapticsEnabled = false
+        store.saveConfig(cfg)
+
+        let capture = MockAudioCapture()
+        var postWarmupEngines: [TranscriptionEngine] = []
+        let vm = KeyboardViewModel(
+            settingsStore: store,
+            webCapture: capture,
+            localTranscriber: { _, _ in "" },
+            localSTTWarmupHandler: { engine in postWarmupEngines.append(engine) },
+            idleWarmupHintDelay: .milliseconds(30)
+        )
+        vm.bind(proxyProvider: { nil }, advanceInputMode: {}, handleInputModeList: { _, _ in }, openURL: { _ in })
+        vm.handleAppear(hostView: UIView(), hasFullAccess: true, needsInputModeSwitchKey: true)
+        postWarmupEngines.removeAll()
+
+        // Stage 1: Cohere Nano active, Clear Local waiting ("Up next"), connector dim.
+        let t1 = Date()
+        vm.updateWarmupSequencePhase(.speech(startedAt: t1, includesCleanup: true))
+        let stage1 = vm.activeModelWarmupPresentation
+        #expect(stage1?.activeStage == .speech)
+        #expect(stage1?.includesBothStages == true)
+        #expect(stage1?.speechDialStatus == .active)
+        #expect(stage1?.cleanupDialStatus == .waiting)
+        #expect(stage1?.connectorFilled == false)
+        #expect(stage1?.isCompleted == false)
+        #expect(stage1?.topBarText == "One-time setup · 1 of 2")
+
+        // Stage 2: seamless handoff — Cohere Nano stays checked off, connector fills, Clear Local sweeps.
+        let t2 = Date()
+        vm.updateWarmupSequencePhase(.cleanup(startedAt: t2, followedSpeech: true))
+        let stage2 = vm.activeModelWarmupPresentation
+        #expect(stage2?.activeStage == .cleanup)
+        #expect(stage2?.includesBothStages == true)
+        #expect(stage2?.speechDialStatus == .done)
+        #expect(stage2?.cleanupDialStatus == .active)
+        #expect(stage2?.connectorFilled == true)
+        #expect(stage2?.isCompleted == false)
+        #expect(stage2?.topBarText == "One-time setup · 2 of 2")
+
+        // Completion beat: BOTH dials checked off ("Ready") with bright connector before Dictate appears.
+        let t3 = Date()
+        vm.updateWarmupSequencePhase(.completed(includesBothStages: true, finalStage: .cleanup, completedAt: t3))
+        let doneBeat = vm.activeModelWarmupPresentation
+        #expect(doneBeat?.includesBothStages == true)
+        #expect(doneBeat?.speechDialStatus == .done)
+        #expect(doneBeat?.cleanupDialStatus == .done)
+        #expect(doneBeat?.connectorFilled == true)
+        #expect(doneBeat?.isCompleted == true)
+        #expect(doneBeat?.topBarText == "One-time setup · 2 of 2")
+
+        // Transition to idle reveals Dictate and triggers silent Cohere Nano warm reload.
+        vm.updateWarmupSequencePhase(.idle)
+        #expect(vm.activeModelWarmupPresentation == nil)
+        #expect(vm.isBlockingForModelWarmup == false)
+        #expect(postWarmupEngines == [.cohereNano])
+
+        // Post-sequence routine warm reload exceeding idleWarmupHintDelay must NEVER pop up "One-time setup" again.
+        vm.updateSpeechModelWarmupState(isLoading: true, startedAt: Date(), isColdCompile: false)
+        try? await Task.sleep(for: .milliseconds(80))
+        #expect(vm.isSlowWarmupDetected == false)
+        #expect(vm.isBlockingForModelWarmup == false)
+        #expect(vm.activeModelWarmupPresentation == nil)
+
+        vm.updateSpeechModelWarmupState(isLoading: false, startedAt: nil, isColdCompile: false)
+        vm.teardown()
+    }
 }
 
 @Suite("AppViewModel")

@@ -69,14 +69,55 @@ final class KeyboardViewModel {
             case cleanup
         }
 
+        enum DialStatus: Equatable {
+            case waiting
+            case active
+            case done
+        }
+
         let activeStage: Stage
         let includesBothStages: Bool
         let speechCompletedInSequence: Bool
+        let isCompleted: Bool
         let activeStartedAt: Date
+
+        init(
+            activeStage: Stage,
+            includesBothStages: Bool,
+            speechCompletedInSequence: Bool,
+            isCompleted: Bool = false,
+            activeStartedAt: Date
+        ) {
+            self.activeStage = activeStage
+            self.includesBothStages = includesBothStages
+            self.speechCompletedInSequence = speechCompletedInSequence
+            self.isCompleted = isCompleted
+            self.activeStartedAt = activeStartedAt
+        }
+
+        var speechDialStatus: DialStatus {
+            if isCompleted || speechCompletedInSequence {
+                return .done
+            }
+            return activeStage == .speech ? .active : .waiting
+        }
+
+        var cleanupDialStatus: DialStatus {
+            if isCompleted {
+                return .done
+            }
+            return activeStage == .cleanup ? .active : .waiting
+        }
+
+        var connectorFilled: Bool {
+            includesBothStages && (speechCompletedInSequence || isCompleted)
+        }
 
         var topBarText: String {
             guard includesBothStages else { return "One-time setup" }
-            return activeStage == .speech ? "One-time setup · 1 of 2" : "One-time setup · 2 of 2"
+            return (activeStage == .speech && !isCompleted)
+                ? "One-time setup · 1 of 2"
+                : "One-time setup · 2 of 2"
         }
     }
 
@@ -107,6 +148,31 @@ final class KeyboardViewModel {
     private(set) var isLocalCleanupLoadingColdCompile: Bool = false
     private(set) var expectsLocalCleanupAfterSpeechWarmup: Bool = false
     private(set) var didCompleteSpeechWarmupInCurrentSequence: Bool = false
+    private(set) var warmupSequencePhase: KeyboardWarmupSequenceCoordinator.Phase = .idle
+    private(set) var suppressSlowWarmupHintAfterSequence: Bool = false
+
+    /// True while the process-scoped one-time warmup sequence (1-stage or 2-stage Twin Dials,
+    /// including the brief completion checkmark beat) is actively holding the primary stage.
+    var isBlockingForWarmupSequence: Bool {
+        guard setupIssue == nil, !state.isActiveCapture, !state.isProcessing else {
+            return false
+        }
+        switch warmupSequencePhase {
+        case .idle:
+            return false
+        case .speech:
+            return config.transcriptionEngine == .cohereNano && !config.provider.usesDirectAudio
+        case .cleanup:
+            return config.provider == .localCleanup
+        case .completed(_, let finalStage, _):
+            switch finalStage {
+            case .speech:
+                return config.transcriptionEngine == .cohereNano && !config.provider.usesDirectAudio
+            case .cleanup:
+                return config.provider == .localCleanup
+            }
+        }
+    }
 
     /// True while the keyboard should hold recording and show the one-time speech-model
     /// optimization state (cold E5RT compile after install/update/cache purge, or an unexpectedly
@@ -137,16 +203,47 @@ final class KeyboardViewModel {
     }
 
     var isBlockingForModelWarmup: Bool {
-        isBlockingForSpeechModelWarmup || isBlockingForLocalCleanupWarmup
+        isBlockingForWarmupSequence || isBlockingForSpeechModelWarmup || isBlockingForLocalCleanupWarmup
     }
 
     var activeModelWarmupPresentation: ModelWarmupPresentation? {
+        if isBlockingForWarmupSequence {
+            switch warmupSequencePhase {
+            case .idle:
+                break
+            case .speech(let startedAt, let includesCleanup):
+                return ModelWarmupPresentation(
+                    activeStage: .speech,
+                    includesBothStages: includesCleanup,
+                    speechCompletedInSequence: false,
+                    isCompleted: false,
+                    activeStartedAt: startedAt
+                )
+            case .cleanup(let startedAt, let followedSpeech):
+                return ModelWarmupPresentation(
+                    activeStage: .cleanup,
+                    includesBothStages: followedSpeech,
+                    speechCompletedInSequence: followedSpeech,
+                    isCompleted: false,
+                    activeStartedAt: startedAt
+                )
+            case .completed(let includesBoth, let finalStage, let completedAt):
+                return ModelWarmupPresentation(
+                    activeStage: finalStage == .speech ? .speech : .cleanup,
+                    includesBothStages: includesBoth,
+                    speechCompletedInSequence: includesBoth || finalStage == .speech,
+                    isCompleted: true,
+                    activeStartedAt: completedAt
+                )
+            }
+        }
         if isBlockingForSpeechModelWarmup {
             let includesBoth = expectsLocalCleanupAfterSpeechWarmup || willPerformColdLocalCleanupWarmup()
             return ModelWarmupPresentation(
                 activeStage: .speech,
                 includesBothStages: includesBoth,
                 speechCompletedInSequence: false,
+                isCompleted: false,
                 activeStartedAt: speechModelWarmupStartedAt ?? Date()
             )
         }
@@ -156,6 +253,7 @@ final class KeyboardViewModel {
                 activeStage: .cleanup,
                 includesBothStages: followedSpeech,
                 speechCompletedInSequence: followedSpeech,
+                isCompleted: false,
                 activeStartedAt: localCleanupWarmupStartedAt ?? Date()
             )
         }
@@ -264,8 +362,7 @@ final class KeyboardViewModel {
         }
         if wasDirectAudio && !updated.provider.usesDirectAudio {
             prewarmCaptureAndLocalSTT(hasFullAccess: hasFullAccess, requireVisible: true)
-        }
-        if updated.provider == .localCleanup {
+        } else if updated.provider == .localCleanup {
             prewarmLocalCleanupIfNeeded()
         }
         syncSharedWarmupInProgress()
@@ -313,8 +410,7 @@ final class KeyboardViewModel {
         privateCloudCacheClearer()
         if wasDirectAudio && !updated.provider.usesDirectAudio {
             prewarmCaptureAndLocalSTT(hasFullAccess: hasFullAccess, requireVisible: true)
-        }
-        if wasOff && updated.provider == .localCleanup {
+        } else if wasOff && updated.provider == .localCleanup {
             prewarmLocalCleanupIfNeeded()
         }
         syncSharedWarmupInProgress()
@@ -568,6 +664,7 @@ final class KeyboardViewModel {
     @ObservationIgnored private var idleWarmupHintTask: Task<Void, Never>?
     @ObservationIgnored private var speechLoadObserverID: UUID?
     @ObservationIgnored private var localCleanupWarmupObserverID: UUID?
+    @ObservationIgnored private var warmupSequenceObserverID: UUID?
     @ObservationIgnored private let retryableAudioTTL: Duration
     @ObservationIgnored private let idleWarmupHintDelay: Duration
 
@@ -600,7 +697,7 @@ final class KeyboardViewModel {
         localSTTWarmupHandler: (@MainActor (TranscriptionEngine) -> Void)? = nil,
         autoStartDelay: Duration = .zero,
         retryableAudioTTL: Duration = .seconds(30),
-        idleWarmupHintDelay: Duration = .milliseconds(1500)
+        idleWarmupHintDelay: Duration = .milliseconds(3500)
     ) {
         self.settingsStore = settingsStore
         self.pipeline = pipeline
@@ -637,6 +734,17 @@ final class KeyboardViewModel {
         self.config = settingsStore.loadConfig()
         self.heldDictation = settingsStore.loadHeldDictation()
         if self.usesDefaultLocalSTTRunner {
+            let sequenceCoordinator = KeyboardWarmupSequenceCoordinator.shared
+            self.warmupSequenceObserverID = sequenceCoordinator.addObserver { [weak self] phase in
+                self?.updateWarmupSequencePhase(phase)
+            }
+            if sequenceCoordinator.isActive {
+                self.updateWarmupSequencePhase(sequenceCoordinator.phase)
+            }
+            if sequenceCoordinator.didCompleteSequenceInProcess {
+                self.suppressSlowWarmupHintAfterSequence = true
+            }
+
             let runner = KeyboardLocalSTTRunner.shared
             self.speechLoadObserverID = runner.addLoadStateObserver { [weak self] loadState in
                 self?.updateSpeechModelWarmupState(
@@ -665,6 +773,13 @@ final class KeyboardViewModel {
 
     private func syncRunnerWarmupStates() {
         guard usesDefaultLocalSTTRunner else { return }
+        let sequenceCoordinator = KeyboardWarmupSequenceCoordinator.shared
+        if sequenceCoordinator.didCompleteSequenceInProcess {
+            suppressSlowWarmupHintAfterSequence = true
+        }
+        if sequenceCoordinator.phase != warmupSequencePhase {
+            updateWarmupSequencePhase(sequenceCoordinator.phase)
+        }
         let sttState = KeyboardLocalSTTRunner.shared.loadState
         if sttState.isLoading != (speechModelWarmupStartedAt != nil)
             || sttState.isColdCompile != isSpeechModelColdCompiling {
@@ -680,8 +795,72 @@ final class KeyboardViewModel {
         }
     }
 
+    func updateWarmupSequencePhase(_ nextPhase: KeyboardWarmupSequenceCoordinator.Phase) {
+        let previousPhase = warmupSequencePhase
+        guard previousPhase != nextPhase else { return }
+        warmupSequencePhase = nextPhase
+
+        switch nextPhase {
+        case .speech:
+            idleWarmupHintTask?.cancel()
+            idleWarmupHintTask = nil
+            isSlowWarmupDetected = false
+            isPendingColdWarmup = false
+            cancelAutoStart()
+            syncSharedWarmupInProgress()
+
+        case .cleanup(_, let followedSpeech):
+            idleWarmupHintTask?.cancel()
+            idleWarmupHintTask = nil
+            isSlowWarmupDetected = false
+            isPendingColdWarmup = false
+            cancelAutoStart()
+            syncSharedWarmupInProgress()
+            if followedSpeech, case .speech = previousPhase, isKeyboardVisible {
+                triggerImpact(.light)
+                UIAccessibility.post(
+                    notification: .announcement,
+                    argument: "Cohere Nano ready, optimizing Clear Local"
+                )
+            }
+
+        case .completed(let includesBoth, let finalStage, _):
+            suppressSlowWarmupHintAfterSequence = true
+            cancelAutoStart()
+            syncSharedWarmupInProgress()
+            if isKeyboardVisible {
+                triggerImpact(.light)
+                let announcement: String = if includesBoth {
+                    "Speech and cleanup models ready"
+                } else if finalStage == .cleanup {
+                    "Clear Local ready"
+                } else {
+                    "Speech model ready"
+                }
+                UIAccessibility.post(notification: .announcement, argument: announcement)
+            }
+
+        case .idle:
+            suppressSlowWarmupHintAfterSequence = true
+            syncSharedWarmupInProgress()
+            if isKeyboardVisible && hasFullAccess {
+                webCapture.prewarmIfPermitted(hasFullAccess: true, onReady: nil)
+                let completedCleanupStage: Bool = switch previousPhase {
+                case .completed(_, .cleanup, _), .cleanup:
+                    true
+                default:
+                    false
+                }
+                if completedCleanupStage && !config.provider.usesDirectAudio {
+                    invokeLocalSTTWarmup(for: config.transcriptionEngine)
+                }
+            }
+        }
+    }
+
     func updateLocalCleanupWarmupState(_ loadState: KeyboardLocalCleanupWarmupRunner.LoadState) {
         let wasBlocking = isBlockingForLocalCleanupWarmup
+        let managedBySequence = warmupSequencePhase.isActive
         if loadState.isLoading {
             isLocalCleanupColdCompiling = true
             localCleanupWarmupStartedAt = loadState.startedAt ?? Date()
@@ -701,7 +880,7 @@ final class KeyboardViewModel {
                 localCleanupWarmupStartedAt = nil
             }
             syncSharedWarmupInProgress()
-            if wasBlocking && isKeyboardVisible {
+            if !managedBySequence && wasBlocking && isKeyboardVisible {
                 triggerImpact(.light)
                 UIAccessibility.post(notification: .announcement, argument: "Clear Local ready")
                 if hasFullAccess {
@@ -716,6 +895,10 @@ final class KeyboardViewModel {
 
     private func syncSharedWarmupInProgress() {
         guard usesDefaultLocalSTTRunner, hasFullAccess else { return }
+        if KeyboardWarmupSequenceCoordinator.shared.isActive {
+            CohereNanoModelStore.setKeyboardWarmupInProgress(true)
+            return
+        }
         CohereNanoModelStore.setKeyboardWarmupInProgress(isKeyboardVisible && isBlockingForModelWarmup)
     }
 
@@ -725,6 +908,7 @@ final class KeyboardViewModel {
         isColdCompile: Bool = false
     ) {
         let wasBlocking = isBlockingForSpeechModelWarmup
+        let managedBySequence = warmupSequencePhase.isActive
         idleWarmupHintTask?.cancel()
         idleWarmupHintTask = nil
         guard isLoading else {
@@ -732,6 +916,11 @@ final class KeyboardViewModel {
             isSpeechModelColdCompiling = false
             isSlowWarmupDetected = false
             isPendingColdWarmup = false
+            if managedBySequence {
+                // Sequence coordinator owns the seamless Stage 1 -> Stage 2 handoff, completion
+                // beat, haptics, and post-setup prewarming without any intermediate `.idle` gap.
+                return
+            }
             let willChainCleanup = isKeyboardVisible && willPerformColdLocalCleanupWarmup()
             if willChainCleanup && wasBlocking {
                 expectsLocalCleanupAfterSpeechWarmup = true
@@ -767,6 +956,12 @@ final class KeyboardViewModel {
             return
         }
         isSpeechModelColdCompiling = false
+        if managedBySequence || suppressSlowWarmupHintAfterSequence {
+            // Never pop up a spurious second "One-time setup" screen during a routine post-setup
+            // warm reload after the one-time warmup sequence already completed in this process.
+            isSlowWarmupDetected = false
+            return
+        }
         let delay = idleWarmupHintDelay
         if delay <= .zero {
             isSlowWarmupDetected = true
@@ -785,7 +980,11 @@ final class KeyboardViewModel {
         let remaining = Duration.seconds(max(0, delaySeconds - elapsed))
         idleWarmupHintTask = Task { @MainActor [weak self] in
             try? await Task.sleep(for: remaining)
-            guard let self, !Task.isCancelled, self.speechModelWarmupStartedAt == anchor else { return }
+            guard let self,
+                  !Task.isCancelled,
+                  !self.suppressSlowWarmupHintAfterSequence,
+                  !self.warmupSequencePhase.isActive,
+                  self.speechModelWarmupStartedAt == anchor else { return }
             self.isSlowWarmupDetected = true
             self.syncSharedWarmupInProgress()
             if !self.state.isActiveCapture && !self.state.isProcessing {
@@ -898,31 +1097,35 @@ final class KeyboardViewModel {
         let shouldWarmLocalSTT = (usesDefaultLocalSTTRunner || localSTTWarmupHandler != nil)
             && !config.provider.usesDirectAudio
             && (!shouldCheckLocalSpeechModelInstalled || cohereModelInstalledChecker())
+
+        if localSTTWarmupHandler == nil,
+           usesDefaultLocalSTTRunner,
+           hasFullAccess {
+            if KeyboardWarmupSequenceCoordinator.shared.isActive {
+                isPendingColdWarmup = false
+                return
+            }
+            let needsColdSpeech = shouldWarmLocalSTT
+                && engine == .cohereNano
+                && KeyboardLocalSTTRunner.shared.willPerformColdCohereWarmup()
+            let needsColdCleanup = willPerformColdLocalCleanupWarmup()
+            if needsColdSpeech || needsColdCleanup {
+                isPendingColdWarmup = false
+                // Defer cold Neural Engine compilation AND WKWebView boot until `viewWillAppear`
+                // (`requireVisible == true`) so both models start together visibly in one atomic
+                // Twin Dials sequence with zero off-screen race and zero Jetsam overlap.
+                guard requireVisible else { return }
+                KeyboardWarmupSequenceCoordinator.shared.startIfNeeded(
+                    needsSpeech: needsColdSpeech,
+                    needsCleanup: needsColdCleanup
+                )
+                return
+            }
+        }
+
         guard shouldWarmLocalSTT else {
             isPendingColdWarmup = false
             webCapture.prewarmIfPermitted(hasFullAccess: hasFullAccess, onReady: nil)
-            return
-        }
-        if localSTTWarmupHandler == nil,
-           hasFullAccess,
-           engine == .cohereNano,
-           KeyboardLocalSTTRunner.shared.willPerformColdCohereWarmup() {
-            // Cold E5RT compilation spikes temporary compiler RAM; defer WKWebView prewarm
-            // until the compile completes so the two never overlap peak memory.
-            isPendingColdWarmup = false
-            invokeLocalSTTWarmup(for: engine)
-            if !KeyboardLocalSTTRunner.shared.isLoadingCohereNano {
-                webCapture.prewarmIfPermitted(hasFullAccess: hasFullAccess, onReady: nil)
-            }
-            return
-        }
-        if localSTTWarmupHandler == nil,
-           hasFullAccess,
-           requireVisible,
-           willPerformColdLocalCleanupWarmup() {
-            // Defer routine Cohere + WKWebView prewarm until Clear Local completes its
-            // one-time cold E5RT compile so compiler RAM never overlaps in Jetsam.
-            isPendingColdWarmup = false
             return
         }
         if hasFullAccess,
@@ -964,7 +1167,8 @@ final class KeyboardViewModel {
     }
 
     private func prewarmLocalCleanupIfNeeded(followedSpeechWarmup: Bool = false) {
-        guard !KeyboardLocalCleanupWarmupRunner.shared.isWarmingUp,
+        guard !KeyboardWarmupSequenceCoordinator.shared.isActive,
+              !KeyboardLocalCleanupWarmupRunner.shared.isWarmingUp,
               isKeyboardVisible,
               !state.isActiveCapture,
               !state.isProcessing,
@@ -974,7 +1178,14 @@ final class KeyboardViewModel {
         guard !KeyboardLocalSTTRunner.shared.isLoadingCohereNano else {
             return
         }
-        KeyboardLocalCleanupWarmupRunner.shared.startIfNeeded(followedSpeechWarmup: followedSpeechWarmup)
+        if followedSpeechWarmup {
+            KeyboardLocalCleanupWarmupRunner.shared.startIfNeeded(followedSpeechWarmup: true)
+        } else {
+            KeyboardWarmupSequenceCoordinator.shared.startIfNeeded(
+                needsSpeech: false,
+                needsCleanup: true
+            )
+        }
     }
 
     func handleKeyboardAppearanceChanged(_ appearance: UIKeyboardAppearance) {
@@ -1145,12 +1356,17 @@ final class KeyboardViewModel {
         isLocalCleanupLoadingColdCompile = false
         expectsLocalCleanupAfterSpeechWarmup = false
         didCompleteSpeechWarmupInCurrentSequence = false
-        if wasVisible {
+        warmupSequencePhase = .idle
+        if wasVisible && !KeyboardWarmupSequenceCoordinator.shared.isActive {
             syncSharedWarmupInProgress()
         }
         privateCloudCacheClearer()
         DictationPipeline.releaseCachedBatchRuntime()
         if usesDefaultLocalSTTRunner {
+            if let id = warmupSequenceObserverID {
+                KeyboardWarmupSequenceCoordinator.shared.removeObserver(id)
+                warmupSequenceObserverID = nil
+            }
             if let id = speechLoadObserverID {
                 KeyboardLocalSTTRunner.shared.removeLoadStateObserver(id)
                 speechLoadObserverID = nil

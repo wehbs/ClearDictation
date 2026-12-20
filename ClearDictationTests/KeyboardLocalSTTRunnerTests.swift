@@ -336,4 +336,94 @@ struct KeyboardLocalSTTRunnerTests {
         #expect(cleanupRunner.isWarmingUp == false)
         #expect(observed2 == [true, false])
     }
+
+    @Test("KeyboardLocalCleanupWarmupRunner retries transient lowMemoryHeadroom before succeeding")
+    @MainActor
+    func cleanupWarmupRunnerRetriesLowMemoryHeadroom() async {
+        let runner = KeyboardLocalCleanupWarmupRunner()
+        final class Counter: @unchecked Sendable {
+            var attempts = 0
+        }
+        let counter = Counter()
+
+        await runner.runAndAwait(
+            followedSpeechWarmup: true,
+            settleDelay: .zero,
+            retryDelay: .milliseconds(5),
+            maxHeadroomRetries: 4
+        ) {
+            counter.attempts += 1
+            if counter.attempts < 3 {
+                throw LocalCleanupRuntimeError.lowMemoryHeadroom
+            }
+        }
+
+        #expect(counter.attempts == 3)
+        #expect(runner.isWarmingUp == false)
+    }
+
+    @Test("KeyboardWarmupSequenceCoordinator runs 2-stage warmup atomically with zero idle gap and survives observer teardown")
+    @MainActor
+    func warmupSequenceCoordinatorAtomicTwoStageFlow() async {
+        let coordinator = KeyboardWarmupSequenceCoordinator()
+        var recordedPhases: [String] = []
+        var sharedInProgressHistory: [Bool] = []
+        var speechReleaseArg: Bool?
+        var cleanupFollowedArg: Bool?
+
+        let vc1Observer = coordinator.addObserver { _ in }
+        let vc2Observer = coordinator.addObserver { phase in
+            switch phase {
+            case .idle:
+                recordedPhases.append("idle")
+            case .speech(_, let includesCleanup):
+                recordedPhases.append("speech(both:\(includesCleanup))")
+            case .cleanup(_, let followedSpeech):
+                recordedPhases.append("cleanup(followed:\(followedSpeech))")
+            case .completed(let includesBoth, let finalStage, _):
+                recordedPhases.append("completed(both:\(includesBoth),final:\(finalStage == .cleanup ? "cleanup" : "speech"))")
+            }
+        }
+        defer { coordinator.removeObserver(vc2Observer) }
+
+        coordinator.startIfNeeded(
+            needsSpeech: true,
+            needsCleanup: true,
+            twoStageCompletionBeat: .milliseconds(30),
+            singleStageCompletionBeat: .milliseconds(20),
+            onWarmupInProgressChanged: { active in
+                sharedInProgressHistory.append(active)
+            },
+            speechWork: { releaseAfter in
+                speechReleaseArg = releaseAfter
+                // Simulate VC #1 deallocating mid-Stage-1; VC #2 must still receive Stage 2 -> completed -> idle.
+                coordinator.removeObserver(vc1Observer)
+                try? await Task.sleep(for: .milliseconds(20))
+            },
+            cleanupWork: { followedSpeech in
+                cleanupFollowedArg = followedSpeech
+                try? await Task.sleep(for: .milliseconds(20))
+            }
+        )
+
+        #expect(coordinator.isActive == true)
+
+        let deadline = ContinuousClock.now + .seconds(2)
+        while coordinator.isActive && ContinuousClock.now < deadline {
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+
+        #expect(coordinator.isActive == false)
+        #expect(coordinator.didCompleteSequenceInProcess == true)
+        #expect(speechReleaseArg == true)
+        #expect(cleanupFollowedArg == true)
+        #expect(recordedPhases == [
+            "speech(both:true)",
+            "cleanup(followed:true)",
+            "completed(both:true,final:cleanup)",
+            "idle",
+        ])
+        // Shared in-progress flag stayed true through both stages and cleared only at the very end.
+        #expect(sharedInProgressHistory == [true, true, false])
+    }
 }
