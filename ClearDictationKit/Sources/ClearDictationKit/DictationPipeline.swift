@@ -198,7 +198,7 @@ public struct DictationPipeline: Sendable {
                         attemptedCloudMs: nil
                     )
                 }
-                let pccAvailability = ApplePrivateCloudCleaner.availability()
+                let pccAvailability = ApplePrivateCloudCleaner.preflightAvailability()
                 switch pccAvailability {
                 case .quotaLimitReached(let resetDate):
                     let detail: String

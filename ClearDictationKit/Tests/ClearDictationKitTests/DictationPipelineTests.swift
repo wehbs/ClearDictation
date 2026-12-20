@@ -1902,4 +1902,373 @@ struct DictationPipelineTests {
         #expect(expiredError.fallbackReason == .quotaLimitReached)
         #expect(expiredError.fallbackDetail == "Private Cloud daily limit reached.")
     }
+
+    @Test("PCCQuotaLockoutGate allows one server probe on unverified daemon lockout and enforces server-confirmed lockout until reset")
+    func pccQuotaLockoutGateStateTransitions() {
+        var gate = PCCQuotaLockoutGate(fallbackCooldown: 300)
+        let t0 = Date(timeIntervalSince1970: 1_797_780_000) // 2026-12-20T15:20:00Z
+        let futureReset = t0.addingTimeInterval(12 * 3_600)
+        let daemonLockout = ApplePrivateCloudAvailability.quotaLimitReached(resetDate: futureReset)
+
+        // 1. UI/prewarm availability respects fresh daemon `.quotaLimitReached`, while pipeline
+        //    preflight allows unverified daemon lockout to reach `cleanStreaming` for a single probe.
+        #expect(gate.effectiveAvailability(daemonAvailability: daemonLockout, now: t0) == daemonLockout)
+        #expect(
+            gate.preflightAvailability(daemonAvailability: daemonLockout, now: t0)
+                == .available(approachingLimit: false)
+        )
+
+        // 2. Unverified daemon `.quotaLimitReached` (future resetDate) allows exactly one server probe.
+        #expect(
+            gate.beginRequest(daemonAvailability: daemonLockout, now: t0)
+                == .allowVerificationProbe(daemonResetDate: futureReset)
+        )
+        #expect(gate.isVerificationProbeInFlight == true)
+
+        // Concurrent request while probe is in-flight short-circuits instead of issuing a second probe.
+        #expect(
+            gate.beginRequest(daemonAvailability: daemonLockout, now: t0.addingTimeInterval(1))
+                == .shortCircuitQuotaLimitReached(resetDate: futureReset)
+        )
+        #expect(
+            gate.preflightAvailability(daemonAvailability: daemonLockout, now: t0.addingTimeInterval(1))
+                == daemonLockout
+        )
+
+        // 3. Server confirms `.quotaLimitReached` with a future resetDate -> short-circuits subsequent
+        //    requests until resetDate passes (even if a fresh model transiently reports `.available`).
+        gate.recordServerQuotaLimitReached(resetDate: futureReset, now: t0, completingProbe: true)
+        #expect(gate.isVerificationProbeInFlight == false)
+        #expect(gate.activeConfirmedLockout(now: t0)?.resetDate == futureReset)
+
+        let midLockout = t0.addingTimeInterval(6 * 3_600)
+        #expect(
+            gate.beginRequest(daemonAvailability: daemonLockout, now: midLockout)
+                == .shortCircuitQuotaLimitReached(resetDate: futureReset)
+        )
+        #expect(
+            gate.beginRequest(daemonAvailability: .available(approachingLimit: false), now: midLockout)
+                == .shortCircuitQuotaLimitReached(resetDate: futureReset)
+        )
+        #expect(
+            gate.effectiveAvailability(daemonAvailability: .available(approachingLimit: false), now: midLockout)
+                == .quotaLimitReached(resetDate: futureReset)
+        )
+        #expect(
+            gate.preflightAvailability(daemonAvailability: daemonLockout, now: midLockout)
+                == .quotaLimitReached(resetDate: futureReset)
+        )
+
+        // 4. Expired server-confirmed resetDate (resetDate <= now) clears lockout and allows a fresh attempt.
+        #expect(gate.activeConfirmedLockout(now: futureReset) == nil)
+        #expect(
+            gate.preflightAvailability(daemonAvailability: daemonLockout, now: futureReset)
+                == .available(approachingLimit: false)
+        )
+        let nextFutureReset = futureReset.addingTimeInterval(12 * 3_600)
+        #expect(
+            gate.beginRequest(
+                daemonAvailability: .quotaLimitReached(resetDate: nextFutureReset),
+                now: futureReset
+            ) == .allowVerificationProbe(daemonResetDate: nextFutureReset)
+        )
+        #expect(gate.confirmedLockout == nil)
+
+        // 5. Successful PCC call clears lockout and releases probe.
+        gate.recordSuccess(completingProbe: true)
+        #expect(gate.confirmedLockout == nil)
+        #expect(gate.isVerificationProbeInFlight == false)
+
+        // Explicit verification that `recordSuccess()` also clears an active server-confirmed lockout.
+        gate.recordServerQuotaLimitReached(resetDate: nextFutureReset, now: futureReset)
+        #expect(gate.activeConfirmedLockout(now: futureReset.addingTimeInterval(60)) != nil)
+        gate.recordSuccess()
+        #expect(gate.confirmedLockout == nil)
+        #expect(
+            gate.beginRequest(
+                daemonAvailability: .available(approachingLimit: false),
+                now: futureReset.addingTimeInterval(60)
+            ) == .allow
+        )
+    }
+
+    @Test("PCCQuotaLockoutGate applies fallback cooldown when server omits resetDate or clock skews past reset")
+    func pccQuotaLockoutGateFallbackCooldown() {
+        var gate = PCCQuotaLockoutGate(fallbackCooldown: 300)
+        let t0 = Date(timeIntervalSince1970: 1_797_780_000)
+
+        // Unverified daemon lockout with nil resetDate still allows one verification probe.
+        #expect(
+            gate.beginRequest(daemonAvailability: .quotaLimitReached(resetDate: nil), now: t0)
+                == .allowVerificationProbe(daemonResetDate: nil)
+        )
+
+        // Server confirms quota limit with resetDate == nil -> short-circuits for fallbackCooldown (300 s).
+        gate.recordServerQuotaLimitReached(resetDate: nil, now: t0, completingProbe: true)
+        #expect(
+            gate.beginRequest(
+                daemonAvailability: .quotaLimitReached(resetDate: nil),
+                now: t0.addingTimeInterval(299)
+            ) == .shortCircuitQuotaLimitReached(resetDate: nil)
+        )
+        #expect(
+            gate.effectiveAvailability(
+                daemonAvailability: .available(approachingLimit: false),
+                now: t0.addingTimeInterval(299)
+            ) == .quotaLimitReached(resetDate: nil)
+        )
+
+        // Once fallbackCooldown elapses (expiresAt <= now), fresh attempt is allowed again.
+        #expect(
+            gate.beginRequest(
+                daemonAvailability: .available(approachingLimit: false),
+                now: t0.addingTimeInterval(300)
+            ) == .allow
+        )
+        #expect(gate.confirmedLockout == nil)
+
+        // Server confirms quota limit with already-past resetDate (clock skew) -> applies fallbackCooldown
+        // rather than hammering Apple's servers on every request.
+        let skewedPastReset = t0.addingTimeInterval(240) // 60s before t0+300
+        gate.recordServerQuotaLimitReached(resetDate: skewedPastReset, now: t0.addingTimeInterval(300))
+        #expect(
+            gate.beginRequest(
+                daemonAvailability: .available(approachingLimit: false),
+                now: t0.addingTimeInterval(450)
+            ) == .shortCircuitQuotaLimitReached(resetDate: nil)
+        )
+        #expect(
+            gate.beginRequest(
+                daemonAvailability: .available(approachingLimit: false),
+                now: t0.addingTimeInterval(600)
+            ) == .allow
+        )
+
+        // Hardware/system unavailability always takes precedence over quota state.
+        gate.recordServerQuotaLimitReached(resetDate: t0.addingTimeInterval(3_600), now: t0.addingTimeInterval(600))
+        #expect(
+            gate.effectiveAvailability(daemonAvailability: .deviceNotEligible, now: t0.addingTimeInterval(601))
+                == .deviceNotEligible
+        )
+        #expect(
+            gate.preflightAvailability(daemonAvailability: .systemNotReady, now: t0.addingTimeInterval(601))
+                == .systemNotReady
+        )
+    }
+
+    @Test("ApplePrivateCloudCleaner.runWithQuotaGate self-heals stale daemon cache, short-circuits confirmed lockouts, and recovers on expiry or success")
+    func runWithQuotaGateEndToEnd() async throws {
+        let store = PCCQuotaLockoutStore(fallbackCooldown: 300)
+        let baseTime = Date(timeIntervalSince1970: 1_797_780_000)
+        let clock = OSAllocatedUnfairLock<Date>(initialState: baseTime)
+        let futureReset = baseTime.addingTimeInterval(12 * 3_600)
+        let daemonLockout = ApplePrivateCloudAvailability.quotaLimitReached(resetDate: futureReset)
+
+        // 1. Stale daemon future lockout -> single probe executes, clears stale prewarm cache, and self-heals on success.
+        let probeEvents = OSAllocatedUnfairLock<(beforeProbe: Int, serverCalls: Int, sawProbeFlag: [Bool])>(
+            initialState: (0, 0, [])
+        )
+        let healed = try await ApplePrivateCloudCleaner.runWithQuotaGate(
+            daemonAvailability: daemonLockout,
+            store: store,
+            now: { clock.withLock { $0 } },
+            onBeforeProbe: { probeEvents.withLock { $0.beforeProbe += 1 } },
+            operation: { isProbe in
+                probeEvents.withLock {
+                    $0.serverCalls += 1
+                    $0.sawProbeFlag.append(isProbe)
+                }
+                return "Clean output"
+            }
+        )
+        #expect(healed == "Clean output")
+        #expect(probeEvents.withLock { $0.beforeProbe } == 1)
+        #expect(probeEvents.withLock { $0.serverCalls } == 1)
+        #expect(probeEvents.withLock { $0.sawProbeFlag } == [true])
+        #expect(store.activeConfirmedLockout(now: baseTime) == nil)
+
+        // 2. Transient non-quota error during a verification probe releases the probe slot without locking out.
+        let transientAttempts = OSAllocatedUnfairLock<Int>(initialState: 0)
+        await #expect(throws: ApplePrivateCloudCleanupError.recoverableFallback("Temporary network error")) {
+            let _: String = try await ApplePrivateCloudCleaner.runWithQuotaGate(
+                daemonAvailability: daemonLockout,
+                store: store,
+                now: { clock.withLock { $0 } },
+                operation: { _ in
+                    transientAttempts.withLock { $0 += 1 }
+                    throw ApplePrivateCloudCleanupError.recoverableFallback("Temporary network error")
+                }
+            )
+        }
+        #expect(transientAttempts.withLock { $0 } == 1)
+        #expect(store.activeConfirmedLockout(now: baseTime) == nil)
+
+        // 3. Server confirms quotaLimitReached -> clears prewarm cache and short-circuits subsequent requests until resetDate.
+        let confirmedState = OSAllocatedUnfairLock<(serverCalls: Int, clearCalls: Int)>(initialState: (0, 0))
+        await #expect(throws: ApplePrivateCloudCleanupError.unavailable(.quotaLimitReached(resetDate: futureReset))) {
+            let _: String = try await ApplePrivateCloudCleaner.runWithQuotaGate(
+                daemonAvailability: daemonLockout,
+                store: store,
+                now: { clock.withLock { $0 } },
+                onServerQuotaLimitReached: { confirmedState.withLock { $0.clearCalls += 1 } },
+                operation: { isProbe in
+                    #expect(isProbe == true)
+                    confirmedState.withLock { $0.serverCalls += 1 }
+                    throw ApplePrivateCloudCleanupError.unavailable(.quotaLimitReached(resetDate: futureReset))
+                }
+            )
+        }
+        #expect(confirmedState.withLock { $0.serverCalls } == 1)
+        #expect(confirmedState.withLock { $0.clearCalls } == 1)
+
+        // Subsequent request before resetDate short-circuits with zero server calls.
+        clock.withLock { $0 = baseTime.addingTimeInterval(3_600) }
+        await #expect(throws: ApplePrivateCloudCleanupError.unavailable(.quotaLimitReached(resetDate: futureReset))) {
+            let _: String = try await ApplePrivateCloudCleaner.runWithQuotaGate(
+                daemonAvailability: daemonLockout,
+                store: store,
+                now: { clock.withLock { $0 } },
+                operation: { _ in
+                    confirmedState.withLock { $0.serverCalls += 1 }
+                    return "Should not contact server"
+                }
+            )
+        }
+        #expect(confirmedState.withLock { $0.serverCalls } == 1)
+
+        // 4. Once resetDate passes (resetDate <= now), a fresh attempt runs and success clears the lockout.
+        clock.withLock { $0 = futureReset }
+        let recovered = try await ApplePrivateCloudCleaner.runWithQuotaGate(
+            daemonAvailability: .quotaLimitReached(resetDate: futureReset.addingTimeInterval(3_600)),
+            store: store,
+            now: { clock.withLock { $0 } },
+            operation: { isProbe in
+                #expect(isProbe == true)
+                confirmedState.withLock { $0.serverCalls += 1 }
+                return "Recovered after reset"
+            }
+        )
+        #expect(recovered == "Recovered after reset")
+        #expect(confirmedState.withLock { $0.serverCalls } == 2)
+        #expect(store.activeConfirmedLockout(now: futureReset) == nil)
+
+        // 5. Server confirming quotaLimitReached during a normal (non-probe) call with resetDate == nil
+        //    still locks out for the fallback cooldown, then recovers once cooldown elapses.
+        let tNormal = futureReset.addingTimeInterval(60)
+        clock.withLock { $0 = tNormal }
+        let normalCalls = OSAllocatedUnfairLock<Int>(initialState: 0)
+        await #expect(throws: ApplePrivateCloudCleanupError.unavailable(.quotaLimitReached(resetDate: nil))) {
+            let _: String = try await ApplePrivateCloudCleaner.runWithQuotaGate(
+                daemonAvailability: .available(approachingLimit: false),
+                store: store,
+                now: { clock.withLock { $0 } },
+                operation: { isProbe in
+                    #expect(isProbe == false)
+                    normalCalls.withLock { $0 += 1 }
+                    throw ApplePrivateCloudCleanupError.unavailable(.quotaLimitReached(resetDate: nil))
+                }
+            )
+        }
+        #expect(normalCalls.withLock { $0 } == 1)
+
+        // Within 300s fallback cooldown -> short-circuits even when daemon reports `.available`.
+        clock.withLock { $0 = tNormal.addingTimeInterval(120) }
+        await #expect(throws: ApplePrivateCloudCleanupError.unavailable(.quotaLimitReached(resetDate: nil))) {
+            let _: String = try await ApplePrivateCloudCleaner.runWithQuotaGate(
+                daemonAvailability: .available(approachingLimit: false),
+                store: store,
+                now: { clock.withLock { $0 } },
+                operation: { _ in
+                    normalCalls.withLock { $0 += 1 }
+                    return "Should short-circuit"
+                }
+            )
+        }
+        #expect(normalCalls.withLock { $0 } == 1)
+
+        // After 300s fallback cooldown -> fresh attempt allowed and succeeds.
+        clock.withLock { $0 = tNormal.addingTimeInterval(300) }
+        let afterCooldown = try await ApplePrivateCloudCleaner.runWithQuotaGate(
+            daemonAvailability: .available(approachingLimit: false),
+            store: store,
+            now: { clock.withLock { $0 } },
+            operation: { isProbe in
+                #expect(isProbe == false)
+                normalCalls.withLock { $0 += 1 }
+                return "Quota restored"
+            }
+        )
+        #expect(afterCooldown == "Quota restored")
+        #expect(normalCalls.withLock { $0 } == 2)
+    }
+
+    @Test("ApplePrivateCloudCleaner.runWithQuotaGate deduplicates concurrent verification probes and releases slot on cancellation")
+    func runWithQuotaGateConcurrentProbeAndCancellation() async throws {
+        let store = PCCQuotaLockoutStore(fallbackCooldown: 300)
+        let now = Date(timeIntervalSince1970: 1_797_780_000)
+        let futureReset = now.addingTimeInterval(3_600)
+        let daemonLockout = ApplePrivateCloudAvailability.quotaLimitReached(resetDate: futureReset)
+
+        let probeStarted = AsyncStream<Void>.makeStream()
+        let releaseProbe = AsyncStream<Void>.makeStream()
+        let serverCalls = OSAllocatedUnfairLock<Int>(initialState: 0)
+
+        let firstTask = Task<String, Error> {
+            try await ApplePrivateCloudCleaner.runWithQuotaGate(
+                daemonAvailability: daemonLockout,
+                store: store,
+                now: { now },
+                operation: { isProbe in
+                    #expect(isProbe == true)
+                    serverCalls.withLock { $0 += 1 }
+                    probeStarted.continuation.yield()
+                    for await _ in releaseProbe.stream {
+                        break
+                    }
+                    try Task.checkCancellation()
+                    return "Done"
+                }
+            )
+        }
+
+        // Wait until the first verification probe is actively in flight.
+        for await _ in probeStarted.stream {
+            break
+        }
+
+        // Second overlapping request must short-circuit rather than launching a second server probe.
+        await #expect(throws: ApplePrivateCloudCleanupError.unavailable(daemonLockout)) {
+            let _: String = try await ApplePrivateCloudCleaner.runWithQuotaGate(
+                daemonAvailability: daemonLockout,
+                store: store,
+                now: { now },
+                operation: { _ in
+                    serverCalls.withLock { $0 += 1 }
+                    return "Duplicate probe"
+                }
+            )
+        }
+        #expect(serverCalls.withLock { $0 } == 1)
+
+        // Cancel the in-flight probe and verify its defer releases the probe slot cleanly.
+        firstTask.cancel()
+        releaseProbe.continuation.finish()
+        await #expect(throws: CancellationError.self) {
+            _ = try await firstTask.value
+        }
+
+        // Next request is allowed to probe again because cancellation did not confirm a lockout.
+        let retry = try await ApplePrivateCloudCleaner.runWithQuotaGate(
+            daemonAvailability: daemonLockout,
+            store: store,
+            now: { now },
+            operation: { isProbe in
+                #expect(isProbe == true)
+                serverCalls.withLock { $0 += 1 }
+                return "Succeeded after cancellation"
+            }
+        )
+        #expect(retry == "Succeeded after cancellation")
+        #expect(serverCalls.withLock { $0 } == 2)
+    }
 }
