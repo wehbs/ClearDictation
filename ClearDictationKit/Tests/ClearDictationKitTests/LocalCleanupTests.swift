@@ -1285,6 +1285,166 @@ struct LocalCleanupTests {
                 candidates: shortCands
             ) == "Send to ozo@gmail.com."
         )
+
+        // (d) Accented transcript names ASCII-folded into emails stay untouched (María != Marie, Zoë != Zoey).
+        let accentVocab: [String: String] = [
+            "Marie": "my sister",
+            "Zoey": "my cousin",
+            "O'Neill": "my attorney",
+            "Mark": "my coworker",
+        ]
+        let mariaTr = "Email María at gmail dot com."
+        #expect(
+            LocalCleanupSpanRetriever.postDecodeSpellSnap(
+                output: "Email maria@gmail.com.",
+                rawTranscript: mariaTr,
+                candidates: LocalCleanupSpanRetriever.retrieveCandidates(vocabulary: accentVocab, transcript: mariaTr)
+            ) == "Email maria@gmail.com."
+        )
+        let oneilTr = "Email O'Neil at gmail dot com."
+        #expect(
+            LocalCleanupSpanRetriever.postDecodeSpellSnap(
+                output: "Email oneil@gmail.com.",
+                rawTranscript: oneilTr,
+                candidates: LocalCleanupSpanRetriever.retrieveCandidates(vocabulary: accentVocab, transcript: oneilTr)
+            ) == "Email oneil@gmail.com."
+        )
+        // (e) Verbatim digit-suffixed usernames stay untouched (marc2026 != mark2026).
+        let marcTr = "Tell Mark to email marc2026 at company dot com."
+        #expect(
+            LocalCleanupSpanRetriever.postDecodeSpellSnap(
+                output: "Tell Mark to email marc2026@company.com.",
+                rawTranscript: marcTr,
+                candidates: LocalCleanupSpanRetriever.retrieveCandidates(vocabulary: accentVocab, transcript: marcTr)
+            ) == "Tell Mark to email marc2026@company.com."
+        )
+
+        // (f) Stopwords in prose ("to", "in", "an") NEVER act as anchors slicing unrelated emails.
+        let stopVocab: [String: String] = [
+            "Lane": "my coworker",
+            "Cora": "my manager",
+        ]
+        let tolanTr = "Tell Lane to email T. Olan at acme dot com."
+        #expect(
+            LocalCleanupSpanRetriever.postDecodeSpellSnap(
+                output: "Tell Lane to email tolan@acme.com.",
+                rawTranscript: tolanTr,
+                candidates: LocalCleanupSpanRetriever.retrieveCandidates(vocabulary: stopVocab, transcript: tolanTr)
+            ) == "Tell Lane to email tolan@acme.com."
+        )
+        let corinTr = "Ask Cora to check in and email C. Orin at acme dot com."
+        #expect(
+            LocalCleanupSpanRetriever.postDecodeSpellSnap(
+                output: "Ask Cora to check in and email corin@acme.com.",
+                rawTranscript: corinTr,
+                candidates: LocalCleanupSpanRetriever.retrieveCandidates(vocabulary: stopVocab, transcript: corinTr)
+            ) == "Ask Cora to check in and email corin@acme.com."
+        )
+
+        // (g) Non-ASCII email local-parts, URLs with `@` userinfo, and Mastodon handles stay untouched.
+        let cesarTr = "Ask Sara to email César at company dot com."
+        #expect(
+            LocalCleanupSpanRetriever.postDecodeSpellSnap(
+                output: "Ask Sara to email césar@company.com.",
+                rawTranscript: cesarTr,
+                candidates: LocalCleanupSpanRetriever.retrieveCandidates(vocabulary: vocab, transcript: cesarTr)
+            ) == "Ask Sara to email césar@company.com."
+        )
+        let urlUserinfoTr = "Email Mike Webby or open https://mikewebby@company.com/docs."
+        #expect(
+            LocalCleanupSpanRetriever.postDecodeSpellSnap(
+                output: "Email Mike Wehbe or open https://mikewebe@company.com/docs.",
+                rawTranscript: urlUserinfoTr,
+                candidates: LocalCleanupSpanRetriever.retrieveCandidates(vocabulary: vocab, transcript: urlUserinfoTr)
+            ) == "Email Mike Wehbe or open https://mikewebe@company.com/docs."
+        )
+        let mastodonTr = "Follow @Webby@mastodon.social and email Webby at icloud dot com."
+        #expect(
+            LocalCleanupSpanRetriever.postDecodeSpellSnap(
+                output: "Follow @webe@mastodon.social and email webe@icloud.com.",
+                rawTranscript: mastodonTr,
+                candidates: LocalCleanupSpanRetriever.retrieveCandidates(vocabulary: vocab, transcript: mastodonTr)
+            ) == "Follow @webe@mastodon.social and email wehbe@icloud.com."
+        )
+
+        // (h) Case A ambiguity (Tober vs Tobor) never falls through into Case B (Barr), and
+        //     `sara+sarh@company.com` stays untouched despite `sara` already appearing in local.
+        let ambigVocab: [String: String] = [
+            "Tober": "friend one",
+            "Tobor": "friend two",
+            "Barr": "my attorney",
+        ]
+        let ambigTr = "Tell Barr to email Tober at company dot com."
+        #expect(
+            LocalCleanupSpanRetriever.postDecodeSpellSnap(
+                output: "Tell Barr to email tobar@company.com.",
+                rawTranscript: ambigTr,
+                candidates: LocalCleanupSpanRetriever.retrieveCandidates(vocabulary: ambigVocab, transcript: ambigTr)
+            ) == "Tell Barr to email tobar@company.com."
+        )
+        #expect(
+            LocalCleanupSpanRetriever.postDecodeSpellSnap(
+                output: "Email sara+sarh@company.com.",
+                rawTranscript: saraTr,
+                candidates: saraCands
+            ) == "Email sara+sarh@company.com."
+        )
+
+        // (i) Substring overlap inside another name ("mikhailkaih" contains "khai" inside "mikhail")
+        //     still snaps cleanly, plus `+tag` addressing, case preservation, domain immutability,
+        //     multiple emails in one utterance, and Turkish İ prefix safety.
+        let mikhailTr = "Email Mikhail Kai at company dot com."
+        #expect(
+            LocalCleanupSpanRetriever.postDecodeSpellSnap(
+                output: "Email mikhailkaih@company.com.",
+                rawTranscript: mikhailTr,
+                candidates: LocalCleanupSpanRetriever.retrieveCandidates(vocabulary: vocab, transcript: mikhailTr)
+            ) == "Email mikhailkhai@company.com."
+        )
+        #expect(
+            LocalCleanupSpanRetriever.postDecodeSpellSnap(
+                output: "astridwebe+work@icloud.com",
+                rawTranscript: astridTr,
+                candidates: astridCands
+            ) == "astridwehbe+work@icloud.com"
+        )
+        #expect(
+            LocalCleanupSpanRetriever.postDecodeSpellSnap(
+                output: "AstridWebe@icloud.com",
+                rawTranscript: astridTr,
+                candidates: astridCands
+            ) == "AstridWehbe@icloud.com"
+        )
+        #expect(
+            LocalCleanupSpanRetriever.postDecodeSpellSnap(
+                output: "ASTRIDWEBE@ICLOUD.COM",
+                rawTranscript: astridTr,
+                candidates: astridCands
+            ) == "ASTRIDWEHBE@ICLOUD.COM"
+        )
+        #expect(
+            LocalCleanupSpanRetriever.postDecodeSpellSnap(
+                output: "Email info@webe.com.",
+                rawTranscript: singleTr,
+                candidates: singleCands
+            ) == "Email info@webe.com."
+        )
+        let multiTr = "Email Astrid Webby at iCloud dot com or Mike Webby at company dot com."
+        #expect(
+            LocalCleanupSpanRetriever.postDecodeSpellSnap(
+                output: "Email astridwebe@icloud.com or mikewebe@company.com.",
+                rawTranscript: multiTr,
+                candidates: LocalCleanupSpanRetriever.retrieveCandidates(vocabulary: vocab, transcript: multiTr)
+            ) == "Email astridwehbe@icloud.com or mikewehbe@company.com."
+        )
+        let turkishTr = "İstanbul Astrid Webby at iCloud dot com."
+        #expect(
+            LocalCleanupSpanRetriever.postDecodeSpellSnap(
+                output: "İstanbul astridwebe@icloud.com.",
+                rawTranscript: turkishTr,
+                candidates: LocalCleanupSpanRetriever.retrieveCandidates(vocabulary: vocab, transcript: turkishTr)
+            ) == "İstanbul astridwehbe@icloud.com."
+        )
     }
 
     @Test("Retriever handles case-expanding Unicode, URL schemes, slash acronyms, and curly apostrophes")

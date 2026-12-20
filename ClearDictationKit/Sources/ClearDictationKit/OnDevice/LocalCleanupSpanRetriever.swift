@@ -753,13 +753,23 @@ public enum LocalCleanupSpanRetriever {
         let tPK2: String
         let tSorted: [Character]
         let tFirstLower: Character?
+        let spanRanges: [(start: Int, end: Int)]
+        let adjacentAnchors: [String]
     }
+
+    private static let emailSyntaxStopwords: Set<String> = [
+        "dot", "com", "net", "org", "edu", "gov", "io", "ai", "co", "me", "app", "dev", "law",
+        "tech", "xyz", "health", "gmail", "icloud", "outlook", "yahoo", "fastmail", "proton",
+        "protonmail", "hotmail", "slash", "dash", "hyphen", "underscore", "and", "or", "with",
+        "but", "that", "this", "then", "into", "onto", "over", "under", "about", "after",
+        "before", "email", "mail",
+    ]
 
     /// Snaps silent-letter / transposition near-misses of retrieved dictionary names inside
     /// newly composed email local-parts (e.g. `astridwebe@icloud.com` -> `astridwehbe@icloud.com`,
     /// `astrid.webe@icloud.com` -> `astrid.wehbe@icloud.com`, `mikewebe@company.com` ->
     /// `mikewehbe@company.com`) while never modifying saved emails, untouched transcript words,
-    /// ambiguous competing spellings, or domains.
+    /// non-ASCII local-parts, URLs/handles, ambiguous competing spellings, or domains.
     private static func snapComposedEmailLocalParts(
         in output: String,
         rawTranscript: String,
@@ -773,78 +783,191 @@ public enum LocalCleanupSpanRetriever {
             || hasRegexMatch(composedEmailCueRegex, in: foldedRaw)
         guard rawHasEmailCue else { return output }
 
-        var seenTerms = Set<String>()
-        var nameCands: [EmailNameSnapCandidate] = []
+        // Build an ASCII-folded untouched-word set from `foldedRaw` containing both collapsed
+        // alphanumeric tokens (`María` -> `maria`, `O'Neil` -> `oneil`) and pure ASCII letter runs
+        // (`marc2026` -> `marc`, `webe23` -> `webe`) so verbatim words are never rewritten.
+        var untouchedRawAlpha = Set<String>()
+        for w in rawWordsLower {
+            let folded = LocalCleanupPromptBuilder.foldASCII(w)
+            let cleaned = cleanAlnum(folded)
+            if !cleaned.isEmpty {
+                untouchedRawAlpha.insert(cleaned)
+            }
+        }
+        let nsFoldedRaw = foldedRaw as NSString
+        let fullFoldedRange = NSRange(location: 0, length: nsFoldedRaw.length)
+        for m in emailLocalTokenRegex.matches(in: foldedRaw, range: fullFoldedRange) {
+            let cleaned = cleanAlnum(nsFoldedRaw.substring(with: m.range))
+            if !cleaned.isEmpty {
+                untouchedRawAlpha.insert(cleaned)
+            }
+        }
+        for m in emailAlphaRunRegex.matches(in: foldedRaw, range: fullFoldedRange) {
+            let run = nsFoldedRaw.substring(with: m.range).lowercased()
+            if !run.isEmpty {
+                untouchedRawAlpha.insert(run)
+            }
+        }
+
+        // Collect eligible alphabetic name candidates (excluding emails, URLs/domains, multi-word
+        // terms, symbol acronyms, and short <4-letter names), grouping multiple spans per term.
+        // Also remember each candidate's single-word spoken span text (`spanCleans`) because
+        // `retrieveCandidates` deduplicates repeated `(span, term)` occurrences in one utterance
+        // (e.g. "Astrid Webby ... or Mike Webby ...").
+        var spansByTerm: [String: (term: String, spans: [(start: Int, end: Int)], spanCleans: Set<String>)] = [:]
+        var termOrder: [String] = []
         for c in candidates {
             let term = c.term
             guard !term.contains("@"),
                   !term.contains("/"),
+                  !term.contains("."),
                   !term.contains(" "),
                   !term.contains("#"),
                   !term.contains("&"),
                   !term.contains("("),
-                  !term.contains(")") else { continue }
+                  !term.contains(")"),
+                  !Self.isURLTerm(term, useG2P: true) else { continue }
             let tClean = cleanAlnum(term)
-            guard tClean.count >= 4,
-                  isASCIIAlpha(tClean),
-                  seenTerms.insert(tClean).inserted else { continue }
-            nameCands.append(EmailNameSnapCandidate(
-                tClean: tClean,
-                tPK1: LocalCleanupPromptBuilder.phoneticKey(term),
-                tPK2: secondaryPhoneticKey(term),
-                tSorted: tClean.sorted(),
-                tFirstLower: tClean.first
-            ))
+            guard tClean.count >= 4, isASCIIAlpha(tClean) else { continue }
+            let spanClean = c.span.contains(" ") ? "" : cleanAlnum(c.span)
+            if spansByTerm[tClean] == nil {
+                var cleans = Set<String>()
+                if !spanClean.isEmpty { cleans.insert(spanClean) }
+                spansByTerm[tClean] = (term, [(c.spanStart, c.spanEnd)], cleans)
+                termOrder.append(tClean)
+            } else {
+                spansByTerm[tClean]?.spans.append((c.spanStart, c.spanEnd))
+                if !spanClean.isEmpty { spansByTerm[tClean]?.spanCleans.insert(spanClean) }
+            }
         }
-        guard !nameCands.isEmpty else { return output }
+        guard !termOrder.isEmpty else { return output }
 
-        // Build allowed adjacent anchors for glued local-parts (e.g. "astrid" or "mike" in
-        // "astridwebe" / "mikewebe"): retrieved candidate names + >=2-letter spoken words +
-        // 1-letter initials immediately adjacent to a retrieved candidate span in rawTranscript.
-        var anchorSet = Set<String>()
-        for c in candidates {
-            let tc = cleanAlnum(c.term)
-            if tc.count >= 2, isASCIIAlpha(tc) {
-                anchorSet.insert(tc)
-            }
-        }
-        for w in rawWordsLower {
-            let wc = cleanAlnum(w)
-            if wc.count >= 2, isASCIIAlpha(wc) {
-                anchorSet.insert(wc)
-            }
-        }
+        // Tokenize rawTranscript once to derive strictly candidate-scoped adjacent anchors
+        // (words immediately next to a candidate's spoken span without crossing clause/sentence
+        // punctuation, and never function/email-syntax stopwords).
         let nsRaw = rawTranscript as NSString
         let rawTokMatches = wordSpanRegex.matches(
             in: rawTranscript,
             range: NSRange(location: 0, length: nsRaw.length)
         )
-        for idx in rawTokMatches.indices {
-            let r = rawTokMatches[idx].range
-            let tokClean = cleanAlnum(nsRaw.substring(with: r))
-            guard tokClean.count == 1, isASCIIAlpha(tokClean) else { continue }
-            let adjacentIndices = [idx - 1, idx + 1].filter { rawTokMatches.indices.contains($0) }
-            let touchesCandidate = adjacentIndices.contains { adjIdx in
-                let adj = rawTokMatches[adjIdx].range
-                let aStart = adj.location
-                let aEnd = adj.location + adj.length
-                return candidates.contains { !(aEnd <= $0.spanStart || aStart >= $0.spanEnd) }
+        struct RawTok {
+            let start: Int
+            let end: Int
+            let raw: String
+            let clean: String
+        }
+        let rawToks: [RawTok] = rawTokMatches.map { m in
+            let raw = nsRaw.substring(with: m.range)
+            return RawTok(
+                start: m.range.location,
+                end: m.range.location + m.range.length,
+                raw: raw,
+                clean: cleanAlnum(raw)
+            )
+        }
+
+        func isCleanAdjacencyGap(between left: RawTok, and right: RawTok) -> Bool {
+            guard right.start >= left.end else { return false }
+            let gap = nsRaw.substring(with: NSRange(location: left.end, length: right.start - left.end))
+            // Disallow clause/sentence punctuation between adjacent name parts.
+            if gap.contains(where: { ",;:?!\n\r".contains($0) }) {
+                return false
             }
-            if touchesCandidate {
-                anchorSet.insert(tokClean)
+            if gap.contains(".") {
+                // Allow a period only immediately after a single-letter initial (e.g. "J. Webby").
+                return left.clean.count == 1 && gap.trimmingCharacters(in: .whitespaces) == "."
+            }
+            return true
+        }
+
+        // Also map overlapping clean candidate terms for adjacent tokens (e.g. "Connor" -> "conor").
+        var cleanCandTermByTokenIdx: [Int: [String]] = [:]
+        for c in candidates {
+            let term = c.term
+            guard !term.contains("@"),
+                  !term.contains("/"),
+                  !term.contains("."),
+                  !term.contains(" "),
+                  !term.contains("#"),
+                  !term.contains("&"),
+                  !term.contains("("),
+                  !term.contains(")"),
+                  !Self.isURLTerm(term, useG2P: true) else { continue }
+            let tc = cleanAlnum(term)
+            guard tc.count >= 2, isASCIIAlpha(tc) else { continue }
+            let spanClean = c.span.contains(" ") ? "" : cleanAlnum(c.span)
+            for idx in rawToks.indices {
+                let tok = rawToks[idx]
+                if !(tok.end <= c.spanStart || tok.start >= c.spanEnd)
+                    || (!spanClean.isEmpty && tok.clean == spanClean) {
+                    cleanCandTermByTokenIdx[idx, default: []].append(tc)
+                }
             }
         }
-        let anchors = anchorSet.sorted { lhs, rhs in
-            if lhs.count != rhs.count { return lhs.count > rhs.count }
-            return lhs < rhs
+
+        let nameCands: [EmailNameSnapCandidate] = termOrder.compactMap { tClean in
+            guard let entry = spansByTerm[tClean] else { return nil }
+            var anchorSet = Set<String>()
+            for idx in rawToks.indices {
+                let tok = rawToks[idx]
+                let overlapsCand = entry.spans.contains { !(tok.end <= $0.start || tok.start >= $0.end) }
+                    || entry.spanCleans.contains(tok.clean)
+                guard overlapsCand else { continue }
+                for adjIdx in [idx - 1, idx + 1] where rawToks.indices.contains(adjIdx) {
+                    let adj = rawToks[adjIdx]
+                    // Skip tokens that are part of the same candidate span.
+                    if entry.spans.contains(where: { !(adj.end <= $0.start || adj.start >= $0.end) })
+                        || entry.spanCleans.contains(adj.clean) {
+                        continue
+                    }
+                    let left = adjIdx < idx ? adj : tok
+                    let right = adjIdx < idx ? tok : adj
+                    guard isCleanAdjacencyGap(between: left, and: right) else { continue }
+
+                    let adjClean = adj.clean
+                    if adjClean.count == 1 && isASCIIAlpha(adjClean) {
+                        // For 1-letter pronouns/articles ("a", "i"), require an explicit initial
+                        // period ("A. Webby", "I. Webby") to avoid prose words leaking as anchors.
+                        let gap = nsRaw.substring(with: NSRange(location: left.end, length: right.start - left.end))
+                        let hasInitialDot = adjIdx < idx && gap.trimmingCharacters(in: .whitespaces) == "."
+                        if (adjClean != "a" && adjClean != "i") || hasInitialDot {
+                            anchorSet.insert(adjClean)
+                        }
+                    } else if adjClean.count >= 2
+                        && isASCIIAlpha(adjClean)
+                        && !emailLeadStopwords.contains(adjClean)
+                        && !emailSyntaxStopwords.contains(adjClean) {
+                        anchorSet.insert(adjClean)
+                    }
+                    // If the adjacent token itself resolved to a clean dictionary name (e.g.
+                    // "Connor" -> "Conor"), allow its dictionary spelling as an anchor too.
+                    for mapped in cleanCandTermByTokenIdx[adjIdx] ?? [] where mapped != tClean {
+                        anchorSet.insert(mapped)
+                    }
+                }
+            }
+            let sortedAnchors = anchorSet.sorted { lhs, rhs in
+                if lhs.count != rhs.count { return lhs.count > rhs.count }
+                return lhs < rhs
+            }
+            return EmailNameSnapCandidate(
+                tClean: tClean,
+                tPK1: LocalCleanupPromptBuilder.phoneticKey(entry.term),
+                tPK2: secondaryPhoneticKey(entry.term),
+                tSorted: tClean.sorted(),
+                tFirstLower: tClean.first,
+                spanRanges: entry.spans,
+                adjacentAnchors: sortedAnchors
+            )
         }
+        guard !nameCands.isEmpty else { return output }
 
         let candTermsLowerExact = Set(candTermsExact.map { $0.lowercased() })
         let rawLower = rawTranscript.lowercased()
 
         func isNearMiss(_ segLow: String, of cand: EmailNameSnapCandidate) -> Bool {
             guard segLow != cand.tClean,
-                  !rawWordsLower.contains(segLow),
+                  !untouchedRawAlpha.contains(segLow),
                   segLow.count >= 3,
                   abs(segLow.count - cand.tClean.count) <= 2,
                   isASCIIAlpha(segLow) else {
@@ -871,69 +994,77 @@ public enum LocalCleanupSpanRetriever {
             return lowerReplacement
         }
 
-        func snapAlphaRun(_ run: String, localLow: String) -> String {
+        func snapAlphaRun(_ run: String, exactRunsLower: Set<String>) -> String {
             let runLow = run.lowercased()
-            // Never alter a run that already matches a retrieved candidate exactly.
-            if nameCands.contains(where: { $0.tClean == runLow }) {
+            // Never alter a run that already matches a retrieved candidate or verbatim transcript word.
+            if nameCands.contains(where: { $0.tClean == runLow }) || untouchedRawAlpha.contains(runLow) {
                 return run
             }
 
-            // Case A: whole alphabetic run is a near-miss of a single unambiguous candidate.
-            let directMatches = nameCands.filter { cand in
-                !localLow.contains(cand.tClean) && isNearMiss(runLow, of: cand)
+            // Case A: whole alphabetic run is a near-miss. Count across ALL candidates first so
+            // competing spellings (e.g. Sara vs Sarah) never get filtered into false uniqueness.
+            let directMatches = nameCands.filter { isNearMiss(runLow, of: $0) }
+            if directMatches.count > 1 {
+                return run
             }
-            if directMatches.count == 1, let target = directMatches.first {
+            if let target = directMatches.first {
+                guard !exactRunsLower.contains(target.tClean) else { return run }
                 return matchCase(target.tClean, like: run)
             }
 
-            // Case B: glued `anchor + nearMiss` or `nearMiss + anchor` inside the alphabetic run.
-            guard !rawWordsLower.contains(runLow) else { return run }
-            // Skip if already composed of an exact anchor + exact candidate (e.g. `astridsara`).
-            for anchor in anchors {
-                if runLow.hasPrefix(anchor) {
-                    let rem = String(runLow.dropFirst(anchor.count))
-                    if nameCands.contains(where: { $0.tClean == rem }) {
-                        return run
-                    }
-                }
-                if runLow.hasSuffix(anchor) {
-                    let rem = String(runLow.dropLast(anchor.count))
-                    if nameCands.contains(where: { $0.tClean == rem }) {
+            // Case B: glued `anchor + nearMiss` or `nearMiss + anchor` using ONLY anchors
+            // adjacent to each candidate's spoken span in rawTranscript.
+            // First bail if the run already contains an exact `anchor + candidate` composition.
+            for cand in nameCands {
+                for anchor in cand.adjacentAnchors {
+                    if runLow == anchor + cand.tClean || runLow == cand.tClean + anchor {
                         return run
                     }
                 }
             }
 
-            for anchor in anchors {
-                if runLow.hasPrefix(anchor) {
-                    let remLow = String(runLow.dropFirst(anchor.count))
-                    if remLow.count >= 3 {
-                        let hits = nameCands.filter { cand in
-                            cand.tClean != anchor && !localLow.contains(cand.tClean) && isNearMiss(remLow, of: cand)
-                        }
-                        if hits.count == 1, let target = hits.first {
-                            let prefixOrig = String(run.prefix(anchor.count))
-                            let suffixOrig = String(run.dropFirst(anchor.count))
-                            return prefixOrig + matchCase(target.tClean, like: suffixOrig)
+            var proposed = Set<String>()
+            var sawAmbiguity = false
+            for cand in nameCands {
+                for anchor in cand.adjacentAnchors {
+                    if runLow.hasPrefix(anchor) {
+                        let remLow = String(runLow.dropFirst(anchor.count))
+                        if remLow.count >= 3, isNearMiss(remLow, of: cand) {
+                            // Check if any OTHER candidate is also an exact/near-miss for `remLow`.
+                            let competing = nameCands.contains { other in
+                                other.tClean != cand.tClean && (other.tClean == remLow || isNearMiss(remLow, of: other))
+                            }
+                            if competing {
+                                sawAmbiguity = true
+                            } else if !exactRunsLower.contains(cand.tClean) {
+                                let prefixOrig = String(run.prefix(anchor.count))
+                                let suffixOrig = String(run.dropFirst(anchor.count))
+                                proposed.insert(prefixOrig + matchCase(cand.tClean, like: suffixOrig))
+                            }
                         }
                     }
-                }
-                if runLow.hasSuffix(anchor) {
-                    let remLow = String(runLow.dropLast(anchor.count))
-                    if remLow.count >= 3 {
-                        let hits = nameCands.filter { cand in
-                            cand.tClean != anchor && !localLow.contains(cand.tClean) && isNearMiss(remLow, of: cand)
-                        }
-                        if hits.count == 1, let target = hits.first {
-                            let prefixOrig = String(run.dropLast(anchor.count))
-                            let suffixOrig = String(run.suffix(anchor.count))
-                            return matchCase(target.tClean, like: prefixOrig) + suffixOrig
+                    if runLow.hasSuffix(anchor) {
+                        let remLow = String(runLow.dropLast(anchor.count))
+                        if remLow.count >= 3, isNearMiss(remLow, of: cand) {
+                            let competing = nameCands.contains { other in
+                                other.tClean != cand.tClean && (other.tClean == remLow || isNearMiss(remLow, of: other))
+                            }
+                            if competing {
+                                sawAmbiguity = true
+                            } else if !exactRunsLower.contains(cand.tClean) {
+                                let prefixOrig = String(run.dropLast(anchor.count))
+                                let suffixOrig = String(run.suffix(anchor.count))
+                                proposed.insert(matchCase(cand.tClean, like: prefixOrig) + suffixOrig)
+                            }
                         }
                     }
                 }
             }
 
-            return run
+            guard !sawAmbiguity, proposed.count == 1, let winner = proposed.first else {
+                return run
+            }
+            return winner
         }
 
         let nsOut = output as NSString
@@ -943,9 +1074,38 @@ public enum LocalCleanupSpanRetriever {
         )
         guard !emailMatches.isEmpty else { return output }
 
+        func isStandaloneEmailMatch(_ range: NSRange) -> Bool {
+            guard let swiftRange = Range(range, in: output) else { return false }
+            // Reject matches glued to a preceding Unicode letter (e.g. `césar@company.com`),
+            // `@` (e.g. `@webe@mastodon.social`), `/` or `:` (URL userinfo).
+            if swiftRange.lowerBound > output.startIndex {
+                let prevChar = output[output.index(before: swiftRange.lowerBound)]
+                if prevChar.isLetter || prevChar.isNumber || "@/:_%+-".contains(prevChar) {
+                    return false
+                }
+            }
+            // Reject URLs containing `://` or a path `/...` in the same whitespace token.
+            var tokStart = swiftRange.lowerBound
+            while tokStart > output.startIndex {
+                let before = output.index(before: tokStart)
+                if output[before].isWhitespace { break }
+                tokStart = before
+            }
+            var tokEnd = swiftRange.upperBound
+            while tokEnd < output.endIndex && !output[tokEnd].isWhitespace {
+                tokEnd = output.index(after: tokEnd)
+            }
+            let token = output[tokStart..<tokEnd]
+            if token.contains("://") || token.contains("/") {
+                return false
+            }
+            return true
+        }
+
         let mutable = NSMutableString(string: output)
         var changed = false
         for m in emailMatches.reversed() {
+            guard isStandaloneEmailMatch(m.range) else { continue }
             let email = nsOut.substring(with: m.range)
             let emailLow = email.lowercased()
             if candTermsLowerExact.contains(emailLow) || rawLower.contains(emailLow) {
@@ -954,7 +1114,6 @@ public enum LocalCleanupSpanRetriever {
             guard let atIdx = email.firstIndex(of: "@") else { continue }
             let local = String(email[..<atIdx])
             let domain = String(email[atIdx...])
-            let localLow = local.lowercased()
 
             let nsLocal = local as NSString
             let runMatches = emailAlphaRunRegex.matches(
@@ -962,11 +1121,12 @@ public enum LocalCleanupSpanRetriever {
                 range: NSRange(location: 0, length: nsLocal.length)
             )
             guard !runMatches.isEmpty else { continue }
+            let exactRunsLower = Set(runMatches.map { nsLocal.substring(with: $0.range).lowercased() })
             let mutableLocal = NSMutableString(string: local)
             var localChanged = false
             for rm in runMatches.reversed() {
                 let run = nsLocal.substring(with: rm.range)
-                let snapped = snapAlphaRun(run, localLow: localLow)
+                let snapped = snapAlphaRun(run, exactRunsLower: exactRunsLower)
                 if snapped != run {
                     mutableLocal.replaceCharacters(in: rm.range, with: snapped)
                     localChanged = true
