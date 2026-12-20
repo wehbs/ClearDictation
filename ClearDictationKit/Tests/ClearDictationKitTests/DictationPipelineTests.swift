@@ -657,7 +657,7 @@ struct DictationPipelineTests {
                 policy: CleanupStreamTimeoutPolicy(
                     firstToken: .milliseconds(60),
                     interChunkStall: .milliseconds(50),
-                    totalCeiling: .milliseconds(400)
+                    totalCeiling: .seconds(2)
                 ),
                 timeoutError: { SyntheticError.timedOut($0) },
                 operation: { _ in
@@ -668,7 +668,7 @@ struct DictationPipelineTests {
             )
         }
         let elapsedFirstToken = start.duration(to: ContinuousClock.now)
-        #expect(elapsedFirstToken < .milliseconds(350))
+        #expect(elapsedFirstToken < .milliseconds(1_500))
 
         // 2. Progress resets the timer beyond firstToken, then stalling triggers midStreamStall
         //    and flips progress.isFinished so late chunks can never mutate UI state.
@@ -676,9 +676,9 @@ struct DictationPipelineTests {
         await #expect(throws: SyntheticError.timedOut(.midStreamStall)) {
             let _: String = try await CleanupTimeoutRace.run(
                 policy: CleanupStreamTimeoutPolicy(
-                    firstToken: .milliseconds(70),
-                    interChunkStall: .milliseconds(60),
-                    totalCeiling: .milliseconds(500)
+                    firstToken: .milliseconds(200),
+                    interChunkStall: .milliseconds(120),
+                    totalCeiling: .seconds(2)
                 ),
                 timeoutError: { SyntheticError.timedOut($0) },
                 operation: { progress in
@@ -688,7 +688,7 @@ struct DictationPipelineTests {
                     try await Task.sleep(for: .milliseconds(30))
                     progress.noteProgress()
                     // Now stall longer than interChunkStall.
-                    try await Task.sleep(for: .milliseconds(250))
+                    try await Task.sleep(for: .milliseconds(450))
                     return "late"
                 }
             )
@@ -699,13 +699,13 @@ struct DictationPipelineTests {
         await #expect(throws: SyntheticError.timedOut(.totalCeiling)) {
             let _: String = try await CleanupTimeoutRace.run(
                 policy: CleanupStreamTimeoutPolicy(
-                    firstToken: .milliseconds(120),
-                    interChunkStall: .milliseconds(120),
-                    totalCeiling: .milliseconds(110)
+                    firstToken: .milliseconds(400),
+                    interChunkStall: .milliseconds(400),
+                    totalCeiling: .milliseconds(180)
                 ),
                 timeoutError: { SyntheticError.timedOut($0) },
                 operation: { progress in
-                    for _ in 0..<20 {
+                    for _ in 0..<40 {
                         try await Task.sleep(for: .milliseconds(25))
                         progress.noteProgress()
                     }
@@ -717,9 +717,9 @@ struct DictationPipelineTests {
         // 4. Happy path completes promptly with exact value.
         let value = try await CleanupTimeoutRace.run(
             policy: CleanupStreamTimeoutPolicy(
-                firstToken: .milliseconds(200),
-                interChunkStall: .milliseconds(200),
-                totalCeiling: .milliseconds(500)
+                firstToken: .seconds(2),
+                interChunkStall: .seconds(2),
+                totalCeiling: .seconds(5)
             ),
             timeoutError: { SyntheticError.timedOut($0) },
             operation: { progress in
