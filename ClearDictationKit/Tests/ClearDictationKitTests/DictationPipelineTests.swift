@@ -2271,4 +2271,269 @@ struct DictationPipelineTests {
         #expect(retry == "Succeeded after cancellation")
         #expect(serverCalls.withLock { $0 } == 2)
     }
+
+    // MARK: - Consistent Post-Decode Snippet Fallback
+
+    @Test(
+        "Text-cleanup AI providers consistently expand unexpanded snippets post-decode without cascading or breaking self-corrections",
+        arguments: [
+            CleanupProvider.applePrivateCloud,
+            .appleIntelligence,
+            .chatGPT,
+            .openAIFast,
+            .localCleanup,
+        ]
+    )
+    func textProvidersPostDecodeSnippetFallback(provider: CleanupProvider) async throws {
+        let wavURL = try makeAudibleWAV(name: "snippet-\(provider.rawValue)")
+        defer { try? FileManager.default.removeItem(at: wavURL) }
+
+        var config = DictationConfig.default
+        config.provider = provider
+        config.language = "en"
+        config.snippets = [
+            DictationSnippet(trigger: "dinner spot", expansion: "Carbone, 181 Thompson St"),
+            DictationSnippet(trigger: "office wifi", expansion: "VeltrixGuest / Pass: Clear2026!"),
+            DictationSnippet(trigger: "cal link", expansion: "https://cal.com/shamir"),
+            DictationSnippet(trigger: "self contained", expansion: "Self Contained: Ready"),
+            DictationSnippet(trigger: "my info", expansion: "contact work email"),
+            DictationSnippet(trigger: "work email", expansion: "boss@example.com"),
+        ]
+
+        let pipeline = DictationPipeline()
+
+        func runTextProvider(raw: String, modelOutput: String) async throws -> DictationResult {
+            try await pipeline.run(
+                wavURL: wavURL,
+                config: config,
+                localTranscriber: { _, _ in raw },
+                localCleaner: { _, _ in modelOutput },
+                localCleanupCleaner: { _, _ in modelOutput },
+                privateCloudCleaner: { _, _ in modelOutput },
+                openAICleaner: { _, _ in (text: modelOutput, cachedTokens: 1024) }
+            )
+        }
+
+        // 1. Unexpanded snippet trigger is deterministically expanded post-decode.
+        let unexpanded = try await runTextProvider(
+            raw: "meet me at dinner spot around 7",
+            modelOutput: "Meet me at dinner spot around 7."
+        )
+        #expect(unexpanded.cleanedText == "Meet me at Carbone, 181 Thompson St around 7.")
+        #expect(unexpanded.cleanupOutcome == .cleaned)
+
+        // 2. Hyphen/casing differences ("office Wi-Fi" matching saved "office wifi") expand cleanly.
+        let hyphenated = try await runTextProvider(
+            raw: "here's the office wi-fi for when you arrive",
+            modelOutput: "Here's the office Wi-Fi for when you arrive."
+        )
+        #expect(hyphenated.cleanedText == "Here's the VeltrixGuest / Pass: Clear2026! for when you arrive.")
+
+        // 3. Self-correction cancelling the trigger: model omitted it -> post-pass must NOT re-insert it.
+        let cancelled = try await runTextProvider(
+            raw: "drop my cal link wait scratch that just email me",
+            modelOutput: "Just email me."
+        )
+        #expect(cancelled.cleanedText == "Just email me.")
+
+        // 4. Already-expanded snippet (even when expansion contains its own trigger) must NOT double-expand.
+        let alreadyExpanded = try await runTextProvider(
+            raw: "share self contained with the team",
+            modelOutput: "Share Self Contained: Ready with the team."
+        )
+        #expect(alreadyExpanded.cleanedText == "Share Self Contained: Ready with the team.")
+
+        // 5. Non-cascading: expanding "my info" -> "contact work email" must NOT trigger "work email".
+        let unexpandedCascade = try await runTextProvider(
+            raw: "please share my info with the vendor",
+            modelOutput: "Please share my info with the vendor."
+        )
+        #expect(unexpandedCascade.cleanedText == "Please share contact work email with the vendor.")
+
+        // 6. When the model already expanded "my info", post-pass scoped by rawTranscript must NOT cascade.
+        let alreadyExpandedCascade = try await runTextProvider(
+            raw: "please share my info with the vendor",
+            modelOutput: "Please share contact work email with the vendor."
+        )
+        #expect(alreadyExpandedCascade.cleanedText == "Please share contact work email with the vendor.")
+    }
+
+    @Test("Cloud on-device fallbacks (Apple On-Device and Clear Local) apply post-decode snippet fallback while raw fallback stays untouched")
+    func cloudOnDeviceFallbackSnippetConsistency() async throws {
+        let wavURL = try makeAudibleWAV(name: "snippet-fallback")
+        defer { try? FileManager.default.removeItem(at: wavURL) }
+
+        var config = DictationConfig.default
+        config.provider = .openAIFast
+        config.language = "en"
+        config.fallbackToAppleOnDeviceCleanup = true
+        config.snippets = [
+            DictationSnippet(trigger: "dinner spot", expansion: "Carbone, 181 Thompson St"),
+            DictationSnippet(trigger: "office wifi", expansion: "VeltrixGuest / Pass: Clear2026!"),
+        ]
+
+        let pipeline = DictationPipeline()
+
+        // 1. Cloud offline -> Apple On-Device fallback expands unexpanded snippet trigger.
+        let appleFallback = try await pipeline.run(
+            wavURL: wavURL,
+            config: config,
+            localTranscriber: { _, _ in "meet me at dinner spot around 7" },
+            localCleaner: { _, _ in "Meet me at dinner spot around 7." },
+            openAICleaner: { _, _ in throw OpenAIClientError.offline }
+        )
+        #expect(appleFallback.cleanupOutcome == .onDeviceFallback)
+        #expect(appleFallback.fallbackProvider == .appleIntelligence)
+        #expect(appleFallback.cleanedText == "Meet me at Carbone, 181 Thompson St around 7.")
+
+        // 2. Cloud offline -> Clear Local fallback expands unexpanded snippet trigger.
+        let clearLocalFallback = try await pipeline.run(
+            wavURL: wavURL,
+            config: config,
+            localTranscriber: { _, _ in "here is the office wi-fi" },
+            localCleanupCleaner: { _, _ in "Here is the office Wi-Fi." },
+            openAICleaner: { _, _ in throw OpenAIClientError.offline }
+        )
+        #expect(clearLocalFallback.cleanupOutcome == .onDeviceFallback)
+        #expect(clearLocalFallback.fallbackProvider == .localCleanup)
+        #expect(clearLocalFallback.cleanedText == "Here is the VeltrixGuest / Pass: Clear2026!.")
+
+        // 3. PCC guardrail refusal -> Apple On-Device fallback expands unexpanded snippet trigger.
+        var pccConfig = config
+        pccConfig.provider = .applePrivateCloud
+        let pccGuardrailFallback = try await pipeline.run(
+            wavURL: wavURL,
+            config: pccConfig,
+            localTranscriber: { _, _ in "meet me at dinner spot around 7" },
+            localCleaner: { _, _ in "Meet me at dinner spot around 7." },
+            privateCloudCleaner: { _, _ in
+                throw ApplePrivateCloudCleanupError.recoverableFallback(
+                    ApplePrivateCloudCleanupError.guardrailFallbackDescription
+                )
+            }
+        )
+        #expect(pccGuardrailFallback.cleanupOutcome == .onDeviceFallback)
+        #expect(pccGuardrailFallback.cleanedText == "Meet me at Carbone, 181 Thompson St around 7.")
+
+        // 4. Raw fallback (toggle OFF) leaves raw transcript untouched without expanding snippets.
+        var rawFallbackConfig = config
+        rawFallbackConfig.fallbackToAppleOnDeviceCleanup = false
+        let rawFallback = try await pipeline.run(
+            wavURL: wavURL,
+            config: rawFallbackConfig,
+            localTranscriber: { _, _ in "meet me at dinner spot around 7" },
+            openAICleaner: { _, _ in throw OpenAIClientError.offline }
+        )
+        #expect(rawFallback.cleanupOutcome == .rawFallback)
+        #expect(rawFallback.cleanedText == "meet me at dinner spot around 7")
+
+        // 5. Apple On-Device error -> raw fallback stays untouched.
+        var appleConfig = config
+        appleConfig.provider = .appleIntelligence
+        let appleRawFallback = try await pipeline.run(
+            wavURL: wavURL,
+            config: appleConfig,
+            localTranscriber: { _, _ in "meet me at dinner spot around 7" },
+            localCleaner: { _, _ in throw AppleOnDeviceCleanupError.recoverableFallback("Timed out.") }
+        )
+        #expect(appleRawFallback.cleanupOutcome == .rawFallback)
+        #expect(appleRawFallback.cleanedText == "meet me at dinner spot around 7")
+    }
+
+    @Test(
+        "Direct single-pass audio modes expand unexpanded snippets in a single non-cascading pass",
+        arguments: [CleanupProvider.openAIAudio, .geminiAudio]
+    )
+    func directAudioPostDecodeSnippetFallback(provider: CleanupProvider) async throws {
+        let wavURL = try makeAudibleWAV(name: "snippet-\(provider.rawValue)")
+        defer { try? FileManager.default.removeItem(at: wavURL) }
+
+        var config = DictationConfig.default
+        config.provider = provider
+        config.snippets = [
+            DictationSnippet(trigger: "dinner spot", expansion: "Carbone, 181 Thompson St"),
+            DictationSnippet(trigger: "my info", expansion: "contact work email"),
+            DictationSnippet(trigger: "work email", expansion: "boss@example.com"),
+            DictationSnippet(trigger: "office wifi", expansion: "Office Wi-Fi: Clear2026!"),
+        ]
+
+        let pipeline = DictationPipeline()
+
+        func runDirectAudio(modelOutput: String) async throws -> DictationResult {
+            try await pipeline.run(
+                wavURL: wavURL,
+                config: config,
+                openAIAudioTranscriber: { _, _ in (text: modelOutput, cachedTokens: 1200) },
+                geminiAudioTranscriber: { _, _ in (text: modelOutput, cachedTokens: 900) }
+            )
+        }
+
+        // 1. Unexpanded trigger expands cleanly.
+        let unexpanded = try await runDirectAudio(modelOutput: "Meet me at dinner spot around 7.")
+        #expect(unexpanded.cleanedText == "Meet me at Carbone, 181 Thompson St around 7.")
+        #expect(unexpanded.cleanupOutcome == .cleaned)
+
+        // 2. Single-pass non-cascading when model missed "my info" (must NOT cascade into "work email").
+        let noCascadeMissed = try await runDirectAudio(modelOutput: "Please share my info with them.")
+        #expect(noCascadeMissed.cleanedText == "Please share contact work email with them.")
+
+        // 3. Non-cascading when model already expanded "my info" -> "contact work email" (no rawTranscript).
+        let noCascadeAlreadyExpanded = try await runDirectAudio(modelOutput: "Please share contact work email with them.")
+        #expect(noCascadeAlreadyExpanded.cleanedText == "Please share contact work email with them.")
+
+        // 4. Already-expanded snippet containing its own trigger must NOT double-expand.
+        let alreadyExpanded = try await runDirectAudio(modelOutput: "Connect to Office Wi-Fi: Clear2026!.")
+        #expect(alreadyExpanded.cleanedText == "Connect to Office Wi-Fi: Clear2026!.")
+
+        // 5. Self-correction cancelling a trigger (model omitted trigger) does NOT re-insert it.
+        let cancelled = try await runDirectAudio(modelOutput: "Actually just call me later.")
+        #expect(cancelled.cleanedText == "Actually just call me later.")
+    }
+
+    @Test("Cleanup Off and Clear Local Spanish pass-through keep snippet triggers verbatim")
+    func cleanupOffAndSpanishBypassDoNotExpandSnippets() async throws {
+        let wavURL = try makeAudibleWAV(name: "snippet-off")
+        defer { try? FileManager.default.removeItem(at: wavURL) }
+
+        let pipeline = DictationPipeline()
+
+        // 1. CleanupProvider.off leaves transcript untouched in both run() and cleanupTranscript().
+        var offConfig = DictationConfig.default
+        offConfig.provider = .off
+        offConfig.snippets = [
+            DictationSnippet(trigger: "dinner spot", expansion: "Carbone, 181 Thompson St"),
+        ]
+        let offRun = try await pipeline.run(
+            wavURL: wavURL,
+            config: offConfig,
+            localTranscriber: { _, _ in "Meet me at dinner spot around 7." }
+        )
+        #expect(offRun.cleanupOutcome == .off)
+        #expect(offRun.cleanedText == "Meet me at dinner spot around 7.")
+
+        let offDirect = try await pipeline.cleanupTranscript("Meet me at dinner spot around 7.", config: offConfig)
+        #expect(offDirect.text == "Meet me at dinner spot around 7.")
+
+        // 2. Clear Local Spanish pass-through (`cleanupOutcome == .off`) leaves Spanish triggers untouched.
+        var spanishLocalConfig = DictationConfig.default
+        spanishLocalConfig.provider = .localCleanup
+        spanishLocalConfig.language = "es"
+        spanishLocalConfig.snippets = [
+            DictationSnippet(trigger: "mi correo", expansion: "shamir@example.com"),
+        ]
+        let spanishRun = try await pipeline.run(
+            wavURL: wavURL,
+            config: spanishLocalConfig,
+            localTranscriber: { _, _ in "Envíalo a mi correo por favor." },
+            localCleanupCleaner: { _, _ in
+                Issue.record("Spanish should bypass Clear Local")
+                return "SHOULD NOT RUN"
+            }
+        )
+        #expect(spanishRun.cleanupOutcome == .off)
+        #expect(spanishRun.cleanedText == "Envíalo a mi correo por favor.")
+
+        let spanishDirect = try await pipeline.cleanupTranscript("Envíalo a mi correo por favor.", config: spanishLocalConfig)
+        #expect(spanishDirect.text == "Envíalo a mi correo por favor.")
+    }
 }

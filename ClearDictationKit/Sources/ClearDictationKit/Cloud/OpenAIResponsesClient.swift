@@ -338,11 +338,14 @@ public enum OpenAIResponsesClient {
             stream: true
         )
         let extraSeconds = min(8.0, Double(rawTranscript.count) / 400.0)
+        let snippets = config.effectiveSnippets
         func runStream(bearer: String) async throws -> ResponseResult {
             try await streamResponses(
                 body: body,
                 bearer: bearer, plan: plan,
                 rawTranscriptForNormalization: rawTranscript,
+                rawTranscriptForSnippets: rawTranscript,
+                snippets: snippets,
                 cursorContext: cursorContext,
                 style: config.style,
                 firstTokenTimeout: .seconds(6.0 + min(3.0, extraSeconds / 2.0)),
@@ -394,6 +397,8 @@ public enum OpenAIResponsesClient {
             body: body,
             bearer: resolvedKey, plan: false,
             rawTranscriptForNormalization: "",
+            rawTranscriptForSnippets: nil,
+            snippets: config.effectiveSnippets,
             cursorContext: cursorContext,
             style: config.style,
             firstTokenTimeout: .seconds(12.0 + min(6.0, extraSeconds / 2.0)),
@@ -510,6 +515,8 @@ public enum OpenAIResponsesClient {
         bearer: String,
         plan: Bool,
         rawTranscriptForNormalization: String,
+        rawTranscriptForSnippets: String?,
+        snippets: [String: String],
         cursorContext: CursorContext?,
         style: DictationStyle,
         firstTokenTimeout: Duration,
@@ -615,7 +622,12 @@ public enum OpenAIResponsesClient {
                 cursorContext: cursorContext,
                 style: style
             )
-            return ResponseResult(text: normalized, cachedTokens: cachedTokens)
+            let expanded = LocalCleanupPromptBuilder.expandUnexpandedSnippets(
+                in: normalized,
+                snippets: snippets,
+                rawTranscript: rawTranscriptForSnippets
+            )
+            return ResponseResult(text: expanded, cachedTokens: cachedTokens)
         }
     }
 

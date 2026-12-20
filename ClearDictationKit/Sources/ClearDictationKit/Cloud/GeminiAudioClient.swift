@@ -235,6 +235,8 @@ public enum GeminiAudioClient {
             body: body,
             apiKey: resolvedKey,
             rawTranscriptForNormalization: "",
+            rawTranscriptForSnippets: nil,
+            snippets: config.effectiveSnippets,
             cursorContext: cursorContext,
             style: config.style,
             firstTokenTimeout: .seconds(12.0 + min(6.0, extraSeconds / 2.0)),
@@ -268,6 +270,8 @@ public enum GeminiAudioClient {
             body: body,
             apiKey: resolvedKey,
             rawTranscriptForNormalization: rawTranscript,
+            rawTranscriptForSnippets: rawTranscript,
+            snippets: config.effectiveSnippets,
             cursorContext: cursorContext,
             style: config.style,
             firstTokenTimeout: .seconds(8.0 + min(4.0, extraSeconds / 2.0)),
@@ -354,6 +358,8 @@ public enum GeminiAudioClient {
         body: Data,
         apiKey: String,
         rawTranscriptForNormalization: String,
+        rawTranscriptForSnippets: String?,
+        snippets: [String: String],
         cursorContext: CursorContext?,
         style: DictationStyle,
         firstTokenTimeout: Duration,
@@ -457,7 +463,12 @@ public enum GeminiAudioClient {
                 cursorContext: cursorContext,
                 style: style
             )
-            return ResponseResult(text: normalized, cachedTokens: cachedTokens)
+            let expanded = LocalCleanupPromptBuilder.expandUnexpandedSnippets(
+                in: normalized,
+                snippets: snippets,
+                rawTranscript: rawTranscriptForSnippets
+            )
+            return ResponseResult(text: expanded, cachedTokens: cachedTokens)
         }
     }
 

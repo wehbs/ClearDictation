@@ -1016,15 +1016,20 @@ public enum ApplePrivateCloudCleaner {
                             }
                         )
 
-                        let cleaned = ClearDictationConstants.normalizeAppleCleanupOutput(
+                        let normalized = ClearDictationConstants.normalizeAppleCleanupOutput(
                             rawContent,
                             rawTranscript: trimmed,
                             cursorContext: cursorContext,
                             style: config.style
                         )
-                        guard !cleaned.isEmpty else {
+                        guard !normalized.isEmpty else {
                             throw ApplePrivateCloudCleanupError.recoverableFallback("Private Cloud returned empty text.")
                         }
+                        let cleaned = LocalCleanupPromptBuilder.expandUnexpandedSnippets(
+                            in: normalized,
+                            snippets: config.effectiveSnippets,
+                            rawTranscript: trimmed
+                        )
                         return (text: cleaned, cachedTokens: cachedCount > 0 ? cachedCount : nil)
                     } catch is CancellationError {
                         throw CancellationError()

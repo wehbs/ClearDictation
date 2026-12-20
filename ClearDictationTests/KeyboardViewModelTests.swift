@@ -2259,6 +2259,96 @@ struct KeyboardViewModelTests {
         vm2.teardown()
         #expect(counter.vm2Clears == 1)
     }
+
+    @Test("StreamingInsertionSession reconciles streamed unexpanded snippet trigger to expanded final text")
+    func streamingReconciliationForPostDecodeSnippetExpansion() {
+        // 1. Mid-sentence expansion with leading smart spacing reconciles minimally without leaving stale trigger text.
+        let proxy = MockTextProxy()
+        proxy.documentContextBeforeInput = "Hey"
+        let session = KeyboardViewModel.StreamingInsertionSession()
+
+        session.applyPartial("Meet me at", to: proxy)
+        session.applyPartial("Meet me at dinner spot", to: proxy)
+        session.applyPartial("Meet me at dinner spot around 7.", to: proxy)
+        #expect(proxy.documentContextBeforeInput == "Hey Meet me at dinner spot around 7.")
+
+        let finalized = session.finalize(with: "Meet me at Carbone, 181 Thompson St around 7.", on: proxy)
+        #expect(session.didFailDivergentReconciliation == false)
+        #expect(finalized == " Meet me at Carbone, 181 Thompson St around 7.")
+        #expect(proxy.documentContextBeforeInput == "Hey Meet me at Carbone, 181 Thompson St around 7.")
+        #expect(proxy.deletedCount == "dinner spot around 7.".count)
+
+        // 2. Shorter expansion replaces longer trigger cleanly.
+        let shortProxy = MockTextProxy()
+        let shortSession = KeyboardViewModel.StreamingInsertionSession()
+        shortSession.applyPartial("Meet me at my spot.", to: shortProxy)
+        let shortFinal = shortSession.finalize(with: "Meet me at HQ.", on: shortProxy)
+        #expect(shortSession.didFailDivergentReconciliation == false)
+        #expect(shortFinal == "Meet me at HQ.")
+        #expect(shortProxy.documentContextBeforeInput == "Meet me at HQ.")
+
+        // 3. Multiline streamed text with trigger on an earlier line reconciles cleanly across the newline.
+        let multiProxy = MockTextProxy()
+        let multiSession = KeyboardViewModel.StreamingInsertionSession()
+        multiSession.applyPartial("Meet me at dinner spot.\nSee you soon.", to: multiProxy)
+        let multiFinal = multiSession.finalize(with: "Meet me at Carbone, 181 Thompson St.\nSee you soon.", on: multiProxy)
+        #expect(multiSession.didFailDivergentReconciliation == false)
+        #expect(multiFinal == "Meet me at Carbone, 181 Thompson St.\nSee you soon.")
+        #expect(multiProxy.documentContextBeforeInput == "Meet me at Carbone, 181 Thompson St.\nSee you soon.")
+
+        // 4. Host smart-quote / NBSP normalization before the trigger still reconciles cleanly.
+        let smartProxy = MockTextProxy()
+        let smartSession = KeyboardViewModel.StreamingInsertionSession()
+        smartSession.applyPartial("Let's meet at dinner spot around 7.", to: smartProxy)
+        smartProxy.documentContextBeforeInput = "Let\u{2019}s\u{00A0}meet at dinner spot around 7."
+        let smartFinal = smartSession.finalize(with: "Let's meet at Carbone, 181 Thompson St around 7.", on: smartProxy)
+        #expect(smartSession.didFailDivergentReconciliation == false)
+        #expect(smartFinal == "Let's meet at Carbone, 181 Thompson St around 7.")
+        #expect(smartProxy.documentContextBeforeInput == "Let\u{2019}s\u{00A0}meet at Carbone, 181 Thompson St around 7.")
+    }
+
+    @Test("KeyboardViewModel inserts and persists post-decode expanded snippets across providers and supports Undo")
+    func keyboardViewModelPostDecodeSnippetInsertionAndUndo() async {
+        let (store, suite) = makeIsolatedStore()
+        defer { UserDefaults.standard.removePersistentDomain(forName: suite) }
+
+        var cfg = store.loadConfig()
+        cfg.provider = .openAIFast
+        cfg.saveHistory = true
+        cfg.hapticsEnabled = false
+        cfg.snippets = [
+            DictationSnippet(trigger: "dinner spot", expansion: "Carbone, 181 Thompson St"),
+        ]
+        store.saveConfig(cfg)
+
+        let proxy = MockTextProxy()
+        let vm = KeyboardViewModel(
+            settingsStore: store,
+            webCapture: MockAudioCapture(),
+            localTranscriberWithEngine: { _, _ in
+                LocalTranscriptionOutput(text: "meet me at dinner spot around 7", engine: .cohereNano)
+            },
+            openAICleaner: { _, _ in
+                (text: "Meet me at dinner spot around 7.", cachedTokens: 1152)
+            },
+            openAIKeyChecker: { true }
+        )
+        vm.bind(proxyProvider: { proxy }, advanceInputMode: {}, handleInputModeList: { _, _ in }, openURL: { _ in })
+        vm.handleAppear(hostView: UIView(), hasFullAccess: true, needsInputModeSwitchKey: false)
+
+        vm.toggleHandsFreeLock()
+        #expect(await waitUntil { vm.state.isRecording })
+        vm.finishRecording()
+
+        #expect(await waitUntil { vm.state == .inserted(.cleaned) })
+        #expect(proxy.documentContextBeforeInput == "Meet me at Carbone, 181 Thompson St around 7.")
+        #expect(store.loadHistory().first?.cleanedText == "Meet me at Carbone, 181 Thompson St around 7.")
+
+        // Undo removes the full expanded snippet insertion cleanly.
+        #expect(vm.canUndoLastDictation == true)
+        vm.undoLastDictation()
+        #expect(proxy.documentContextBeforeInput == "")
+    }
 }
 
 @Suite("AppViewModel")

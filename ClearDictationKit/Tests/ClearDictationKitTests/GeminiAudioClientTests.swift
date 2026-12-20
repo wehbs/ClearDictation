@@ -263,4 +263,72 @@ struct GeminiAudioClientTests {
         #expect(!partials.withLock { $0 }.isEmpty)
         #expect(partials.withLock { $0 }.allSatisfy { !$0.contains("Silent reasoning") })
     }
+
+    @Test("GeminiAudioClient expands unexpanded snippets post-decode in audio and text modes without cascading")
+    func streamingPostDecodeSnippetFallback() async throws {
+        let wavURL = try makeToneWAV()
+        defer { try? FileManager.default.removeItem(at: wavURL) }
+
+        // 1. Direct audio mode expands "my info" without cascading into "work email".
+        let audioID = UUID().uuidString
+        defer { MockGeminiURLProtocol.unregister(id: audioID) }
+        let audioSSE = [
+            #"data: {"candidates":[{"content":{"parts":[{"text":"Please share my info "}]}}]}"#,
+            "",
+            #"data: {"candidates":[{"content":{"parts":[{"text":"today."}]},"finishReason":"STOP"}]}"#,
+            "",
+        ].joined(separator: "\n")
+        let audioSession = makeMockSession(id: audioID) { request in
+            let resp = HTTPURLResponse(
+                url: request.url!,
+                statusCode: 200,
+                httpVersion: "HTTP/1.1",
+                headerFields: ["Content-Type": "text/event-stream"]
+            )!
+            return (resp, Data(audioSSE.utf8))
+        }
+
+        var config = DictationConfig.default
+        config.provider = .geminiAudio
+        config.snippets = [
+            DictationSnippet(trigger: "my info", expansion: "contact work email"),
+            DictationSnippet(trigger: "work email", expansion: "boss@example.com"),
+            DictationSnippet(trigger: "office wifi", expansion: "VeltrixGuest / Pass: Clear2026!"),
+        ]
+        let partials = OSAllocatedUnfairLock<[String]>(initialState: [])
+        let audioResult = try await GeminiAudioClient.transcribeAndCleanAudioStreaming(
+            wavURL: wavURL,
+            config: config,
+            apiKey: "AIza-test",
+            session: audioSession,
+            onPartialText: { text in partials.withLock { $0.append(text) } }
+        )
+        #expect(partials.withLock { $0.last } == "Please share my info today.")
+        #expect(audioResult.text == "Please share contact work email today.")
+
+        // 2. Text cleanup mode expands hyphenated trigger "office Wi-Fi" and respects rawTranscript scope.
+        let textID = UUID().uuidString
+        defer { MockGeminiURLProtocol.unregister(id: textID) }
+        let textSSE = [
+            #"data: {"candidates":[{"content":{"parts":[{"text":"Here is the office Wi-Fi."}]},"finishReason":"STOP"}]}"#,
+            "",
+        ].joined(separator: "\n")
+        let textSession = makeMockSession(id: textID) { request in
+            let resp = HTTPURLResponse(
+                url: request.url!,
+                statusCode: 200,
+                httpVersion: "HTTP/1.1",
+                headerFields: ["Content-Type": "text/event-stream"]
+            )!
+            return (resp, Data(textSSE.utf8))
+        }
+
+        let textResult = try await GeminiAudioClient.cleanTextStreaming(
+            "here is the office wi-fi",
+            config: config,
+            apiKey: "AIza-test",
+            session: textSession
+        )
+        #expect(textResult.text == "Here is the VeltrixGuest / Pass: Clear2026!.")
+    }
 }

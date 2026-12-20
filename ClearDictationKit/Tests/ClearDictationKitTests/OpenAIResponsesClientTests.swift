@@ -1,9 +1,55 @@
 import Foundation
+import os
 import Testing
 @testable import ClearDictationKit
 
 @Suite("OpenAIResponsesClient & AudioM4AEncoder")
 struct OpenAIResponsesClientTests {
+    private final class MockOpenAIURLProtocol: URLProtocol, @unchecked Sendable {
+        typealias Handler = @Sendable (URLRequest) throws -> (HTTPURLResponse, Data)
+
+        private static let handlers = OSAllocatedUnfairLock<[String: Handler]>(initialState: [:])
+
+        static func register(id: String, handler: @escaping Handler) {
+            handlers.withLock { $0[id] = handler }
+        }
+
+        static func unregister(id: String) {
+            _ = handlers.withLock { $0.removeValue(forKey: id) }
+        }
+
+        override class func canInit(with request: URLRequest) -> Bool { true }
+        override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+        override func startLoading() {
+            guard let id = request.value(forHTTPHeaderField: "X-Mock-ID"),
+                  let handler = Self.handlers.withLock({ $0[id] }) else {
+                client?.urlProtocol(self, didFailWithError: URLError(.badURL))
+                return
+            }
+            do {
+                let (response, data) = try handler(request)
+                client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+                if !data.isEmpty {
+                    client?.urlProtocol(self, didLoad: data)
+                }
+                client?.urlProtocolDidFinishLoading(self)
+            } catch {
+                client?.urlProtocol(self, didFailWithError: error)
+            }
+        }
+
+        override func stopLoading() {}
+    }
+
+    private func makeMockSession(id: String, handler: @escaping MockOpenAIURLProtocol.Handler) -> URLSession {
+        MockOpenAIURLProtocol.register(id: id, handler: handler)
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [MockOpenAIURLProtocol.self]
+        config.httpAdditionalHeaders = ["X-Mock-ID": id]
+        return URLSession(configuration: config)
+    }
+
     private func makeToneWAV(durationSeconds: Double = 2.0) throws -> URL {
         let url = FileManager.default.temporaryDirectory
             .appendingPathComponent("openai-tone-\(UUID().uuidString).wav")
@@ -204,5 +250,83 @@ struct OpenAIResponsesClientTests {
 
         let ignored = OpenAIResponsesClient.parseSSEEventData(#"{"type":"response.in_progress"}"#)
         #expect(ignored.delta == nil && ignored.completedText == nil && ignored.errorMessage == nil && ignored.error == nil)
+    }
+
+    @Test("OpenAIResponsesClient expands unexpanded snippets post-decode for both text and direct audio streaming without cascading")
+    func streamingPostDecodeSnippetFallback() async throws {
+        // 1. OpenAI Fast text cleanup expands unexpanded snippet trigger while preserving streaming partials.
+        let fastID = UUID().uuidString
+        defer { MockOpenAIURLProtocol.unregister(id: fastID) }
+        let fastSSE = [
+            #"data: {"type":"response.output_text.delta","delta":"Meet me at "}"#,
+            "",
+            #"data: {"type":"response.output_text.delta","delta":"dinner spot around 7."}"#,
+            "",
+            #"data: {"type":"response.completed","response":{"usage":{"input_tokens":1400,"input_tokens_details":{"cached_tokens":1152}}}}"#,
+            "",
+        ].joined(separator: "\n")
+        let fastSession = makeMockSession(id: fastID) { request in
+            let resp = HTTPURLResponse(
+                url: request.url!,
+                statusCode: 200,
+                httpVersion: "HTTP/1.1",
+                headerFields: ["Content-Type": "text/event-stream"]
+            )!
+            return (resp, Data(fastSSE.utf8))
+        }
+
+        var fastConfig = DictationConfig.default
+        fastConfig.provider = .openAIFast
+        fastConfig.snippets = [
+            DictationSnippet(trigger: "dinner spot", expansion: "Carbone, 181 Thompson St"),
+        ]
+        let partials = OSAllocatedUnfairLock<[String]>(initialState: [])
+        let fastResult = try await OpenAIResponsesClient.cleanTextStreaming(
+            "meet me at dinner spot around 7",
+            config: fastConfig,
+            apiKey: "sk-test",
+            session: fastSession,
+            onPartialText: { text in partials.withLock { $0.append(text) } }
+        )
+        #expect(partials.withLock { $0.last } == "Meet me at dinner spot around 7.")
+        #expect(fastResult.text == "Meet me at Carbone, 181 Thompson St around 7.")
+        #expect(fastResult.cachedTokens == 1152)
+
+        // 2. OpenAI Audio single-pass expands "my info" -> "contact work email" without cascading into "work email".
+        let wavURL = try makeToneWAV(durationSeconds: 1.0)
+        defer { try? FileManager.default.removeItem(at: wavURL) }
+
+        let audioID = UUID().uuidString
+        defer { MockOpenAIURLProtocol.unregister(id: audioID) }
+        let audioSSE = [
+            #"data: {"type":"response.output_text.delta","delta":"Please share my info with them."}"#,
+            "",
+            #"data: {"type":"response.completed","response":{"usage":{"input_tokens":1500,"input_tokens_details":{"cached_tokens":1200}}}}"#,
+            "",
+        ].joined(separator: "\n")
+        let audioSession = makeMockSession(id: audioID) { request in
+            let resp = HTTPURLResponse(
+                url: request.url!,
+                statusCode: 200,
+                httpVersion: "HTTP/1.1",
+                headerFields: ["Content-Type": "text/event-stream"]
+            )!
+            return (resp, Data(audioSSE.utf8))
+        }
+
+        var audioConfig = DictationConfig.default
+        audioConfig.provider = .openAIAudio
+        audioConfig.snippets = [
+            DictationSnippet(trigger: "my info", expansion: "contact work email"),
+            DictationSnippet(trigger: "work email", expansion: "boss@example.com"),
+        ]
+        let audioResult = try await OpenAIResponsesClient.transcribeAndCleanAudioStreaming(
+            wavURL: wavURL,
+            config: audioConfig,
+            apiKey: "sk-test",
+            session: audioSession
+        )
+        #expect(audioResult.text == "Please share contact work email with them.")
+        #expect(audioResult.cachedTokens == 1200)
     }
 }

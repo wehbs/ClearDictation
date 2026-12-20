@@ -258,7 +258,11 @@ public enum AppleOnDeviceCleaner {
                         guard !cleaned.isEmpty else {
                             throw AppleOnDeviceCleanupError.recoverableFallback("On-device model returned empty text.")
                         }
-                        return cleaned
+                        return LocalCleanupPromptBuilder.expandUnexpandedSnippets(
+                            in: cleaned,
+                            snippets: config.effectiveSnippets,
+                            rawTranscript: trimmed
+                        )
                     }
                 )
             }
