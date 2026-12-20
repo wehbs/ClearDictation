@@ -256,6 +256,235 @@ struct SingleUsePrewarmCache<Session: Sendable>: Sendable {
     }
 }
 
+/// Pure, deterministic state machine that guards Private Cloud Compute against stale OS daemon
+/// quota caches while preventing repeated server requests once Apple's servers confirm exhaustion.
+struct PCCQuotaLockoutGate: Sendable, Equatable {
+    /// Fallback cooldown applied when Apple's servers confirm `.quotaLimitReached` without a usable
+    /// future `resetDate` (e.g. `resetDate == nil` or clock skew with `resetDate <= now`).
+    static let defaultFallbackCooldown: TimeInterval = 5 * 60
+
+    struct ConfirmedLockout: Equatable, Sendable {
+        /// Server-reported reset date when provided and in the future at confirmation time.
+        let resetDate: Date?
+        /// Timestamp when this server-confirmed lockout expires and a fresh attempt is allowed.
+        let expiresAt: Date
+    }
+
+    enum RequestDecision: Equatable, Sendable {
+        /// Daemon reported `.available` and no server-confirmed lockout is active.
+        case allow
+        /// Daemon reported `.quotaLimitReached`, but this process has no active server-confirmed
+        /// lockout (or the prior lockout expired). Allow one real server attempt so a stale OS
+        /// daemon cache with a future `resetDate` can self-heal when Apple's servers have quota.
+        case allowVerificationProbe(daemonResetDate: Date?)
+        /// Short-circuit immediately without contacting Apple's servers.
+        case shortCircuitQuotaLimitReached(resetDate: Date?)
+    }
+
+    private let fallbackCooldown: TimeInterval
+    private(set) var confirmedLockout: ConfirmedLockout?
+    private(set) var isVerificationProbeInFlight: Bool = false
+
+    init(fallbackCooldown: TimeInterval = Self.defaultFallbackCooldown) {
+        self.fallbackCooldown = max(1, fallbackCooldown)
+    }
+
+    /// Returns the active server-confirmed lockout at `now`, or `nil` if none exists or it has expired.
+    func activeConfirmedLockout(now: Date = Date()) -> ConfirmedLockout? {
+        guard let lockout = confirmedLockout, lockout.expiresAt > now else {
+            return nil
+        }
+        return lockout
+    }
+
+    /// Resolves availability for UI display and prewarm gating:
+    /// - Preserves fresh daemon `.quotaLimitReached` (so `prewarm` never spams when the daemon
+    ///   reports an unexpired limit).
+    /// - Surfaces an active server-confirmed lockout even if the OS daemon's synchronous snapshot
+    ///   has not updated yet.
+    func effectiveAvailability(
+        daemonAvailability: ApplePrivateCloudAvailability,
+        now: Date = Date()
+    ) -> ApplePrivateCloudAvailability {
+        switch daemonAvailability {
+        case .deviceNotEligible, .requiresIOS27, .systemNotReady:
+            return daemonAvailability
+        case .available:
+            if let confirmed = activeConfirmedLockout(now: now) {
+                return .quotaLimitReached(resetDate: confirmed.resetDate)
+            }
+            return daemonAvailability
+        case .quotaLimitReached(let daemonResetDate):
+            if let confirmed = activeConfirmedLockout(now: now) {
+                return .quotaLimitReached(resetDate: confirmed.resetDate)
+            }
+            return .quotaLimitReached(resetDate: daemonResetDate)
+        }
+    }
+
+    /// Resolves preflight availability for `DictationPipeline` before emitting `.cleaningUp`:
+    /// - Only short-circuits `.quotaLimitReached` when a server-confirmed lockout is active or a
+    ///   verification probe is already in flight.
+    /// - Unverified daemon `.quotaLimitReached` resolves to `.available(approachingLimit: false)`
+    ///   so `cleanStreaming(...)` can execute a single real server verification probe.
+    func preflightAvailability(
+        daemonAvailability: ApplePrivateCloudAvailability,
+        now: Date = Date()
+    ) -> ApplePrivateCloudAvailability {
+        switch daemonAvailability {
+        case .deviceNotEligible, .requiresIOS27, .systemNotReady:
+            return daemonAvailability
+        case .available:
+            if let confirmed = activeConfirmedLockout(now: now) {
+                return .quotaLimitReached(resetDate: confirmed.resetDate)
+            }
+            return daemonAvailability
+        case .quotaLimitReached(let daemonResetDate):
+            if let confirmed = activeConfirmedLockout(now: now) {
+                return .quotaLimitReached(resetDate: confirmed.resetDate)
+            }
+            if isVerificationProbeInFlight {
+                return .quotaLimitReached(resetDate: daemonResetDate)
+            }
+            return .available(approachingLimit: false)
+        }
+    }
+
+    /// Evaluates whether a PCC request may contact Apple's servers at `now`.
+    /// When `.allowVerificationProbe` is returned, the caller must complete the probe via
+    /// `recordSuccess(completingProbe: true)`, `recordServerQuotaLimitReached(..., completingProbe: true)`,
+    /// or `finishVerificationProbe()`.
+    mutating func beginRequest(
+        daemonAvailability: ApplePrivateCloudAvailability,
+        now: Date = Date()
+    ) -> RequestDecision {
+        pruneExpiredLockout(now: now)
+
+        switch daemonAvailability {
+        case .deviceNotEligible, .requiresIOS27, .systemNotReady:
+            return .allow
+        case .available:
+            if let confirmed = confirmedLockout {
+                return .shortCircuitQuotaLimitReached(resetDate: confirmed.resetDate)
+            }
+            return .allow
+        case .quotaLimitReached(let daemonResetDate):
+            if let confirmed = confirmedLockout {
+                return .shortCircuitQuotaLimitReached(resetDate: confirmed.resetDate)
+            }
+            if isVerificationProbeInFlight {
+                return .shortCircuitQuotaLimitReached(resetDate: daemonResetDate)
+            }
+            isVerificationProbeInFlight = true
+            return .allowVerificationProbe(daemonResetDate: daemonResetDate)
+        }
+    }
+
+    /// Records a server-confirmed `.quotaLimitReached` error so subsequent dictations short-circuit
+    /// cleanly until `resetDate` passes (or `fallbackCooldown` when `resetDate` is nil/past).
+    mutating func recordServerQuotaLimitReached(
+        resetDate: Date?,
+        now: Date = Date(),
+        completingProbe: Bool = false
+    ) {
+        if completingProbe {
+            isVerificationProbeInFlight = false
+        }
+        if let resetDate, resetDate > now {
+            confirmedLockout = ConfirmedLockout(resetDate: resetDate, expiresAt: resetDate)
+        } else {
+            confirmedLockout = ConfirmedLockout(
+                resetDate: nil,
+                expiresAt: now.addingTimeInterval(fallbackCooldown)
+            )
+        }
+    }
+
+    /// Clears any recorded server-confirmed lockout after a successful PCC stream.
+    mutating func recordSuccess(completingProbe: Bool = false) {
+        confirmedLockout = nil
+        if completingProbe {
+            isVerificationProbeInFlight = false
+        }
+    }
+
+    /// Releases an in-flight verification probe that ended without server quota confirmation
+    /// (e.g. network failure, timeout, empty text, guardrail refusal, or cancellation).
+    mutating func finishVerificationProbe() {
+        isVerificationProbeInFlight = false
+    }
+
+    private mutating func pruneExpiredLockout(now: Date) {
+        if let lockout = confirmedLockout, lockout.expiresAt <= now {
+            confirmedLockout = nil
+        }
+    }
+}
+
+/// Thread-safe store backing `PCCQuotaLockoutGate`.
+final class PCCQuotaLockoutStore: Sendable {
+    static let shared = PCCQuotaLockoutStore()
+
+    private let gate: OSAllocatedUnfairLock<PCCQuotaLockoutGate>
+
+    init(fallbackCooldown: TimeInterval = PCCQuotaLockoutGate.defaultFallbackCooldown) {
+        self.gate = OSAllocatedUnfairLock(
+            initialState: PCCQuotaLockoutGate(fallbackCooldown: fallbackCooldown)
+        )
+    }
+
+    func activeConfirmedLockout(now: Date = Date()) -> PCCQuotaLockoutGate.ConfirmedLockout? {
+        gate.withLock { $0.activeConfirmedLockout(now: now) }
+    }
+
+    func effectiveAvailability(
+        daemonAvailability: ApplePrivateCloudAvailability,
+        now: Date = Date()
+    ) -> ApplePrivateCloudAvailability {
+        gate.withLock { $0.effectiveAvailability(daemonAvailability: daemonAvailability, now: now) }
+    }
+
+    func preflightAvailability(
+        daemonAvailability: ApplePrivateCloudAvailability,
+        now: Date = Date()
+    ) -> ApplePrivateCloudAvailability {
+        gate.withLock { $0.preflightAvailability(daemonAvailability: daemonAvailability, now: now) }
+    }
+
+    func beginRequest(
+        daemonAvailability: ApplePrivateCloudAvailability,
+        now: Date = Date()
+    ) -> PCCQuotaLockoutGate.RequestDecision {
+        gate.withLock { $0.beginRequest(daemonAvailability: daemonAvailability, now: now) }
+    }
+
+    func recordServerQuotaLimitReached(
+        resetDate: Date?,
+        now: Date = Date(),
+        completingProbe: Bool = false
+    ) {
+        gate.withLock {
+            $0.recordServerQuotaLimitReached(
+                resetDate: resetDate,
+                now: now,
+                completingProbe: completingProbe
+            )
+        }
+    }
+
+    func recordSuccess(completingProbe: Bool = false) {
+        gate.withLock {
+            $0.recordSuccess(completingProbe: completingProbe)
+        }
+    }
+
+    func finishVerificationProbe() {
+        gate.withLock {
+            $0.finishVerificationProbe()
+        }
+    }
+}
+
 #if canImport(FoundationModels)
 @available(iOS 27.0, macOS 27.0, *)
 private final class PrewarmedPCCSessionStore: Sendable {
@@ -270,11 +499,10 @@ private final class PrewarmedPCCSessionStore: Sendable {
     /// Maximum age for consuming an unused prewarmed session (covers long 2-3 minute dictations).
     static let prewarmMaxAge: Duration = .seconds(180)
 
-    let model = PrivateCloudComputeLanguageModel()
     private let cache = OSAllocatedUnfairLock(initialState: SingleUsePrewarmCache<LanguageModelSession>())
     private static let logger = Logger(subsystem: "wehbellc.ClearDictation", category: "PCC")
 
-    func prewarm(instructions: String) {
+    func prewarm(model: PrivateCloudComputeLanguageModel, instructions: String) {
         let now = ContinuousClock.now
         guard let gen = cache.withLock({
             $0.beginPrewarm(for: instructions, now: now, reuseWindow: Self.prewarmReuseWindow)
@@ -325,7 +553,29 @@ public enum ApplePrivateCloudCleaner {
     public static func availability() -> ApplePrivateCloudAvailability {
         #if canImport(FoundationModels)
         if #available(iOS 27.0, macOS 27.0, *) {
-            return availability(for: PrewarmedPCCSessionStore.shared.model)
+            let now = Date()
+            let daemonStatus = daemonAvailability(for: PrivateCloudComputeLanguageModel(), now: now)
+            return PCCQuotaLockoutStore.shared.effectiveAvailability(
+                daemonAvailability: daemonStatus,
+                now: now
+            )
+        }
+        #endif
+        return .requiresIOS27
+    }
+
+    /// Preflight availability used by `DictationPipeline` before emitting `.cleaningUp`.
+    /// Unlike `availability()`, an unverified OS daemon `.quotaLimitReached` does not short-circuit
+    /// here so `cleanStreaming(...)` can perform a single real server verification probe.
+    static func preflightAvailability() -> ApplePrivateCloudAvailability {
+        #if canImport(FoundationModels)
+        if #available(iOS 27.0, macOS 27.0, *) {
+            let now = Date()
+            let daemonStatus = daemonAvailability(for: PrivateCloudComputeLanguageModel(), now: now)
+            return PCCQuotaLockoutStore.shared.preflightAvailability(
+                daemonAvailability: daemonStatus,
+                now: now
+            )
         }
         #endif
         return .requiresIOS27
@@ -354,9 +604,15 @@ public enum ApplePrivateCloudCleaner {
         #if canImport(FoundationModels)
         if #available(iOS 27.0, macOS 27.0, *) {
             let store = PrewarmedPCCSessionStore.shared
+            let model = PrivateCloudComputeLanguageModel()
+            let now = Date()
+            let daemonStatus = daemonAvailability(for: model, now: now)
             // Only skip prewarm for permanent ineligibility or exhausted quota; allow `.systemNotReady`
             // so a cold keyboard extension wake still kicks off XPC/enclave warmup cleanly.
-            switch availability(for: store.model) {
+            switch PCCQuotaLockoutStore.shared.effectiveAvailability(
+                daemonAvailability: daemonStatus,
+                now: now
+            ) {
             case .deviceNotEligible, .requiresIOS27, .quotaLimitReached:
                 return
             case .systemNotReady:
@@ -367,7 +623,7 @@ public enum ApplePrivateCloudCleaner {
                 break
             }
             let instructions = buildInstructions(config: config)
-            store.prewarm(instructions: instructions)
+            store.prewarm(model: model, instructions: instructions)
         }
         #endif
     }
@@ -399,13 +655,80 @@ public enum ApplePrivateCloudCleaner {
         return .available(approachingLimit: isApproachingLimit)
     }
 
+    /// Executes a Private Cloud Compute operation through the server-confirmed quota lockout gate.
+    /// Shared by `cleanStreaming(...)` and unit tests so probe, short-circuit, confirmation,
+    /// cancellation, and recovery transitions are verified against the exact production path.
+    static func runWithQuotaGate<Value: Sendable>(
+        daemonAvailability: ApplePrivateCloudAvailability,
+        store: PCCQuotaLockoutStore = .shared,
+        now: @Sendable () -> Date = Date.init,
+        onBeforeProbe: @Sendable () -> Void = {},
+        onServerQuotaLimitReached: @Sendable () -> Void = {},
+        operation: @Sendable (_ isVerificationProbe: Bool) async throws -> Value
+    ) async throws -> Value {
+        switch daemonAvailability {
+        case .deviceNotEligible, .requiresIOS27:
+            throw ApplePrivateCloudCleanupError.unavailable(daemonAvailability)
+        case .systemNotReady:
+            throw ApplePrivateCloudCleanupError.recoverableFallback("Private Cloud is temporarily unavailable.")
+        case .available, .quotaLimitReached:
+            break
+        }
+
+        let decision = store.beginRequest(daemonAvailability: daemonAvailability, now: now())
+        var probePending = false
+        switch decision {
+        case .allow:
+            break
+        case .allowVerificationProbe(let daemonResetDate):
+            probePending = true
+            onBeforeProbe()
+            let isoReset = daemonResetDate?.ISO8601Format() ?? "nil"
+            Self.logger.notice(
+                "pcc daemon reported unverified quotaLimitReached (resetDate=\(isoReset, privacy: .public)); allowing single server verification probe"
+            )
+        case .shortCircuitQuotaLimitReached(let resetDate):
+            let isoReset = resetDate?.ISO8601Format() ?? "nil"
+            Self.logger.notice(
+                "pcc short-circuited quota limit (resetDate=\(isoReset, privacy: .public))"
+            )
+            throw ApplePrivateCloudCleanupError.unavailable(.quotaLimitReached(resetDate: resetDate))
+        }
+
+        defer {
+            if probePending {
+                store.finishVerificationProbe()
+            }
+        }
+
+        do {
+            let value = try await operation(probePending)
+            store.recordSuccess(completingProbe: probePending)
+            probePending = false
+            return value
+        } catch let error as ApplePrivateCloudCleanupError {
+            if case .unavailable(.quotaLimitReached(let resetDate)) = error {
+                onServerQuotaLimitReached()
+                store.recordServerQuotaLimitReached(
+                    resetDate: resetDate,
+                    now: now(),
+                    completingProbe: probePending
+                )
+                probePending = false
+            }
+            throw error
+        }
+    }
+
     #if canImport(FoundationModels)
     @available(iOS 27.0, macOS 27.0, *)
-    private static func availability(for model: PrivateCloudComputeLanguageModel) -> ApplePrivateCloudAvailability {
+    private static func daemonAvailability(
+        for model: PrivateCloudComputeLanguageModel,
+        now: Date = Date()
+    ) -> ApplePrivateCloudAvailability {
         switch model.availability {
         case .available:
             let quota = model.quotaUsage
-            let now = Date()
             switch quota.status {
             case .limitReached:
                 let resolved = resolveQuotaAvailability(
@@ -592,134 +915,144 @@ public enum ApplePrivateCloudCleaner {
             }
 
             let store = PrewarmedPCCSessionStore.shared
-            let status = availability(for: store.model)
-            switch status {
-            case .available:
-                break
-            case .quotaLimitReached:
-                throw ApplePrivateCloudCleanupError.unavailable(status)
-            case .systemNotReady:
-                throw ApplePrivateCloudCleanupError.recoverableFallback("Private Cloud is temporarily unavailable.")
-            case .deviceNotEligible, .requiresIOS27:
-                throw ApplePrivateCloudCleanupError.unavailable(status)
-            }
+            let model = PrivateCloudComputeLanguageModel()
+            let daemonStatus = daemonAvailability(for: model)
 
-            let instructions = buildInstructions(config: config)
-            let prompt = ClearDictationConstants.formatUserPrompt(
-                transcript: trimmed,
-                cursorContext: cursorContext
-            )
-            let maxResponseTokens = max(1024, trimmed.count * 2 + 256)
-            let timeoutPolicy = CleanupStreamTimeoutPolicy.privateCloud(transcriptLength: trimmed.count)
+            return try await runWithQuotaGate(
+                daemonAvailability: daemonStatus,
+                onBeforeProbe: {
+                    store.clear()
+                },
+                onServerQuotaLimitReached: {
+                    store.clear()
+                },
+                operation: { isVerificationProbe in
+                    let instructions = buildInstructions(config: config)
+                    let prompt = ClearDictationConstants.formatUserPrompt(
+                        transcript: trimmed,
+                        cursorContext: cursorContext
+                    )
+                    let maxResponseTokens = max(1024, trimmed.count * 2 + 256)
+                    let timeoutPolicy = CleanupStreamTimeoutPolicy.privateCloud(transcriptLength: trimmed.count)
 
-            do {
-                let (rawContent, cachedCount): (String, Int) = try await CleanupTimeoutRace.run(
-                    policy: timeoutPolicy,
-                    timeoutError: { reason in
-                        store.clear()
-                        Self.logger.warning("PCC timeout (\(reason.description, privacy: .public)); falling back")
-                        return ApplePrivateCloudCleanupError.recoverableFallback(reason.description)
-                    },
-                    operation: { progress in
-                        let session = store.takeSession(matching: instructions) ?? LanguageModelSession(
-                            model: store.model,
-                            instructions: Instructions(instructions)
-                        )
-                        let options = GenerationOptions(
-                            samplingMode: .greedy,
-                            maximumResponseTokens: maxResponseTokens
-                        )
+                    do {
+                        let (rawContent, cachedCount): (String, Int) = try await CleanupTimeoutRace.run(
+                            policy: timeoutPolicy,
+                            timeoutError: { reason in
+                                store.clear()
+                                Self.logger.warning("PCC timeout (\(reason.description, privacy: .public)); falling back")
+                                return ApplePrivateCloudCleanupError.recoverableFallback(reason.description)
+                            },
+                            operation: { progress in
+                                let session: LanguageModelSession
+                                if isVerificationProbe {
+                                    session = LanguageModelSession(
+                                        model: model,
+                                        instructions: Instructions(instructions)
+                                    )
+                                } else {
+                                    session = store.takeSession(matching: instructions) ?? LanguageModelSession(
+                                        model: model,
+                                        instructions: Instructions(instructions)
+                                    )
+                                }
+                                let options = GenerationOptions(
+                                    samplingMode: .greedy,
+                                    maximumResponseTokens: maxResponseTokens
+                                )
 
-                        var canStreamLive = onPartialText != nil
-                        var sawFirstNonEmpty = false
-                        var lastEmitted = ""
-                        var latestRaw = ""
-                        var lastRawUTF8Length = 0
-                        var latestUsage: LanguageModelSession.Usage?
+                                var canStreamLive = onPartialText != nil
+                                var sawFirstNonEmpty = false
+                                var lastEmitted = ""
+                                var latestRaw = ""
+                                var lastRawUTF8Length = 0
+                                var latestUsage: LanguageModelSession.Usage?
 
-                        // Always stream so both live keyboard insertion and batch callers get tight
-                        // first-token (~3.0–4.0 s) and mid-stream stall (2.0 s) timeout protection.
-                        let responseStream = session.streamResponse(
-                            to: Prompt(prompt),
-                            options: options
-                        )
-                        for try await snapshot in responseStream {
-                            try Task.checkCancellation()
-                            if progress.isFinished { break }
+                                // Always stream so both live keyboard insertion and batch callers get tight
+                                // first-token (~3.0–4.0 s) and mid-stream stall (2.0 s) timeout protection.
+                                let responseStream = session.streamResponse(
+                                    to: Prompt(prompt),
+                                    options: options
+                                )
+                                for try await snapshot in responseStream {
+                                    try Task.checkCancellation()
+                                    if progress.isFinished { break }
 
-                            let content = snapshot.content
-                            latestRaw = content
-                            latestUsage = snapshot.usage
+                                    let content = snapshot.content
+                                    latestRaw = content
+                                    latestUsage = snapshot.usage
 
-                            // Only reset the stall timer once real bytes arrive (O(1) and catches NFD combining scalars).
-                            let utf8Length = content.utf8.count
-                            if utf8Length > lastRawUTF8Length {
-                                lastRawUTF8Length = utf8Length
-                                progress.noteProgress()
-                            }
+                                    // Only reset the stall timer once real bytes arrive (O(1) and catches NFD combining scalars).
+                                    let utf8Length = content.utf8.count
+                                    if utf8Length > lastRawUTF8Length {
+                                        lastRawUTF8Length = utf8Length
+                                        progress.noteProgress()
+                                    }
 
-                            guard canStreamLive, let onPartialText, !progress.isFinished else { continue }
+                                    guard canStreamLive, let onPartialText, !progress.isFinished else { continue }
 
-                            let hasNonWhitespace = content.contains { !$0.isWhitespace && !$0.isNewline }
-                            guard hasNonWhitespace else { continue }
+                                    let hasNonWhitespace = content.contains { !$0.isWhitespace && !$0.isNewline }
+                                    guard hasNonWhitespace else { continue }
 
-                            if let stable = streamingStablePrefix(
-                                from: content,
-                                rawTranscript: trimmed,
-                                cursorContext: cursorContext
-                            ) {
-                                sawFirstNonEmpty = true
-                                if stable.utf8.count > lastEmitted.utf8.count && stable.hasPrefix(lastEmitted) {
-                                    lastEmitted = stable
-                                    if !progress.isFinished {
-                                        onPartialText(stable)
+                                    if let stable = streamingStablePrefix(
+                                        from: content,
+                                        rawTranscript: trimmed,
+                                        cursorContext: cursorContext
+                                    ) {
+                                        sawFirstNonEmpty = true
+                                        if stable.utf8.count > lastEmitted.utf8.count && stable.hasPrefix(lastEmitted) {
+                                            lastEmitted = stable
+                                            if !progress.isFinished {
+                                                onPartialText(stable)
+                                            }
+                                        }
+                                    } else if !sawFirstNonEmpty {
+                                        // Output started with a quote/XML wrapper — buffer cleanly until stream finishes.
+                                        canStreamLive = false
                                     }
                                 }
-                            } else if !sawFirstNonEmpty {
-                                // Output started with a quote/XML wrapper — buffer cleanly until stream finishes.
-                                canStreamLive = false
+
+                                return (latestRaw, latestUsage?.input.cachedTokenCount ?? 0)
                             }
+                        )
+
+                        let cleaned = ClearDictationConstants.normalizeAppleCleanupOutput(
+                            rawContent,
+                            rawTranscript: trimmed,
+                            cursorContext: cursorContext,
+                            style: config.style
+                        )
+                        guard !cleaned.isEmpty else {
+                            throw ApplePrivateCloudCleanupError.recoverableFallback("Private Cloud returned empty text.")
                         }
-
-                        return (latestRaw, latestUsage?.input.cachedTokenCount ?? 0)
+                        return (text: cleaned, cachedTokens: cachedCount > 0 ? cachedCount : nil)
+                    } catch is CancellationError {
+                        throw CancellationError()
+                    } catch let error as ApplePrivateCloudCleanupError {
+                        throw error
+                    } catch let pccError as PrivateCloudComputeLanguageModel.Error {
+                        switch pccError {
+                        case .quotaLimitReached(let info):
+                            let isoReset = info.resetDate?.ISO8601Format() ?? "nil"
+                            Self.logger.notice("pcc server returned quotaLimitReached resetDate=\(isoReset, privacy: .public)")
+                            throw ApplePrivateCloudCleanupError.unavailable(.quotaLimitReached(resetDate: info.resetDate))
+                        case .networkFailure, .serviceUnavailable:
+                            throw ApplePrivateCloudCleanupError.recoverableFallback(pccError.localizedDescription)
+                        @unknown default:
+                            throw ApplePrivateCloudCleanupError.recoverableFallback(pccError.localizedDescription)
+                        }
+                    } catch {
+                        if isGuardrailOrRefusal(error) {
+                            throw ApplePrivateCloudCleanupError.recoverableFallback(
+                                ApplePrivateCloudCleanupError.guardrailFallbackDescription
+                            )
+                        }
+                        // Network issues, daily quota limit, or transient PCC unavailability
+                        // gracefully fall back to the raw local transcript (or Apple On-Device if enabled).
+                        throw ApplePrivateCloudCleanupError.recoverableFallback(error.localizedDescription)
                     }
-                )
-
-                let cleaned = ClearDictationConstants.normalizeAppleCleanupOutput(
-                    rawContent,
-                    rawTranscript: trimmed,
-                    cursorContext: cursorContext,
-                    style: config.style
-                )
-                guard !cleaned.isEmpty else {
-                    throw ApplePrivateCloudCleanupError.recoverableFallback("Private Cloud returned empty text.")
                 }
-                return (text: cleaned, cachedTokens: cachedCount > 0 ? cachedCount : nil)
-            } catch is CancellationError {
-                throw CancellationError()
-            } catch let error as ApplePrivateCloudCleanupError {
-                throw error
-            } catch let pccError as PrivateCloudComputeLanguageModel.Error {
-                switch pccError {
-                case .quotaLimitReached(let info):
-                    let isoReset = info.resetDate?.ISO8601Format() ?? "nil"
-                    Self.logger.notice("pcc server returned quotaLimitReached resetDate=\(isoReset, privacy: .public)")
-                    throw ApplePrivateCloudCleanupError.unavailable(.quotaLimitReached(resetDate: info.resetDate))
-                case .networkFailure, .serviceUnavailable:
-                    throw ApplePrivateCloudCleanupError.recoverableFallback(pccError.localizedDescription)
-                @unknown default:
-                    throw ApplePrivateCloudCleanupError.recoverableFallback(pccError.localizedDescription)
-                }
-            } catch {
-                if isGuardrailOrRefusal(error) {
-                    throw ApplePrivateCloudCleanupError.recoverableFallback(
-                        ApplePrivateCloudCleanupError.guardrailFallbackDescription
-                    )
-                }
-                // Network issues, daily quota limit, or transient PCC unavailability
-                // gracefully fall back to the raw local transcript (or Apple On-Device if enabled).
-                throw ApplePrivateCloudCleanupError.recoverableFallback(error.localizedDescription)
-            }
+            )
         }
         #endif
 
