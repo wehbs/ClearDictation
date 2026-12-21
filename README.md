@@ -1,6 +1,6 @@
 # ClearDictation
 
-A voice-first iOS custom keyboard and SwiftUI companion app that transcribes speech on-device and cleans it up with Apple Intelligence — no accounts, subscriptions, ads, or tracking required, plus optional ChatGPT sign-in and Bring-Your-Own-Key OpenAI and Gemini modes.
+A voice-first iOS 27+ custom keyboard and SwiftUI companion app that transcribes speech on-device and cleans it up locally with **Clear Local** (`LFM3-1.7B` on the Apple Neural Engine) or Apple Intelligence — no accounts, subscriptions, ads, or tracking required, plus optional ChatGPT sign-in and Bring-Your-Own-Key OpenAI and Gemini modes.
 
 ## Features
 
@@ -9,7 +9,8 @@ A voice-first iOS custom keyboard and SwiftUI companion app that transcribes spe
   - **Cohere Transcribe 2.0 Nano** — optional 418 MB quantized Core ML bundle running on the Apple Neural Engine (8 GB+ iPhones, downloaded on demand into the shared App Group container).
   - **Apple Speech** — built-in `SpeechAnalyzer` + `SpeechTranscriber` (0 MB download, default on `< 8 GB` iPhones) with live PCM streaming for low post-recording latency.
 - **Transcript cleanup and cloud options:**
-  - **Apple Private Cloud Compute** (default on eligible devices, iOS 27+) — streams cleaned text directly into the active text field with session prewarming and automatic offline/guardrail fallback.
+  - **Clear Local** (100% offline English cleanup, Apple Neural Engine) — custom fine-tuned derivative of **Liquid AI `LFM3-1.7B`** (48k pruned vocabulary, 1,024-token context, mixed LUT6/INT8 Multi-Function Core ML `prefill64` + `decode`, deduplicated tied embeddings) running 100% on the iPhone Neural Engine directly inside the keyboard extension (~91 MB peak dirty RAM under iOS's 177 MB Jetsam limit) with offline G2P phonetic span retrieval for contextual dictionary entries.
+  - **Apple Private Cloud Compute** (iOS 27+) — streams cleaned text directly into the active text field with session prewarming and automatic offline/guardrail fallback.
   - **Apple On-Device** — 100% offline `SystemLanguageModel` cleanup.
   - **ChatGPT** uses GPT-6.2 Sol at Standard speed and low reasoning after local speech recognition. Choose **Settings → Cleanup → Provider → ChatGPT**, tap **Continue with ChatGPT**, and enable **AI Cleanup**. The app and keyboard share a renewable session in the device Keychain. Requests use your plan allowance or credits and never switch to API billing. Select ChatGPT again to manage usage or sign out.
   - **OpenAI Fast** (optional BYOK, `gpt-6.2-sol`) — streaming text cleanup after on-device STT (audio stays on your iPhone, `store: false`, API key stored locally in your iPhone's Keychain).
@@ -49,10 +50,11 @@ A voice-first iOS custom keyboard and SwiftUI companion app that transcribes spe
 
 ## On-Device Model Weights
 
-When the user opts into **Cohere Transcribe 2.0 Nano**, the companion app downloads the pre-quantized Core ML bundle (`CohereTranscribe2Nano-v1-int8.zip`, SHA-256 verified) from this repository's [`cohere-nano-v1`](https://github.com/wehbs/ClearDictation/releases/tag/cohere-nano-v1) release, compiles it once in the companion app, and stores it in the shared App Group container for the keyboard extension.
+- **Cohere Transcribe 2.0 Nano** — when enabled, the companion app downloads the pre-quantized Core ML bundle (`CohereTranscribe2Nano-v1-int8.zip`, SHA-256 verified) from this repository's [`cohere-nano-v1`](https://github.com/wehbs/ClearDictation/releases/tag/cohere-nano-v1) release, compiles it once in the companion app, and stores it in the shared App Group container for the keyboard extension.
+- **Clear Local v4.2 (`LFM3-1.7B`)** — when enabled, the companion app downloads the 48k-vocab LUT6/INT8 Core ML bundle (`ClearDictationLocal-v4.2-lut6-1024-dedup.zip`, ~1.23 GB, SHA-256 verified) from this repository's [`clear-local-v4`](https://github.com/wehbs/ClearDictation/releases/tag/clear-local-v4) release, compiles it once into the shared App Group container alongside a memory-mapped tokenizer cache, and loads it directly on the Neural Engine inside the keyboard extension.
 
 ## License & Third-Party Notices
 
 ClearDictation is released under the [MIT License](LICENSE).
 
-Portions of the on-device speech runtime in `ClearDictationKit/Sources/ClearDictationKit/OnDevice/` and the optional Cohere Transcribe 2.0 Nano model weights incorporate open-source work under MIT and Apache 2.0 licenses. See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for full details.
+Portions of the on-device runtime in `ClearDictationKit/Sources/ClearDictationKit/OnDevice/` and the optional Cohere Transcribe 2.0 Nano and Clear Local (`LiquidAI/LFM3-1.7B`) model weights incorporate open-source work under the MIT License, Apache 2.0, and LFM Open License v1.0. See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for full details.
