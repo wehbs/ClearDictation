@@ -647,14 +647,21 @@ struct KeyboardLocalSTTRunnerTests {
             snapshot: midMem
         ) == false)
 
-        // 3. User-initiated recording/Retry at 50 MiB free (below 58 MiB floor) CAN reclaim idle Clear Local.
+        // 3. User-initiated recording/Retry at 50 MiB free (below 58 MiB floor) CAN reclaim idle Clear Local,
+        //    whereas at 65 MiB free (58-71 MiB band) Cohere already meets its load floor and MUST NOT evict Clear Local.
         #expect(KeyboardLocalSTTRunner.canReclaimIdlePeerBeforeLoad(
             isUserInitiated: true,
             isColdCompile: false,
             peerStatus: idlePeer,
             snapshot: tightMem
         ) == true)
-        // Cold warmup (Twin Dials) can also reclaim idle Clear Local below 72 MiB.
+        #expect(KeyboardLocalSTTRunner.canReclaimIdlePeerBeforeLoad(
+            isUserInitiated: true,
+            isColdCompile: false,
+            peerStatus: idlePeer,
+            snapshot: midMem
+        ) == false)
+        // Cold warmup (Twin Dials) still reclaims idle Clear Local below 72 MiB.
         #expect(KeyboardLocalSTTRunner.canReclaimIdlePeerBeforeLoad(
             isUserInitiated: false,
             isColdCompile: true,

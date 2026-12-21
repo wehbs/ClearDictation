@@ -81,8 +81,11 @@ final class KeyboardLocalSTTRunner {
         return snapshot.available < LocalCleanupModelStore.minimumKeyboardCoResidentHeadroom
     }
 
-    /// True when a user-initiated or cold Cohere Nano load is below the co-residency floor (`72 MiB`)
-    /// and can safely evict an idle resident peer (Clear Local) before checking load headroom.
+    /// True when a user-initiated or cold Cohere Nano load needs to evict an idle resident peer
+    /// (Clear Local) before checking load headroom:
+    /// - Cold E5RT compiles (`isColdCompile == true`) reclaim below `72 MiB` for compiler spike safety.
+    /// - Warm user-initiated loads (`isUserInitiated == true`) reclaim ONLY when below Cohere Nano's
+    ///   own load floor (`58 MiB`), preserving co-resident Clear Local at `58–71 MiB` free.
     nonisolated static func canReclaimIdlePeerBeforeLoad(
         isUserInitiated: Bool,
         isColdCompile: Bool,
@@ -104,7 +107,10 @@ final class KeyboardLocalSTTRunner {
         guard !snapshot.hasTaskVMInfo || snapshot.limit >= CohereNanoModelStore.minimumKeyboardProcessLimit else {
             return false
         }
-        return snapshot.available < LocalCleanupModelStore.minimumKeyboardCoResidentHeadroom
+        let threshold = isColdCompile
+            ? LocalCleanupModelStore.minimumKeyboardCoResidentHeadroom
+            : CohereNanoModelStore.minimumKeyboardLoadHeadroom
+        return snapshot.available < threshold
     }
 
     static func canRetainRuntimeAfterMemoryWarning(

@@ -386,9 +386,14 @@ public enum LocalCleanupModelStore {
     /// are read-only clean mmap pages, and working buffers (~12.5 MB) allocate per-call inside `autoreleasepool`.
     public static let minimumKeyboardLoadHeadroom: UInt64 = 44 << 20
 
-    /// Free headroom (`72 MB`) below which Cohere Nano is evicted before loading Clear Local so
-    /// cold E5RT compilation or warm loading never overlaps peak memory inside the keyboard extension.
+    /// Free headroom (`72 MB`) below which Cohere Nano is evicted before a **cold** Clear Local E5RT
+    /// compile (or before speculative parallel warmups) so compiler peaks never overlap in RAM.
     public static let minimumKeyboardCoResidentHeadroom: UInt64 = 72 << 20
+
+    /// Free headroom (`56 MB`) required to keep Cohere Nano co-resident during a **warm** Clear Local
+    /// load (`44 MB` load headroom + `12 MB` co-residency margin). Above `56 MB` free, warm reloads
+    /// and background recording-time prewarms co-exist with Cohere Nano instead of ping-pong evicting it.
+    public static let minimumKeyboardWarmCoResidentHeadroom: UInt64 = 56 << 20
 
     /// Free headroom required to execute a cleanup call (22 MB 1024-ctx KV/conv buffers + 10 MB margin).
     public static let minimumKeyboardCleanupHeadroom: UInt64 = 32 << 20
@@ -511,6 +516,62 @@ public enum LocalCleanupModelStore {
         }
         guard mem.available >= minimumKeyboardLoadHeadroom else { return false }
         return !mem.hasTaskVMInfo || mem.limit >= minimumKeyboardProcessLimit
+    }
+
+    /// True when the keyboard has enough headroom (`>= 56 MB` free, `>= 131 MB` process limit) to
+    /// warm-load or speculatively prewarm Clear Local alongside a resident peer without evicting it.
+    public static func allowsKeyboardWarmCoResidentLoad(
+        snapshot: CohereNanoModelStore.KeyboardMemorySnapshot? = nil,
+        allowUnconstrainedZeroTelemetry: Bool = {
+            #if os(macOS) || targetEnvironment(simulator)
+            return true
+            #else
+            return false
+            #endif
+        }()
+    ) -> Bool {
+        let mem: CohereNanoModelStore.KeyboardMemorySnapshot
+        if let snapshot {
+            mem = snapshot
+        } else {
+            #if os(macOS) || targetEnvironment(simulator)
+            return true
+            #else
+            mem = .current()
+            #endif
+        }
+        if allowUnconstrainedZeroTelemetry && mem.footprint == 0 && mem.available == 0 {
+            return true
+        }
+        guard mem.available >= minimumKeyboardWarmCoResidentHeadroom else { return false }
+        return !mem.hasTaskVMInfo || mem.limit >= minimumKeyboardProcessLimit
+    }
+
+    /// True when a Clear Local load should evict idle peers (Cohere Nano) before loading:
+    /// - Always on a cold E5RT compile (`isColdCompile == true`) to keep peak compiler RAM safe.
+    /// - On warm loads only when available headroom falls below `minimumKeyboardWarmCoResidentHeadroom`
+    ///   (`56 MB`), preventing needless Cohere ↔ Clear Local ping-pong at `56–71 MB` free.
+    public static func shouldEvictPeerBeforeLoad(
+        isColdCompile: Bool,
+        snapshot: CohereNanoModelStore.KeyboardMemorySnapshot,
+        allowUnconstrainedZeroTelemetry: Bool = {
+            #if os(macOS) || targetEnvironment(simulator)
+            return true
+            #else
+            return false
+            #endif
+        }()
+    ) -> Bool {
+        if isColdCompile {
+            return true
+        }
+        if allowUnconstrainedZeroTelemetry && snapshot.footprint == 0 && snapshot.available == 0 {
+            return false
+        }
+        return !allowsKeyboardModelLoad(
+            snapshot: snapshot,
+            allowUnconstrainedZeroTelemetry: allowUnconstrainedZeroTelemetry
+        ) || snapshot.available < minimumKeyboardWarmCoResidentHeadroom
     }
 
     public static func allowsKeyboardCleanup(

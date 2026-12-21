@@ -832,4 +832,62 @@ struct OnDeviceANEVerificationTests {
         #expect(coordinator.isLoadInFlight == false)
         #expect(coordinator.isResident(.localCleanup) == false)
     }
+
+    @Test("Warm Clear Local co-residency threshold avoids ping-pong eviction at 56-71 MiB while cold compiles and tight headroom still reclaim peers")
+    func warmCoResidencyPolicyAndAdaptiveTeardownGrace() async throws {
+        let mb: UInt64 = 1 << 20
+        let tight = Self.snapshot(footprintMiB: 100, availableMiB: 50, neuralMiB: 426)
+        let midCoResident = Self.snapshot(footprintMiB: 90, availableMiB: 64, neuralMiB: 426)
+        let ample = Self.snapshot(footprintMiB: 80, availableMiB: 84, neuralMiB: 426)
+        let lowLimit = Self.snapshot(footprintMiB: 60, availableMiB: 60, neuralMiB: 0)
+
+        // 1. Warm co-residency gate requires >= 56 MiB free AND >= 131 MiB limit.
+        #expect(LocalCleanupModelStore.allowsKeyboardWarmCoResidentLoad(snapshot: tight, allowUnconstrainedZeroTelemetry: false) == false)
+        #expect(LocalCleanupModelStore.allowsKeyboardWarmCoResidentLoad(snapshot: midCoResident, allowUnconstrainedZeroTelemetry: false) == true)
+        #expect(LocalCleanupModelStore.allowsKeyboardWarmCoResidentLoad(snapshot: ample, allowUnconstrainedZeroTelemetry: false) == true)
+        #expect(LocalCleanupModelStore.allowsKeyboardWarmCoResidentLoad(snapshot: lowLimit, allowUnconstrainedZeroTelemetry: false) == false)
+
+        // 2. Peer eviction policy: cold compiles ALWAYS evict; warm loads only evict below 56 MiB.
+        #expect(LocalCleanupModelStore.shouldEvictPeerBeforeLoad(isColdCompile: true, snapshot: ample, allowUnconstrainedZeroTelemetry: false) == true)
+        #expect(LocalCleanupModelStore.shouldEvictPeerBeforeLoad(isColdCompile: true, snapshot: midCoResident, allowUnconstrainedZeroTelemetry: false) == true)
+        #expect(LocalCleanupModelStore.shouldEvictPeerBeforeLoad(isColdCompile: false, snapshot: ample, allowUnconstrainedZeroTelemetry: false) == false)
+        #expect(LocalCleanupModelStore.shouldEvictPeerBeforeLoad(isColdCompile: false, snapshot: midCoResident, allowUnconstrainedZeroTelemetry: false) == false)
+        #expect(LocalCleanupModelStore.shouldEvictPeerBeforeLoad(isColdCompile: false, snapshot: tight, allowUnconstrainedZeroTelemetry: false) == true)
+
+        // 3. Adaptive teardown eviction grace window: 15s when headroom >= 72 MiB, 2.5s when tight.
+        #expect(DictationPipeline.recommendedTeardownEvictionGraceDelay(snapshot: ample, allowUnconstrainedZeroTelemetry: false) == DictationPipeline.healthyTeardownEvictionGraceDelay)
+        #expect(DictationPipeline.recommendedTeardownEvictionGraceDelay(snapshot: midCoResident, allowUnconstrainedZeroTelemetry: false) == DictationPipeline.tightTeardownEvictionGraceDelay)
+        #expect(DictationPipeline.recommendedTeardownEvictionGraceDelay(snapshot: tight, allowUnconstrainedZeroTelemetry: false) == DictationPipeline.tightTeardownEvictionGraceDelay)
+        #expect(LocalCleanupRuntimeCache.defaultIdleTTL == .seconds(300))
+
+        // 4. prewarmWarmIfCoResident never runs a cold compile when the model is not yet warmed on disk.
+        let coordinator = OnDeviceModelCoordinator()
+        let cache = LocalCleanupRuntimeCache(coordinator: coordinator)
+        let tmp = FileManager.default.temporaryDirectory
+            .appendingPathComponent("warm-prewarm-cold-skip-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        try FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
+        let dummyFile = tmp.appendingPathComponent("dummy")
+        try Data("x".utf8).write(to: dummyFile)
+        let unwarmed = LocalCleanupModelStore.Installed(
+            directory: tmp,
+            model: tmp,
+            embedTokens: dummyFile,
+            embedDType: .int8,
+            embedScales: dummyFile,
+            ropeCosFull: dummyFile,
+            ropeSinFull: dummyFile,
+            ropeCosSliding: nil,
+            ropeSinSliding: nil,
+            tokenizer: dummyFile,
+            tokenizerCache: nil,
+            metadata: dummyFile,
+            licenses: nil,
+            marker: "unwarmed-\(UUID().uuidString)"
+        )
+        let didPrewarm = await cache.prewarmWarmIfCoResident(installed: unwarmed)
+        #expect(didPrewarm == false)
+        #expect(coordinator.isResident(.localCleanup) == false)
+        _ = mb
+    }
 }

@@ -1,6 +1,7 @@
 import ClearDictationKit
 import Foundation
 import Observation
+import os
 import UIKit
 
 @MainActor
@@ -593,6 +594,7 @@ final class KeyboardViewModel {
     private let usesDefaultCohereInstalledChecker: Bool
     private let shouldCheckLocalSpeechModelInstalled: Bool
     private let localSTTWarmupHandler: (@MainActor (TranscriptionEngine) -> Void)?
+    private let localCleanupWarmPrewarmer: (@MainActor () -> Void)?
     private let autoStartDelay: Duration
 
     @ObservationIgnored private var proxyProvider: (() -> UITextDocumentProxy?)?
@@ -846,6 +848,8 @@ final class KeyboardViewModel {
     @ObservationIgnored private var statusNoticeTask: Task<Void, Never>?
     @ObservationIgnored private var retryableAudioExpiryTask: Task<Void, Never>?
     @ObservationIgnored private var idleWarmupHintTask: Task<Void, Never>?
+    @ObservationIgnored private var warmLocalCleanupPrewarmTask: Task<Void, Never>?
+    @ObservationIgnored private let warmLocalCleanupDismissed = OSAllocatedUnfairLock<Bool>(initialState: false)
     @ObservationIgnored private var speechLoadObserverID: UUID?
     @ObservationIgnored private var localCleanupWarmupObserverID: UUID?
     @ObservationIgnored private var warmupSequenceObserverID: UUID?
@@ -882,6 +886,7 @@ final class KeyboardViewModel {
         geminiKeyChecker: (@Sendable () -> Bool)? = nil,
         cohereModelInstalledChecker: (@Sendable () -> Bool)? = nil,
         localSTTWarmupHandler: (@MainActor (TranscriptionEngine) -> Void)? = nil,
+        localCleanupWarmPrewarmer: (@MainActor () -> Void)? = nil,
         autoStartDelay: Duration = .zero,
         retryableAudioTTL: Duration = .seconds(30),
         idleWarmupHintDelay: Duration = .milliseconds(3500),
@@ -927,6 +932,7 @@ final class KeyboardViewModel {
         self.usesDefaultCohereInstalledChecker = cohereModelInstalledChecker == nil
         self.shouldCheckLocalSpeechModelInstalled = cohereModelInstalledChecker != nil || self.usesDefaultLocalSTTRunner
         self.localSTTWarmupHandler = localSTTWarmupHandler
+        self.localCleanupWarmPrewarmer = localCleanupWarmPrewarmer
         self.autoStartDelay = autoStartDelay
         self.config = settingsStore.loadConfig()
         self.heldDictation = settingsStore.loadHeldDictation()
@@ -1224,6 +1230,7 @@ final class KeyboardViewModel {
         sharedCacheOwnership.activeOwnerToken = ownerToken
         attachedHostView = hostView
         isKeyboardVisible = true
+        warmLocalCleanupDismissed.withLock { $0 = false }
         if usesDefaultLocalSTTRunner {
             LocalCleanupRuntimeCache.shared.noteLaunchIfNeeded()
         }
@@ -1261,6 +1268,7 @@ final class KeyboardViewModel {
         sharedCacheOwnership.activeOwnerToken = ownerToken
         attachedHostView = hostView
         isKeyboardVisible = true
+        warmLocalCleanupDismissed.withLock { $0 = false }
         if usesDefaultLocalSTTRunner {
             LocalCleanupRuntimeCache.shared.noteLaunchIfNeeded()
         }
@@ -1397,6 +1405,46 @@ final class KeyboardViewModel {
         }
     }
 
+    /// Overlaps a non-blocking, co-resident warm Clear Local reload with active recording so the
+    /// ~800 ms Core ML load finishes while the user is speaking rather than inside post-release
+    /// `cleanupMs`. Never runs cold E5RT compiles, never evicts Cohere Nano, and never shows the
+    /// blocking Twin Dials setup UI.
+    private func triggerWarmLocalCleanupPrewarmIfNeeded(for activeConfig: DictationConfig) {
+        guard activeConfig.needsLocalCleanupModel,
+              !KeyboardWarmupSequenceCoordinator.shared.isActive,
+              !KeyboardLocalCleanupWarmupRunner.shared.isWarmingUp else {
+            return
+        }
+        if let localCleanupWarmPrewarmer {
+            localCleanupWarmPrewarmer()
+            return
+        }
+        guard usesDefaultLocalSTTRunner,
+              localCleanupCleaner == nil,
+              hasFullAccess,
+              warmLocalCleanupPrewarmTask == nil,
+              LocalCleanupModelStore.isInstalled(),
+              LocalCleanupModelStore.isKeyboardEligible(),
+              LocalCleanupModelStore.isKeyboardRuntimeWarmed(),
+              !LocalCleanupModelStore.makeLoadGuard().lastLoadWasInterrupted else {
+            return
+        }
+        warmLocalCleanupDismissed.withLock { $0 = false }
+        let dismissedBox = warmLocalCleanupDismissed
+        let expectedEpoch = ownerToken
+        warmLocalCleanupPrewarmTask = Task { @MainActor [weak self] in
+            defer {
+                self?.warmLocalCleanupPrewarmTask = nil
+            }
+            _ = await LocalCleanupRuntimeCache.shared.prewarmWarmIfCoResident(
+                shouldAbortBeforeLoad: {
+                    dismissedBox.withLock { $0 }
+                        || !OnDeviceModelCoordinator.shared.isCurrentOwnerEpoch(expectedEpoch)
+                }
+            )
+        }
+    }
+
     func handleKeyboardAppearanceChanged(_ appearance: UIKeyboardAppearance) {
         if keyboardAppearance != appearance {
             keyboardAppearance = appearance
@@ -1483,6 +1531,9 @@ final class KeyboardViewModel {
 
     func handleDisappear() {
         isKeyboardVisible = false
+        warmLocalCleanupDismissed.withLock { $0 = true }
+        warmLocalCleanupPrewarmTask?.cancel()
+        warmLocalCleanupPrewarmTask = nil
         hasAutoStartedThisAppearance = false
         isPendingColdWarmup = false
         endTrackpadCursorMode()
@@ -1528,6 +1579,9 @@ final class KeyboardViewModel {
 
     func handleMemoryWarning() {
         isPendingColdWarmup = false
+        warmLocalCleanupDismissed.withLock { $0 = true }
+        warmLocalCleanupPrewarmTask?.cancel()
+        warmLocalCleanupPrewarmTask = nil
         isLoadingLocalCleanupModel = false
         isLocalCleanupLoadingColdCompile = false
         if !isLocalCleanupColdCompiling {
@@ -1547,6 +1601,9 @@ final class KeyboardViewModel {
         let wasVisible = isKeyboardVisible
         let wasBusy = state.isActiveCapture || state.isProcessing
         isKeyboardVisible = false
+        warmLocalCleanupDismissed.withLock { $0 = true }
+        warmLocalCleanupPrewarmTask?.cancel()
+        warmLocalCleanupPrewarmTask = nil
         hasAutoStartedThisAppearance = false
         endTrackpadCursorMode()
         autoStartTask?.cancel()
@@ -2171,6 +2228,7 @@ final class KeyboardViewModel {
                            activeConfig.transcriptionEngine == .cohereNano {
                             KeyboardLocalSTTRunner.shared.warmUpIfNeeded(for: .cohereNano, isUserInitiated: true)
                         }
+                        self.triggerWarmLocalCleanupPrewarmIfNeeded(for: activeConfig)
                     },
                     onLevel: { [weak self] peak in
                         guard let self, self.sessionID == currentSession, self.state.isRecording else { return }
@@ -2484,7 +2542,8 @@ final class KeyboardViewModel {
                         fallbackReason: result.usedOfflineFallback ? result.fallbackReason : nil,
                         fallbackDetail: result.usedOfflineFallback ? result.fallbackDetail : nil,
                         attemptedCloudMs: result.usedOfflineFallback ? result.attemptedCloudMs : nil,
-                        micStart: captureStartupMetrics
+                        micStart: captureStartupMetrics,
+                        localCleanup: result.localCleanupMetrics
                     )
                     self.settingsStore.appendHistory(historyItem)
                 }
