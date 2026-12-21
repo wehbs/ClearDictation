@@ -975,6 +975,7 @@ struct KeyboardViewModelTests {
         defer { UserDefaults.standard.removePersistentDomain(forName: suite) }
 
         var cfg = store.loadConfig()
+        cfg.provider = .applePrivateCloud
         cfg.language = "en"
         cfg.autoStartOnOpen = true
         store.saveConfig(cfg)
@@ -1013,6 +1014,148 @@ struct KeyboardViewModelTests {
         #expect(vm.activeLanguage == .english)
         #expect(vm.config.language == "en")
         #expect(store.loadConfig().language == "en")
+    }
+
+    @Test("Clear Local keyboard hides Auto, shows Spanish speech-only bypass without warmup blocking, and confirms Off+ES style switch")
+    func clearLocalKeyboardLanguageBypassAndTransitions() {
+        let (store, suite) = makeIsolatedStore()
+        defer { UserDefaults.standard.removePersistentDomain(forName: suite) }
+
+        var cfg = store.loadConfig()
+        cfg.transcriptionEngine = .cohereNano
+        cfg.provider = .localCleanup
+        cfg.language = "en"
+        cfg.style = .polishedEmail
+        store.saveConfig(cfg)
+
+        let vm = KeyboardViewModel(
+            settingsStore: store,
+            webCapture: MockAudioCapture(),
+            localTranscriber: { _, _ in "" }
+        )
+        vm.bind(proxyProvider: { nil }, advanceInputMode: {}, handleInputModeList: { _, _ in }, openURL: { _ in })
+        vm.handleAppear(hostView: UIView(), hasFullAccess: true, needsInputModeSwitchKey: false)
+
+        // 1. Clear Local + English hides Auto and keeps cleanup active.
+        #expect(vm.availableLanguages == [.english, .spanish])
+        #expect(vm.activeLanguage == .english)
+        #expect(vm.effectiveCleanupState == .active(.localCleanup))
+        #expect(vm.isEffectiveCleanupActive == true)
+        #expect(vm.isCleanupBypassedForLanguage == false)
+        #expect(vm.config.needsLocalCleanupModel == true)
+
+        // Simulate Clear Local warmup in progress: English blocks, Spanish does NOT wait for an English-only model.
+        vm.updateWarmupSequencePhase(.cleanup(startedAt: Date(), followedSpeech: false))
+        #expect(vm.isBlockingForWarmupSequence == true)
+        #expect(vm.isBlockingForModelWarmup == true)
+
+        // 2. Switching to Spanish enters Speech only bypass, posts brief notice, and immediately unblocks local cleanup warmup.
+        vm.selectLanguage(.spanish)
+        #expect(vm.activeLanguage == .spanish)
+        #expect(vm.effectiveCleanupState == .bypassedForLanguage(.localCleanup, .spanish))
+        #expect(vm.isEffectiveCleanupActive == false)
+        #expect(vm.isCleanupBypassedForLanguage == true)
+        #expect(vm.transientStatusNotice == "Spanish · Speech only")
+        #expect(vm.config.needsLocalCleanupModel == false)
+        #expect(vm.isBlockingForWarmupSequence == false)
+        #expect(vm.isBlockingForModelWarmup == false)
+
+        // Reset warmup phase for remaining transitions.
+        vm.updateWarmupSequencePhase(.idle)
+
+        // 3. Returning to English restores saved Polished style immediately and clears transient notice.
+        vm.selectLanguage(.english)
+        #expect(vm.activeLanguage == .english)
+        #expect(vm.config.style == .polishedEmail)
+        #expect(vm.effectiveCleanupState == .active(.localCleanup))
+        #expect(vm.transientStatusNotice == nil)
+
+        // 4. Bypass tray "Switch to English" restores English + Polished from Spanish.
+        vm.selectLanguage(.spanish)
+        #expect(vm.isCleanupBypassedForLanguage == true)
+        vm.switchToEnglishAndResumeCleanup()
+        #expect(vm.activeLanguage == .english)
+        #expect(vm.effectiveCleanupState == .active(.localCleanup))
+        #expect(vm.config.style == .polishedEmail)
+        #expect(vm.transientStatusNotice == nil)
+
+        // 5. Clear Local + Spanish -> Off restores all 3 languages, keeps Spanish, and requires English switch to enable a style.
+        vm.selectLanguage(.spanish)
+        vm.setCleanupEnabled(false)
+        #expect(vm.config.provider == .off)
+        #expect(vm.config.lastActiveProvider == .localCleanup)
+        #expect(vm.activeLanguage == .spanish)
+        #expect(vm.availableLanguages == [.auto, .english, .spanish])
+        #expect(vm.effectiveCleanupState == .off)
+        #expect(vm.requiresEnglishSwitchToEnableStyle == true)
+
+        // Confirming "Switch to English" switches to EN, re-enables Clear Local, and applies the chosen style.
+        vm.switchToEnglishAndSelectStyle(.conciseChat)
+        #expect(vm.activeLanguage == .english)
+        #expect(vm.config.provider == .localCleanup)
+        #expect(vm.config.style == .conciseChat)
+        #expect(vm.effectiveCleanupState == .active(.localCleanup))
+        #expect(vm.requiresEnglishSwitchToEnableStyle == false)
+
+        // 6. Auto -> Clear Local (re-enabling from Off + Auto) resolves visibly to EN and restores Auto when turned Off again,
+        // unless the user explicitly taps EN afterward.
+        vm.setCleanupEnabled(false)
+        vm.selectLanguage(.auto)
+        #expect(vm.activeLanguage == .auto)
+        vm.setCleanupEnabled(true)
+        #expect(vm.config.provider == .localCleanup)
+        #expect(vm.activeLanguage == .english)
+        #expect(vm.config.rememberedAutoLanguage == true)
+
+        vm.setCleanupEnabled(false)
+        #expect(vm.activeLanguage == .auto)
+        #expect(vm.config.rememberedAutoLanguage == false)
+
+        vm.setCleanupEnabled(true)
+        #expect(vm.config.rememberedAutoLanguage == true)
+        vm.selectLanguage(.english) // explicit selection clears remembered Auto
+        #expect(vm.config.rememberedAutoLanguage == false)
+        vm.setCleanupEnabled(false)
+        #expect(vm.activeLanguage == .english)
+
+        // 7. Off + Spanish with a Spanish-capable remembered provider enables normally without English-switch prompt.
+        var cloudCfg = store.loadConfig()
+        cloudCfg.provider = .applePrivateCloud
+        cloudCfg.language = "es"
+        cloudCfg.setCleanupEnabled(false)
+        store.saveConfig(cloudCfg)
+        vm.refreshEnvironment()
+        #expect(vm.requiresEnglishSwitchToEnableStyle == false)
+        vm.selectStyle(.naturalClean)
+        #expect(vm.config.provider == .applePrivateCloud)
+        #expect(vm.activeLanguage == .spanish)
+        #expect(vm.effectiveCleanupState == .active(.applePrivateCloud))
+
+        // 8. Turning Cleanup Off from Clear Local when Cohere Nano is uninstalled keeps top bar clean (.idle),
+        // deferring the speech-setup warning until the user attempts to dictate.
+        var missingCohereCfg = store.loadConfig()
+        missingCohereCfg.transcriptionEngine = .cohereNano
+        missingCohereCfg.provider = .localCleanup
+        missingCohereCfg.language = "es"
+        store.saveConfig(missingCohereCfg)
+        let missingCohereVM = KeyboardViewModel(
+            settingsStore: store,
+            webCapture: MockAudioCapture(),
+            localTranscriber: { _, _ in "" },
+            cohereModelInstalledChecker: { false }
+        )
+        missingCohereVM.bind(proxyProvider: { nil }, advanceInputMode: {}, handleInputModeList: { _, _ in }, openURL: { _ in })
+        missingCohereVM.handleAppear(hostView: UIView(), hasFullAccess: true, needsInputModeSwitchKey: false)
+        missingCohereVM.setCleanupEnabled(false)
+        #expect(missingCohereVM.config.provider == .off)
+        #expect(missingCohereVM.state == .idle)
+
+        missingCohereVM.toggleHandsFreeLock()
+        if case .error(let msg) = missingCohereVM.state {
+            #expect(msg.contains("Set up speech"))
+        } else {
+            Issue.record("Expected missing Cohere Nano warning on dictation attempt, got \(missingCohereVM.state)")
+        }
     }
 
     @Test("Cursor context captures surrounding text for normal fields and skips password/OTP/card fields")
@@ -3411,5 +3554,105 @@ struct AppViewModelCompatibilityTests {
         #expect(vm.config.customInstructions.isEmpty)
         #expect(vm.config.hasActiveCustomInstructions == false)
         #expect(store.loadConfig().customInstructions.isEmpty)
+    }
+
+    @Test("AppViewModel mirrors Option 2 Clear Local language rules across Home, Settings, Apple Speech, and 3-way merge")
+    func appViewModelClearLocalOption2Flows() {
+        let suiteName = "cleardictation.test.clearlocal.option2.appvm.\(UUID().uuidString)"
+        let store = DictationSettingsStore(suiteName: suiteName)
+        defer { UserDefaults(suiteName: suiteName)?.removePersistentDomain(forName: suiteName) }
+
+        var initial = DictationConfig.default
+        initial.transcriptionEngine = .cohereNano
+        initial.provider = .applePrivateCloud
+        initial.language = "auto"
+        initial.style = .polishedEmail
+        initial.hapticsEnabled = false
+        store.saveConfig(initial)
+
+        let vm = AppViewModel(
+            settingsStore: store,
+            micPermission: .granted,
+            isKeyboardEnabled: true,
+            pccAvailability: .available(approachingLimit: false),
+            localCleanupInstalledChecker: { true }
+        )
+
+        // 1. Auto -> Clear Local resolves visibly to EN and remembers Auto for leaving Clear Local.
+        #expect(vm.currentLanguage == .auto)
+        #expect(vm.availableLanguages == [.auto, .english, .spanish])
+
+        vm.selectProvider(.localCleanup)
+        #expect(vm.config.provider == .localCleanup)
+        #expect(vm.currentLanguage == .english)
+        #expect(vm.availableLanguages == [.english, .spanish])
+        #expect(vm.config.rememberedAutoLanguage == true)
+        #expect(vm.effectiveCleanupState == .active(.localCleanup))
+
+        vm.selectProvider(.applePrivateCloud)
+        #expect(vm.currentLanguage == .auto)
+        #expect(vm.availableLanguages == [.auto, .english, .spanish])
+        #expect(vm.config.rememberedAutoLanguage == false)
+
+        // 2. Explicit language selection while on Clear Local clears remembered Auto.
+        vm.selectProvider(.localCleanup)
+        #expect(vm.config.rememberedAutoLanguage == true)
+        vm.selectLanguage(.english)
+        #expect(vm.config.rememberedAutoLanguage == false)
+        #expect(store.loadConfig().rememberedAutoLanguage == false)
+        vm.selectProvider(.applePrivateCloud)
+        #expect(vm.currentLanguage == .english)
+
+        // 3. Spanish -> Clear Local preserves Spanish (never silently switches) and shows Speech only.
+        vm.selectLanguage(.spanish)
+        vm.selectProvider(.localCleanup)
+        #expect(vm.currentLanguage == .spanish)
+        #expect(vm.availableLanguages == [.english, .spanish])
+        #expect(vm.effectiveCleanupState == .bypassedForLanguage(.localCleanup, .spanish))
+        #expect(vm.config.needsLocalCleanupModel == false)
+
+        // Same UI rules hold for Apple Speech + Clear Local.
+        vm.selectTranscriptionEngine(.appleSpeech)
+        #expect(vm.availableLanguages == [.english, .spanish])
+        #expect(vm.effectiveCleanupState == .bypassedForLanguage(.localCleanup, .spanish))
+
+        // 4. Switch to English from Speech only resumes Clear Local cleanup with saved style.
+        vm.switchToEnglishAndResumeCleanup()
+        #expect(vm.currentLanguage == .english)
+        #expect(vm.config.style == .polishedEmail)
+        #expect(vm.effectiveCleanupState == .active(.localCleanup))
+
+        // 5. Clear Local + Spanish -> Off restores 3 languages and flags English switch before applying a style.
+        vm.selectLanguage(.spanish)
+        vm.setCleanupEnabled(false)
+        #expect(vm.config.provider == .off)
+        #expect(vm.currentLanguage == .spanish)
+        #expect(vm.availableLanguages == [.auto, .english, .spanish])
+        #expect(vm.effectiveCleanupState == .off)
+        #expect(vm.config.requiresEnglishSwitchToEnableStyle == true)
+
+        #expect(vm.switchToEnglishAndSelectStyle(.conciseChat) == true)
+        #expect(vm.config.provider == .localCleanup)
+        #expect(vm.currentLanguage == .english)
+        #expect(vm.config.style == .conciseChat)
+        #expect(vm.effectiveCleanupState == .active(.localCleanup))
+        #expect(store.loadConfig().language == "en")
+        #expect(store.loadConfig().provider == .localCleanup)
+        #expect(store.loadConfig().style == .conciseChat)
+
+        // 6. 3-way merge preserves keyboard-cleared rememberedAutoLanguage when app saves an unrelated change.
+        vm.selectProvider(.applePrivateCloud)
+        vm.selectLanguage(.auto)
+        vm.selectProvider(.localCleanup)
+        #expect(vm.config.rememberedAutoLanguage == true)
+
+        var keyboardEdited = store.loadConfig()
+        keyboardEdited.applyLanguageSelection(.english)
+        store.saveConfig(keyboardEdited)
+
+        vm.config.numbersAsDigits = true
+        vm.saveConfig()
+        #expect(vm.config.rememberedAutoLanguage == false)
+        #expect(store.loadConfig().rememberedAutoLanguage == false)
     }
 }

@@ -198,7 +198,15 @@ final class AppViewModel {
     }
 
     var currentLanguage: DictationLanguage {
-        DictationLanguage.resolved(from: config.language)
+        config.resolvedLanguage
+    }
+
+    var availableLanguages: [DictationLanguage] {
+        config.availableLanguages
+    }
+
+    var effectiveCleanupState: EffectiveCleanupState {
+        config.effectiveCleanupState
     }
 
     var recommendedSpeechEngine: TranscriptionEngine {
@@ -507,8 +515,12 @@ final class AppViewModel {
         if merged.style == lastPersistedConfig.style && diskConfig.style != lastPersistedConfig.style {
             merged.style = diskConfig.style
         }
-        if merged.language == lastPersistedConfig.language && diskConfig.language != lastPersistedConfig.language {
+        if merged.language == lastPersistedConfig.language
+            && merged.rememberedAutoLanguage == lastPersistedConfig.rememberedAutoLanguage
+            && (diskConfig.language != lastPersistedConfig.language
+                || diskConfig.rememberedAutoLanguage != lastPersistedConfig.rememberedAutoLanguage) {
             merged.language = diskConfig.language
+            merged.rememberedAutoLanguage = diskConfig.rememberedAutoLanguage
         }
         if !appEditedCleanup && diskEditedCleanup {
             merged.provider = diskConfig.provider
@@ -546,11 +558,48 @@ final class AppViewModel {
     }
 
     func selectLanguage(_ language: DictationLanguage) {
-        guard DictationLanguage.resolved(from: config.language) != language else { return }
-        config.language = language.rawValue
+        let wasBypassed = config.isCleanupBypassedForLanguage
+        let previousResolved = config.resolvedLanguage
+        let previousRaw = config.language
+        let previousRememberedAuto = config.rememberedAutoLanguage
+        config.applyLanguageSelection(language)
+        guard config.resolvedLanguage != previousResolved
+                || config.language != previousRaw
+                || config.rememberedAutoLanguage != previousRememberedAuto else {
+            return
+        }
+        saveConfig()
+        guard config.resolvedLanguage != previousResolved else { return }
+        triggerLightHaptic()
+        if config.isCleanupBypassedForLanguage {
+            announce("Spanish, speech only. Clear Local supports English only.")
+        } else if wasBypassed && config.isEffectiveCleanupActive {
+            announce("English, \(config.style.displayName) cleanup.")
+        } else {
+            announce("Language: \(config.resolvedLanguage.displayName)")
+        }
+    }
+
+    func switchToEnglishAndResumeCleanup() {
+        syncCleanupFromDiskIfUnedited()
+        config.applyLanguageSelection(.english)
         saveConfig()
         triggerLightHaptic()
-        announce("Language: \(language.displayName)")
+        announce("English, \(config.style.displayName) cleanup.")
+    }
+
+    @discardableResult
+    func switchToEnglishAndSelectStyle(_ style: DictationStyle) -> Bool {
+        syncCleanupFromDiskIfUnedited()
+        let wasOff = !config.isCleanupEnabled
+        if wasOff && displayActiveProvider == nil {
+            return false
+        }
+        config.switchToEnglishAndEnableStyle(style)
+        saveConfig(explicitlyChangedCleanup: wasOff)
+        triggerLightHaptic()
+        announce("English, \(style.displayName) cleanup.")
+        return true
     }
 
     /// Locks in the resolved fresh-install defaults in shared App Group storage if no config has
@@ -568,7 +617,7 @@ final class AppViewModel {
         if switchSpeechToApple {
             config.transcriptionEngine = .appleSpeech
         }
-        config.provider = .applePrivateCloud
+        config.applyProviderChange(.applePrivateCloud)
         saveConfig(explicitlyChangedCleanup: true)
         pccAvailability = pccAvailabilityProvider()
         triggerLightHaptic()
@@ -586,7 +635,7 @@ final class AppViewModel {
         let recommendedSpeech = hardwareProfile.recommendedSpeechEngine
         let recommendedCleanup = hardwareProfile.recommendedCleanupProvider(for: currentLanguage)
         config.transcriptionEngine = recommendedSpeech
-        config.provider = recommendedCleanup
+        config.applyProviderChange(recommendedCleanup)
         saveConfig(explicitlyChangedCleanup: true)
         if recommendedCleanup == .applePrivateCloud {
             pccAvailability = pccAvailabilityProvider()
@@ -612,7 +661,7 @@ final class AppViewModel {
     func selectProvider(_ newProvider: CleanupProvider) {
         syncCleanupFromDiskIfUnedited()
         guard config.provider != newProvider else { return }
-        config.provider = newProvider
+        config.applyProviderChange(newProvider)
         saveConfig(explicitlyChangedCleanup: true)
         if newProvider == .applePrivateCloud {
             pccAvailability = pccAvailabilityProvider()
@@ -631,7 +680,7 @@ final class AppViewModel {
         syncCleanupFromDiskIfUnedited()
         if config.isCleanupEnabled {
             guard config.provider != newProvider else { return }
-            config.provider = newProvider
+            config.applyProviderChange(newProvider)
         } else {
             guard config.lastActiveProvider != newProvider else { return }
             config.lastActiveProvider = newProvider
@@ -675,7 +724,11 @@ final class AppViewModel {
             pccAvailability = pccAvailabilityProvider()
         }
         triggerLightHaptic()
-        announce(enabled ? "Cleanup: \(config.provider.displayName)" : "Cleanup: Off")
+        if config.isCleanupBypassedForLanguage {
+            announce("Spanish, speech only. Clear Local supports English only.")
+        } else {
+            announce(enabled ? "Cleanup: \(config.provider.displayName)" : "Cleanup: Off")
+        }
         return true
     }
 

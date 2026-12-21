@@ -6,7 +6,7 @@ struct HomeView: View {
     @State private var localModels = CohereNanoDownloadManager.shared
     @State private var localCleanup = LocalCleanupDownloadManager.shared
     @State private var setupCoordinator = ModelSetupCoordinator.shared
-    @State private var showSpanishLocalCleanupAlert = false
+    @State private var pendingStyleForEnglishSwitch: DictationStyle?
 
     var body: some View {
         VStack(spacing: 0) {
@@ -36,8 +36,8 @@ struct HomeView: View {
                                 ScratchpadStart(viewModel: viewModel, compact: bounds.size.height < 700)
                                 WritingOptions(
                                     viewModel: viewModel,
-                                    onSelectedSpanishWithLocalCleanup: {
-                                        showSpanishLocalCleanupAlert = true
+                                    onRequestSwitchToEnglishForStyle: { style in
+                                        pendingStyleForEnglishSwitch = style
                                     }
                                 )
                             }
@@ -64,13 +64,26 @@ struct HomeView: View {
         .onChange(of: localCleanup.isInstalled) { _, _ in
             viewModel.refreshLiveState()
         }
-        .alert("English Cleanup Only", isPresented: $showSpanishLocalCleanupAlert) {
-            Button("Review Settings") {
-                viewModel.show(.settings)
+        .alert(
+            "Switch to English?",
+            isPresented: Binding(
+                get: { pendingStyleForEnglishSwitch != nil },
+                set: { if !$0 { pendingStyleForEnglishSwitch = nil } }
+            )
+        ) {
+            Button("Use \(pendingStyleForEnglishSwitch?.displayName ?? "Style") in English") {
+                if let style = pendingStyleForEnglishSwitch {
+                    if !viewModel.switchToEnglishAndSelectStyle(style) {
+                        viewModel.show(.settings)
+                    }
+                }
+                pendingStyleForEnglishSwitch = nil
             }
-            Button("OK", role: .cancel) {}
+            Button("Cancel", role: .cancel) {
+                pendingStyleForEnglishSwitch = nil
+            }
         } message: {
-            Text("Clear Local only cleans up English.")
+            Text("Clear Local cleans up English only.")
         }
     }
 
@@ -106,7 +119,7 @@ struct HomeView: View {
     @ViewBuilder
     private var modelBanner: some View {
         let needsCohereOpt = usesCohereNano && localModels.needsKeyboardOptimization
-        let needsLocalCleanupOpt = usesLocalCleanup && localCleanup.needsKeyboardOptimization
+        let needsLocalCleanupOpt = viewModel.config.needsLocalCleanupModel && localCleanup.needsKeyboardOptimization
 
         if hasBusyOrFailedRequiredModel {
             HomeModelProgressCard(
@@ -227,7 +240,7 @@ private struct ScratchpadStart: View {
 
 private struct WritingOptions: View {
     let viewModel: AppViewModel
-    let onSelectedSpanishWithLocalCleanup: () -> Void
+    let onRequestSwitchToEnglishForStyle: (DictationStyle) -> Void
 
     var body: some View {
         ViewThatFits(in: .horizontal) {
@@ -246,12 +259,9 @@ private struct WritingOptions: View {
                 get: { currentLanguage },
                 set: { language in
                     viewModel.selectLanguage(language)
-                    if language == .spanish && viewModel.config.provider == .localCleanup {
-                        onSelectedSpanishWithLocalCleanup()
-                    }
                 }
             )) {
-                ForEach(DictationLanguage.allCases) { language in
+                ForEach(viewModel.availableLanguages) { language in
                     Text(language.displayName).tag(language)
                 }
             }
@@ -261,40 +271,76 @@ private struct WritingOptions: View {
         .accessibilityLabel("Language")
         .accessibilityValue(currentLanguage.displayName)
 
+        let effectiveState = viewModel.effectiveCleanupState
+        let styleLabel: String = switch effectiveState {
+        case .active:
+            viewModel.config.style.displayName
+        case .bypassedForLanguage:
+            "Speech only"
+        case .off:
+            "Off"
+        }
+        let styleIcon = effectiveState.isActive ? "pencil.and.scribble" : "pencil.slash"
+        let styleA11yValue: String = switch effectiveState {
+        case .active:
+            viewModel.config.style.displayName
+        case .bypassedForLanguage:
+            "Speech only. Clear Local cleans up English only."
+        case .off:
+            "Off"
+        }
+
         Menu {
-            ForEach(DictationStyle.allCases) { style in
-                Toggle(isOn: Binding(
-                    get: { viewModel.config.isCleanupEnabled && viewModel.config.style == style },
-                    set: { _ in
-                        if !viewModel.selectStyle(style) {
-                            viewModel.show(.settings)
-                        }
+            if effectiveState.isBypassedForLanguage {
+                Section("Clear Local cleans up English only") {
+                    Button {
+                        viewModel.switchToEnglishAndResumeCleanup()
+                    } label: {
+                        Text("Switch to English")
+                        Text("Resume \(viewModel.config.style.displayName)")
                     }
+                }
+                Divider()
+                Button {
+                    viewModel.setCleanupEnabled(false)
+                } label: {
+                    Text("Turn Cleanup Off")
+                    Text("Speech only")
+                }
+            } else {
+                ForEach(DictationStyle.allCases) { style in
+                    Toggle(isOn: Binding(
+                        get: { effectiveState.isActive && viewModel.config.style == style },
+                        set: { _ in
+                            if viewModel.config.requiresEnglishSwitchToEnableStyle {
+                                onRequestSwitchToEnglishForStyle(style)
+                            } else if !viewModel.selectStyle(style) {
+                                viewModel.show(.settings)
+                            }
+                        }
+                    )) {
+                        Text(style.displayName)
+                        Text(style.subtitle)
+                    }
+                }
+                Divider()
+                Toggle(isOn: Binding(
+                    get: { !viewModel.config.isCleanupEnabled },
+                    set: { _ in viewModel.setCleanupEnabled(false) }
                 )) {
-                    Text(style.displayName)
-                    Text(style.subtitle)
+                    Text("Off")
+                    Text("Speech only")
                 }
             }
-            Divider()
-            Toggle(isOn: Binding(
-                get: { !viewModel.config.isCleanupEnabled },
-                set: { _ in viewModel.setCleanupEnabled(false) }
-            )) {
-                Text("Off")
-                Text("Speech only")
-            }
         } label: {
-            optionLabel(
-                viewModel.config.isCleanupEnabled ? viewModel.config.style.displayName : "Off",
-                icon: viewModel.config.isCleanupEnabled ? "pencil.and.scribble" : "pencil.slash"
-            )
+            optionLabel(styleLabel, icon: styleIcon)
         }
         .accessibilityLabel("Writing style")
-        .accessibilityValue(viewModel.config.isCleanupEnabled ? viewModel.config.style.displayName : "Off")
+        .accessibilityValue(styleA11yValue)
     }
 
     private var currentLanguage: DictationLanguage {
-        DictationLanguage.resolved(from: viewModel.config.language)
+        viewModel.currentLanguage
     }
 
     private func optionLabel(_ text: String, icon: String) -> some View {

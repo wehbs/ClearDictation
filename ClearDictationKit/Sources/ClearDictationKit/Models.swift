@@ -47,6 +47,24 @@ public enum CleanupProvider: String, Codable, CaseIterable, Sendable, Identifiab
         self == .openAIAudio || self == .geminiAudio
     }
 
+    /// True when this provider (or speech-only `.off`) supports automatic multi-language (`Auto`) mode.
+    /// Clear Local (`LFM3-1.7B`) is English-only, so `Auto` is hidden while Clear Local is active.
+    public var supportsAutoLanguage: Bool {
+        self != .localCleanup
+    }
+
+    /// True when this cleanup provider actively rewrites dictations in `language`.
+    public func supportsCleanup(for language: DictationLanguage) -> Bool {
+        switch self {
+        case .off:
+            false
+        case .localCleanup:
+            language == .english
+        case .applePrivateCloud, .appleIntelligence, .chatGPT, .openAIFast, .openAIAudio, .geminiAudio:
+            true
+        }
+    }
+
     public var displayName: String {
         switch self {
         case .applePrivateCloud: "Apple Private Cloud"
@@ -278,6 +296,24 @@ public struct DictationSnippet: Codable, Identifiable, Equatable, Sendable {
     }
 }
 
+/// Resolved cleanup state accounting for both explicit on/off and language compatibility
+/// (e.g. Clear Local is English-only, so Spanish runs speech-only without altering the saved style).
+public enum EffectiveCleanupState: Equatable, Sendable {
+    case active(CleanupProvider)
+    case bypassedForLanguage(CleanupProvider, DictationLanguage)
+    case off
+
+    public var isActive: Bool {
+        if case .active = self { return true }
+        return false
+    }
+
+    public var isBypassedForLanguage: Bool {
+        if case .bypassedForLanguage = self { return true }
+        return false
+    }
+}
+
 public struct DictationConfig: Codable, Equatable, Sendable {
     public var transcriptionEngine: TranscriptionEngine
     public var provider: CleanupProvider {
@@ -301,6 +337,9 @@ public struct DictationConfig: Codable, Equatable, Sendable {
         }
     }
     public var language: String
+    /// Remembers that the user had selected `Auto` before entering an English-only provider
+    /// (Clear Local) so leaving that provider restores `Auto` unless they explicitly chose a language.
+    public var rememberedAutoLanguage: Bool
     public var vocabulary: [String: String]
     public var customDictionaries: [CustomDictionary]
     public var snippets: [DictationSnippet]
@@ -319,6 +358,7 @@ public struct DictationConfig: Codable, Equatable, Sendable {
         provider: CleanupProvider = .applePrivateCloud,
         lastActiveProvider: CleanupProvider? = nil,
         language: String = "en",
+        rememberedAutoLanguage: Bool = false,
         vocabulary: [String: String] = ClearDictationConstants.defaultVocabulary,
         customDictionaries: [CustomDictionary] = [.defaultWork],
         snippets: [DictationSnippet] = [],
@@ -342,6 +382,7 @@ public struct DictationConfig: Codable, Equatable, Sendable {
             self.lastActiveProvider = .applePrivateCloud
         }
         self.language = language
+        self.rememberedAutoLanguage = rememberedAutoLanguage
         self.vocabulary = vocabulary
         self.customDictionaries = customDictionaries
         self.snippets = snippets
@@ -361,6 +402,48 @@ public struct DictationConfig: Codable, Equatable, Sendable {
 
     public var isCleanupEnabled: Bool {
         provider != .off
+    }
+
+    /// Language visibly active for UI controls. While Clear Local is active, `Auto` resolves to `English`.
+    public var resolvedLanguage: DictationLanguage {
+        let raw = DictationLanguage.resolved(from: language)
+        if raw == .auto && !provider.supportsAutoLanguage {
+            return .english
+        }
+        return raw
+    }
+
+    /// Language choices exposed in the keyboard, Home, and Settings for the active provider.
+    public var availableLanguages: [DictationLanguage] {
+        provider.supportsAutoLanguage ? DictationLanguage.allCases : [.english, .spanish]
+    }
+
+    /// Effective cleanup state combining the provider toggle with language support.
+    public var effectiveCleanupState: EffectiveCleanupState {
+        guard isCleanupEnabled else { return .off }
+        let activeLang = resolvedLanguage
+        if provider.supportsCleanup(for: activeLang) {
+            return .active(provider)
+        }
+        return .bypassedForLanguage(provider, activeLang)
+    }
+
+    public var isEffectiveCleanupActive: Bool {
+        effectiveCleanupState.isActive
+    }
+
+    public var isCleanupBypassedForLanguage: Bool {
+        effectiveCleanupState.isBypassedForLanguage
+    }
+
+    /// True only when Clear Local is active AND will actually run for the current language (not Spanish).
+    public var needsLocalCleanupModel: Bool {
+        provider == .localCleanup && effectiveCleanupState.isActive
+    }
+
+    /// True when re-enabling cleanup via a writing style would activate English-only Clear Local while Spanish is selected.
+    public var requiresEnglishSwitchToEnableStyle: Bool {
+        !isCleanupEnabled && resolvedActiveProvider == .localCleanup && resolvedLanguage == .spanish
     }
 
     /// The non-`.off` cleanup provider to restore when re-enabling cleanup from the keyboard or Home.
@@ -383,13 +466,56 @@ public struct DictationConfig: Codable, Equatable, Sendable {
         return lastActiveProvider
     }
 
+    public mutating func applyLanguageSelection(_ newLanguage: DictationLanguage) {
+        let effective = (!provider.supportsAutoLanguage && newLanguage == .auto) ? .english : newLanguage
+        language = effective.rawValue
+        rememberedAutoLanguage = false
+    }
+
+    public mutating func applyProviderChange(_ newProvider: CleanupProvider) {
+        let previousProvider = provider
+        provider = newProvider
+        reconcileLanguageForProviderChange(from: previousProvider, to: newProvider)
+    }
+
     public mutating func setCleanupEnabled(_ enabled: Bool) {
+        let previousProvider = provider
         if enabled {
             if provider == .off {
                 provider = resolvedActiveProvider
             }
         } else if provider != .off {
             provider = .off
+        }
+        reconcileLanguageForProviderChange(from: previousProvider, to: provider)
+    }
+
+    public mutating func switchToEnglishAndEnableStyle(_ targetStyle: DictationStyle) {
+        let previousProvider = provider
+        language = DictationLanguage.english.rawValue
+        rememberedAutoLanguage = false
+        if provider == .off {
+            provider = resolvedActiveProvider
+        }
+        style = targetStyle
+        reconcileLanguageForProviderChange(from: previousProvider, to: provider)
+    }
+
+    private mutating func reconcileLanguageForProviderChange(
+        from previousProvider: CleanupProvider,
+        to newProvider: CleanupProvider
+    ) {
+        let rawLang = DictationLanguage.resolved(from: language)
+        if !newProvider.supportsAutoLanguage {
+            if rawLang == .auto {
+                language = DictationLanguage.english.rawValue
+                rememberedAutoLanguage = true
+            }
+        } else if !previousProvider.supportsAutoLanguage && rememberedAutoLanguage {
+            if rawLang == .english {
+                language = DictationLanguage.auto.rawValue
+            }
+            rememberedAutoLanguage = false
         }
     }
 
@@ -408,6 +534,7 @@ public struct DictationConfig: Codable, Equatable, Sendable {
             self.lastActiveProvider = .applePrivateCloud
         }
         self.language = (try? container.decodeIfPresent(String.self, forKey: .language)) ?? defaults.language
+        self.rememberedAutoLanguage = (try? container.decodeIfPresent(Bool.self, forKey: .rememberedAutoLanguage)) ?? false
         self.vocabulary = (try? container.decodeIfPresent([String: String].self, forKey: .vocabulary)) ?? defaults.vocabulary
         self.customDictionaries = (try? container.decodeIfPresent(LossyCodableArray<CustomDictionary>.self, forKey: .customDictionaries))?.elements ?? defaults.customDictionaries
         self.snippets = (try? container.decodeIfPresent(LossyCodableArray<DictationSnippet>.self, forKey: .snippets))?.elements ?? defaults.snippets
