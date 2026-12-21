@@ -208,13 +208,22 @@ final class KeyboardWebCapture: NSObject, KeyboardAudioCapturing {
         captureGeneration &+= 1
         let generation = captureGeneration
         let startClock = ContinuousClock.now
-        let wasAlreadyLoaded = isPageLoaded
+        let wasAlreadyLoaded = isPageLoaded && webView != nil
 
-        try await awaitPageReady()
-        guard generation == captureGeneration, !Task.isCancelled else {
-            throw CaptureError.cancelled
+        let pageWaitMs: Int
+        if wasAlreadyLoaded {
+            ensureWebViewLoaded()
+            guard !Task.isCancelled else {
+                throw CaptureError.cancelled
+            }
+            pageWaitMs = 0
+        } else {
+            try await awaitPageReady()
+            guard generation == captureGeneration, !Task.isCancelled else {
+                throw CaptureError.cancelled
+            }
+            pageWaitMs = Self.elapsedMilliseconds(since: startClock)
         }
-        let pageWaitMs = Self.elapsedMilliseconds(since: startClock)
 
         guard let webView else {
             throw CaptureError.notAttached
