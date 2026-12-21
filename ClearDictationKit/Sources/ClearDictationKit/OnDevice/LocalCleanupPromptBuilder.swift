@@ -430,7 +430,8 @@ public enum LocalCleanupPromptBuilder {
         return blocks.joined(separator: "\n")
     }
 
-    /// Renders the exact LFM3 chat template with `enable_thinking=False` and `add_generation_prompt=True`.
+    /// Renders the exact LFM chat template with `add_generation_prompt=True`.
+    /// Set `includeEmptyThinkTags` to `true` for `lfm3` (`enable_thinking=False`) and `false` for `lfm2`.
     public static func renderChatPrompt(
         transcript: String,
         config: DictationConfig,
@@ -439,7 +440,8 @@ public enum LocalCleanupPromptBuilder {
         maxDictEntries: Int = defaultMaxDictEntries,
         maxSnippets: Int = defaultMaxSnippets,
         contract: LocalCleanupPromptContract = .flat,
-        precomputedCandidates: [LocalCleanupSpanRetriever.Candidate]? = nil
+        precomputedCandidates: [LocalCleanupSpanRetriever.Candidate]? = nil,
+        includeEmptyThinkTags: Bool = true
     ) -> String {
         let userPayload = formatUserPayload(
             transcript: transcript,
@@ -452,9 +454,10 @@ public enum LocalCleanupPromptBuilder {
             precomputedCandidates: precomputedCandidates
         )
         let sysPrompt = systemPrompt(for: contract)
+        let thinkSuffix = includeEmptyThinkTags ? "<think></think>" : ""
         return "<|startoftext|><|im_start|>system\n\(sysPrompt)<|im_end|>\n"
             + "<|im_start|>user\n\(userPayload)<|im_end|>\n"
-            + "<|im_start|>assistant\n<think></think>"
+            + "<|im_start|>assistant\n\(thinkSuffix)"
     }
 
     /// Returns `true` when the English-only local cleanup LLM should be bypassed so Cohere Nano's

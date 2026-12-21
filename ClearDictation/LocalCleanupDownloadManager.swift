@@ -19,12 +19,15 @@ final class LocalCleanupDownloadManager {
 
     static let shared = LocalCleanupDownloadManager()
     private static let aneWarmedTokenKey = "cleardictation.localCleanup.aneWarmedToken"
+    private static let aneVerificationFailedMessage =
+        "Clear Local could not verify 100% Neural Engine execution on this device."
 
     private(set) var state: State = .notInstalled
     private(set) var hasResolvedStatus = false
     private(set) var wasKeyboardLoadInterrupted = false
     private(set) var keyboardLoadDiagnostic: String?
     private(set) var hasPartialDownload = false
+    private(set) var hasInstalledFiles = false
     private(set) var isKeyboardRuntimeWarmed = false
 
     @ObservationIgnored private var downloadTask: Task<Void, Never>?
@@ -41,7 +44,7 @@ final class LocalCleanupDownloadManager {
     }
 
     var isInstalled: Bool {
-        if case .ready = state { return true }
+        if case .ready(_, let aneWarmed) = state { return aneWarmed }
         return false
     }
 
@@ -106,12 +109,13 @@ final class LocalCleanupDownloadManager {
                 self.statusCheckTask = nil
                 self.hasResolvedStatus = true
                 self.hasPartialDownload = (installed == nil) && partialSize > 0
+                self.hasInstalledFiles = installed != nil
                 if let installed {
                     let expectedToken = LocalCleanupModelStore.aneVerificationToken(for: installed.marker)
                     if warmedToken == expectedToken && anePlanVerified {
                         self.state = .ready(bytesOnDisk: bytes, aneWarmed: true)
                     } else if failedToken == expectedToken {
-                        self.state = .ready(bytesOnDisk: bytes, aneWarmed: false)
+                        self.state = .failed(Self.aneVerificationFailedMessage)
                     } else {
                         self.warmNeuralEngineInApp(installed: installed)
                     }
@@ -199,9 +203,15 @@ final class LocalCleanupDownloadManager {
                     guard let self, self.generation == activeGen else { return }
                     self.state = .warmingNeuralEngine
                 }
-                let aneVerified: Bool = Task.isCancelled ? false : await Self.plansNeuralEngine(installed.model)
+                let expectsPrefill = LocalCleanupModelStore.metadataDeclaresPrefillChunk(at: installed.metadata)
+                let aneVerified: Bool = Task.isCancelled
+                    ? false
+                    : await Self.plansNeuralEngine(installed.model, expectsPrefill: expectsPrefill)
                 if aneVerified {
                     LocalCleanupModelStore.markANEPlanVerified(for: installed.marker)
+                } else {
+                    LocalCleanupModelStore.clearANEPlanVerification()
+                    LocalCleanupModelStore.clearKeyboardRuntimeWarmup()
                 }
                 guard !Task.isCancelled else {
                     await MainActor.run { [weak self] in
@@ -214,20 +224,23 @@ final class LocalCleanupDownloadManager {
                 await MainActor.run { [weak self] in
                     guard let self, self.generation == activeGen else { return }
                     let expectedToken = LocalCleanupModelStore.aneVerificationToken(for: installed.marker)
+                    self.hasInstalledFiles = true
                     if aneVerified {
                         self.sharedDefaults.set(expectedToken, forKey: Self.aneWarmedTokenKey)
                         self.aneWarmupFailedToken = nil
                         LocalCleanupModelStore.makeLoadGuard().reset()
                         self.wasKeyboardLoadInterrupted = false
                         self.keyboardLoadDiagnostic = nil
+                        self.state = .ready(bytesOnDisk: bytes, aneWarmed: true)
                     } else {
+                        self.sharedDefaults.removeObject(forKey: Self.aneWarmedTokenKey)
                         self.aneWarmupFailedToken = expectedToken
+                        self.state = .failed(Self.aneVerificationFailedMessage)
                     }
                     self.hasPartialDownload = false
                     self.downloadTask = nil
                     self.endBackgroundWork()
                     self.hasResolvedStatus = true
-                    self.state = .ready(bytesOnDisk: bytes, aneWarmed: aneVerified)
                     self.refreshKeyboardWarmupStatus()
                 }
             } catch {
@@ -262,6 +275,7 @@ final class LocalCleanupDownloadManager {
         previousTask?.cancel()
         endBackgroundWork()
         hasPartialDownload = false
+        hasInstalledFiles = false
         isKeyboardRuntimeWarmed = false
         state = .notInstalled
 
@@ -317,6 +331,7 @@ final class LocalCleanupDownloadManager {
         wasKeyboardLoadInterrupted = false
         keyboardLoadDiagnostic = nil
         hasPartialDownload = false
+        hasInstalledFiles = false
         isKeyboardRuntimeWarmed = false
         state = .notInstalled
 
@@ -342,9 +357,15 @@ final class LocalCleanupDownloadManager {
         beginBackgroundWork(name: "ClearDictation.LocalCleanupWarmup")
 
         downloadTask = Task.detached(priority: .userInitiated) { [weak self] in
-            let aneVerified: Bool = Task.isCancelled ? false : await Self.plansNeuralEngine(installed.model)
+            let expectsPrefill = LocalCleanupModelStore.metadataDeclaresPrefillChunk(at: installed.metadata)
+            let aneVerified: Bool = Task.isCancelled
+                ? false
+                : await Self.plansNeuralEngine(installed.model, expectsPrefill: expectsPrefill)
             if aneVerified {
                 LocalCleanupModelStore.markANEPlanVerified(for: installed.marker)
+            } else {
+                LocalCleanupModelStore.clearANEPlanVerification()
+                LocalCleanupModelStore.clearKeyboardRuntimeWarmup()
             }
             guard !Task.isCancelled else {
                 await MainActor.run { [weak self] in
@@ -357,19 +378,23 @@ final class LocalCleanupDownloadManager {
             await MainActor.run { [weak self] in
                 guard let self, self.generation == activeGen else { return }
                 let expectedToken = LocalCleanupModelStore.aneVerificationToken(for: installed.marker)
+                self.hasInstalledFiles = true
                 if aneVerified {
                     self.sharedDefaults.set(expectedToken, forKey: Self.aneWarmedTokenKey)
                     self.aneWarmupFailedToken = nil
                     LocalCleanupModelStore.makeLoadGuard().reset()
                     self.wasKeyboardLoadInterrupted = false
                     self.keyboardLoadDiagnostic = nil
+                    self.state = .ready(bytesOnDisk: bytes, aneWarmed: true)
                 } else {
+                    self.sharedDefaults.removeObject(forKey: Self.aneWarmedTokenKey)
                     self.aneWarmupFailedToken = expectedToken
+                    self.state = .failed(Self.aneVerificationFailedMessage)
                 }
                 self.downloadTask = nil
                 self.endBackgroundWork()
                 self.hasResolvedStatus = true
-                self.state = .ready(bytesOnDisk: bytes, aneWarmed: aneVerified)
+                self.refreshKeyboardWarmupStatus()
             }
         }
     }
@@ -402,8 +427,49 @@ final class LocalCleanupDownloadManager {
         UIApplication.shared.endBackgroundTask(activeID)
     }
 
-    nonisolated private static func plansNeuralEngine(_ modelURL: URL) async -> Bool {
-        func checkPlan(functionName: String?) async -> Bool {
+    nonisolated private static func plansNeuralEngine(
+        _ modelURL: URL,
+        expectsPrefill: Bool
+    ) async -> Bool {
+        func verifyProgram(
+            plan: MLComputePlan,
+            program: MLModelStructure.Program,
+            functionName: String?
+        ) -> Bool {
+            let targetFunctions: [MLModelStructure.Program.Function]
+            if let functionName {
+                guard let fn = program.functions[functionName] else { return false }
+                targetFunctions = [fn]
+            } else {
+                guard !program.functions.isEmpty else { return false }
+                targetFunctions = Array(program.functions.values)
+            }
+
+            var executableOps = 0
+            var allOnANE = true
+            func walk(_ block: MLModelStructure.Program.Block) {
+                for operation in block.operations {
+                    let opName = operation.operatorName
+                    if opName != "const" && !opName.contains("constexpr") {
+                        executableOps += 1
+                        if case .neuralEngine = plan.deviceUsage(for: operation)?.preferred {
+                            // Planned strictly on Neural Engine.
+                        } else {
+                            allOnANE = false
+                        }
+                    }
+                    for sub in operation.blocks {
+                        walk(sub)
+                    }
+                }
+            }
+            for fn in targetFunctions {
+                walk(fn.block)
+            }
+            return executableOps > 0 && allOnANE
+        }
+
+        func checkPlan(functionName: String?) async -> (passed: Bool, functionNames: Set<String>) {
             let config = MLModelConfiguration()
             config.computeUnits = .cpuAndNeuralEngine
             if let functionName {
@@ -411,33 +477,37 @@ final class LocalCleanupDownloadManager {
             }
             guard let plan = try? await MLComputePlan.load(contentsOf: modelURL, configuration: config),
                   case .program(let program) = plan.modelStructure else {
+                return (false, [])
+            }
+            let names = Set(program.functions.keys)
+            let passed = verifyProgram(plan: plan, program: program, functionName: functionName)
+            return (passed, names)
+        }
+
+        let baseConfig = MLModelConfiguration()
+        baseConfig.computeUnits = .cpuAndNeuralEngine
+        if let basePlan = try? await MLComputePlan.load(contentsOf: modelURL, configuration: baseConfig),
+           case .program(let baseProgram) = basePlan.modelStructure {
+            let names = Set(baseProgram.functions.keys)
+            if names.contains("decode") {
+                guard await checkPlan(functionName: "decode").passed else { return false }
+                if expectsPrefill || names.contains("prefill") {
+                    return await checkPlan(functionName: "prefill").passed
+                }
+                return true
+            }
+            if expectsPrefill {
                 return false
             }
-            var neural = 0.0
-            var total = 0.0
-            func walk(_ block: MLModelStructure.Program.Block) {
-                for operation in block.operations {
-                    let weight = plan.estimatedCost(of: operation)?.weight ?? 0
-                    total += weight
-                    if case .neuralEngine = plan.deviceUsage(for: operation)?.preferred {
-                        neural += weight
-                    }
-                    for sub in operation.blocks {
-                        walk(sub)
-                    }
-                }
-            }
-            for (_, function) in program.functions {
-                walk(function.block)
-            }
-            return total > 0 && neural >= total * 0.5
+            return verifyProgram(plan: basePlan, program: baseProgram, functionName: nil)
         }
-        if await checkPlan(functionName: "decode") {
-            // Also warm the chunked `prefill` function on ANE in the companion app so the
-            // keyboard extension avoids cold E5RT compilation on its first dictation.
-            _ = await checkPlan(functionName: "prefill")
-            return true
+
+        // Multi-function bundle without a default function: inspect `decode` (and `prefill` if expected/present).
+        let decodeResult = await checkPlan(functionName: "decode")
+        guard decodeResult.passed else { return false }
+        if expectsPrefill || decodeResult.functionNames.contains("prefill") {
+            return await checkPlan(functionName: "prefill").passed
         }
-        return await checkPlan(functionName: nil)
+        return true
     }
 }

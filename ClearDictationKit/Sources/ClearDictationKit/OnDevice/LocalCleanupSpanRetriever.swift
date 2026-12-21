@@ -534,6 +534,7 @@ public enum LocalCleanupSpanRetriever {
             let hasStrongURL = useG2P && cl.contains(where: { $0.reason == "url_span" && $0.score >= 110 })
             let exactFullMatches = useG2P ? cl.filter { $0.reason == "exact" && $0.score == 100 } : []
             let topScore = cl[0].score
+            let topReason = cl[0].reason
             var kept: [RawMatch] = []
             for item in cl {
                 if hasStrongEmail && item.reason != "email_span" {
@@ -551,7 +552,11 @@ public enum LocalCleanupSpanRetriever {
                 }) {
                     continue
                 }
-                let isWeakFuzzy = item.reason == "phonetic_d1"
+                // Preserve strong first-sound-matching phonetic_d1 spelling siblings competing
+                // against an exact sibling on the same span (e.g. Alisha/Alicia, Zackary/Zachary,
+                // Nikolas/Nicholas, Freyja/Freya, Kowalski/Kovalski).
+                let isExactSiblingPhoneticD1 = topReason == "exact" && item.reason == "phonetic_d1" && item.score >= 68
+                let isWeakFuzzy = (item.reason == "phonetic_d1" && !isExactSiblingPhoneticD1)
                     || item.reason == "phonetic_d2"
                     || item.reason == "char_d2"
                     || item.reason == "hint_fuzzy"
@@ -727,7 +732,17 @@ public enum LocalCleanupSpanRetriever {
                 let sameAnagram = (wClean.count == tClean.count && wClean.sorted() == tSorted && cDist <= 2)
                 let samePhonetic = (!tPK1.isEmpty && LocalCleanupPromptBuilder.phoneticKey(w) == tPK1)
                     || (!tPK2.isEmpty && secondaryPhoneticKey(w) == tPK2)
-                if (cDist == 1 && samePhonetic) || (sameAnagram && w.first?.lowercased() == tFirstLower) {
+                let droppedInitialDigraphH: Bool = {
+                    guard cDist == 1, tClean.count >= 4, wClean.count == tClean.count - 1 else { return false }
+                    for prefix in ["sh", "ch", "th", "wh", "kh"] {
+                        if tClean.hasPrefix(prefix) {
+                            let withoutH = String(prefix.prefix(1)) + String(tClean.dropFirst(2))
+                            if wClean == withoutH { return true }
+                        }
+                    }
+                    return false
+                }()
+                if (cDist == 1 && samePhonetic) || (sameAnagram && w.first?.lowercased() == tFirstLower) || droppedInitialDigraphH {
                     out = nsOut.replacingCharacters(in: m.range, with: term)
                     break
                 }
@@ -1674,6 +1689,47 @@ public enum LocalCleanupSpanRetriever {
                     && (reason == "phonetic_d1" || reason == "phonetic_d2" || reason == "char_d2") {
                     continue
                 }
+                // Guard common 2-letter English function words ("is", "at", "in", ...) from colliding
+                // with 4+-letter dictionary terms via raw consonant/vowel skeletons (e.g. "is" => Yuzu).
+                // Explicit pronunciation hints (`hint_*`) are unaffected.
+                if useG2P && nSpWords == 1 && tClean.count >= 4
+                    && (reason == "phonetic_exact" || reason == "vowel_phonetic_exact" || reason == "phonetic2_exact")
+                    && Self.shortFunctionWords2.contains(sp.clean) {
+                    continue
+                }
+                // Surgical G2P veto on 1-word spans in cmudict.bin:
+                // 1) Both term & span in cmudict.bin: veto phonetic_d2/char_d2 when dist > 3 ("anyone" vs "Acorn"),
+                //    and phonetic_d1 when dist > 6 ("basically" vs "Vercel").
+                // 2) OOV term (synthesized phonemes): veto phonetic_d2/char_d2 when dist > 4 ("thousand" vs "Tailnet"),
+                //    and phonetic_d1 when dist > 6.
+                // 3) ALL-CAPS acronym (>=4 chars) vs <=3-char common word: veto phonetic_exact when dist >= 4 ("Hop" vs "HIPAA").
+                if useG2P && nSpWords == 1 && nTermWords == 1 && hintData.isEmpty,
+                   let spanLex = LocalCleanupPhonetics.shared.lookupWord(sp.clean) {
+                    if let termLex = LocalCleanupPhonetics.shared.lookupWord(tClean) {
+                        if (reason == "phonetic_d2" || reason == "char_d2")
+                            && LocalCleanupPhonetics.scaledPhonemeDistance(termLex, spanLex, maxScaledDistance: 3) > 3 {
+                            continue
+                        }
+                        if reason == "phonetic_d1"
+                            && LocalCleanupPhonetics.scaledPhonemeDistance(termLex, spanLex, maxScaledDistance: 7) > 6 {
+                            continue
+                        }
+                    } else if tPhonemes.count >= 2 {
+                        let oovDist = LocalCleanupPhonetics.scaledPhonemeDistance(tPhonemes, spanLex, maxScaledDistance: 7)
+                        if (reason == "phonetic_d2" || reason == "char_d2") && oovDist > 4 {
+                            continue
+                        }
+                        if reason == "phonetic_d1" && oovDist > 6 {
+                            continue
+                        }
+                    }
+                    if reason == "phonetic_exact" && tClean.count >= 4 && sp.clean.count <= 3
+                        && term == term.uppercased() && Self.isASCIIAlpha(term)
+                        && tPhonemes.count >= 2
+                        && LocalCleanupPhonetics.scaledPhonemeDistance(tPhonemes, spanLex, maxScaledDistance: 4) >= 4 {
+                        continue
+                    }
+                }
                 hits.append(RawMatch(
                     start: sp.start,
                     end: sp.end,
@@ -1706,8 +1762,22 @@ public enum LocalCleanupSpanRetriever {
 
     // MARK: - Dynamic Domain / URL Matching
 
+    private static let shortFunctionWords2: Set<String> = [
+        "is", "at", "in", "on", "to", "of", "or", "as", "by", "an",
+        "it", "if", "be", "do", "go", "so", "up", "no", "my", "we", "he", "me", "us",
+    ]
+
+    private static let nonDomainCodeExtensions: Set<String> = [
+        "js", "ts", "jsx", "tsx", "mjs", "cjs", "vue", "css", "scss", "html",
+        "json", "yaml", "yml", "toml", "swift", "cpp", "hpp", "java", "rb", "php",
+        "txt", "pdf", "png", "jpg", "jpeg", "svg", "mp3", "mp4", "wav", "m4a",
+        "dmg", "pkg", "exe", "dll", "ipa",
+    ]
+
     /// Extracts the lowercase TLD from a single-token domain/URL dictionary term (e.g.
     /// `"szymanski.design"` -> `"design"`, `"pinecrestlabs.io/docs"` -> `"io"`).
+    /// Excludes non-TLD code/framework/file extensions (e.g. `Next.js`, `Node.js`) so they
+    /// match through normal phonetic retrieval when spoken without `"dot"`.
     private static func domainTLD(of term: String) -> String? {
         guard !term.contains(" "), !term.contains("@") else { return nil }
         var host = term.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1730,7 +1800,11 @@ public enum LocalCleanupSpanRetriever {
         guard tldRange.location != NSNotFound else { return nil }
         let labels = host.split(separator: ".")
         guard labels.count >= 2, labels[0].count >= 2 else { return nil }
-        return nsHost.substring(with: tldRange).lowercased()
+        let tld = nsHost.substring(with: tldRange).lowercased()
+        if nonDomainCodeExtensions.contains(tld) {
+            return nil
+        }
+        return tld
     }
 
     private static func hasDomainCue(forTLD tld: String, in foldedTranscript: String) -> Bool {

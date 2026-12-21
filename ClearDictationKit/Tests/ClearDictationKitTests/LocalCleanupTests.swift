@@ -1,5 +1,7 @@
+import CryptoKit
 import Foundation
 import Testing
+import zlib
 @testable import ClearDictationKit
 
 @Suite("LocalCleanup (Prompt, Tokenizer, Store, Pipeline)")
@@ -286,13 +288,41 @@ struct LocalCleanupTests {
             )
             #expect(payload == vec.user_payload, "user_payload mismatch on \(vec.name)")
 
-            // Also verify G2P-enabled production retrieval preserves 100% of expected terms.
+            // Also verify G2P-enabled production retrieval preserves 100% of expected terms
+            // (allowing the cmudict.bin G2P veto to reject spurious single-word phonetic_d2/char_d2
+            // false positives like "dinner" -> "Linnea" whose dictionary pronunciations are distant).
             let gotG2P = LocalCleanupSpanRetriever.retrieveCandidates(
                 vocabulary: vec.vocabulary,
                 transcript: vec.transcript,
                 useG2P: true
             )
-            let expTerms = Set(vec.candidates.map(\.term))
+            let expTerms = Set(vec.candidates.compactMap { cand -> String? in
+                if let sLex = LocalCleanupPhonetics.shared.lookupWord(LocalCleanupSpanRetriever.cleanAlnum(cand.span)) {
+                    let tClean = LocalCleanupSpanRetriever.cleanAlnum(cand.term)
+                    if let tLex = LocalCleanupPhonetics.shared.lookupWord(tClean) {
+                        if (cand.reason == "phonetic_d2" || cand.reason == "char_d2"),
+                           LocalCleanupPhonetics.scaledPhonemeDistance(tLex, sLex, maxScaledDistance: 3) > 3 {
+                            return nil
+                        }
+                        if cand.reason == "phonetic_d1",
+                           LocalCleanupPhonetics.scaledPhonemeDistance(tLex, sLex, maxScaledDistance: 7) > 6 {
+                            return nil
+                        }
+                    } else {
+                        let tPh = LocalCleanupPhonetics.shared.phonemes(for: cand.term)
+                        if tPh.count >= 2 {
+                            let d = LocalCleanupPhonetics.scaledPhonemeDistance(tPh, sLex, maxScaledDistance: 7)
+                            if (cand.reason == "phonetic_d2" || cand.reason == "char_d2") && d > 4 {
+                                return nil
+                            }
+                            if cand.reason == "phonetic_d1" && d > 6 {
+                                return nil
+                            }
+                        }
+                    }
+                }
+                return cand.term
+            })
             let gotG2PTerms = Set(gotG2P.map(\.term))
             #expect(expTerms.isSubset(of: gotG2PTerms), "G2P dropped term on \(vec.name)")
         }
@@ -677,10 +707,14 @@ struct LocalCleanupTests {
         #expect(LocalCleanupModelStore.isKeyboardEligible(physicalMemory: 6_000_000_000) == false)
 
         let tightMem = CohereNanoModelStore.KeyboardMemorySnapshot(footprint: 140 << 20, available: 30 << 20, neural: 0)
+        let cleanupOnlyMem = CohereNanoModelStore.KeyboardMemorySnapshot(footprint: 134 << 20, available: 36 << 20, neural: 0)
         let okMem = CohereNanoModelStore.KeyboardMemorySnapshot(footprint: 110 << 20, available: 60 << 20, neural: 0)
         #expect(LocalCleanupModelStore.allowsKeyboardModelLoad(snapshot: tightMem) == false)
+        #expect(LocalCleanupModelStore.allowsKeyboardCleanup(snapshot: tightMem) == false)
+        #expect(LocalCleanupModelStore.allowsKeyboardModelLoad(snapshot: cleanupOnlyMem) == false)
+        #expect(LocalCleanupModelStore.allowsKeyboardCleanup(snapshot: cleanupOnlyMem) == true)
         #expect(LocalCleanupModelStore.allowsKeyboardModelLoad(snapshot: okMem) == true)
-        #expect(LocalCleanupModelStore.allowsKeyboardCleanup(snapshot: tightMem) == true)
+        #expect(LocalCleanupModelStore.allowsKeyboardCleanup(snapshot: okMem) == true)
 
         let suite = "cleardictation.test.localcleanup.guard.\(UUID().uuidString)"
         let localGuard = LocalCleanupModelStore.makeLoadGuard(suiteName: suite, build: "42")
@@ -728,7 +762,7 @@ struct LocalCleanupTests {
         #expect(LocalCleanupModelStore.installed(in: installedDir) == nil)
     }
 
-    @Test("LocalCleanupInstaller.removeLegacyVersions reclaims clear-local-v1 and clear-local-v2 without touching clear-local-v3")
+    @Test("LocalCleanupInstaller.removeLegacyVersions reclaims clear-local-v1, v2, and v3 without touching current folder")
     func legacyVersionCleanup() throws {
         let fm = FileManager.default
         let tempRoot = fm.temporaryDirectory.appendingPathComponent("local-cleanup-legacy-\(UUID().uuidString)", isDirectory: true)
@@ -820,7 +854,7 @@ struct LocalCleanupTests {
         #expect(export.items.first?.style == DictationStyle.veryCasual.displayName)
 
         let jsonStr = try export.encodePrettyJSONString()
-        #expect(jsonStr.contains("\"localCleanupRelease\" : \"clear-local-v3\""))
+        #expect(jsonStr.contains("\"localCleanupRelease\" : \"\(LocalCleanupModelStore.release.tag)\""))
         #expect(jsonStr.contains("\"averageMicStartMs\" : 210"))
         #expect(jsonStr.contains("\"getUserMediaMs\" : 165"))
         #expect(jsonStr.contains("\"cleanupMs\" : 420"))
@@ -1664,7 +1698,1040 @@ struct LocalCleanupTests {
         #expect(!fm.fileExists(atPath: oldPartial.path))
     }
 
+    // MARK: - Phase 1 Hardening & Multi-Architecture Tests
+
+    @Test("embed_dedup_manifest extracts int8 and int4 blobs with SHA-256 verification and rejects corruption")
+    func embedDedupManifestExtractionAndValidation() throws {
+        let fm = FileManager.default
+        let tmp = fm.temporaryDirectory.appendingPathComponent("embed-dedup-test-\(UUID().uuidString)", isDirectory: true)
+        defer { try? fm.removeItem(at: tmp) }
+        try fm.createDirectory(at: tmp, withIntermediateDirectories: true)
+
+        // 1. Multi-chunk INT4 extraction with SHA-256 verification.
+        let vocabInt4 = 6
+        let hiddenInt4 = 8 // 4 packed bytes per row
+        let chunk1Rows = 2
+        let chunk2Rows = 4
+        let c1Data = Data([0x10, 0x32, 0x54, 0x76, 0x98, 0xBA, 0xDC, 0xFE])
+        let c2Data = Data((0..<(chunk2Rows * (hiddenInt4 / 2))).map { UInt8(($0 * 17 + 3) & 0xFF) })
+        let c1Scales = float16Data([0.25, 0.5])
+        let c2Scales = float16Data([0.125, 0.75, 1.0, 0.0625])
+        let expectedEmbedInt4 = c1Data + c2Data
+        let expectedScalesInt4 = c1Scales + c2Scales
+        let embedInt4SHA = sha256Hex(expectedEmbedInt4)
+        let scalesInt4SHA = sha256Hex(expectedScalesInt4)
+
+        let (pkgInt4, manifestInt4) = try makeSyntheticDedupPackage(
+            in: tmp.appendingPathComponent("int4", isDirectory: true),
+            embedDType: "int4",
+            blobDTypeCode: 8,
+            vocabSize: vocabInt4,
+            hiddenSize: hiddenInt4,
+            chunks: [
+                (rows: chunk1Rows, data: c1Data, scales: c1Scales),
+                (rows: chunk2Rows, data: c2Data, scales: c2Scales),
+            ],
+            expectedEmbedSHA256: embedInt4SHA,
+            expectedScalesSHA256: scalesInt4SHA
+        )
+        let outInt4 = tmp.appendingPathComponent("out-int4", isDirectory: true)
+        try fm.createDirectory(at: outInt4, withIntermediateDirectories: true)
+        let extractedInt4 = try LocalCleanupInstaller.extractDedupEmbeddings(
+            manifestURL: manifestInt4,
+            packageURL: pkgInt4,
+            destinationDir: outInt4
+        )
+        #expect(extractedInt4.embedDType == .int4)
+        #expect(extractedInt4.embedURL.lastPathComponent == LocalCleanupModelStore.embedTokensInt4Name)
+        #expect(extractedInt4.embedSHA256 == embedInt4SHA)
+        #expect(extractedInt4.scalesSHA256 == scalesInt4SHA)
+        #expect(try Data(contentsOf: extractedInt4.embedURL) == expectedEmbedInt4)
+        #expect(try Data(contentsOf: extractedInt4.scalesURL) == expectedScalesInt4)
+
+        // 2. INT8 extraction with legacy v1 manifest (no embed_dtype/blob_dtype_code defaults to int8).
+        let vocabInt8 = 4
+        let hiddenInt8 = 8
+        let i8Data = Data((0..<(vocabInt8 * hiddenInt8)).map { UInt8($0 & 0xFF) })
+        let i8Scales = float16Data([0.5, 0.25, 0.125, 1.0])
+        let (pkgInt8, manifestInt8) = try makeSyntheticDedupPackage(
+            in: tmp.appendingPathComponent("int8", isDirectory: true),
+            embedDType: nil,
+            blobDTypeCode: nil,
+            vocabSize: vocabInt8,
+            hiddenSize: hiddenInt8,
+            chunks: [(rows: vocabInt8, data: i8Data, scales: i8Scales)],
+            expectedEmbedSHA256: sha256Hex(i8Data),
+            expectedScalesSHA256: sha256Hex(i8Scales)
+        )
+        let outInt8 = tmp.appendingPathComponent("out-int8", isDirectory: true)
+        try fm.createDirectory(at: outInt8, withIntermediateDirectories: true)
+        let extractedInt8 = try LocalCleanupInstaller.extractDedupEmbeddings(
+            manifestURL: manifestInt8,
+            packageURL: pkgInt8,
+            destinationDir: outInt8
+        )
+        #expect(extractedInt8.embedDType == .int8)
+        #expect(try Data(contentsOf: extractedInt8.embedURL) == i8Data)
+        #expect(try Data(contentsOf: extractedInt8.scalesURL) == i8Scales)
+
+        // 3. Corrupt expected_embed_sha256 throws checksumMismatch and cleans up temp files.
+        let (_, badEmbedHashManifest) = try makeSyntheticDedupPackage(
+            in: tmp.appendingPathComponent("bad-embed-sha", isDirectory: true),
+            embedDType: "int4",
+            blobDTypeCode: 8,
+            vocabSize: vocabInt4,
+            hiddenSize: hiddenInt4,
+            chunks: [
+                (rows: chunk1Rows, data: c1Data, scales: c1Scales),
+                (rows: chunk2Rows, data: c2Data, scales: c2Scales),
+            ],
+            expectedEmbedSHA256: String(repeating: "0", count: 64),
+            expectedScalesSHA256: scalesInt4SHA
+        )
+        let outBadHash = tmp.appendingPathComponent("out-bad-hash", isDirectory: true)
+        try fm.createDirectory(at: outBadHash, withIntermediateDirectories: true)
+        #expect(throws: LocalCleanupInstaller.InstallError.checksumMismatch) {
+            _ = try LocalCleanupInstaller.extractDedupEmbeddings(
+                manifestURL: badEmbedHashManifest,
+                packageURL: pkgInt4,
+                destinationDir: outBadHash
+            )
+        }
+        #expect((try fm.contentsOfDirectory(atPath: outBadHash.path)).isEmpty)
+
+        // 4. Corrupt expected_scales_sha256 throws checksumMismatch.
+        let (_, badScalesHashManifest) = try makeSyntheticDedupPackage(
+            in: tmp.appendingPathComponent("bad-scales-sha", isDirectory: true),
+            embedDType: "int4",
+            blobDTypeCode: 8,
+            vocabSize: vocabInt4,
+            hiddenSize: hiddenInt4,
+            chunks: [
+                (rows: chunk1Rows, data: c1Data, scales: c1Scales),
+                (rows: chunk2Rows, data: c2Data, scales: c2Scales),
+            ],
+            expectedEmbedSHA256: embedInt4SHA,
+            expectedScalesSHA256: String(repeating: "f", count: 64)
+        )
+        #expect(throws: LocalCleanupInstaller.InstallError.checksumMismatch) {
+            _ = try LocalCleanupInstaller.extractDedupEmbeddings(
+                manifestURL: badScalesHashManifest,
+                packageURL: pkgInt4,
+                destinationDir: outBadHash
+            )
+        }
+
+        // 5. Corrupt blob header sentinel & path traversal source throw invalidBundle.
+        let (badSentinelPkg, badSentinelManifest) = try makeSyntheticDedupPackage(
+            in: tmp.appendingPathComponent("bad-sentinel", isDirectory: true),
+            embedDType: "int4",
+            blobDTypeCode: 8,
+            vocabSize: vocabInt4,
+            hiddenSize: hiddenInt4,
+            chunks: [
+                (rows: chunk1Rows, data: c1Data, scales: c1Scales),
+                (rows: chunk2Rows, data: c2Data, scales: c2Scales),
+            ],
+            sentinelOverride: 0xCAFE_BABE
+        )
+        #expect(throws: LocalCleanupInstaller.InstallError.invalidBundle) {
+            _ = try LocalCleanupInstaller.extractDedupEmbeddings(
+                manifestURL: badSentinelManifest,
+                packageURL: badSentinelPkg,
+                destinationDir: outBadHash
+            )
+        }
+
+        let (_, traversalManifest) = try makeSyntheticDedupPackage(
+            in: tmp.appendingPathComponent("traversal", isDirectory: true),
+            embedDType: "int4",
+            blobDTypeCode: 8,
+            vocabSize: vocabInt4,
+            hiddenSize: hiddenInt4,
+            chunks: [
+                (rows: chunk1Rows, data: c1Data, scales: c1Scales),
+                (rows: chunk2Rows, data: c2Data, scales: c2Scales),
+            ],
+            sourceOverride: "../outside/Data/com.apple.CoreML/weights/weight.bin"
+        )
+        #expect(throws: LocalCleanupInstaller.InstallError.invalidBundle) {
+            _ = try LocalCleanupInstaller.extractDedupEmbeddings(
+                manifestURL: traversalManifest,
+                packageURL: pkgInt4,
+                destinationDir: outBadHash
+            )
+        }
+    }
+
+    @Test("Packed embed_tokens.int4 signed two's-complement nibble decoding matches Python bit-for-bit")
+    func int4EmbeddingNibbleDecodingParity() {
+        let allBytes = Array(UInt8(0)...UInt8(255))
+        let scales: [Float16] = [Float16(1.0), Float16(0.125), Float16(0.03125), Float16(-0.5), Float16(0.0)]
+
+        for scale in scales {
+            var decoded = [Float16](repeating: 0, count: allBytes.count * 2)
+            allBytes.withUnsafeBufferPointer { srcBuf in
+                decoded.withUnsafeMutableBufferPointer { dstBuf in
+                    LocalCleanupRuntime.decodeInt4EmbeddingRow(packed: srcBuf, scale: scale, into: dstBuf)
+                }
+            }
+            for (idx, byte) in allBytes.enumerated() {
+                let rawLo = Int(byte & 0x0F)
+                let pyLo = rawLo >= 8 ? rawLo - 16 : rawLo
+                let rawHi = Int((byte >> 4) & 0x0F)
+                let pyHi = rawHi >= 8 ? rawHi - 16 : rawHi
+
+                let expectedLo = Float16(Float(pyLo) * Float(scale))
+                let expectedHi = Float16(Float(pyHi) * Float(scale))
+                #expect(decoded[idx * 2].bitPattern == expectedLo.bitPattern)
+                #expect(decoded[idx * 2 + 1].bitPattern == expectedHi.bitPattern)
+            }
+        }
+
+        // Spot-check negative nibbles (-7..-1) and positive nibbles (0..7) explicitly.
+        // Byte 0x79 -> lo = 0x9 (-7), hi = 0x7 (+7); Byte 0xF1 -> lo = 0x1 (+1), hi = 0xF (-1)
+        let spot: [UInt8] = [0x79, 0xF1, 0x80]
+        var out = [Float16](repeating: 0, count: 6)
+        spot.withUnsafeBufferPointer { s in
+            out.withUnsafeMutableBufferPointer { d in
+                LocalCleanupRuntime.decodeInt4EmbeddingRow(packed: s, scale: Float16(0.5), into: d)
+            }
+        }
+        #expect(out == [Float16(-3.5), Float16(3.5), Float16(0.5), Float16(-0.5), Float16(0.0), Float16(-4.0)])
+    }
+
+    @Test("Dynamic meta.json parsing supports lfm3 (48k/128k) and lfm2 (32k/65k) and prompt builder gates think tags")
+    func multiArchitectureMetadataAndChatPrompt() throws {
+        // 1. LFM3 pruned 48k int4
+        let lfm3PrunedJSON = """
+        {
+          "model_type": "lfm3",
+          "hidden_size": 2048,
+          "vocab_size": 48000,
+          "num_attn_layers": 11,
+          "num_conv_layers": 13,
+          "num_kv_heads": 4,
+          "head_dim": 128,
+          "k_conv": 7,
+          "sliding_window": 256,
+          "max_seq_len": 512,
+          "num_chunks": 3,
+          "chunk_sizes": [16000, 16000, 16000],
+          "prefill_chunk_len": 64,
+          "prompt_contract": "span_direct",
+          "embed_dtype": "int4",
+          "has_sliding_attention": true
+        }
+        """
+        let lfm3Pruned = try LocalCleanupRuntime.ArchitectureConfig.parse(from: Data(lfm3PrunedJSON.utf8))
+        #expect(lfm3Pruned.modelType == "lfm3")
+        #expect(lfm3Pruned.vocabSize == 48_000)
+        #expect(lfm3Pruned.numChunks == 3)
+        #expect(lfm3Pruned.chunkSizes == [16_000, 16_000, 16_000])
+        #expect(lfm3Pruned.convStateWidth == 6)
+        #expect(lfm3Pruned.prefillChunkLen == 64)
+        #expect(lfm3Pruned.promptContract == .spanDirect)
+        #expect(lfm3Pruned.embedDType == .int4)
+        #expect(lfm3Pruned.includeEmptyThinkTags == true)
+
+        // 2. LFM2.5 65k and 32k (no sliding attention, k_conv=3, head_dim=64, no think tags)
+        let lfm2FullJSON = """
+        {
+          "model_type": "lfm2",
+          "hidden_size": 2048,
+          "vocab_size": 65536,
+          "num_attn_layers": 6,
+          "num_conv_layers": 10,
+          "num_kv_heads": 8,
+          "head_dim": 64,
+          "k_conv": 3,
+          "sliding_window": 512,
+          "max_seq_len": 512,
+          "num_chunks": 4,
+          "chunk_sizes": [16384, 16384, 16384, 16384],
+          "prefill_chunk_len": 64,
+          "prompt_contract": "span_direct",
+          "has_sliding_attention": false
+        }
+        """
+        let lfm2Full = try LocalCleanupRuntime.ArchitectureConfig.parse(from: Data(lfm2FullJSON.utf8))
+        #expect(lfm2Full.modelType == "lfm2")
+        #expect(lfm2Full.vocabSize == 65_536)
+        #expect(lfm2Full.numAttnLayers == 6)
+        #expect(lfm2Full.numConvLayers == 10)
+        #expect(lfm2Full.numKVHeads == 8)
+        #expect(lfm2Full.headDim == 64)
+        #expect(lfm2Full.convStateWidth == 2)
+        #expect(lfm2Full.hasSlidingAttentionHint == false)
+        #expect(lfm2Full.includeEmptyThinkTags == false)
+
+        let lfm2PrunedJSON = """
+        {
+          "model_type": "lfm2",
+          "hidden_size": 2048,
+          "vocab_size": 32768,
+          "num_attn_layers": 6,
+          "num_conv_layers": 10,
+          "num_kv_heads": 8,
+          "head_dim": 64,
+          "k_conv": 3,
+          "max_seq_len": 512,
+          "num_chunks": 2,
+          "chunk_sizes": [16384, 16384],
+          "embed_dtype": "int4"
+        }
+        """
+        let lfm2Pruned = try LocalCleanupRuntime.ArchitectureConfig.parse(from: Data(lfm2PrunedJSON.utf8))
+        #expect(lfm2Pruned.vocabSize == 32_768)
+        #expect(lfm2Pruned.chunkSizes == [16_384, 16_384])
+        #expect(lfm2Pruned.embedDType == .int4)
+        #expect(lfm2Pruned.includeEmptyThinkTags == false)
+
+        // 3. Empty JSON defaults cleanly to legacy LFM3 v3 geometry.
+        let legacyDefault = try LocalCleanupRuntime.ArchitectureConfig.parse(from: Data("{}".utf8))
+        #expect(legacyDefault == .defaultLFM3)
+
+        // 4. Mismatched chunk_sizes sum throws invalidModelShape.
+        let badJSON = #"{"vocab_size": 32000, "num_chunks": 2, "chunk_sizes": [16000, 15000]}"#
+        #expect(throws: LocalCleanupRuntimeError.invalidModelShape) {
+            _ = try LocalCleanupRuntime.ArchitectureConfig.parse(from: Data(badJSON.utf8))
+        }
+
+        // 5. renderChatPrompt omits `<think></think>` when `includeEmptyThinkTags: false` (LFM2.5).
+        let cfg = DictationConfig.default
+        let lfm3Prompt = LocalCleanupPromptBuilder.renderChatPrompt(
+            transcript: "hello world",
+            config: cfg,
+            contract: .spanDirect,
+            includeEmptyThinkTags: true
+        )
+        let lfm2Prompt = LocalCleanupPromptBuilder.renderChatPrompt(
+            transcript: "hello world",
+            config: cfg,
+            contract: .spanDirect,
+            includeEmptyThinkTags: false
+        )
+        #expect(lfm3Prompt.hasSuffix("<|im_start|>assistant\n<think></think>"))
+        #expect(lfm2Prompt.hasSuffix("<|im_start|>assistant\n"))
+        #expect(!lfm2Prompt.hasSuffix("<think></think>"))
+    }
+
+    @Test("LocalCleanupTokenizer strips in-vocab special tokens and enforces requireBinaryCache")
+    func tokenizerInVocabSpecialTokensAndMandatoryCache() throws {
+        let fm = FileManager.default
+        let tmp = fm.temporaryDirectory.appendingPathComponent("tok-lfm2-test-\(UUID().uuidString)", isDirectory: true)
+        defer { try? fm.removeItem(at: tmp) }
+        try fm.createDirectory(at: tmp, withIntermediateDirectories: true)
+
+        // Construct a byte-level vocab where special tokens sit INSIDE 0..<vocabSize (like LFM2.5).
+        var bs: [Int] = []
+        bs.append(contentsOf: 33...126)
+        bs.append(contentsOf: 161...172)
+        bs.append(contentsOf: 174...255)
+        var cs = bs
+        var extra = 0
+        for b in 0..<256 where !bs.contains(b) {
+            bs.append(b)
+            cs.append(256 + extra)
+            extra += 1
+        }
+        // Shift single bytes to IDs 10...265 so IDs 1, 2, 6, 7 can hold special tokens inside 0..<vocabSize.
+        var vocab: [String: Int] = [
+            "<|startoftext|>": 1,
+            "<|endoftext|>": 2,
+            "<|im_start|>": 6,
+            "<|im_end|>": 7,
+        ]
+        for (b, c) in zip(bs, cs) {
+            vocab[String(UnicodeScalar(c)!)] = b + 10
+        }
+        let payload: [String: Any] = [
+            "model": [
+                "vocab": vocab,
+                "merges": [] as [String],
+            ],
+            "added_tokens": [
+                ["id": 1, "content": "<|startoftext|>", "special": true],
+                ["id": 2, "content": "<|endoftext|>", "special": true],
+                ["id": 6, "content": "<|im_start|>", "special": true],
+                ["id": 7, "content": "<|im_end|>", "special": true],
+                ["id": 270, "content": "<think>", "special": false],
+            ],
+        ]
+        let jsonURL = tmp.appendingPathComponent("tokenizer.json")
+        let binURL = tmp.appendingPathComponent("tokenizer.bin")
+        try JSONSerialization.data(withJSONObject: payload).write(to: jsonURL)
+        try LocalCleanupTokenizer.buildBinaryCache(fromJSONURL: jsonURL, to: binURL)
+
+        let tok = try LocalCleanupTokenizer(jsonURL: jsonURL, cacheURL: binURL, requireBinaryCache: true)
+        #expect(tok.bosTokenID == 1)
+        #expect(tok.imStartTokenID == 6)
+        #expect(tok.imEndTokenID == 7)
+
+        let encoded = tok.encode("<|startoftext|><|im_start|>Hi<think><|im_end|>")
+        #expect(encoded.first == 1)
+        #expect(encoded.contains(6))
+        #expect(encoded.contains(270))
+        #expect(encoded.last == 7)
+        // Special IDs inside 0..<vocabSize MUST be stripped when skipSpecialTokens == true.
+        #expect(tok.decode(encoded, skipSpecialTokens: true) == "Hi<think>")
+        #expect(tok.decode(encoded, skipSpecialTokens: false) == "<|startoftext|><|im_start|>Hi<think><|im_end|>")
+
+        // requireBinaryCache == true MUST throw when cacheURL is nil, missing, or corrupt.
+        #expect(throws: LocalCleanupTokenizer.TokenizerError.self) {
+            _ = try LocalCleanupTokenizer(jsonURL: jsonURL, cacheURL: nil, requireBinaryCache: true)
+        }
+        let missingBin = tmp.appendingPathComponent("missing.bin")
+        #expect(throws: LocalCleanupTokenizer.TokenizerError.self) {
+            _ = try LocalCleanupTokenizer(jsonURL: jsonURL, cacheURL: missingBin, requireBinaryCache: true)
+        }
+        let corruptBin = tmp.appendingPathComponent("corrupt.bin")
+        try Data("NOT_CDTK".utf8).write(to: corruptBin)
+        #expect(throws: LocalCleanupTokenizer.TokenizerError.self) {
+            _ = try LocalCleanupTokenizer(jsonURL: jsonURL, cacheURL: corruptBin, requireBinaryCache: true)
+        }
+        // Fallback still works when requireBinaryCache == false.
+        let fallbackTok = try LocalCleanupTokenizer(jsonURL: jsonURL, cacheURL: corruptBin, requireBinaryCache: false)
+        #expect(fallbackTok.decode(encoded, skipSpecialTokens: true) == "Hi<think>")
+    }
+
+    @Test("Atomic upgrade preserves legacy models on failure, deletes partial before compile, and supports deduped lfm2 int4")
+    func atomicUpgradeAndDedupedInstallEndToEnd() async throws {
+        let fm = FileManager.default
+        let tmp = fm.temporaryDirectory.appendingPathComponent("atomic-upgrade-test-\(UUID().uuidString)", isDirectory: true)
+        defer { try? fm.removeItem(at: tmp) }
+        try fm.createDirectory(at: tmp, withIntermediateDirectories: true)
+
+        let modelsRoot = tmp.appendingPathComponent("models", isDirectory: true)
+        let v1Legacy = modelsRoot.appendingPathComponent("clear-local-v1", isDirectory: true)
+        let v2Legacy = modelsRoot.appendingPathComponent("clear-local-v2", isDirectory: true)
+        try fm.createDirectory(at: v1Legacy, withIntermediateDirectories: true)
+        try fm.createDirectory(at: v2Legacy, withIntermediateDirectories: true)
+        let v1Marker = v1Legacy.appendingPathComponent("working-v1.bin")
+        let v2Marker = v2Legacy.appendingPathComponent("working-v2.bin")
+        try Data("v1-live".utf8).write(to: v1Marker)
+        try Data("v2-live".utf8).write(to: v2Marker)
+
+        // Build a valid minimal byte-level tokenizer.json + deduped LFM2 int4 ZIP (no sliding RoPE).
+        let (_, _, tokCleanup) = try makeMinimalByteLevelTokenizer()
+        defer { for url in tokCleanup { try? fm.removeItem(at: url) } }
+        let tokJSONData = try Data(contentsOf: tokCleanup[0])
+
+        let vocabSize = 4
+        let hiddenSize = 8
+        let embedData = Data((0..<(vocabSize * (hiddenSize / 2))).map { UInt8(($0 * 11 + 5) & 0xFF) })
+        let scaleData = float16Data([0.5, 0.25, 0.75, 1.0])
+        let (dedupPkg, dedupManifestURL) = try makeSyntheticDedupPackage(
+            in: tmp.appendingPathComponent("pkg-src", isDirectory: true),
+            embedDType: "int4",
+            blobDTypeCode: 8,
+            vocabSize: vocabSize,
+            hiddenSize: hiddenSize,
+            chunks: [(rows: vocabSize, data: embedData, scales: scaleData)],
+            expectedEmbedSHA256: sha256Hex(embedData),
+            expectedScalesSHA256: sha256Hex(scaleData)
+        )
+        let weightBinData = try Data(contentsOf: dedupPkg.appendingPathComponent("Data/com.apple.CoreML/weights/weight.bin"))
+        let manifestData = try Data(contentsOf: dedupManifestURL)
+        let lfm2Meta = Data(#"{"model_type":"lfm2","has_sliding_attention":false,"embed_dtype":"int4","vocab_size":4,"hidden_size":8}"#.utf8)
+        let zipData = try buildSyntheticZip(entries: [
+            (name: "\(LocalCleanupModelStore.modelPackageName)/", payload: Data()),
+            (name: "\(LocalCleanupModelStore.modelPackageName)/Manifest.json", payload: Data("{}".utf8)),
+            (name: "\(LocalCleanupModelStore.modelPackageName)/Data/com.apple.CoreML/weights/weight.bin", payload: weightBinData),
+            (name: LocalCleanupModelStore.embedDedupManifestName, payload: manifestData),
+            (name: LocalCleanupModelStore.ropeCosFullName, payload: Data(repeating: 1, count: 16)),
+            (name: LocalCleanupModelStore.ropeSinFullName, payload: Data(repeating: 2, count: 16)),
+            (name: LocalCleanupModelStore.metadataName, payload: lfm2Meta),
+            (name: LocalCleanupModelStore.tokenizerName, payload: tokJSONData),
+        ])
+        let goodRelease = LocalCleanupModelStore.Release(
+            tag: "test-v4",
+            asset: "ClearDictationLocal-test-v4.zip",
+            bytes: Int64(zipData.count),
+            sha256: sha256Hex(zipData)
+        )
+
+        // 1. Insufficient disk space MUST leave legacy v1/v2 untouched.
+        await #expect(throws: LocalCleanupInstaller.InstallError.self) {
+            _ = try await LocalCleanupInstaller.install(
+                release: goodRelease,
+                root: modelsRoot,
+                fetch: { _ in Issue.record("Should not fetch when disk space is insufficient") },
+                freeDiskSpace: { _ in 1_000 }
+            )
+        }
+        #expect(fm.fileExists(atPath: v1Marker.path))
+        #expect(fm.fileExists(atPath: v2Marker.path))
+
+        // 2. Checksum mismatch MUST leave legacy v1/v2 untouched.
+        let badHashRelease = LocalCleanupModelStore.Release(
+            tag: "test-v4",
+            asset: "ClearDictationLocal-test-v4.zip",
+            bytes: Int64(zipData.count),
+            sha256: String(repeating: "a", count: 64)
+        )
+        await #expect(throws: LocalCleanupInstaller.InstallError.checksumMismatch) {
+            _ = try await LocalCleanupInstaller.install(
+                release: badHashRelease,
+                root: modelsRoot,
+                fetch: { partialURL in try zipData.write(to: partialURL) }
+            )
+        }
+        #expect(fm.fileExists(atPath: v1Marker.path))
+        #expect(fm.fileExists(atPath: v2Marker.path))
+
+        // 3. Compile failure MUST leave legacy v1/v2 untouched AND partial zip MUST already be deleted before compile runs.
+        let partialPath = LocalCleanupInstaller.partialURL(for: goodRelease, in: modelsRoot).path
+        var partialExistedDuringCompile = true
+        await #expect(throws: LocalCleanupInstaller.InstallError.self) {
+            _ = try await LocalCleanupInstaller.install(
+                release: goodRelease,
+                root: modelsRoot,
+                fetch: { partialURL in try zipData.write(to: partialURL) },
+                compile: { _ in
+                    partialExistedDuringCompile = fm.fileExists(atPath: partialPath)
+                    throw NSError(domain: "test.compile", code: 42, userInfo: [NSLocalizedDescriptionKey: "simulated compile error"])
+                }
+            )
+        }
+        #expect(partialExistedDuringCompile == false)
+        #expect(fm.fileExists(atPath: v1Marker.path))
+        #expect(fm.fileExists(atPath: v2Marker.path))
+
+        // 4. Successful install extracts int4 embeddings, compiles, swaps atomically, and THEN removes legacy v1/v2.
+        let targetDir = try await LocalCleanupInstaller.install(
+            release: goodRelease,
+            root: modelsRoot,
+            fetch: { partialURL in try zipData.write(to: partialURL) },
+            compile: { _ in
+                let compiled = tmp.appendingPathComponent("compiled-\(UUID().uuidString).mlmodelc", isDirectory: true)
+                try fm.createDirectory(at: compiled, withIntermediateDirectories: true)
+                try Data("compiled".utf8).write(to: compiled.appendingPathComponent("coremldata.bin"))
+                return compiled
+            }
+        )
+        #expect(!fm.fileExists(atPath: v1Legacy.path))
+        #expect(!fm.fileExists(atPath: v2Legacy.path))
+        let installed = try #require(
+            LocalCleanupModelStore.installed(in: targetDir, release: goodRelease, requiresMarker: true)
+        )
+        #expect(installed.embedDType == .int4)
+        #expect(installed.embedTokens.lastPathComponent == LocalCleanupModelStore.embedTokensInt4Name)
+        #expect(installed.ropeCosSliding == nil)
+        #expect(installed.ropeSinSliding == nil)
+        #expect(installed.tokenizerCache != nil)
+        #expect(try Data(contentsOf: installed.embedTokens) == embedData)
+        #expect(try Data(contentsOf: installed.embedScales) == scaleData)
+
+        // 5. installFromLocalDirectory works for deduped local directory containing model.mlpackage + embed_dedup_manifest.json.
+        let localSource = tmp.appendingPathComponent("local-dedup-src", isDirectory: true)
+        try fm.createDirectory(at: localSource.appendingPathComponent("model.mlmodelc", isDirectory: true), withIntermediateDirectories: true)
+        try Data("stub".utf8).write(to: localSource.appendingPathComponent("model.mlmodelc/coremldata.bin"))
+        try fm.copyItem(at: dedupPkg, to: localSource.appendingPathComponent("model.mlpackage", isDirectory: true))
+        try manifestData.write(to: localSource.appendingPathComponent(LocalCleanupModelStore.embedDedupManifestName))
+        try Data(repeating: 1, count: 16).write(to: localSource.appendingPathComponent(LocalCleanupModelStore.ropeCosFullName))
+        try Data(repeating: 2, count: 16).write(to: localSource.appendingPathComponent(LocalCleanupModelStore.ropeSinFullName))
+        try lfm2Meta.write(to: localSource.appendingPathComponent(LocalCleanupModelStore.metadataName))
+        try tokJSONData.write(to: localSource.appendingPathComponent(LocalCleanupModelStore.tokenizerName))
+
+        let localModelsRoot = tmp.appendingPathComponent("local-models", isDirectory: true)
+        let localInstalledDir = try LocalCleanupInstaller.installFromLocalDirectory(
+            localSource,
+            root: localModelsRoot,
+            markerTag: "lfm2-int4-dedup"
+        )
+        let localInstalled = try #require(LocalCleanupModelStore.installed(in: localInstalledDir))
+        #expect(localInstalled.embedDType == .int4)
+        #expect(localInstalled.ropeCosSliding == nil)
+        #expect(try Data(contentsOf: localInstalled.embedTokens) == embedData)
+
+        // 6. Installing an official release replaces an existing `local:` dev install instead of short-circuiting.
+        var fetchCalls = 0
+        let replacedDir = try await LocalCleanupInstaller.install(
+            release: goodRelease,
+            root: localModelsRoot,
+            fetch: { partialURL in
+                fetchCalls += 1
+                try zipData.write(to: partialURL)
+            },
+            compile: { _ in
+                let compiled = tmp.appendingPathComponent("compiled-replace-\(UUID().uuidString).mlmodelc", isDirectory: true)
+                try fm.createDirectory(at: compiled, withIntermediateDirectories: true)
+                try Data("compiled-release".utf8).write(to: compiled.appendingPathComponent("coremldata.bin"))
+                return compiled
+            }
+        )
+        #expect(fetchCalls == 1)
+        let replaced = try #require(
+            LocalCleanupModelStore.installed(in: replacedDir, release: goodRelease, requiresMarker: true)
+        )
+        #expect(replaced.marker == goodRelease.sha256)
+
+        // 7. Re-invoking install with the already-installed official SHA-256 DOES short-circuit cleanly.
+        _ = try await LocalCleanupInstaller.install(
+            release: goodRelease,
+            root: localModelsRoot,
+            fetch: { _ in fetchCalls += 1 }
+        )
+        #expect(fetchCalls == 1)
+    }
+
+    @Test("Neural Engine ledger gate enforces minimum ANE delta on hardware and allows Simulator/macOS")
+    func neuralEngineLedgerGate() {
+        let zeroPre = CohereNanoModelStore.KeyboardMemorySnapshot(footprint: 40 << 20, available: 100 << 20, neural: 0)
+        let zeroPost = CohereNanoModelStore.KeyboardMemorySnapshot(footprint: 60 << 20, available: 80 << 20, neural: 0)
+        let smallPost = CohereNanoModelStore.KeyboardMemorySnapshot(footprint: 60 << 20, available: 80 << 20, neural: 50 << 20)
+        let anePost = CohereNanoModelStore.KeyboardMemorySnapshot(footprint: 60 << 20, available: 80 << 20, neural: 600 << 20)
+
+        #expect(LocalCleanupModelStore.isNeuralEngineLedgerConfirmed(before: zeroPre, after: zeroPost, anePlanVerified: false, enforceOnHardware: true) == false)
+        #expect(LocalCleanupModelStore.isNeuralEngineLedgerConfirmed(before: zeroPre, after: zeroPost, anePlanVerified: true, enforceOnHardware: true) == true)
+        #expect(LocalCleanupModelStore.isNeuralEngineLedgerConfirmed(before: zeroPre, after: smallPost, anePlanVerified: true, enforceOnHardware: true) == false)
+        #expect(LocalCleanupModelStore.isNeuralEngineLedgerConfirmed(before: zeroPre, after: anePost, anePlanVerified: false, enforceOnHardware: true) == true)
+        #expect(LocalCleanupModelStore.isNeuralEngineLedgerConfirmed(before: zeroPre, after: zeroPost, anePlanVerified: false, enforceOnHardware: false) == true)
+
+        // Co-resident with Cohere Nano (~250 MB already on ANE): requires >= 100 MB incremental delta even if plan was verified.
+        let coherePre = CohereNanoModelStore.KeyboardMemorySnapshot(footprint: 70 << 20, available: 80 << 20, neural: 250 << 20)
+        let cohereOnlyPost = CohereNanoModelStore.KeyboardMemorySnapshot(footprint: 90 << 20, available: 60 << 20, neural: 260 << 20)
+        let coherePlusLocalPost = CohereNanoModelStore.KeyboardMemorySnapshot(footprint: 90 << 20, available: 60 << 20, neural: 800 << 20)
+        #expect(LocalCleanupModelStore.isNeuralEngineLedgerConfirmed(before: coherePre, after: cohereOnlyPost, anePlanVerified: true, enforceOnHardware: true) == false)
+        #expect(LocalCleanupModelStore.isNeuralEngineLedgerConfirmed(before: coherePre, after: coherePlusLocalPost, anePlanVerified: false, enforceOnHardware: true) == true)
+    }
+
+    @Test("cmudict.bin G2P veto blocks spurious 'anyone'->'Acorn' while preserving valid phonetic/name matches")
+    func g2pLexiconVetoBlocksSpuriousMatches() {
+        let vocab: [String: String] = [
+            "Acorn": "our neighborhood cafe",
+            "Wehbe": "my family last name",
+            "Conor": "my son's name",
+            "Brian": "engineer on our app team",
+            "Bryan": "our puppy",
+            "Tai": "my friend",
+            "McLoughlin": "my attorney",
+            "Oso": "my dog's name (sounds like ‘also’)",
+        ]
+
+        // Spurious phonetic_d2 match MUST be vetoed via cmudict.bin G2P distance.
+        let anyoneCands = LocalCleanupSpanRetriever.retrieveCandidates(
+            vocabulary: vocab,
+            transcript: "Did anyone call about the delivery today?",
+            useG2P: true
+        )
+        #expect(!anyoneCands.contains(where: { $0.term == "Acorn" }))
+
+        // Genuine homophones, close names, OOV names, and hinted entries MUST all still match.
+        let webby = LocalCleanupSpanRetriever.retrieveCandidates(
+            vocabulary: vocab,
+            transcript: "My last name is Webby.",
+            useG2P: true
+        )
+        #expect(webby.contains(where: { $0.term == "Wehbe" }))
+
+        let connor = LocalCleanupSpanRetriever.retrieveCandidates(
+            vocabulary: vocab,
+            transcript: "Pick up Connor after soccer.",
+            useG2P: true
+        )
+        #expect(connor.contains(where: { $0.term == "Conor" }))
+
+        let brian = LocalCleanupSpanRetriever.retrieveCandidates(
+            vocabulary: vocab,
+            transcript: "Ask Brian to check the PR.",
+            useG2P: true
+        )
+        #expect(brian.contains(where: { $0.term == "Brian" }))
+        #expect(brian.contains(where: { $0.term == "Bryan" }))
+
+        let thai = LocalCleanupSpanRetriever.retrieveCandidates(
+            vocabulary: vocab,
+            transcript: "Does Thai want to grab lunch?",
+            useG2P: true
+        )
+        #expect(thai.contains(where: { $0.term == "Tai" }))
+
+        let mclocklin = LocalCleanupSpanRetriever.retrieveCandidates(
+            vocabulary: vocab,
+            transcript: "Send the draft to McLocklin before five.",
+            useG2P: true
+        )
+        #expect(mclocklin.contains(where: { $0.term == "McLoughlin" }))
+
+        let also = LocalCleanupSpanRetriever.retrieveCandidates(
+            vocabulary: vocab,
+            transcript: "Should we bring also for a walk?",
+            useG2P: true
+        )
+        #expect(also.contains(where: { $0.term == "Oso" }))
+    }
+
+    @Test("Cursor-paraphrase hallucination guard catches cursor echoes without tripping valid spelling inheritance")
+    func cursorParaphraseHallucinationGuard() {
+        var config = DictationConfig.default
+        config.provider = .localCleanup
+        config.style = .naturalClean
+
+        let cursor = CursorContext(
+            beforeCursor: "We rolled out AeroSync v2 yesterday. ",
+            afterCursor: ""
+        )
+        let raw = "arrow sink cut sync latency in half"
+
+        // 1. Hallucinated paraphrase of `<before>` drops utterance content -> rejected & falls back to raw.
+        let hallucinated = "AeroSync v2 rolled out yesterday."
+        #expect(
+            LocalCleanupRuntime.isCursorParaphraseHallucination(
+                candidate: hallucinated,
+                rawTranscript: raw,
+                cursorContext: cursor
+            ) == true
+        )
+        #expect(
+            LocalCleanupRuntime.normalizeOutput(
+                hallucinated,
+                rawTranscript: raw,
+                config: config,
+                cursorContext: cursor
+            ) == raw
+        )
+
+        // 2. Normal cursor-inheritance spelling fix preserves utterance content -> never tripped.
+        let goodInheritance = "AeroSync cut sync latency in half."
+        #expect(
+            LocalCleanupRuntime.isCursorParaphraseHallucination(
+                candidate: goodInheritance,
+                rawTranscript: raw,
+                cursorContext: cursor
+            ) == false
+        )
+        #expect(
+            LocalCleanupRuntime.normalizeOutput(
+                goodInheritance,
+                rawTranscript: raw,
+                config: config,
+                cursorContext: cursor
+            ) == goodInheritance
+        )
+
+        // 3. Short utterance inheriting a single cursor term spelling ("arrow sink" -> "AeroSync") -> never tripped.
+        #expect(
+            LocalCleanupRuntime.isCursorParaphraseHallucination(
+                candidate: "AeroSync",
+                rawTranscript: "arrow sink",
+                cursorContext: cursor
+            ) == false
+        )
+
+        // 4. Hallucinated echo of `<after>` cursor context -> caught & rejected.
+        let afterCursor = CursorContext(
+            beforeCursor: "",
+            afterCursor: " Please confirm the quarterly invoice by Friday."
+        )
+        #expect(
+            LocalCleanupRuntime.isCursorParaphraseHallucination(
+                candidate: "Please confirm the quarterly invoice by Friday.",
+                rawTranscript: "add a quick note about battery life",
+                cursorContext: afterCursor
+            ) == true
+        )
+    }
+
     // MARK: - Helpers
+
+    private func sha256Hex(_ data: Data) -> String {
+        SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+    }
+
+    private func float16Data(_ values: [Float]) -> Data {
+        var out = Data(capacity: values.count * 2)
+        for v in values {
+            var bits = Float16(v).bitPattern.littleEndian
+            withUnsafeBytes(of: &bits) { out.append(contentsOf: $0) }
+        }
+        return out
+    }
+
+    private func makeSyntheticDedupPackage(
+        in dir: URL,
+        embedDType: String?,
+        blobDTypeCode: UInt32?,
+        vocabSize: Int,
+        hiddenSize: Int,
+        chunks: [(rows: Int, data: Data, scales: Data)],
+        expectedEmbedSHA256: String? = nil,
+        expectedScalesSHA256: String? = nil,
+        sentinelOverride: UInt32 = 0xDEAD_BEEF,
+        sourceOverride: String? = nil
+    ) throws -> (packageURL: URL, manifestURL: URL) {
+        let fm = FileManager.default
+        let pkg = dir.appendingPathComponent(LocalCleanupModelStore.modelPackageName, isDirectory: true)
+        let weightsDir = pkg.appendingPathComponent("Data/com.apple.CoreML/weights", isDirectory: true)
+        try fm.createDirectory(at: weightsDir, withIntermediateDirectories: true)
+
+        func appendU32(_ buf: inout Data, _ v: UInt32) {
+            var le = v.littleEndian
+            withUnsafeBytes(of: &le) { buf.append(contentsOf: $0) }
+        }
+        func appendU64(_ buf: inout Data, _ v: UInt64) {
+            var le = v.littleEndian
+            withUnsafeBytes(of: &le) { buf.append(contentsOf: $0) }
+        }
+
+        let dataBlobCode: UInt32 = (embedDType == "int4" || blobDTypeCode == 8) ? 8 : 4
+        var weightBin = Data(repeating: 0xAA, count: 64) // dummy file header padding
+        var manifestChunks: [LocalCleanupInstaller.EmbedDedupManifest.Chunk] = []
+        var totalEmbedBytes: UInt64 = 0
+        var totalScaleBytes: UInt64 = 0
+
+        for ch in chunks {
+            let dataMetaOff = UInt64(weightBin.count)
+            let dataPayloadOff = dataMetaOff + 24
+            appendU32(&weightBin, sentinelOverride)
+            appendU32(&weightBin, dataBlobCode)
+            appendU64(&weightBin, UInt64(ch.data.count))
+            appendU64(&weightBin, dataPayloadOff)
+            weightBin.append(ch.data)
+            totalEmbedBytes += UInt64(ch.data.count)
+
+            let scaleMetaOff = UInt64(weightBin.count)
+            let scalePayloadOff = scaleMetaOff + 24
+            appendU32(&weightBin, sentinelOverride)
+            appendU32(&weightBin, 1) // FP16
+            appendU64(&weightBin, UInt64(ch.scales.count))
+            appendU64(&weightBin, scalePayloadOff)
+            weightBin.append(ch.scales)
+            totalScaleBytes += UInt64(ch.scales.count)
+
+            manifestChunks.append(.init(
+                rows: ch.rows,
+                dataMetaOffset: dataMetaOff,
+                scaleMetaOffset: scaleMetaOff
+            ))
+        }
+
+        try weightBin.write(to: weightsDir.appendingPathComponent("weight.bin"))
+        let manifest = LocalCleanupInstaller.EmbedDedupManifest(
+            version: 1,
+            source: sourceOverride ?? "ClearLocalCleanup.mlpackage/Data/com.apple.CoreML/weights/weight.bin",
+            embedDType: embedDType,
+            blobDTypeCode: blobDTypeCode,
+            vocabSize: vocabSize,
+            hiddenSize: hiddenSize,
+            chunks: manifestChunks,
+            embedBytes: totalEmbedBytes,
+            scaleBytes: totalScaleBytes,
+            expectedEmbedSHA256: expectedEmbedSHA256,
+            expectedScalesSHA256: expectedScalesSHA256
+        )
+        let manifestURL = dir.appendingPathComponent(LocalCleanupModelStore.embedDedupManifestName)
+        try JSONEncoder().encode(manifest).write(to: manifestURL)
+        return (pkg, manifestURL)
+    }
+
+    private func buildSyntheticZip(entries: [(name: String, payload: Data)]) throws -> Data {
+        func appendU16(_ data: inout Data, _ v: UInt16) {
+            var le = v.littleEndian
+            withUnsafeBytes(of: &le) { data.append(contentsOf: $0) }
+        }
+        func appendU32(_ data: inout Data, _ v: UInt32) {
+            var le = v.littleEndian
+            withUnsafeBytes(of: &le) { data.append(contentsOf: $0) }
+        }
+        func crc32Val(_ data: Data) -> UInt32 {
+            data.withUnsafeBytes { raw in
+                guard let base = raw.baseAddress else { return UInt32(zlib.crc32(0, nil, 0)) }
+                return UInt32(zlib.crc32(0, base.assumingMemoryBound(to: Bytef.self), uInt(data.count)))
+            }
+        }
+
+        var archive = Data()
+        var central = Data()
+        for entry in entries {
+            let nameBytes = Data(entry.name.utf8)
+            let crc = crc32Val(entry.payload)
+            let localOffset = UInt32(archive.count)
+
+            appendU32(&archive, 0x0403_4b50)
+            appendU16(&archive, 20)
+            appendU16(&archive, 0)
+            appendU16(&archive, 0) // stored
+            appendU16(&archive, 0)
+            appendU16(&archive, 0)
+            appendU32(&archive, crc)
+            appendU32(&archive, UInt32(entry.payload.count))
+            appendU32(&archive, UInt32(entry.payload.count))
+            appendU16(&archive, UInt16(nameBytes.count))
+            appendU16(&archive, 0)
+            archive.append(nameBytes)
+            archive.append(entry.payload)
+
+            appendU32(&central, 0x0201_4b50)
+            appendU16(&central, (3 << 8) | 20)
+            appendU16(&central, 20)
+            appendU16(&central, 0)
+            appendU16(&central, 0)
+            appendU16(&central, 0)
+            appendU16(&central, 0)
+            appendU32(&central, crc)
+            appendU32(&central, UInt32(entry.payload.count))
+            appendU32(&central, UInt32(entry.payload.count))
+            appendU16(&central, UInt16(nameBytes.count))
+            appendU16(&central, 0)
+            appendU16(&central, 0)
+            appendU16(&central, 0)
+            appendU16(&central, 0)
+            appendU32(&central, 0)
+            appendU32(&central, localOffset)
+            central.append(nameBytes)
+        }
+        let cdOffset = UInt32(archive.count)
+        archive.append(central)
+
+        appendU32(&archive, 0x0605_4b50)
+        appendU16(&archive, 0)
+        appendU16(&archive, 0)
+        appendU16(&archive, UInt16(entries.count))
+        appendU16(&archive, UInt16(entries.count))
+        appendU32(&archive, UInt32(central.count))
+        appendU32(&archive, cdOffset)
+        appendU16(&archive, 0)
+        return archive
+    }
+
+    @Test("Dynamic single-pass budget keeps 115-157 token self-corrections unchunked while chunking oversized dict prompts")
+    func dynamicSinglePassChunkerBudget() {
+        // 1. Typical 135-word cross-sentence self-correction (157 transcript tokens, 307 prompt tokens, prefillChunkLen=64 -> slot 321).
+        let slot321 = LocalCleanupRuntime.startSlot(
+            forPromptCount: 307,
+            supportsChunkedPrefill: true,
+            prefillChunkLen: 64
+        )
+        #expect(slot321 == 321)
+        #expect(LocalCleanupRuntime.canRunSinglePass(
+            startSlot: slot321,
+            transcriptTokens: 157,
+            maxSeqLen: 512
+        ) == true)
+
+        // 2. Same prompt with a 20-token snippet expansion exceeds 512 -> cleanly triggers chunking instead of truncating.
+        #expect(LocalCleanupRuntime.canRunSinglePass(
+            startSlot: slot321,
+            transcriptTokens: 157,
+            maxSeqLen: 512,
+            extraSnippetTokens: 20
+        ) == false)
+
+        // 3. Heavy 25-entry <dict> long dictation (prompt 503 -> slot 513) must never run single-pass at maxSeqLen=512.
+        let slot513 = LocalCleanupRuntime.startSlot(
+            forPromptCount: 503,
+            supportsChunkedPrefill: true,
+            prefillChunkLen: 64
+        )
+        #expect(slot513 == 513)
+        #expect(LocalCleanupRuntime.canRunSinglePass(
+            startSlot: slot513,
+            transcriptTokens: 185,
+            maxSeqLen: 512
+        ) == false)
+
+        // 4. Higher maxSeqLen (768) automatically unlocks single-pass for the heavy 503-token prompt!
+        #expect(LocalCleanupRuntime.canRunSinglePass(
+            startSlot: slot513,
+            transcriptTokens: 185,
+            maxSeqLen: 768
+        ) == true)
+
+        // 5. desiredOutputBudget scales smoothly beyond old 160 cap for single-pass long dictations.
+        #expect(LocalCleanupRuntime.desiredOutputBudget(forTranscriptTokens: 155, maxSeqLen: 512) >= 200)
+        #expect(LocalCleanupRuntime.desiredOutputBudget(forTranscriptTokens: 155, maxSeqLen: 512) <= 230)
+        #expect(LocalCleanupRuntime.dynamicMaxTokensPerChunk(maxSeqLen: 512) == 115)
+    }
+
+    @Test func retrieverPreservesExactSiblingPhoneticD1AndCodeExtensions() {
+        // 1. Code framework extensions (.js) must NOT be hijacked as web domain TLDs.
+        let codeVocab: [String: String] = [
+            "Next.js": "React framework",
+            "Node.js": "JavaScript runtime",
+            "szymanski.design": "portfolio website",
+        ]
+        let nextCands = LocalCleanupSpanRetriever.retrieveCandidates(
+            vocabulary: codeVocab,
+            transcript: "We are migrating the storefront to next js and deploying on node JS.",
+            useG2P: true
+        )
+        let nextTerms = Set(nextCands.map(\.term))
+        #expect(nextTerms.contains("Next.js"))
+        #expect(nextTerms.contains("Node.js"))
+        #expect(!nextTerms.contains("szymanski.design"))
+
+        // 2. Competing spelling siblings (phonetic_d1 score=68 vs exact score=100) must survive.
+        let siblingPairs: [(String, String, String)] = [
+            ("Alisha", "Alicia", "Can you ask Alisha to send the agenda?"),
+            ("Zackary", "Zachary", "Tell Zackary the build is green."),
+            ("Nikolas", "Nicholas", "Did Nikolas reply to the thread?"),
+            ("Freyja", "Freya", "Ask Freya to review the deck."),
+            ("Kowalski", "Kovalski", "Email Kowalski before five."),
+        ]
+        for (a, b, tr) in siblingPairs {
+            let vocab = [a: "design lead", b: "finance partner"]
+            let cands = LocalCleanupSpanRetriever.retrieveCandidates(
+                vocabulary: vocab,
+                transcript: tr,
+                useG2P: true
+            )
+            let terms = Set(cands.map(\.term))
+            #expect(terms.contains(a), "Expected \(a) in \(terms) for '\(tr)'")
+            #expect(terms.contains(b), "Expected \(b) in \(terms) for '\(tr)'")
+        }
+
+        // 3. Non-exact top match (`hint_exact`) still prunes unrelated weak phonetic_d1 (`Notion` on `notice`).
+        let hintVocab: [String: String] = [
+            "Notis": "our billing tool (sounds like 'notice')",
+            "Notion": "notes app",
+        ]
+        let hintCands = LocalCleanupSpanRetriever.retrieveCandidates(
+            vocabulary: hintVocab,
+            transcript: "Did you notice the typo on page two?",
+            useG2P: true
+        )
+        let hintTerms = Set(hintCands.map(\.term))
+        #expect(hintTerms.contains("Notis"))
+        #expect(!hintTerms.contains("Notion"))
+
+        // 4. OOV g2p_veto, 2-letter function-word guard, and short-word acronym guard clean false clutter.
+        let oovVocab: [String: String] = [
+            "Tailnet": "mesh VPN",
+            "ClickHouse": "analytics DB",
+            "Vercel": "hosting platform",
+            "Yuzu": "our cat's name (sounds like 'you too')",
+            "HIPAA": "healthcare privacy law",
+            "Kovalenko": "infra lead",
+        ]
+        let clutterCands = LocalCleanupSpanRetriever.retrieveCandidates(
+            vocabulary: oovVocab,
+            transcript: "Hop on the call, this client basically has a thousand servers and is ready for you too and Kovalinko.",
+            useG2P: true
+        )
+        let clutterPairs = Set(clutterCands.map { "\($0.span.lowercased())=>\($0.term)" })
+        #expect(!clutterPairs.contains("hop=>HIPAA"))
+        #expect(!clutterPairs.contains("is=>Yuzu"))
+        #expect(!clutterPairs.contains("thousand=>Tailnet"))
+        #expect(!clutterPairs.contains("client=>ClickHouse"))
+        #expect(!clutterPairs.contains("basically=>Vercel"))
+        #expect(clutterPairs.contains("you too=>Yuzu"))
+        #expect(clutterPairs.contains("kovalinko=>Kovalenko"))
+
+        // 5. Initial silent-h digraph snap ("Sawn" -> "Shawn") fixes 1-letter int4 slip without touching raw words.
+        let shawnCands = LocalCleanupSpanRetriever.retrieveCandidates(
+            vocabulary: ["Shawn": "backend lead", "Sean": "designer"],
+            transcript: "Sean said the server outage came from a bad DNS record.",
+            useG2P: true
+        )
+        let snapped = LocalCleanupSpanRetriever.postDecodeSpellSnap(
+            output: "Sawn said the server outage came from a bad DNS record.",
+            rawTranscript: "Sean said the server outage came from a bad DNS record.",
+            candidates: shawnCands
+        )
+        #expect(snapped == "Shawn said the server outage came from a bad DNS record.")
+    }
 
     private func makeMinimalByteLevelTokenizer() throws -> (LocalCleanupTokenizer, URL, [URL]) {
         var bs: [Int] = []
