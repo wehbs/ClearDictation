@@ -87,6 +87,7 @@ struct GeminiAudioClientTests {
         config.provider = .geminiAudio
         config.language = "es"
         config.style = .conciseChat
+        config.customInstructionsEnabled = true
         config.customInstructions = "Keep numbers as digits."
         config.vocabulary = ["Shamir": "First name"]
         config.snippets = [DictationSnippet(trigger: "my site", expansion: "https://example.com")]

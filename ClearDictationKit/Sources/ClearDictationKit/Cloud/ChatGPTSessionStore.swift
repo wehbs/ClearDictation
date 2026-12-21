@@ -6,9 +6,9 @@ public enum ChatGPTIssue: String, Codable, Sendable {
 
     public var message: String {
         switch self {
-        case .signIn: "Sign in to ChatGPT in Clear Dictation Settings."
-        case .usageLimit: "ChatGPT limit reached. Review usage in Clear Dictation Settings."
-        case .unavailable: "Check ChatGPT plan access in Clear Dictation Settings."
+        case .signIn: "Sign in to ChatGPT in Clear Dictation"
+        case .usageLimit: "ChatGPT limit reached"
+        case .unavailable: "Check ChatGPT access in Clear Dictation"
         }
     }
 }

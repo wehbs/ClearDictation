@@ -516,7 +516,7 @@ private struct DictionaryEditorSheet: View {
                 TextField(
                     "",
                     text: $contextRule,
-                    prompt: Text("Optional meaning or context (e.g. my dog's name)").foregroundStyle(AppTheme.textFaint),
+                    prompt: Text("Context, e.g. my dog’s name").foregroundStyle(AppTheme.textFaint),
                     axis: .vertical
                 )
                 .font(.subheadline)
@@ -585,18 +585,20 @@ private struct DictionaryEditorSheet: View {
                                 TimelineView(.periodic(from: warmupStart, by: 1.0)) { context in
                                     let elapsed = max(0, Int(context.date.timeIntervalSince(warmupStart)))
                                     let showOneTime = pronunciationWarmup.isColdCompiling || elapsed >= 2
-                                    Text(showOneTime ? "Preparing Cohere Nano (one-time)…" : micPrimaryLabel)
-                                        .font(.subheadline.weight(.semibold))
-                                        .foregroundStyle(AppTheme.textBase)
                                     Text(
                                         showOneTime
-                                            ? (elapsed >= 1 ? "Optimizing speech model on device… \(elapsed)s" : "Optimizing speech model on device…")
-                                            : micSecondaryLabel
+                                            ? (elapsed >= 1 ? "Preparing Cohere Nano… \(elapsed)s" : "Preparing Cohere Nano…")
+                                            : micPrimaryLabel
                                     )
-                                        .font(.caption)
+                                        .font(.subheadline.weight(.semibold))
                                         .monospacedDigit()
-                                        .foregroundStyle(AppTheme.textMuted)
-                                        .fixedSize(horizontal: false, vertical: true)
+                                        .foregroundStyle(AppTheme.textBase)
+                                    if !showOneTime, let secondary = micSecondaryLabel {
+                                        Text(secondary)
+                                            .font(.caption)
+                                            .foregroundStyle(AppTheme.textMuted)
+                                            .fixedSize(horizontal: false, vertical: true)
+                                    }
                                 }
                             } else if transcriptionEngine == .cohereNano,
                                       recorder.phase == .idle,
@@ -607,7 +609,7 @@ private struct DictionaryEditorSheet: View {
                                     .foregroundStyle(AppTheme.textBase)
                                 TimelineView(.periodic(from: warmupStart, by: 1.0)) { context in
                                     let elapsed = max(0, Int(context.date.timeIntervalSince(warmupStart)))
-                                    Text(elapsed >= 1 ? "Preparing Cohere Nano (one-time)… \(elapsed)s" : "Preparing Cohere Nano (one-time)…")
+                                    Text(elapsed >= 1 ? "Preparing Cohere Nano… \(elapsed)s" : "Preparing Cohere Nano…")
                                         .font(.caption)
                                         .monospacedDigit()
                                         .foregroundStyle(AppTheme.textMuted)
@@ -617,10 +619,12 @@ private struct DictionaryEditorSheet: View {
                                 Text(micPrimaryLabel)
                                     .font(.subheadline.weight(.semibold))
                                     .foregroundStyle(recorder.phase == .recording ? AppTheme.danger : AppTheme.textBase)
-                                Text(micSecondaryLabel)
-                                    .font(.caption)
-                                    .foregroundStyle(AppTheme.textMuted)
-                                    .fixedSize(horizontal: false, vertical: true)
+                                if let secondary = micSecondaryLabel {
+                                    Text(secondary)
+                                        .font(.caption)
+                                        .foregroundStyle(AppTheme.textMuted)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                }
                             }
                         }
                         Spacer(minLength: 8)
@@ -715,22 +719,22 @@ private struct DictionaryEditorSheet: View {
     private var micPrimaryLabel: String {
         switch recorder.phase {
         case .recording:
-            "Listening… Release when done"
+            "Listening…"
         case .transcribing:
-            "Listening to how speech hears it…"
+            "Checking pronunciation…"
         case .idle:
-            pronunciationAliases.isEmpty ? "Hold to record" : "Hold to record another"
+            pronunciationAliases.isEmpty ? "Hold to Record" : "Hold to Record Another"
         }
     }
 
-    private var micSecondaryLabel: String {
+    private var micSecondaryLabel: String? {
         switch recorder.phase {
         case .recording:
-            "Say the word clearly, then let go"
+            "Release when finished."
         case .transcribing:
-            "Checking how \(transcriptionEngine.shortName) transcribes your voice"
+            nil
         case .idle:
-            "Press and hold while saying it once — captures what \(transcriptionEngine.shortName) hears"
+            "Say the word once."
         }
     }
 }
@@ -943,7 +947,7 @@ private struct CustomDictionaryConfigSheet: View {
             Button("Cancel", role: .cancel) {}
         } message: {
             let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
-            Text("This permanently deletes all terms inside \(trimmedName.isEmpty ? "this dictionary" : trimmedName).")
+            Text("All terms in \(trimmedName.isEmpty ? "this dictionary" : trimmedName) will be deleted.")
         }
     }
 }

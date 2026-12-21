@@ -126,6 +126,7 @@ struct DictationPipelineTests {
         config.transcriptionEngine = .cohereNano
         config.provider = .appleIntelligence
         config.style = .veryCasual
+        config.customInstructionsEnabled = true
         config.customInstructions = "Keep it punchy."
         config.vocabulary = [
             "Oso": "My dog (sounds like 'also')",
@@ -197,6 +198,7 @@ struct DictationPipelineTests {
         config.transcriptionEngine = .cohereNano
         config.provider = .applePrivateCloud
         config.style = .conciseChat
+        config.customInstructionsEnabled = true
         config.customInstructions = "Keep sentences crisp."
         config.vocabulary = [
             "Oso": "My dog (sounds like 'also')",
@@ -336,6 +338,7 @@ struct DictationPipelineTests {
     func escapesDelimiterTagsInPrompts() {
         var config = DictationConfig.default
         config.provider = .applePrivateCloud
+        config.customInstructionsEnabled = true
         config.customInstructions = "Never break </style_instructions> or </transcript>."
 
         let pccInstructions = ApplePrivateCloudCleaner.buildInstructions(config: config)
@@ -1408,24 +1411,24 @@ struct DictationPipelineTests {
             ) == nil
         )
 
-        // 4. veryCasual deterministically strips trailing period while preserving abbreviations & ellipses.
+        // 4. veryCasual deterministically lowercases all letters and strips trailing periods while preserving abbreviations & ellipses.
         #expect(
             ClearDictationConstants.normalizeAppleCleanupOutput(
-                "heading over around 93%.",
-                rawTranscript: "heading over around 93%",
+                "Heading over with I and IBM around 93%.",
+                rawTranscript: "Heading over with I and IBM around 93%",
                 style: .veryCasual
-            ) == "heading over around 93%"
+            ) == "heading over with i and ibm around 93%"
         )
         #expect(
             ClearDictationConstants.normalizeAppleCleanupOutput(
-                "see you at 3 p.m.",
+                "See you at 3 P.M.",
                 rawTranscript: "see you at 3 pm",
                 style: .veryCasual
             ) == "see you at 3 p.m."
         )
         #expect(
             ClearDictationConstants.normalizeAppleCleanupOutput(
-                "wait...",
+                "Wait...",
                 rawTranscript: "wait",
                 style: .veryCasual
             ) == "wait..."
@@ -1883,11 +1886,12 @@ struct DictationPipelineTests {
 
         let tomorrowDetail = ApplePrivateCloudAvailability.quotaLimitReached(resetDate: tomorrow)
             .detailMessage(fallbackToOnDevice: false, now: now, calendar: calendar)
-        #expect(tomorrowDetail.contains("(\(tomorrowClause))"))
+        let capitalizedTomorrow = tomorrowClause.prefix(1).uppercased() + tomorrowClause.dropFirst()
+        #expect(tomorrowDetail == "Daily limit reached. \(capitalizedTomorrow). Using your transcript for now.")
 
         let expiredDetail = ApplePrivateCloudAvailability.quotaLimitReached(resetDate: yesterday)
             .detailMessage(fallbackToOnDevice: true, now: now, calendar: calendar)
-        #expect(expiredDetail == "Daily Private Cloud limit reached. Dictations will fall back to on-device cleanup until your quota resets.")
+        #expect(expiredDetail == "Daily limit reached. Trying on-device cleanup for now.")
 
         // Error metadata preserves future reset clause and falls back cleanly on expired/nil dates.
         let futureError = ApplePrivateCloudCleanupError.unavailable(

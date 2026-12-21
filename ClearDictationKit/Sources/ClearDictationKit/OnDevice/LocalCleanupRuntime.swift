@@ -537,7 +537,8 @@ public final class LocalCleanupRuntime: @unchecked Sendable {
             snipCap: LocalCleanupPromptBuilder.defaultMaxSnippets,
             includeCursor: true,
             onlyDifferingDict: false,
-            includeCustomInstructions: true
+            includeCustomInstructions: true,
+            includeFormattingInstructions: true
         )
         let fullSlot = startSlot(forPromptCount: fullPrompt.ids.count)
         if Self.canRunSinglePass(
@@ -653,12 +654,18 @@ public final class LocalCleanupRuntime: @unchecked Sendable {
         }
 
         let maxNewTokens = min(architecture.maxSeqLen - startSlot, desiredOutputBudget)
+        let styledPartialText: (@Sendable (String) -> Void)? = onPartialText.map { callback in
+            let forceLowercase = config.style == .veryCasual
+            return { partial in
+                callback(forceLowercase ? partial.lowercased() : partial)
+            }
+        }
         let generatedText = try autoreleasepool {
             try runAutoregressiveDecode(
                 promptIDs: promptIDs,
                 maxNewTokens: maxNewTokens,
                 rawTranscriptLower: rawTranscript.lowercased(),
-                onPartialText: onPartialText
+                onPartialText: styledPartialText
             )
         }
 
@@ -703,7 +710,8 @@ public final class LocalCleanupRuntime: @unchecked Sendable {
         snipCap: Int,
         includeCursor: Bool,
         onlyDifferingDict: Bool,
-        includeCustomInstructions: Bool
+        includeCustomInstructions: Bool,
+        includeFormattingInstructions: Bool
     ) -> (ids: [Int32], candidates: [LocalCleanupSpanRetriever.Candidate]) {
         let candidates: [LocalCleanupSpanRetriever.Candidate]
         if promptContract == .spanDirect && dictCap > 0 {
@@ -726,6 +734,11 @@ public final class LocalCleanupRuntime: @unchecked Sendable {
         var attemptConfig = config
         if !includeCustomInstructions {
             attemptConfig.customInstructions = ""
+            attemptConfig.customInstructionsEnabled = false
+        }
+        if !includeFormattingInstructions {
+            attemptConfig.numbersAsDigits = false
+            attemptConfig.useBulletPoints = false
         }
         let prompt = LocalCleanupPromptBuilder.renderChatPrompt(
             transcript: rawTranscript,
@@ -748,13 +761,14 @@ public final class LocalCleanupRuntime: @unchecked Sendable {
         cursorContext: CursorContext?,
         desiredOutputBudget: Int
     ) -> (ids: [Int32], candidates: [LocalCleanupSpanRetriever.Candidate]) {
-        let attempts: [(dictCap: Int, snipCap: Int, includeCursor: Bool, onlyDifferingDict: Bool, includeCustomInstructions: Bool)] = [
-            (LocalCleanupPromptBuilder.defaultMaxDictEntries, LocalCleanupPromptBuilder.defaultMaxSnippets, true, false, true),
-            (LocalCleanupPromptBuilder.defaultMaxDictEntries, LocalCleanupPromptBuilder.defaultMaxSnippets, true, true, true),
-            (8, 6, true, true, true),
-            (4, 4, false, true, true),
-            (0, 0, false, true, true),
-            (0, 0, false, true, false),
+        let attempts: [(dictCap: Int, snipCap: Int, includeCursor: Bool, onlyDifferingDict: Bool, includeCustomInstructions: Bool, includeFormattingInstructions: Bool)] = [
+            (LocalCleanupPromptBuilder.defaultMaxDictEntries, LocalCleanupPromptBuilder.defaultMaxSnippets, true, false, true, true),
+            (LocalCleanupPromptBuilder.defaultMaxDictEntries, LocalCleanupPromptBuilder.defaultMaxSnippets, true, true, true, true),
+            (8, 6, true, true, true, true),
+            (4, 4, false, true, true, true),
+            (0, 0, false, true, true, true),
+            (0, 0, false, true, false, true),
+            (0, 0, false, true, false, false),
         ]
         var lastIDs: [Int32] = []
         var lastCandidates: [LocalCleanupSpanRetriever.Candidate] = []
@@ -767,7 +781,8 @@ public final class LocalCleanupRuntime: @unchecked Sendable {
                 snipCap: attempt.snipCap,
                 includeCursor: attempt.includeCursor,
                 onlyDifferingDict: attempt.onlyDifferingDict,
-                includeCustomInstructions: attempt.includeCustomInstructions
+                includeCustomInstructions: attempt.includeCustomInstructions,
+                includeFormattingInstructions: attempt.includeFormattingInstructions
             )
             lastIDs = ids
             lastCandidates = candidates
@@ -1307,7 +1322,7 @@ public final class LocalCleanupRuntime: @unchecked Sendable {
             }) {
                 return true
             }
-            let customLower = config.customInstructions.lowercased()
+            let customLower = config.effectiveCustomInstructions.lowercased()
             let mentionsQuotes = customLower.contains("quote") || customLower.contains("quotation")
             guard mentionsQuotes else { return false }
             let forbidsQuotes = customLower.contains("no quote")

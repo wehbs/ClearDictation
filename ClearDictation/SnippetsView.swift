@@ -40,7 +40,7 @@ struct SnippetsView: View {
             Section {
                 if snippets.isEmpty {
                     if allSnippets.isEmpty {
-                        LibraryStart(title: "Turn a phrase into longer text", action: "Add Snippet") {
+                        LibraryStart(title: "Say a phrase to insert saved text.", action: "Add Snippet") {
                             activeSheet = .addSnippet
                         }
                     } else {
@@ -74,13 +74,29 @@ struct SnippetsView: View {
                 }
             } footer: {
                 if viewModel.config.provider == .off {
-                    Text("Turn on cleanup in Settings to use snippets.")
-                        .font(.footnote)
-                        .foregroundStyle(AppTheme.textFaint)
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("Snippets require AI Cleanup.")
+                            .font(.footnote)
+                            .foregroundStyle(AppTheme.textFaint)
+                        Button("Open Settings") {
+                            viewModel.show(.settings)
+                        }
+                        .font(.footnote.weight(.medium))
+                        .foregroundStyle(AppTheme.textMuted)
+                        .buttonStyle(.plain)
+                    }
                 } else if !viewModel.isAppleCleanupSupported {
-                    Text("Choose a supported cleanup provider in Settings to use snippets.")
-                        .font(.footnote)
-                        .foregroundStyle(AppTheme.textFaint)
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("Choose another cleanup provider.")
+                            .font(.footnote)
+                            .foregroundStyle(AppTheme.textFaint)
+                        Button("Open Settings") {
+                            viewModel.show(.settings)
+                        }
+                        .font(.footnote.weight(.medium))
+                        .foregroundStyle(AppTheme.textMuted)
+                        .buttonStyle(.plain)
+                    }
                 }
             }
             .listRowBackground(snippets.isEmpty ? Color.clear : AppTheme.bgBase)

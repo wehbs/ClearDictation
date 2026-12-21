@@ -63,21 +63,21 @@ public enum CleanupProvider: String, Codable, CaseIterable, Sendable, Identifiab
     public var subtitle: String {
         switch self {
         case .applePrivateCloud:
-            "Best accuracy via Apple Private Cloud Compute · private, zero accounts"
+            "Private cloud cleanup by Apple"
         case .localCleanup:
-            "Custom on-device English cleanup with contextual dictionary · 100% offline on Neural Engine"
+            "Offline English cleanup"
         case .appleIntelligence:
-            "Runs 100% offline on your device using Apple Intelligence"
+            "Offline with Apple Intelligence"
         case .chatGPT:
-            "GPT-6.2 Sol with your ChatGPT plan · audio stays on your iPhone"
+            "Uses your ChatGPT plan"
         case .openAIFast:
-            "Fastest zero-refusal cleanup via your OpenAI API key (gpt-6.2-sol) · audio stays on-device"
+            "Text only · API key"
         case .openAIAudio:
-            "Highest accuracy via your OpenAI API key (gpt-6.3-astra native audio) · single-pass 32 kbps upload"
+            "Sends audio · API key"
         case .geminiAudio:
-            "Fast single-pass native audio via your Gemini API key (gemini-helium) · 32 kbps upload"
+            "Sends audio · API key"
         case .off:
-            "Instant speech-to-text with no AI rewrite · Cohere Nano strips fillers natively"
+            "Speech only"
         }
     }
 
@@ -103,8 +103,8 @@ public enum TranscriptionEngine: String, Codable, CaseIterable, Sendable, Identi
 
     public var subtitle: String {
         switch self {
-        case .cohereNano: "On-device Cohere Transcribe 2.0 Nano (Neural Engine) · falls back to raw transcript when offline."
-        case .appleSpeech: "Built-in Apple Speech (0 MB download) · falls back to raw transcript when offline."
+        case .cohereNano: "Downloadable speech model"
+        case .appleSpeech: "Built-in speech recognition"
         }
     }
 
@@ -199,7 +199,7 @@ public enum DictationStyle: String, Codable, CaseIterable, Sendable, Identifiabl
         case .polishedEmail:
             "Improve grammar, punctuation, and paragraph structure for a professional tone while keeping the speaker's voice, details, and acronyms intact. Preserve the exact language(s) spoken (including mixed-language speech) without translating."
         case .veryCasual:
-            "Write in a very casual texting style: use lowercase at the start of sentences unless it is a proper noun or 'I', keep question marks, and omit trailing periods. Preserve the exact language(s) spoken (including mixed-language speech)."
+            "Write in a very casual texting style: write every letter in lowercase (including sentence starts, 'i', proper nouns, and acronyms), keep question marks, and omit trailing periods. Preserve the exact language(s) spoken (including mixed-language speech)."
         }
     }
 }
@@ -305,6 +305,9 @@ public struct DictationConfig: Codable, Equatable, Sendable {
     public var customDictionaries: [CustomDictionary]
     public var snippets: [DictationSnippet]
     public var style: DictationStyle
+    public var numbersAsDigits: Bool
+    public var useBulletPoints: Bool
+    public var customInstructionsEnabled: Bool
     public var customInstructions: String
     public var hapticsEnabled: Bool
     public var saveHistory: Bool
@@ -320,6 +323,9 @@ public struct DictationConfig: Codable, Equatable, Sendable {
         customDictionaries: [CustomDictionary] = [.defaultWork],
         snippets: [DictationSnippet] = [],
         style: DictationStyle = .naturalClean,
+        numbersAsDigits: Bool = false,
+        useBulletPoints: Bool = false,
+        customInstructionsEnabled: Bool? = nil,
         customInstructions: String = "",
         hapticsEnabled: Bool = true,
         saveHistory: Bool = true,
@@ -340,7 +346,11 @@ public struct DictationConfig: Codable, Equatable, Sendable {
         self.customDictionaries = customDictionaries
         self.snippets = snippets
         self.style = style
+        self.numbersAsDigits = numbersAsDigits
+        self.useBulletPoints = useBulletPoints
         self.customInstructions = customInstructions
+        self.customInstructionsEnabled = customInstructionsEnabled
+            ?? !customInstructions.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         self.hapticsEnabled = hapticsEnabled
         self.saveHistory = saveHistory
         self.autoStartOnOpen = autoStartOnOpen
@@ -402,7 +412,16 @@ public struct DictationConfig: Codable, Equatable, Sendable {
         self.customDictionaries = (try? container.decodeIfPresent(LossyCodableArray<CustomDictionary>.self, forKey: .customDictionaries))?.elements ?? defaults.customDictionaries
         self.snippets = (try? container.decodeIfPresent(LossyCodableArray<DictationSnippet>.self, forKey: .snippets))?.elements ?? defaults.snippets
         self.style = (try? container.decodeIfPresent(DictationStyle.self, forKey: .style)) ?? defaults.style
-        self.customInstructions = (try? container.decodeIfPresent(String.self, forKey: .customInstructions)) ?? defaults.customInstructions
+        self.numbersAsDigits = (try? container.decodeIfPresent(Bool.self, forKey: .numbersAsDigits)) ?? defaults.numbersAsDigits
+        self.useBulletPoints = (try? container.decodeIfPresent(Bool.self, forKey: .useBulletPoints)) ?? defaults.useBulletPoints
+        let decodedCustomInstructions = (try? container.decodeIfPresent(String.self, forKey: .customInstructions)) ?? defaults.customInstructions
+        self.customInstructions = decodedCustomInstructions
+        if let decodedCustomEnabled = try? container.decodeIfPresent(Bool.self, forKey: .customInstructionsEnabled) {
+            self.customInstructionsEnabled = decodedCustomEnabled
+        } else {
+            // Migrate existing saved custom instructions once; explicit Off is preserved thereafter.
+            self.customInstructionsEnabled = !decodedCustomInstructions.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }
         self.hapticsEnabled = (try? container.decodeIfPresent(Bool.self, forKey: .hapticsEnabled)) ?? defaults.hapticsEnabled
         self.saveHistory = (try? container.decodeIfPresent(Bool.self, forKey: .saveHistory)) ?? defaults.saveHistory
         self.autoStartOnOpen = (try? container.decodeIfPresent(Bool.self, forKey: .autoStartOnOpen)) ?? defaults.autoStartOnOpen
@@ -449,6 +468,29 @@ public struct DictationConfig: Codable, Equatable, Sendable {
     /// Total number of terms across the General dictionary and all custom dictionaries.
     public var totalVocabularyCount: Int {
         vocabulary.count + customDictionaries.reduce(0) { $0 + $1.entries.count }
+    }
+
+    /// Formatting toggle prompt rules active across all cleanup providers.
+    public var formattingInstructions: [String] {
+        var lines: [String] = []
+        if numbersAsDigits {
+            lines.append(ClearDictationConstants.numbersAsDigitsInstruction)
+        }
+        if useBulletPoints {
+            lines.append(ClearDictationConstants.useBulletPointsInstruction)
+        }
+        return lines
+    }
+
+    /// Trimmed custom instructions when `customInstructionsEnabled` is `true`, otherwise `""`.
+    public var effectiveCustomInstructions: String {
+        guard customInstructionsEnabled else { return "" }
+        return customInstructions.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// Whether custom instructions are currently enabled and contain non-whitespace text.
+    public var hasActiveCustomInstructions: Bool {
+        !effectiveCustomInstructions.isEmpty
     }
 
     /// Valid voice snippets mapped as `Spoken Trigger -> Exact Replacement` (deduplicated case-insensitively).
@@ -623,9 +665,46 @@ public struct DictationHistoryExport: Codable, Equatable, Sendable {
         public let transcriptionEngine: String
         public let style: String
         public let language: String
+        public let numbersAsDigits: Bool
+        public let useBulletPoints: Bool
         public let customInstructions: String
         public let effectiveVocabulary: [String: String]
         public let snippets: [String: String]
+
+        public init(
+            provider: String,
+            transcriptionEngine: String,
+            style: String,
+            language: String,
+            numbersAsDigits: Bool = false,
+            useBulletPoints: Bool = false,
+            customInstructions: String,
+            effectiveVocabulary: [String: String],
+            snippets: [String: String]
+        ) {
+            self.provider = provider
+            self.transcriptionEngine = transcriptionEngine
+            self.style = style
+            self.language = language
+            self.numbersAsDigits = numbersAsDigits
+            self.useBulletPoints = useBulletPoints
+            self.customInstructions = customInstructions
+            self.effectiveVocabulary = effectiveVocabulary
+            self.snippets = snippets
+        }
+
+        public init(from decoder: Decoder) throws {
+            let container = try decoder.container(keyedBy: CodingKeys.self)
+            self.provider = try container.decode(String.self, forKey: .provider)
+            self.transcriptionEngine = try container.decode(String.self, forKey: .transcriptionEngine)
+            self.style = try container.decode(String.self, forKey: .style)
+            self.language = try container.decode(String.self, forKey: .language)
+            self.numbersAsDigits = (try? container.decodeIfPresent(Bool.self, forKey: .numbersAsDigits)) ?? false
+            self.useBulletPoints = (try? container.decodeIfPresent(Bool.self, forKey: .useBulletPoints)) ?? false
+            self.customInstructions = try container.decode(String.self, forKey: .customInstructions)
+            self.effectiveVocabulary = try container.decode([String: String].self, forKey: .effectiveVocabulary)
+            self.snippets = try container.decode([String: String].self, forKey: .snippets)
+        }
     }
 
     public struct Item: Codable, Equatable, Sendable {
@@ -735,7 +814,9 @@ public struct DictationHistoryExport: Codable, Equatable, Sendable {
                 transcriptionEngine: config.transcriptionEngine.shortName,
                 style: config.style.displayName,
                 language: config.language,
-                customInstructions: config.customInstructions,
+                numbersAsDigits: config.numbersAsDigits,
+                useBulletPoints: config.useBulletPoints,
+                customInstructions: config.effectiveCustomInstructions,
                 effectiveVocabulary: config.effectiveVocabulary,
                 snippets: config.effectiveSnippets
             )

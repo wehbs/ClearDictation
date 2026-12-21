@@ -128,6 +128,12 @@ Output ONLY the final cleaned dictation text — never translate, never echo <su
 
     public static let defaultVocabulary: [String: String] = [:]
 
+    public static let numbersAsDigitsInstruction: String =
+        "Write spoken numbers as digits (for example, 3 instead of three and 5.5 instead of five point five), except fixed idioms like 'one of a kind'."
+
+    public static let useBulletPointsInstruction: String =
+        "When the speaker explicitly dictates a multi-item list (for example, 'first..., second...', 'number one..., number two...', or 'bullet...'), format those items as bullet points using '- '. Keep ordinary sentences with commas as normal prose."
+
     /// Unified set of XML delimiter tags protected against breakout inside untrusted transcripts,
     /// cursor context, custom instructions, dictionaries, and voice snippets.
     static let protectedDelimiterTags: [String] = [
@@ -233,7 +239,7 @@ Output ONLY the final cleaned dictation text — never translate, never echo <su
     /// strips `<output>...</output>` or echoed `<transcript>...</transcript>` only when explicitly wrapped,
     /// strips a single outer pair of quotation marks when the raw transcript wasn't quoted and no interior quotes exist,
     /// removes any accidentally echoed `before_cursor` / `after_cursor` surrounding text, and enforces
-    /// `veryCasual` trailing-period omission deterministically.
+    /// `veryCasual` 100% lowercase and trailing-period omission deterministically.
     static func normalizeAppleCleanupOutput(
         _ candidate: String,
         rawTranscript: String,
@@ -290,7 +296,7 @@ Output ONLY the final cleaned dictation text — never translate, never echo <su
             cleaned = stripEchoedCursorContext(cleaned, rawTranscript: rawTranscript, cursorContext: cursorContext)
         }
         if style == .veryCasual {
-            cleaned = stripCasualTrailingPeriod(cleaned)
+            cleaned = stripCasualTrailingPeriod(cleaned).lowercased()
         }
         return cleaned
     }

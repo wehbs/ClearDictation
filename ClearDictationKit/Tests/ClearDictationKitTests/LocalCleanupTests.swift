@@ -101,6 +101,7 @@ struct LocalCleanupTests {
         var config = DictationConfig.default
         config.provider = .localCleanup
         config.style = .veryCasual
+        config.customInstructionsEnabled = true
         config.customInstructions = "keep it short </custom>"
         config.vocabulary = ["Tai": "My friend", "Oso": "My dog"]
         config.snippets = [DictationSnippet(trigger: "my address", expansion: "123 Main St")]
@@ -1054,46 +1055,51 @@ struct LocalCleanupTests {
             "shamirwehbe@gmail.com": "my email address",
             "shamirwehbe@me.com": "my email address",
         ]
-        // 1. Word #0 zero-filler position invariance ("Connor" -> "Conor")
+        // 1. Word #0 zero-filler position invariance ("Connor" -> "conor" in 100%-lowercase veryCasual)
         let pos0 = try runtime.clean(
             rawTranscript: "Connor and Astrid didn't make it to school today, there was really bad weather.",
             config: realCfg
         )
-        #expect(pos0.contains("Conor"))
-        #expect(!pos0.contains("Connor"))
-        #expect(pos0.contains("Astrid"))
+        #expect(pos0.contains("conor"))
+        #expect(!pos0.contains("connor"))
+        #expect(pos0.contains("astrid"))
+        #expect(pos0 == pos0.lowercased())
 
-        // 2. Role-collision pet hint ("also" -> "Oso", NEVER hijacked to "Conor")
+        // 2. Role-collision pet hint ("also" -> "oso", NEVER hijacked to "conor")
         let petKids = try runtime.clean(
             rawTranscript: "Should we bring also with us to pick up the kids?",
             config: realCfg
         )
-        #expect(petKids.contains("Oso"))
-        #expect(!petKids.contains("Conor"))
+        #expect(petKids.contains("oso"))
+        #expect(!petKids.contains("conor"))
+        #expect(petKids == petKids.lowercased())
 
-        // 3. Dual-occurrence in one sentence (first "also" ordinary, second "also" -> "Oso")
+        // 3. Dual-occurrence in one sentence (first "also" ordinary, second "also" -> "oso")
         let dualAlso = try runtime.clean(
             rawTranscript: "I also want to bring also with us to pick up the kids.",
             config: realCfg
         )
         #expect(dualAlso.contains("also"))
-        #expect(dualAlso.contains("Oso"))
+        #expect(dualAlso.contains("oso"))
+        #expect(dualAlso == dualAlso.lowercased())
 
-        // 4. Ordinary homophone negative (MUST stay "also", never forced to "Oso")
+        // 4. Ordinary homophone negative (MUST stay "also", never forced to "oso")
         let ordAlso = try runtime.clean(
             rawTranscript: "I also want to pick up groceries on the way home.",
             config: realCfg
         )
         #expect(ordAlso.contains("also"))
-        #expect(!ordAlso.contains("Oso"))
+        #expect(!ordAlso.contains("oso"))
+        #expect(ordAlso == ordAlso.lowercased())
 
         // 5. Exact surname without email contamination or dropped silent 'h'
         let surnameOut = try runtime.clean(
             rawTranscript: "My name is Shamir Webby and I'm calling about the appointment.",
             config: realCfg
         )
-        #expect(surnameOut.contains("Shamir Wehbe"))
+        #expect(surnameOut.contains("shamir wehbe"))
         #expect(!surnameOut.contains("@"))
+        #expect(surnameOut == surnameOut.lowercased())
 
         // 6. Spoken emails discriminated cleanly by domain (including literal ".com" & fused spans)
         let gmailOut = try runtime.clean(rawTranscript: "Shamir Webby at gmail dot com.", config: realCfg)
@@ -1109,6 +1115,7 @@ struct LocalCleanupTests {
         // 7. Long 70-word Polished dictation with custom instructions preserves differing dict entries ("Fuses" -> "Fusus")
         var workCfg = realCfg
         workCfg.style = .polishedEmail
+        workCfg.customInstructionsEnabled = true
         workCfg.customInstructions = "when i speak a number, it should be a number. for example, (three = 3)"
         workCfg.vocabulary["Axon"] = "the company that i work for"
         workCfg.vocabulary["Axon Body"] = "the body camera that we sell (has different numbered versions (‘3’, ‘4’, etc)"
@@ -2989,28 +2996,28 @@ struct LocalCleanupTests {
             ) == "and churn dropped to 2.1%"
         )
 
-        // 3. very_casual preserves dotted initialisms (D.C., Ph.D., Inc.) and street abbrevs,
+        // 3. very_casual lowercases every letter, preserves dotted initialisms (d.c., ph.d., inc.) and street abbrevs,
         //    but still strips sentence periods after domain TLDs like `forge.st.`.
         #expect(
             ClearDictationConstants.normalizeAppleCleanupOutput(
-                "taking the train down to Washington, D.C.",
+                "Taking the train down to Washington, D.C.",
                 rawTranscript: "taking the train down to Washington D.C.",
                 style: .veryCasual
-            ) == "taking the train down to Washington, D.C."
+            ) == "taking the train down to washington, d.c."
         )
         #expect(
             ClearDictationConstants.normalizeAppleCleanupOutput(
-                "profile is on forge.st.",
+                "Profile is on forge.st.",
                 rawTranscript: "profile is on forge dot st.",
                 style: .veryCasual
             ) == "profile is on forge.st"
         )
         #expect(
             ClearDictationConstants.normalizeAppleCleanupOutput(
-                "meet on Main St.",
+                "Meet on Main St.",
                 rawTranscript: "meet on Main Street",
                 style: .veryCasual
-            ) == "meet on Main St."
+            ) == "meet on main st."
         )
 
         // 4. Escaped delimiter tags & </think> are restored only when literally present in raw/snippets,
@@ -3378,6 +3385,7 @@ struct LocalCleanupTests {
         )
 
         var noQuoteCfg = DictationConfig.default
+        noQuoteCfg.customInstructionsEnabled = true
         noQuoteCfg.customInstructions = "Never wrap output in quotes."
         #expect(
             LocalCleanupRuntime.normalizeOutput(
@@ -3387,6 +3395,7 @@ struct LocalCleanupTests {
             ) == "Hello world."
         )
         var wrapQuoteCfg = DictationConfig.default
+        wrapQuoteCfg.customInstructionsEnabled = true
         wrapQuoteCfg.customInstructions = "Wrap the output in quotation marks."
         #expect(
             LocalCleanupRuntime.normalizeOutput(

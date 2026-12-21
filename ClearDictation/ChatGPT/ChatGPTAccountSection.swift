@@ -25,7 +25,7 @@ struct ChatGPTAccountSection: View {
                         .frame(width: headerLogoSize, height: headerLogoSize)
                         .accessibilityHidden(true)
                     Text(viewModel.config.isCleanupEnabled && status.issue == nil
-                         ? "Using ChatGPT plan"
+                         ? "ChatGPT connected"
                          : "ChatGPT account")
                 }
                 .font(.headline)
@@ -34,8 +34,8 @@ struct ChatGPTAccountSection: View {
                     .font(.subheadline)
                 if let issue = status.issue {
                     Text(issue == .usageLimit
-                         ? "Usage limit reached. Review your plan or app limit in ChatGPT settings, then resume when allowance is available."
-                         : "Sign out and reconnect to restore ChatGPT cleanup.")
+                         ? "ChatGPT usage limit reached."
+                         : "Sign out and reconnect to ChatGPT.")
                         .foregroundStyle(AppTheme.warning)
                         .fixedSize(horizontal: false, vertical: true)
                     if issue == .usageLimit {
@@ -47,7 +47,7 @@ struct ChatGPTAccountSection: View {
                         }
                         .buttonStyle(.borderedProminent)
                         .tint(.white)
-                        Button("Resume ChatGPT Cleanup") {
+                        Button("Resume Cleanup") {
                             do { try ChatGPTSessionStore.shared.resumeUsage() }
                             catch { message = "Couldn’t resume cleanup. Please try again." }
                             viewModel.refreshChatGPTStatus()
@@ -65,7 +65,10 @@ struct ChatGPTAccountSection: View {
                     .foregroundStyle(AppTheme.danger)
             } else {
                 Text("GPT-6.2 Sol · Standard").font(.headline)
-                Text("Continue to let the keyboard send your transcript, nearby text, style, instructions, dictionary and snippets to OpenAI for cleanup. This uses your ChatGPT plan or credits. Audio stays on your iPhone.")
+                Text("OpenAI receives your transcript, nearby text, writing preferences, dictionary and snippets. Audio stays on your iPhone.")
+                    .foregroundStyle(AppTheme.textMuted)
+                    .fixedSize(horizontal: false, vertical: true)
+                Text("Uses your ChatGPT plan or credits.")
                     .foregroundStyle(AppTheme.textMuted)
                     .fixedSize(horizontal: false, vertical: true)
                 Button(action: continueWithChatGPT) {
@@ -96,7 +99,7 @@ struct ChatGPTAccountSection: View {
                             Button {
                                 connect(.another)
                             } label: {
-                                Text("Use a different ChatGPT account")
+                                Text("Use Another Account")
                                     .underline()
                                     .frame(maxWidth: .infinity, minHeight: 36)
                                     .contentShape(Rectangle())
@@ -114,7 +117,7 @@ struct ChatGPTAccountSection: View {
                                 }
                                 Button("Sign in with a new account") { connect(.another) }
                             } label: {
-                                Text("Use a different ChatGPT account")
+                                Text("Use Another Account")
                                     .underline()
                                     .frame(maxWidth: .infinity, minHeight: 36)
                                     .contentShape(Rectangle())
@@ -148,7 +151,7 @@ struct ChatGPTAccountSection: View {
         .confirmationDialog("Sign out of ChatGPT?", isPresented: $confirmSignOut, titleVisibility: .visible) {
             Button("Sign Out", role: .destructive) { signOut() }
         } message: {
-            Text("This turns off ChatGPT cleanup on this iPhone. Your OpenAI API key stays unchanged.")
+            Text("This turns off ChatGPT cleanup on this iPhone.")
         }
     }
 
@@ -207,7 +210,7 @@ struct ChatGPTAccountSection: View {
                 let confirmed = try await ChatGPTSessionStore.shared.signOut()
                 if viewModel.config.provider == .chatGPT { viewModel.setCleanupEnabled(false) }
                 if !confirmed {
-                    message = "Signed out on this iPhone. Disconnect Clear Dictation in ChatGPT settings to confirm revocation."
+                    message = "Signed out locally. Disconnect Clear Dictation in ChatGPT settings to finish."
                 }
             } catch {
                 message = "Couldn’t sign out. Please try again."
@@ -231,12 +234,12 @@ private struct ChatGPTPlanWelcomeSheet: View {
                     .padding(.top, 20)
                     .accessibilityHidden(true)
 
-                Text("You’re using your ChatGPT plan")
+                Text("ChatGPT Connected")
                     .font(.title2.weight(.semibold))
                     .foregroundStyle(AppTheme.textBase)
                     .multilineTextAlignment(.center)
 
-                Text("Voice cleanup in Clear Dictation now uses your ChatGPT plan or credits. Audio stays on your iPhone, and you can review or limit app usage anytime in ChatGPT settings.")
+                Text("Manage usage in ChatGPT settings.")
                     .font(.subheadline)
                     .foregroundStyle(AppTheme.textMuted)
                     .multilineTextAlignment(.center)
