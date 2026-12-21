@@ -1535,6 +1535,229 @@ struct LocalCleanupTests {
         #expect(curlyNyx.contains(where: { $0.term == "Nyx" }))
     }
 
+    @Test("Email retrieval enforces explicit domain compatibility and local-part isolation across personas")
+    func emailRetrievalDomainCompatibilityAndLocalPartIsolation() {
+        let familyVocab: [String: String] = [
+            "Astrid": "my daughter's name",
+            "Conor": "my son's name",
+            "Shamir": "my name",
+            "Wehbe": "my family last name",
+            "shamirwehbe@gmail.com": "my email address",
+            "shamirwehbe@me.com": "my email address",
+        ]
+
+        // 1. Mismatched explicit domain + different person must NEVER hijack to a saved email.
+        let conorICloud = LocalCleanupSpanRetriever.retrieveCandidates(
+            vocabulary: familyVocab,
+            transcript: "Connor Webby at iCloud.com"
+        )
+        #expect(conorICloud.map(\.term) == ["Conor", "Wehbe"])
+        #expect(!conorICloud.contains(where: { $0.term.contains("@") }))
+
+        // 2. Different person sharing a surname on the SAME domain must STILL not hijack.
+        let conorGmail = LocalCleanupSpanRetriever.retrieveCandidates(
+            vocabulary: familyVocab,
+            transcript: "Connor Webby at gmail.com"
+        )
+        #expect(conorGmail.map(\.term) == ["Conor", "Wehbe"])
+        #expect(!conorGmail.contains(where: { $0.term == "shamirwehbe@gmail.com" }))
+
+        let conorExactSurnameGmail = LocalCleanupSpanRetriever.retrieveCandidates(
+            vocabulary: familyVocab,
+            transcript: "Connor Wehbe at gmail.com"
+        )
+        #expect(!conorExactSurnameGmail.contains(where: { $0.term == "shamirwehbe@gmail.com" }))
+
+        // 3. Generic coworker/family persona: Bob Smith must never hijack alice.smith or alicesmith.
+        let genericVocab: [String: String] = [
+            "Alice": "my manager",
+            "Smith": "our team surname",
+            "alice.smith@gmail.com": "Alice's email",
+            "alicesmith@outlook.com": "Alice's personal email",
+        ]
+        let bobGmail = LocalCleanupSpanRetriever.retrieveCandidates(
+            vocabulary: genericVocab,
+            transcript: "Send the deck to Bob Smith at gmail dot com."
+        )
+        #expect(!bobGmail.contains(where: { $0.term == "alice.smith@gmail.com" }))
+        let bobOutlook = LocalCleanupSpanRetriever.retrieveCandidates(
+            vocabulary: genericVocab,
+            transcript: "Forward it to Bob Smith at outlook dot com."
+        )
+        #expect(!bobOutlook.contains(where: { $0.term == "alicesmith@outlook.com" }))
+        let aliceDifferentDomain = LocalCleanupSpanRetriever.retrieveCandidates(
+            vocabulary: genericVocab,
+            transcript: "Email Alice Smith at icloud dot com."
+        )
+        #expect(!aliceDifferentDomain.contains(where: { $0.term.contains("@") }))
+
+        // 4. Legitimate ASR domain mishearing on a custom TLD (`obian.law` <-> `o-brien.law`) still matches.
+        let customDomainVocab: [String: String] = [
+            "maya@o-brien.law": "work email",
+            "maya.patel@fastmail.com": "personal email",
+        ]
+        let customDom = LocalCleanupSpanRetriever.retrieveCandidates(
+            vocabulary: customDomainVocab,
+            transcript: "Send the redlines to maya@obian.law and copy mayapatel@fastmail.com."
+        )
+        #expect(customDom.contains(where: { $0.term == "maya@o-brien.law" }))
+        #expect(customDom.contains(where: { $0.term == "maya.patel@fastmail.com" }))
+
+        // 5. Legitimate leading non-stopword verb before the user's own email still matches.
+        let tellOwnEmail = LocalCleanupSpanRetriever.retrieveCandidates(
+            vocabulary: familyVocab,
+            transcript: "Tell Shamir Webby at gmail dot com right away."
+        )
+        #expect(tellOwnEmail.contains(where: { $0.term == "shamirwehbe@gmail.com" }))
+
+        let samirSlip = LocalCleanupSpanRetriever.retrieveCandidates(
+            vocabulary: familyVocab,
+            transcript: "Samir Webby at gmail dot com."
+        )
+        #expect(samirSlip.contains(where: { $0.term == "shamirwehbe@gmail.com" }))
+    }
+
+    @Test("Glued email local-part decomposition fixes unsaved composed emails safely without touching English words or competing siblings")
+    func gluedEmailLocalPartDecompositionAndSafety() {
+        let vocab: [String: String] = [
+            "Astrid": "my daughter's name",
+            "Conor": "my son's name",
+            "Oso": "my dog's name (sounds like ‘also’)",
+            "Shamir": "my name",
+            "Wehbe": "my family last name",
+            "Sara": "marketing coworker",
+            "Sarah": "my sister-in-law",
+            "Thibodeaux": "client surname",
+            "Claire": "account executive",
+            "shamirwehbe@gmail.com": "my email address",
+            "shamirwehbe@me.com": "my email address",
+        ]
+
+        // 1. Two dictionary names glued before `at <domain>` or `@<domain>`, including non-stopword lead prose.
+        let astridSpoken = LocalCleanupSpanRetriever.retrieveCandidates(
+            vocabulary: vocab,
+            transcript: "Can you also send a copy to astridwebby at iCloud.com?"
+        )
+        #expect(astridSpoken.contains(where: { $0.span == "astridwebby" && $0.term == "astridwehbe" && $0.reason == "composed_email_local" }))
+        #expect(astridSpoken.contains(where: { $0.span == "also" && $0.term == "Oso" }))
+
+        let astridLiteral = LocalCleanupSpanRetriever.retrieveCandidates(
+            vocabulary: vocab,
+            transcript: "CC my daughter astridwebby@iCloud.com please."
+        )
+        #expect(astridLiteral.contains(where: { $0.span == "astridwebby" && $0.term == "astridwehbe" }))
+
+        let conorGluedGmail = LocalCleanupSpanRetriever.retrieveCandidates(
+            vocabulary: vocab,
+            transcript: "Ask connorwebby at gmail.com to review it."
+        )
+        #expect(conorGluedGmail.contains(where: { $0.span == "connorwebby" && $0.term == "conorwehbe" }))
+        #expect(!conorGluedGmail.contains(where: { $0.term == "shamirwehbe@gmail.com" }))
+
+        // Generic persona two-name glued email (`claire` + `tibido` -> `clairethibodeaux`).
+        let genericGlued = LocalCleanupSpanRetriever.retrieveCandidates(
+            vocabulary: vocab,
+            transcript: "Email clairetibido at acme dot org."
+        )
+        #expect(genericGlued.contains(where: { $0.span == "clairetibido" && $0.term == "clairethibodeaux" }))
+
+        // 2. Known English first name or 1-letter initial + dictionary surname.
+        let johnGlued = LocalCleanupSpanRetriever.retrieveCandidates(
+            vocabulary: vocab,
+            transcript: "Send a copy to johnwebby at iCloud.com."
+        )
+        #expect(johnGlued.contains(where: { $0.span == "johnwebby" && $0.term == "johnwehbe" }))
+
+        let initialGlued = LocalCleanupSpanRetriever.retrieveCandidates(
+            vocabulary: vocab,
+            transcript: "Forward it to jwebby at company dot com."
+        )
+        #expect(initialGlued.contains(where: { $0.span == "jwebby" && $0.term == "jwehbe" }))
+
+        // 3. Safety negatives:
+        // (a) Saved `@` email owns the span — no redundant glued local-part candidate.
+        let savedMe = LocalCleanupSpanRetriever.retrieveCandidates(
+            vocabulary: vocab,
+            transcript: "Send it to shamirwebby at me.com."
+        )
+        #expect(savedMe.map(\.term) == ["shamirwehbe@me.com"])
+
+        // (b) Real English words in cmudict.bin are never sliced.
+        let englishLocal = LocalCleanupSpanRetriever.retrieveCandidates(
+            vocabulary: vocab,
+            transcript: "Contact webmaster@company.com or marketing@company.com or support@company.com."
+        )
+        #expect(!englishLocal.contains(where: { $0.reason == "composed_email_local" }))
+
+        // (c) Competing sibling spellings (`Sara` vs `Sarah`) refuse to guess.
+        let competing = LocalCleanupSpanRetriever.retrieveCandidates(
+            vocabulary: vocab,
+            transcript: "Send it to sarawebby at icloud.com."
+        )
+        #expect(!competing.contains(where: { $0.reason == "composed_email_local" }))
+
+        // (d) Already-exact glued names emit no no-op candidate.
+        let alreadyExact = LocalCleanupSpanRetriever.retrieveCandidates(
+            vocabulary: vocab,
+            transcript: "Send it to astridwehbe at icloud.com."
+        )
+        #expect(!alreadyExact.contains(where: { $0.reason == "composed_email_local" }))
+
+        // (e) Digit-containing local-parts stay untouched.
+        let digits = LocalCleanupSpanRetriever.retrieveCandidates(
+            vocabulary: vocab,
+            transcript: "Send it to astridwebby23 at icloud.com."
+        )
+        #expect(!digits.contains(where: { $0.reason == "composed_email_local" }))
+    }
+
+    @Test("Single-word dictionary spans do not swallow trailing vowel words or cross commas")
+    func singleWordSpansStayTightAcrossCommasAndTrailingVowels() {
+        let vocab: [String: String] = [
+            "Conor": "my son's name",
+            "Wehbe": "my family last name",
+            "Oso": "my dog's name (sounds like ‘also’)",
+            "Sara": "my coworker",
+        ]
+
+        // 1. Must NOT emit `"Connor, I" => Conor` or `"Connor a" => Conor`.
+        let commaI = LocalCleanupSpanRetriever.retrieveCandidates(
+            vocabulary: vocab,
+            transcript: "Connor, I said."
+        )
+        #expect(commaI.map(\.span) == ["Connor"])
+        #expect(commaI.map(\.term) == ["Conor"])
+
+        let trailingA = LocalCleanupSpanRetriever.retrieveCandidates(
+            vocabulary: vocab,
+            transcript: "Give Connor a call later."
+        )
+        #expect(trailingA.map(\.span) == ["Connor"])
+        #expect(trailingA.map(\.term) == ["Conor"])
+
+        let surnameCommaI = LocalCleanupSpanRetriever.retrieveCandidates(
+            vocabulary: vocab,
+            transcript: "Tell Webby, I said hi."
+        )
+        #expect(surnameCommaI.map(\.span) == ["Webby"])
+        #expect(surnameCommaI.map(\.term) == ["Wehbe"])
+
+        let genericTrailingI = LocalCleanupSpanRetriever.retrieveCandidates(
+            vocabulary: vocab,
+            transcript: "Tell Sarah I am on my way."
+        )
+        #expect(genericTrailingI.map(\.span) == ["Sarah"])
+        #expect(genericTrailingI.map(\.term) == ["Sara"])
+
+        // 2. Short syllable-split homophones across a comma (`"Oh, so"` -> `Oso`) still match cleanly.
+        let ohSo = LocalCleanupSpanRetriever.retrieveCandidates(
+            vocabulary: vocab,
+            transcript: "Oh, so webby!"
+        )
+        #expect(ohSo.contains(where: { $0.span == "Oh, so" && $0.term == "Oso" }))
+        #expect(ohSo.contains(where: { $0.span == "webby" && $0.term == "Wehbe" }))
+    }
+
     @Test("levenshtein handles empty strings safely and expandUnexpandedSnippets never cascades across expansions")
     func levenshteinEmptyStringsAndSinglePassSnippets() {
         #expect(LocalCleanupPromptBuilder.levenshtein("", "abc", maxDistance: 3) == 3)
