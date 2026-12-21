@@ -238,42 +238,51 @@ Output ONLY the final cleaned dictation text — never translate, never echo <su
         _ candidate: String,
         rawTranscript: String,
         cursorContext: CursorContext? = nil,
-        style: DictationStyle? = nil
+        style: DictationStyle? = nil,
+        preserveLiteralTags: Bool = false,
+        preserveOuterQuotes: Bool = false
     ) -> String {
         var cleaned = candidate.trimmingCharacters(in: .whitespacesAndNewlines)
-        let rawMentionsOutputTag = rawTranscript.localizedCaseInsensitiveContains("<output>")
+        let preserveOutputTag = preserveLiteralTags
+            || rawTranscript.localizedCaseInsensitiveContains("<output>")
             || rawTranscript.localizedCaseInsensitiveContains("</output>")
-        if !rawMentionsOutputTag,
+        if !preserveOutputTag,
            cleaned.range(of: "<output>", options: [.caseInsensitive, .anchored]) != nil
             || cleaned.range(of: "</output>", options: [.caseInsensitive, .anchored, .backwards]) != nil
         {
             cleaned = OutputExtractor.extract(from: cleaned)
         }
-        if let openRange = cleaned.range(of: "<transcript>", options: [.caseInsensitive, .anchored]),
+        let preserveTranscriptTag = preserveLiteralTags
+            || rawTranscript.localizedCaseInsensitiveContains("<transcript>")
+            || rawTranscript.localizedCaseInsensitiveContains("</transcript>")
+        if !preserveTranscriptTag,
+           let openRange = cleaned.range(of: "<transcript>", options: [.caseInsensitive, .anchored]),
            let closeRange = cleaned.range(of: "</transcript>", options: [.caseInsensitive, .anchored, .backwards]),
            openRange.upperBound <= closeRange.lowerBound
         {
             cleaned = String(cleaned[openRange.upperBound..<closeRange.lowerBound])
                 .trimmingCharacters(in: .whitespacesAndNewlines)
         }
-        if cleaned.count >= 2,
-           cleaned.hasPrefix("\""),
-           cleaned.hasSuffix("\""),
-           !rawTranscript.hasPrefix("\"")
-        {
-            let inner = cleaned.dropFirst().dropLast()
-            if !inner.contains("\"") {
-                cleaned = String(inner).trimmingCharacters(in: .whitespacesAndNewlines)
-            }
-        } else if cleaned.count >= 2,
-                  cleaned.hasPrefix("\u{201C}"),
-                  cleaned.hasSuffix("\u{201D}"),
-                  !rawTranscript.hasPrefix("\u{201C}"),
-                  !rawTranscript.hasPrefix("\"")
-        {
-            let inner = cleaned.dropFirst().dropLast()
-            if !inner.contains("\u{201C}"), !inner.contains("\u{201D}") {
-                cleaned = String(inner).trimmingCharacters(in: .whitespacesAndNewlines)
+        if !preserveOuterQuotes {
+            if cleaned.count >= 2,
+               cleaned.hasPrefix("\""),
+               cleaned.hasSuffix("\""),
+               !rawTranscript.hasPrefix("\"")
+            {
+                let inner = cleaned.dropFirst().dropLast()
+                if !inner.contains("\"") {
+                    cleaned = String(inner).trimmingCharacters(in: .whitespacesAndNewlines)
+                }
+            } else if cleaned.count >= 2,
+                      cleaned.hasPrefix("\u{201C}"),
+                      cleaned.hasSuffix("\u{201D}"),
+                      !rawTranscript.hasPrefix("\u{201C}"),
+                      !rawTranscript.hasPrefix("\"")
+            {
+                let inner = cleaned.dropFirst().dropLast()
+                if !inner.contains("\u{201C}"), !inner.contains("\u{201D}") {
+                    cleaned = String(inner).trimmingCharacters(in: .whitespacesAndNewlines)
+                }
             }
         }
 
@@ -300,9 +309,18 @@ Output ONLY the final cleaned dictation text — never translate, never echo <su
            let match = result.range(of: beforeTrimmed, options: [.caseInsensitive, .anchored]),
            match.upperBound < result.endIndex
         {
-            let remainder = String(result[match.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
-            if !remainder.isEmpty {
-                result = remainder
+            let beforeBoundaryOK: Bool = {
+                guard let lastBefore = beforeTrimmed.last, lastBefore.isLetter || lastBefore.isNumber else {
+                    return true
+                }
+                let nextChar = result[match.upperBound]
+                return !nextChar.isLetter && !nextChar.isNumber
+            }()
+            if beforeBoundaryOK {
+                let remainder = String(result[match.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+                if !remainder.isEmpty {
+                    result = remainder
+                }
             }
         }
 
@@ -312,9 +330,32 @@ Output ONLY the final cleaned dictation text — never translate, never echo <su
            let match = result.range(of: afterTrimmed, options: [.caseInsensitive, .anchored, .backwards]),
            match.lowerBound > result.startIndex
         {
-            let remainder = String(result[..<match.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
-            if !remainder.isEmpty {
-                result = remainder
+            let afterBoundaryOK: Bool = {
+                guard let firstAfter = afterTrimmed.first, firstAfter.isLetter || firstAfter.isNumber else {
+                    return true
+                }
+                let prevChar = result[result.index(before: match.lowerBound)]
+                return !prevChar.isLetter && !prevChar.isNumber
+            }()
+            if afterBoundaryOK {
+                let remainder = String(result[..<match.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+                if !remainder.isEmpty {
+                    result = remainder
+                }
+            }
+        }
+
+        // When the cursor sits immediately before a single period in `<after>` (e.g. `afterCursor == "."`),
+        // strip a single trailing sentence period from the inserted text even if ASR auto-punctuated
+        // `rawTranscript`, preventing `2.1%..` double periods while preserving abbreviations & ellipses.
+        if cursorContext.afterCursor.hasPrefix("."),
+           !cursorContext.afterCursor.hasPrefix(".."),
+           result.hasSuffix("."),
+           !result.hasSuffix("..")
+        {
+            let stripped = stripCasualTrailingPeriod(result)
+            if !stripped.isEmpty {
+                result = stripped
             }
         }
 
@@ -325,13 +366,34 @@ Output ONLY the final cleaned dictation text — never translate, never echo <su
         guard text.hasSuffix("."), !text.hasSuffix("..") else { return text }
         let lower = text.lowercased()
         let protectedSuffixes = [
-            "mr.", "mrs.", "ms.", "dr.", "jr.", "sr.", "st.", "prof.",
-            "a.m.", "p.m.", "e.g.", "i.e.", "etc.", "vs.", "u.s.", "u.k.", "ee. uu.",
+            "mr.", "mrs.", "ms.", "dr.", "jr.", "sr.", "st.", "prof.", "rev.", "gen.", "sen.", "rep.", "gov.",
+            "a.m.", "p.m.", "e.g.", "i.e.", "etc.", "vs.", "u.s.", "u.k.", "d.c.", "ph.d.", "m.d.", "ee. uu.",
+            "inc.", "ltd.", "corp.", "co.", "no.", "ave.", "blvd.", "rd.", "ln.", "ct.", "pl.", "apt.", "ste.",
         ]
+        func isValidAbbreviationBoundary(_ boundaryIdx: String.Index) -> Bool {
+            guard boundaryIdx > lower.startIndex else { return true }
+            let prev = lower[lower.index(before: boundaryIdx)]
+            return !prev.isLetter && !prev.isNumber && prev != "." && prev != "/" && prev != "@" && prev != "-" && prev != "_"
+        }
         for abbrev in protectedSuffixes {
             if lower.hasSuffix(abbrev) {
                 let boundaryIdx = lower.index(lower.endIndex, offsetBy: -abbrev.count)
-                if boundaryIdx == lower.startIndex || !lower[lower.index(before: boundaryIdx)].isLetter {
+                if isValidAbbreviationBoundary(boundaryIdx) {
+                    return text
+                }
+            }
+        }
+        // General protection for dotted single-letter initialisms (e.g. `U.S.`, `D.C.`, `M.D.`, `B.A.`, `N.Y.`).
+        if lower.count >= 4 {
+            let chars = Array(lower)
+            let n = chars.count
+            if chars[n - 1] == "." && chars[n - 2].isLetter && chars[n - 3] == "." && chars[n - 4].isLetter {
+                var start = n - 4
+                while start >= 2 && chars[start - 1] == "." && chars[start - 2].isLetter {
+                    start -= 2
+                }
+                let boundaryIdx = lower.index(lower.startIndex, offsetBy: start)
+                if isValidAbbreviationBoundary(boundaryIdx) {
                     return text
                 }
             }

@@ -501,6 +501,9 @@ public enum LocalCleanupPromptBuilder {
             if hasSpanishOrthography && spanishConfidence >= 0.70 {
                 return true
             }
+            if wordCount == 3 && spanishConfidence >= 0.92 && englishConfidence < 0.08 {
+                return true
+            }
             return wordCount >= 4 && spanishConfidence >= 0.82 && englishConfidence < 0.18
         }
     }
@@ -553,7 +556,8 @@ public enum LocalCleanupPromptBuilder {
     public static func expandUnexpandedSnippets(
         in output: String,
         snippets: [String: String],
-        rawTranscript: String? = nil
+        rawTranscript: String? = nil,
+        protectedTerms: Set<String> = []
     ) -> String {
         guard !output.isEmpty, !snippets.isEmpty else { return output }
         let ordered = snippets.compactMap { trigger, expansion -> (trigger: String, expansion: String, key: String)? in
@@ -567,42 +571,94 @@ public enum LocalCleanupPromptBuilder {
             return lhs.trigger.lowercased() < rhs.trigger.lowercased()
         }
 
-        // Record boundary-aligned spans of any snippet expansion already present in `output`
-        // (scoped to triggers spoken in `rawTranscript` when available) so another snippet whose
-        // trigger appears inside an already-expanded snippet never cascade-expands into it
-        // (including in direct-audio modes where `rawTranscript == nil`).
-        var protectedRanges: [NSRange] = []
+        let rawHasCancellationCue = rawTranscript.map { LocalCleanupRuntime.containsCancellationCue(in: $0) } ?? false
+        let protectedTermsLower = Set(protectedTerms.map { $0.lowercased() })
+
+        // Protect literal email addresses, URLs, handles (strict any-overlap), and boundary-aligned
+        // spans of any snippet expansion already present in `output` so fallback expansion never
+        // corrupts emails/routes or straddles/cascades into an already-expanded snippet.
+        let hardProtectedRanges: [NSRange] = LocalCleanupSpanRetriever.protectedEmailAndURLRanges(in: output)
+        var expansionProtectedRanges: [NSRange] = []
+        var existingExpansionCounts: [String: Int] = [:]
         for item in ordered {
-            guard output.contains(item.expansion) else { continue }
             if let rawTranscript,
                matchingSnippetRanges(trigger: item.trigger, in: rawTranscript).isEmpty {
                 continue
             }
-            protectedRanges.append(contentsOf: boundaryAlignedOccurrences(of: item.expansion, in: output))
+            let occurrences = boundaryAlignedOccurrences(of: item.expansion, in: output)
+            existingExpansionCounts[item.trigger] = occurrences.count
+            if !occurrences.isEmpty {
+                expansionProtectedRanges.append(contentsOf: occurrences)
+            }
         }
+
+        let nsOutput = output as NSString
 
         // Collect all non-overlapping trigger matches against the original `output` (longest
         // trigger first) and apply them in one reverse pass so one snippet's expansion can never
         // cascade-trigger another snippet.
         var planned: [(range: NSRange, expansion: String)] = []
         for item in ordered {
-            if output.contains(item.expansion) {
-                continue
+            let rawTriggerCount: Int?
+            if let rawTranscript {
+                let rawRanges = matchingSnippetRanges(trigger: item.trigger, in: rawTranscript)
+                guard !rawRanges.isEmpty else { continue }
+                rawTriggerCount = rawRanges.count
+            } else {
+                rawTriggerCount = nil
             }
-            if let rawTranscript,
-               matchingSnippetRanges(trigger: item.trigger, in: rawTranscript).isEmpty {
+            let alreadyExpandedCount = existingExpansionCounts[item.trigger] ?? 0
+            if let rawCount = rawTriggerCount {
+                if alreadyExpandedCount >= rawCount {
+                    continue
+                }
+            } else if alreadyExpandedCount > 0 {
                 continue
             }
             let ranges = matchingSnippetRanges(trigger: item.trigger, in: output)
+            // If the speaker uttered a self-correction cancellation cue and the model already
+            // reduced the number of trigger occurrences without expanding any of them (e.g.
+            // cancelling "Send my Zoom link, scratch that. Tell them my Zoom link expired"),
+            // respect the model's decision to keep the remaining literal mention unexpanded.
+            if rawHasCancellationCue,
+               let rawCount = rawTriggerCount,
+               alreadyExpandedCount == 0,
+               ranges.count < rawCount {
+                continue
+            }
             for range in ranges {
                 let start = range.location
                 let end = range.location + range.length
-                let insideProtected = protectedRanges.contains { protected in
+                // Skip if the model explicitly resolved this span to a retrieved dictionary term
+                // whose surface differs from the snippet trigger (e.g. `GreenRoom` vs `green room`).
+                if !protectedTermsLower.isEmpty {
+                    let matchedText = nsOutput.substring(with: range)
+                    if protectedTermsLower.contains(matchedText.lowercased()),
+                       matchedText.lowercased() != item.trigger.lowercased() {
+                        continue
+                    }
+                }
+                let overlapsHardProtected = hardProtectedRanges.contains { protected in
                     let pStart = protected.location
                     let pEnd = protected.location + protected.length
-                    return start >= pStart && end <= pEnd
+                    return start < pEnd && end > pStart
                 }
-                if insideProtected {
+                if overlapsHardProtected {
+                    continue
+                }
+                let overlapsExpansion = expansionProtectedRanges.contains { protected in
+                    let pStart = protected.location
+                    let pEnd = protected.location + protected.length
+                    guard start < pEnd && end > pStart else { return false }
+                    // In direct-audio mode (`rawTranscript == nil`), a shorter incidental word match
+                    // (e.g. "hello" from `"hi": "hello"`) must not block a strictly encompassing longer
+                    // trigger ("hello world"). Straddling or contained overlaps are always blocked.
+                    if rawTranscript == nil && start <= pStart && end >= pEnd && (end - start) > (pEnd - pStart) {
+                        return false
+                    }
+                    return true
+                }
+                if overlapsExpansion {
                     continue
                 }
                 let overlaps = planned.contains { existing in
@@ -652,7 +708,7 @@ public enum LocalCleanupPromptBuilder {
     }
 
     private static let snippetTokenRegex = try! NSRegularExpression(
-        pattern: #"[A-Za-z0-9\u00C0-\u024F]+(?:[-'\u2019][A-Za-z0-9\u00C0-\u024F]+)*"#
+        pattern: #"[A-Za-z0-9\u00C0-\u024F]+(?:[-\u2010\u2011'\u2019][A-Za-z0-9\u00C0-\u024F]+)*"#
     )
 
     /// Finds non-overlapping whole-token ranges in `text` whose collapsed alphanumeric sequence
@@ -691,7 +747,7 @@ public enum LocalCleanupPromptBuilder {
                     if gapLen > 0 {
                         let gap = nsText.substring(with: NSRange(location: gapStart, length: gapLen))
                         // Do not match across sentence punctuation (periods, commas, colons, etc.).
-                        if gap.contains(where: { !($0.isWhitespace || $0 == "-" || $0 == "\u{2013}" || $0 == "\u{2014}") }) {
+                        if gap.contains(where: { !($0.isWhitespace || $0 == "-" || $0 == "\u{2010}" || $0 == "\u{2011}" || $0 == "\u{2013}" || $0 == "\u{2014}") }) {
                             break
                         }
                     }
