@@ -150,6 +150,7 @@ final class KeyboardViewModel {
     private(set) var didCompleteSpeechWarmupInCurrentSequence: Bool = false
     private(set) var warmupSequencePhase: KeyboardWarmupSequenceCoordinator.Phase = .idle
     private(set) var suppressSlowWarmupHintAfterSequence: Bool = false
+    private(set) var transientStatusNotice: String? = nil
 
     /// True while the process-scoped one-time warmup sequence (1-stage or 2-stage Twin Dials,
     /// including the brief completion checkmark beat) is actively holding the primary stage.
@@ -163,13 +164,13 @@ final class KeyboardViewModel {
         case .speech:
             return config.transcriptionEngine == .cohereNano && !config.provider.usesDirectAudio
         case .cleanup:
-            return config.provider == .localCleanup
+            return config.needsLocalCleanupModel
         case .completed(_, let finalStage, _):
             switch finalStage {
             case .speech:
                 return config.transcriptionEngine == .cohereNano && !config.provider.usesDirectAudio
             case .cleanup:
-                return config.provider == .localCleanup
+                return config.needsLocalCleanupModel
             }
         }
     }
@@ -193,7 +194,7 @@ final class KeyboardViewModel {
     /// optimization after install, app update, or iOS update.
     var isBlockingForLocalCleanupWarmup: Bool {
         guard setupIssue == nil,
-              config.provider == .localCleanup else {
+              config.needsLocalCleanupModel else {
             return false
         }
         guard !state.isActiveCapture, !state.isProcessing else {
@@ -321,11 +322,50 @@ final class KeyboardViewModel {
     }
 
     var activeLanguage: DictationLanguage {
-        DictationLanguage.resolved(from: config.language)
+        config.resolvedLanguage
+    }
+
+    var availableLanguages: [DictationLanguage] {
+        config.availableLanguages
+    }
+
+    var effectiveCleanupState: EffectiveCleanupState {
+        config.effectiveCleanupState
     }
 
     var isCleanupEnabled: Bool {
         config.isCleanupEnabled
+    }
+
+    var isEffectiveCleanupActive: Bool {
+        config.isEffectiveCleanupActive
+    }
+
+    var isCleanupBypassedForLanguage: Bool {
+        config.isCleanupBypassedForLanguage
+    }
+
+    var requiresEnglishSwitchToEnableStyle: Bool {
+        config.requiresEnglishSwitchToEnableStyle
+    }
+
+    func clearTransientStatusNotice() {
+        statusNoticeTask?.cancel()
+        statusNoticeTask = nil
+        transientStatusNotice = nil
+    }
+
+    private func showTransientStatusNotice(_ message: String, duration: TimeInterval = 1.8) {
+        statusNoticeTask?.cancel()
+        transientStatusNotice = message
+        statusNoticeTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(duration))
+            guard let self, !Task.isCancelled else { return }
+            if self.transientStatusNotice == message {
+                self.transientStatusNotice = nil
+            }
+            self.statusNoticeTask = nil
+        }
     }
 
     func cancelPendingAutoStart() {
@@ -367,9 +407,12 @@ final class KeyboardViewModel {
         updated.setCleanupEnabled(enabled)
         guard updated.provider != config.provider
                 || updated.lastActiveProvider != config.lastActiveProvider
+                || updated.language != config.language
+                || updated.rememberedAutoLanguage != config.rememberedAutoLanguage
                 || updated.provider != priorProvider else {
             return
         }
+        clearTransientStatusNotice()
         let wasDirectAudio = config.provider.usesDirectAudio
         let hadPCC = config.provider == .applePrivateCloud || priorProvider == .applePrivateCloud
         settingsStore.saveConfig(updated)
@@ -379,12 +422,13 @@ final class KeyboardViewModel {
         }
         if wasDirectAudio && !updated.provider.usesDirectAudio {
             prewarmCaptureAndLocalSTT(hasFullAccess: hasFullAccess, requireVisible: true)
-        } else if updated.provider == .localCleanup {
+        } else if updated.needsLocalCleanupModel {
             prewarmLocalCleanupIfNeeded()
         }
         syncSharedWarmupInProgress()
 
-        if !updated.provider.usesDirectAudio,
+        if wasDirectAudio,
+           !updated.provider.usesDirectAudio,
            updated.transcriptionEngine == .cohereNano,
            shouldCheckLocalSpeechModelInstalled,
            !cohereModelInstalledChecker() {
@@ -394,12 +438,16 @@ final class KeyboardViewModel {
         }
 
         triggerImpact(.light)
-        UIAccessibility.post(
-            notification: .announcement,
-            argument: updated.isCleanupEnabled
-                ? "Cleanup on, \(updated.provider.displayName), \(updated.style.displayName)"
-                : "Cleanup off"
-        )
+        let announcement: String
+        switch updated.effectiveCleanupState {
+        case .active(let provider):
+            announcement = "Cleanup on, \(provider.displayName), \(updated.style.displayName)"
+        case .bypassedForLanguage:
+            announcement = "Spanish, speech only. Clear Local supports English only."
+        case .off:
+            announcement = "Cleanup off"
+        }
+        UIAccessibility.post(notification: .announcement, argument: announcement)
     }
 
     func selectStyle(_ style: DictationStyle) {
@@ -415,6 +463,7 @@ final class KeyboardViewModel {
             updated.setCleanupEnabled(true)
         }
 
+        clearTransientStatusNotice()
         let wasDirectAudio = config.provider.usesDirectAudio
         updated.style = style
         settingsStore.saveConfig(updated)
@@ -422,7 +471,7 @@ final class KeyboardViewModel {
         privateCloudCacheClearer()
         if wasDirectAudio && !updated.provider.usesDirectAudio {
             prewarmCaptureAndLocalSTT(hasFullAccess: hasFullAccess, requireVisible: true)
-        } else if wasOff && updated.provider == .localCleanup {
+        } else if wasOff && updated.needsLocalCleanupModel {
             prewarmLocalCleanupIfNeeded()
         }
         syncSharedWarmupInProgress()
@@ -430,20 +479,95 @@ final class KeyboardViewModel {
         if wasOff || !priorEnabled {
             UIAccessibility.post(
                 notification: .announcement,
-                argument: "Cleanup on, \(updated.provider.displayName), \(style.displayName)"
+                argument: updated.isCleanupBypassedForLanguage
+                    ? "Spanish, speech only. Clear Local supports English only."
+                    : "Cleanup on, \(updated.provider.displayName), \(style.displayName)"
             )
         }
+    }
+
+    func switchToEnglishAndResumeCleanup() {
+        cancelAutoStart()
+        guard setupIssue == nil, !state.isActiveCapture, !state.isProcessing else { return }
+        var updated = settingsStore.loadConfig()
+        updated.applyLanguageSelection(.english)
+        clearTransientStatusNotice()
+        settingsStore.saveConfig(updated)
+        config = updated
+        if updated.needsLocalCleanupModel {
+            prewarmLocalCleanupIfNeeded()
+        }
+        syncSharedWarmupInProgress()
+        triggerImpact(.light)
+        UIAccessibility.post(
+            notification: .announcement,
+            argument: "English, \(updated.style.displayName) cleanup."
+        )
+    }
+
+    func switchToEnglishAndSelectStyle(_ style: DictationStyle) {
+        cancelAutoStart()
+        guard setupIssue == nil, !state.isActiveCapture, !state.isProcessing, !isBlockingForModelWarmup else { return }
+        var updated = settingsStore.loadConfig()
+        if !updated.isCleanupEnabled {
+            guard providerReady(updated.resolvedActiveProvider) else { return }
+        }
+        clearTransientStatusNotice()
+        let wasDirectAudio = config.provider.usesDirectAudio
+        updated.switchToEnglishAndEnableStyle(style)
+        settingsStore.saveConfig(updated)
+        config = updated
+        privateCloudCacheClearer()
+        if wasDirectAudio && !updated.provider.usesDirectAudio {
+            prewarmCaptureAndLocalSTT(hasFullAccess: hasFullAccess, requireVisible: true)
+        } else if updated.needsLocalCleanupModel {
+            prewarmLocalCleanupIfNeeded()
+        }
+        syncSharedWarmupInProgress()
+        triggerImpact(.light)
+        UIAccessibility.post(
+            notification: .announcement,
+            argument: "English, \(style.displayName) cleanup."
+        )
     }
 
     func selectLanguage(_ language: DictationLanguage) {
         cancelAutoStart()
         guard setupIssue == nil, !state.isActiveCapture, !state.isProcessing else { return }
-        guard activeLanguage != language else { return }
         var updated = settingsStore.loadConfig()
-        updated.language = language.rawValue
+        let wasBypassed = config.isCleanupBypassedForLanguage
+        let previousResolved = activeLanguage
+        let previousRaw = config.language
+        let previousRememberedAuto = config.rememberedAutoLanguage
+        updated.applyLanguageSelection(language)
+        guard updated.resolvedLanguage != previousResolved
+                || updated.language != previousRaw
+                || updated.rememberedAutoLanguage != previousRememberedAuto else {
+            return
+        }
         settingsStore.saveConfig(updated)
         config = updated
+        guard updated.resolvedLanguage != previousResolved else { return }
         triggerImpact(.light)
+
+        if updated.isCleanupBypassedForLanguage {
+            syncSharedWarmupInProgress()
+            showTransientStatusNotice("Spanish · Speech only", duration: 1.8)
+            UIAccessibility.post(
+                notification: .announcement,
+                argument: "Spanish, speech only. Clear Local supports English only."
+            )
+        } else {
+            clearTransientStatusNotice()
+            if wasBypassed && updated.needsLocalCleanupModel {
+                prewarmLocalCleanupIfNeeded()
+                syncSharedWarmupInProgress()
+                UIAccessibility.post(
+                    notification: .announcement,
+                    argument: "English, \(updated.style.displayName) cleanup."
+                )
+            }
+        }
     }
 
     private let settingsStore: DictationSettingsStore
@@ -719,6 +843,7 @@ final class KeyboardViewModel {
     @ObservationIgnored private var startTask: Task<Void, Never>?
     @ObservationIgnored private var pipelineTask: Task<Void, Never>?
     @ObservationIgnored private var statusResetTask: Task<Void, Never>?
+    @ObservationIgnored private var statusNoticeTask: Task<Void, Never>?
     @ObservationIgnored private var retryableAudioExpiryTask: Task<Void, Never>?
     @ObservationIgnored private var idleWarmupHintTask: Task<Void, Never>?
     @ObservationIgnored private var speechLoadObserverID: UUID?
@@ -1240,7 +1365,7 @@ final class KeyboardViewModel {
         guard usesDefaultLocalSTTRunner,
               localCleanupCleaner == nil,
               hasFullAccess,
-              config.provider == .localCleanup,
+              config.needsLocalCleanupModel,
               LocalCleanupModelStore.isInstalled(),
               LocalCleanupModelStore.isKeyboardEligible(),
               !LocalCleanupModelStore.isKeyboardRuntimeWarmed(),
@@ -1434,6 +1559,7 @@ final class KeyboardViewModel {
         pipelineTask = nil
         statusResetTask?.cancel()
         statusResetTask = nil
+        clearTransientStatusNotice()
         idleWarmupHintTask?.cancel()
         idleWarmupHintTask = nil
         speechModelWarmupStartedAt = nil

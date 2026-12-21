@@ -20,7 +20,6 @@ struct SettingsPage: View {
     @State private var showRemoveOpenAIKeyConfirmation = false
     @State private var showRemoveGeminiKeyConfirmation = false
     @State private var showChooseCloudProviderDialog = false
-    @State private var showSpanishLocalCleanupAlert = false
     @State private var showCleanupPrivacySheet = false
     @State private var isReplacingOpenAIKey = false
     @State private var isReplacingGeminiKey = false
@@ -33,9 +32,6 @@ struct SettingsPage: View {
             get: { viewModel.currentLanguage },
             set: { newLanguage in
                 viewModel.selectLanguage(newLanguage)
-                if newLanguage == .spanish && viewModel.config.provider == .localCleanup {
-                    showSpanishLocalCleanupAlert = true
-                }
             }
         )
     }
@@ -113,7 +109,7 @@ struct SettingsPage: View {
                     let currentLanguage = viewModel.currentLanguage
                     Menu {
                         Picker("Language", selection: languageBinding) {
-                            ForEach(DictationLanguage.allCases) { language in
+                            ForEach(viewModel.availableLanguages) { language in
                                 Text(language.displayName).tag(language)
                             }
                         }
@@ -161,9 +157,6 @@ struct SettingsPage: View {
                     Menu {
                         if !supportedLocalAndAppleProviders.isEmpty {
                             ForEach(supportedLocalAndAppleProviders) { provider in
-                                let isSpanishDisabled = provider == .localCleanup
-                                    && viewModel.currentLanguage == .spanish
-                                    && displayedProvider != .localCleanup
                                 Toggle(isOn: Binding(
                                     get: { displayedProvider == provider },
                                     set: { _ in viewModel.selectActiveProvider(provider) }
@@ -173,7 +166,6 @@ struct SettingsPage: View {
                                         Text(subtitle)
                                     }
                                 }
-                                .disabled(isSpanishDisabled)
                             }
 
                             Section("Other Providers") {
@@ -315,6 +307,9 @@ struct SettingsPage: View {
                     .buttonStyle(PlainRowButtonStyle())
                     .accessibilityLabel("Custom Instructions")
                     .accessibilityValue(viewModel.config.hasActiveCustomInstructions ? "On" : "Off")
+                }
+                if viewModel.config.isCleanupBypassedForLanguage {
+                    PlainSectionFooter(text: "Writing preferences apply to English dictation.")
                 }
             }
 
@@ -469,18 +464,6 @@ struct SettingsPage: View {
             Button("Cancel", role: .cancel) {}
         } message: {
             Text("Pick a cloud provider to turn on AI Cleanup on this iPhone.")
-        }
-        .alert("English Cleanup Only", isPresented: $showSpanishLocalCleanupAlert) {
-            if viewModel.isCleanupProviderSupported(.applePrivateCloud) {
-                Button("Switch to Apple Private Cloud") {
-                    viewModel.selectActiveProvider(.applePrivateCloud)
-                }
-                Button("Keep Clear Local", role: .cancel) {}
-            } else {
-                Button("OK", role: .cancel) {}
-            }
-        } message: {
-            Text("Clear Local only cleans up English.")
         }
     }
 
@@ -1471,7 +1454,7 @@ struct SettingsPage: View {
             }
         case .localCleanup:
             if viewModel.currentLanguage == .spanish {
-                return "Clear Local only cleans up English."
+                return "Spanish uses speech only. Cleanup resumes when you switch to English."
             }
             return "Cleans up English offline."
         case .appleIntelligence:

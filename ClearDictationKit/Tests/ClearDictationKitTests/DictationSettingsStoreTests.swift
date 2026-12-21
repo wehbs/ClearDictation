@@ -791,4 +791,97 @@ struct DictationSettingsStoreTests {
         normalized.lastActiveProvider = .off
         #expect(normalized.lastActiveProvider == .applePrivateCloud)
     }
+
+    @Test("Clear Local hides Auto, tracks effective cleanup state, and preserves/restores remembered Auto across provider transitions")
+    func clearLocalEffectiveCleanupAndLanguageTransitions() throws {
+        // Provider capabilities.
+        #expect(CleanupProvider.localCleanup.supportsAutoLanguage == false)
+        #expect(CleanupProvider.localCleanup.supportsCleanup(for: .english) == true)
+        #expect(CleanupProvider.localCleanup.supportsCleanup(for: .spanish) == false)
+        #expect(CleanupProvider.localCleanup.supportsCleanup(for: .auto) == false)
+        for provider in CleanupProvider.allCases where provider != .localCleanup && provider != .off {
+            #expect(provider.supportsAutoLanguage == true)
+            #expect(provider.supportsCleanup(for: .english) == true)
+            #expect(provider.supportsCleanup(for: .spanish) == true)
+            #expect(provider.supportsCleanup(for: .auto) == true)
+        }
+        #expect(CleanupProvider.off.supportsAutoLanguage == true)
+        #expect(CleanupProvider.off.supportsCleanup(for: .english) == false)
+
+        // 1. Auto -> Clear Local resolves visibly to EN and remembers Auto until leaving Clear Local.
+        var cfg = DictationConfig.default
+        cfg.provider = .applePrivateCloud
+        cfg.language = DictationLanguage.auto.rawValue
+        #expect(cfg.availableLanguages == [.auto, .english, .spanish])
+        #expect(cfg.resolvedLanguage == .auto)
+        #expect(cfg.effectiveCleanupState == .active(.applePrivateCloud))
+
+        cfg.applyProviderChange(.localCleanup)
+        #expect(cfg.provider == .localCleanup)
+        #expect(cfg.language == "en")
+        #expect(cfg.resolvedLanguage == .english)
+        #expect(cfg.rememberedAutoLanguage == true)
+        #expect(cfg.availableLanguages == [.english, .spanish])
+        #expect(cfg.effectiveCleanupState == .active(.localCleanup))
+        #expect(cfg.needsLocalCleanupModel == true)
+
+        // Leaving Clear Local without explicit language selection restores Auto.
+        cfg.applyProviderChange(.applePrivateCloud)
+        #expect(cfg.language == "auto")
+        #expect(cfg.resolvedLanguage == .auto)
+        #expect(cfg.rememberedAutoLanguage == false)
+        #expect(cfg.availableLanguages == [.auto, .english, .spanish])
+
+        // 2. Explicit language selection after Auto -> Clear Local clears rememberedAutoLanguage.
+        cfg.applyProviderChange(.localCleanup)
+        #expect(cfg.rememberedAutoLanguage == true)
+        cfg.applyLanguageSelection(.english)
+        #expect(cfg.rememberedAutoLanguage == false)
+        cfg.applyProviderChange(.applePrivateCloud)
+        #expect(cfg.resolvedLanguage == .english)
+
+        // 3. Spanish -> Clear Local preserves Spanish (never silently switches) and enters Speech only bypass.
+        cfg.applyLanguageSelection(.spanish)
+        cfg.applyProviderChange(.localCleanup)
+        #expect(cfg.resolvedLanguage == .spanish)
+        #expect(cfg.availableLanguages == [.english, .spanish])
+        #expect(cfg.effectiveCleanupState == .bypassedForLanguage(.localCleanup, .spanish))
+        #expect(cfg.isEffectiveCleanupActive == false)
+        #expect(cfg.isCleanupBypassedForLanguage == true)
+        #expect(cfg.needsLocalCleanupModel == false)
+
+        // 4. Clear Local + Spanish -> Off keeps Spanish, restores 3 languages, and flags English-switch confirmation.
+        cfg.setCleanupEnabled(false)
+        #expect(cfg.provider == .off)
+        #expect(cfg.lastActiveProvider == .localCleanup)
+        #expect(cfg.resolvedLanguage == .spanish)
+        #expect(cfg.availableLanguages == [.auto, .english, .spanish])
+        #expect(cfg.effectiveCleanupState == .off)
+        #expect(cfg.requiresEnglishSwitchToEnableStyle == true)
+
+        // 5. Switching to English and enabling a style activates Clear Local in English with the chosen style.
+        cfg.switchToEnglishAndEnableStyle(.polishedEmail)
+        #expect(cfg.provider == .localCleanup)
+        #expect(cfg.resolvedLanguage == .english)
+        #expect(cfg.style == .polishedEmail)
+        #expect(cfg.effectiveCleanupState == .active(.localCleanup))
+        #expect(cfg.requiresEnglishSwitchToEnableStyle == false)
+
+        // 6. Legacy JSON with provider=localCleanup and language=auto resolves visibly to EN while keeping Codable defaults safe.
+        let legacyAutoLocal = Data(#"{"provider":"localCleanup","language":"auto"}"#.utf8)
+        let decodedLegacy = try JSONDecoder().decode(DictationConfig.self, from: legacyAutoLocal)
+        #expect(decodedLegacy.rememberedAutoLanguage == false)
+        #expect(decodedLegacy.resolvedLanguage == .english)
+        #expect(decodedLegacy.availableLanguages == [.english, .spanish])
+        #expect(decodedLegacy.effectiveCleanupState == .active(.localCleanup))
+
+        // 7. rememberedAutoLanguage round-trips through JSONEncoder/JSONDecoder.
+        var remembered = DictationConfig.default
+        remembered.language = "auto"
+        remembered.applyProviderChange(.localCleanup)
+        let encoded = try JSONEncoder().encode(remembered)
+        let roundTripped = try JSONDecoder().decode(DictationConfig.self, from: encoded)
+        #expect(roundTripped.rememberedAutoLanguage == true)
+        #expect(roundTripped.language == "en")
+    }
 }

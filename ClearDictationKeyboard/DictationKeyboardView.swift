@@ -20,6 +20,7 @@ struct DictationKeyboardView: View {
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
     @State private var showStyleTray = false
+    @State private var pendingStyleForEnglishSwitch: DictationStyle?
     @State private var isPressingDictate = false
 
     private static let standardTopBarHeight: CGFloat = 40
@@ -284,16 +285,20 @@ struct DictationKeyboardView: View {
 
     private var activeStageBadgeText: String {
         let language = viewModel.activeLanguage.displayName
-        if !viewModel.isCleanupEnabled {
+        switch viewModel.effectiveCleanupState {
+        case .off:
             return "\(language) · Cleanup Off"
+        case .bypassedForLanguage:
+            return "\(language) · Speech only"
+        case .active(let provider):
+            if provider == .openAIAudio {
+                return "\(language) · OpenAI Audio"
+            }
+            if provider == .geminiAudio {
+                return "\(language) · Gemini Audio"
+            }
+            return language
         }
-        if viewModel.config.provider == .openAIAudio {
-            return "\(language) · OpenAI Audio"
-        }
-        if viewModel.config.provider == .geminiAudio {
-            return "\(language) · Gemini Audio"
-        }
-        return language
     }
 
     @ViewBuilder
@@ -394,17 +399,43 @@ struct DictationKeyboardView: View {
                 }
 
                 if viewModel.setupIssue == nil {
-                    let cleanupOn = viewModel.isCleanupEnabled
+                    let effectiveState = viewModel.effectiveCleanupState
+                    let isEffectivelyActive = effectiveState.isActive
                     let warmupLocked = viewModel.isBlockingForModelWarmup
-                    let styleLabelText = cleanupOn
-                        ? viewModel.config.style.displayName
-                        : (compactShortOffLabel ? "Off" : "Cleanup Off")
+                    let styleLabelText: String = switch effectiveState {
+                    case .active:
+                        viewModel.config.style.displayName
+                    case .bypassedForLanguage:
+                        viewModel.transientStatusNotice ?? "Speech only"
+                    case .off:
+                        compactShortOffLabel ? "Off" : "Cleanup Off"
+                    }
+                    let styleA11yValue: String = switch effectiveState {
+                    case .active:
+                        viewModel.config.style.displayName
+                    case .bypassedForLanguage:
+                        "Speech only. Clear Local cleans up English only."
+                    case .off:
+                        "Cleanup off, speech only"
+                    }
+                    let styleA11yHint: String = switch effectiveState {
+                    case .active:
+                        "Opens writing styles and cleanup off"
+                    case .bypassedForLanguage:
+                        "Opens options to switch to English or turn cleanup off"
+                    case .off:
+                        viewModel.config.displayActiveProvider(for: viewModel.hardwareProfile).map {
+                            "Choose a style to turn on cleanup using \($0.displayName)"
+                        } ?? "Choose a cleanup provider in Clear Dictation Settings"
+                    }
                     Button {
                         viewModel.cancelPendingAutoStart()
+                        viewModel.clearTransientStatusNotice()
+                        pendingStyleForEnglishSwitch = nil
                         showStyleTray = true
                     } label: {
                         HStack(spacing: 5) {
-                            Image(systemName: cleanupOn ? "pencil.and.scribble" : "pencil.slash")
+                            Image(systemName: isEffectivelyActive ? "pencil.and.scribble" : "pencil.slash")
                             if !compactIconOnly {
                                 Text(styleLabelText)
                                     .lineLimit(1)
@@ -414,7 +445,7 @@ struct DictationKeyboardView: View {
                             }
                         }
                         .font(.subheadline.weight(.medium))
-                        .foregroundStyle(cleanupOn ? p.textBase : p.textMuted)
+                        .foregroundStyle(isEffectivelyActive ? p.textBase : p.textMuted)
                         .opacity(warmupLocked ? 0.45 : 1.0)
                         .frame(minWidth: 44, minHeight: topBarHeight)
                         .padding(.horizontal, 4)
@@ -423,18 +454,8 @@ struct DictationKeyboardView: View {
                     .buttonStyle(KeyboardPillButtonStyle())
                     .disabled(warmupLocked)
                     .accessibilityLabel("Writing style")
-                    .accessibilityValue(
-                        cleanupOn
-                            ? viewModel.config.style.displayName
-                            : "Cleanup off, speech only"
-                    )
-                    .accessibilityHint(
-                        cleanupOn
-                            ? "Opens writing styles and cleanup off"
-                            : (viewModel.config.displayActiveProvider(for: viewModel.hardwareProfile).map {
-                                "Choose a style to turn on cleanup using \($0.displayName)"
-                            } ?? "Choose a cleanup provider in Clear Dictation Settings")
-                    )
+                    .accessibilityValue(styleA11yValue)
+                    .accessibilityHint(styleA11yHint)
                 }
             }
         }
@@ -443,6 +464,7 @@ struct DictationKeyboardView: View {
     private func languagePillLabel(
         _ language: DictationLanguage,
         active: Bool,
+        roomy: Bool,
         palette p: KeyboardChromePalette
     ) -> some View {
         Text(language.shortLabel)
@@ -450,11 +472,11 @@ struct DictationKeyboardView: View {
             .lineLimit(1)
             .fixedSize()
             .foregroundStyle(active ? p.textBase : p.textMuted)
-            .padding(.horizontal, isAccessibilityText ? 6 : 8)
-            .frame(minWidth: isAccessibilityText ? 28 : 32)
+            .padding(.horizontal, isAccessibilityText ? (roomy ? 9 : 6) : (roomy ? 10 : 8))
+            .frame(minWidth: isAccessibilityText ? (roomy ? 34 : 28) : (roomy ? 36 : 32))
             .frame(height: isAccessibilityText ? 30 : 24)
             .background(active ? p.chipActiveFill : Color.clear, in: Capsule())
-            .frame(minWidth: isAccessibilityText ? 32 : 34, minHeight: topBarHeight)
+            .frame(minWidth: isAccessibilityText ? (roomy ? 40 : 32) : (roomy ? 40 : 34), minHeight: topBarHeight)
             .contentShape(Rectangle())
     }
 
@@ -462,16 +484,19 @@ struct DictationKeyboardView: View {
         palette p: KeyboardChromePalette,
         closesStyleTray: Bool
     ) -> some View {
-        HStack(spacing: 2) {
-            ForEach(DictationLanguage.allCases, id: \.self) { language in
+        let languages = viewModel.availableLanguages
+        let roomy = languages.count == 2
+        return HStack(spacing: 2) {
+            ForEach(languages, id: \.self) { language in
                 let active = viewModel.activeLanguage == language
                 Button {
                     viewModel.selectLanguage(language)
                     if closesStyleTray {
+                        pendingStyleForEnglishSwitch = nil
                         showStyleTray = false
                     }
                 } label: {
-                    languagePillLabel(language, active: active, palette: p)
+                    languagePillLabel(language, active: active, roomy: roomy, palette: p)
                 }
                 .buttonStyle(KeyboardPillButtonStyle())
                 .accessibilityLabel(language.displayName)
@@ -487,90 +512,221 @@ struct DictationKeyboardView: View {
         .fixedSize(horizontal: true, vertical: false)
     }
 
+    @ViewBuilder
     private func styleTrayBar(palette p: KeyboardChromePalette, horizontalInset: CGFloat) -> some View {
-        let isOffActive = !viewModel.isCleanupEnabled
-        let chipHorizontalPadding: CGFloat = isAccessibilityText ? 10 : 8
-        return HStack(spacing: 4) {
-            ScrollViewReader { scrollProxy in
+        let chipHorizontalPadding: CGFloat = isAccessibilityText ? 10 : 9
+        if let pendingStyle = pendingStyleForEnglishSwitch {
+            HStack(spacing: 6) {
                 ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 4) {
-                        ForEach(DictationStyle.allCases) { style in
-                            let active = viewModel.isCleanupEnabled && viewModel.config.style == style
-                            Button {
-                                viewModel.selectStyle(style)
-                                showStyleTray = false
-                            } label: {
-                                Text(style.displayName)
-                                    .font(.footnote.weight(.medium))
-                                    .lineLimit(1)
-                                    .fixedSize()
-                                    .foregroundStyle(active ? p.textBase : p.textMuted)
-                                    .padding(.horizontal, chipHorizontalPadding)
-                                    .frame(height: isAccessibilityText ? 34 : 28)
-                                    .background(active ? p.chipActiveFill : p.chipIdleFill, in: Capsule())
-                                    .frame(minHeight: topBarHeight)
-                                    .contentShape(Rectangle())
-                            }
-                            .id(style)
-                            .buttonStyle(KeyboardPillButtonStyle())
-                            .accessibilityAddTraits(active ? .isSelected : [])
+                    HStack(spacing: 6) {
+                        Text("English only")
+                            .font(.footnote)
+                            .foregroundStyle(p.textMuted)
+                            .lineLimit(1)
+                            .fixedSize()
+                            .accessibilityLabel("Clear Local cleans up English only")
+
+                        Button {
+                            viewModel.switchToEnglishAndSelectStyle(pendingStyle)
+                            pendingStyleForEnglishSwitch = nil
+                            showStyleTray = false
+                        } label: {
+                            Text("Use \(pendingStyle.displayName) in English")
+                                .font(.footnote.weight(.semibold))
+                                .lineLimit(1)
+                                .fixedSize()
+                                .foregroundStyle(p.textBase)
+                                .padding(.horizontal, chipHorizontalPadding)
+                                .frame(height: isAccessibilityText ? 34 : 28)
+                                .background(p.trayPrimaryPillFill, in: Capsule())
+                                .overlay {
+                                    Capsule().strokeBorder(p.trayPrimaryPillBorder, lineWidth: 0.5)
+                                }
+                                .shadow(color: p.trayPrimaryPillShadow, radius: 1, y: 0.5)
+                                .frame(minHeight: topBarHeight)
+                                .contentShape(Rectangle())
                         }
+                        .buttonStyle(KeyboardPillButtonStyle())
+                        .accessibilityLabel("Use \(pendingStyle.displayName) in English")
+
+                        Button {
+                            pendingStyleForEnglishSwitch = nil
+                        } label: {
+                            Text("Cancel")
+                                .font(.footnote.weight(.medium))
+                                .lineLimit(1)
+                                .fixedSize()
+                                .foregroundStyle(p.textMuted)
+                                .padding(.horizontal, chipHorizontalPadding)
+                                .frame(height: isAccessibilityText ? 34 : 28)
+                                .background(p.chipIdleFill, in: Capsule())
+                                .frame(minHeight: topBarHeight)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(KeyboardPillButtonStyle())
                     }
                     .padding(.leading, horizontalInset)
-                    .padding(.trailing, 1)
+                    .padding(.trailing, 2)
                 }
                 .scrollEdgeEffectHidden(true, for: .all)
-                .onAppear {
-                    if viewModel.isCleanupEnabled {
-                        scrollProxy.scrollTo(viewModel.config.style, anchor: .center)
+
+                trayCloseButton(palette: p)
+                    .padding(.trailing, max(0, horizontalInset - 4))
+            }
+            .frame(height: topBarHeight)
+        } else if viewModel.isCleanupBypassedForLanguage {
+            HStack(spacing: 6) {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        Text("English only")
+                            .font(.footnote)
+                            .foregroundStyle(p.textMuted)
+                            .lineLimit(1)
+                            .fixedSize()
+                            .accessibilityLabel("Clear Local cleans up English only")
+
+                        Button {
+                            viewModel.switchToEnglishAndResumeCleanup()
+                            showStyleTray = false
+                        } label: {
+                            Text("Switch to English")
+                                .font(.footnote.weight(.semibold))
+                                .lineLimit(1)
+                                .fixedSize()
+                                .foregroundStyle(p.textBase)
+                                .padding(.horizontal, chipHorizontalPadding)
+                                .frame(height: isAccessibilityText ? 34 : 28)
+                                .background(p.trayPrimaryPillFill, in: Capsule())
+                                .overlay {
+                                    Capsule().strokeBorder(p.trayPrimaryPillBorder, lineWidth: 0.5)
+                                }
+                                .shadow(color: p.trayPrimaryPillShadow, radius: 1, y: 0.5)
+                                .frame(minHeight: topBarHeight)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(KeyboardPillButtonStyle())
+
+                        Button {
+                            viewModel.setCleanupEnabled(false)
+                            showStyleTray = false
+                        } label: {
+                            Text("Turn Cleanup Off")
+                                .font(.footnote.weight(.medium))
+                                .lineLimit(1)
+                                .fixedSize()
+                                .foregroundStyle(p.textMuted)
+                                .padding(.horizontal, chipHorizontalPadding)
+                                .frame(height: isAccessibilityText ? 34 : 28)
+                                .background(p.chipIdleFill, in: Capsule())
+                                .frame(minHeight: topBarHeight)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(KeyboardPillButtonStyle())
+                        .accessibilityLabel("Turn Cleanup Off")
+                    }
+                    .padding(.leading, horizontalInset)
+                    .padding(.trailing, 2)
+                }
+                .scrollEdgeEffectHidden(true, for: .all)
+
+                trayCloseButton(palette: p)
+                    .padding(.trailing, max(0, horizontalInset - 4))
+            }
+            .frame(height: topBarHeight)
+        } else {
+            let isOffActive = !viewModel.isCleanupEnabled
+            let styleChipPadding: CGFloat = isAccessibilityText ? 10 : 8
+            HStack(spacing: 4) {
+                ScrollViewReader { scrollProxy in
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 4) {
+                            ForEach(DictationStyle.allCases) { style in
+                                let active = viewModel.isEffectiveCleanupActive && viewModel.config.style == style
+                                Button {
+                                    if viewModel.requiresEnglishSwitchToEnableStyle {
+                                        pendingStyleForEnglishSwitch = style
+                                    } else {
+                                        viewModel.selectStyle(style)
+                                        showStyleTray = false
+                                    }
+                                } label: {
+                                    Text(style.displayName)
+                                        .font(.footnote.weight(.medium))
+                                        .lineLimit(1)
+                                        .fixedSize()
+                                        .foregroundStyle(active ? p.textBase : p.textMuted)
+                                        .padding(.horizontal, styleChipPadding)
+                                        .frame(height: isAccessibilityText ? 34 : 28)
+                                        .background(active ? p.chipActiveFill : p.chipIdleFill, in: Capsule())
+                                        .frame(minHeight: topBarHeight)
+                                        .contentShape(Rectangle())
+                                }
+                                .id(style)
+                                .buttonStyle(KeyboardPillButtonStyle())
+                                .accessibilityAddTraits(active ? .isSelected : [])
+                            }
+                        }
+                        .padding(.leading, horizontalInset)
+                        .padding(.trailing, 1)
+                    }
+                    .scrollEdgeEffectHidden(true, for: .all)
+                    .onAppear {
+                        if viewModel.isEffectiveCleanupActive {
+                            scrollProxy.scrollTo(viewModel.config.style, anchor: .center)
+                        }
                     }
                 }
-            }
 
-            Rectangle()
-                .fill(p.wellBorder)
-                .frame(width: 1, height: 16)
-                .accessibilityHidden(true)
+                Rectangle()
+                    .fill(p.wellBorder)
+                    .frame(width: 1, height: 16)
+                    .accessibilityHidden(true)
 
-            HStack(spacing: 0) {
-                Button {
-                    viewModel.setCleanupEnabled(false)
-                    showStyleTray = false
-                } label: {
-                    Text("Off")
-                        .font(.footnote.weight(.medium))
-                        .lineLimit(1)
-                        .fixedSize()
-                        .foregroundStyle(isOffActive ? p.textBase : p.textMuted)
-                        .padding(.horizontal, chipHorizontalPadding)
-                        .frame(height: isAccessibilityText ? 34 : 28)
-                        .background(isOffActive ? p.chipActiveFill : p.chipIdleFill, in: Capsule())
-                        .frame(minWidth: isAccessibilityText ? 44 : 40, minHeight: topBarHeight)
-                        .contentShape(Rectangle())
+                HStack(spacing: 0) {
+                    Button {
+                        viewModel.setCleanupEnabled(false)
+                        showStyleTray = false
+                    } label: {
+                        Text("Off")
+                            .font(.footnote.weight(.medium))
+                            .lineLimit(1)
+                            .fixedSize()
+                            .foregroundStyle(isOffActive ? p.textBase : p.textMuted)
+                            .padding(.horizontal, styleChipPadding)
+                            .frame(height: isAccessibilityText ? 34 : 28)
+                            .background(isOffActive ? p.chipActiveFill : p.chipIdleFill, in: Capsule())
+                            .frame(minWidth: isAccessibilityText ? 44 : 40, minHeight: topBarHeight)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(KeyboardPillButtonStyle())
+                    .accessibilityLabel("Cleanup off")
+                    .accessibilityValue(isOffActive ? "Selected" : "")
+                    .accessibilityHint("Inserts the transcript without cleanup.")
+                    .accessibilityAddTraits(isOffActive ? .isSelected : [])
+
+                    trayCloseButton(palette: p)
                 }
-                .buttonStyle(KeyboardPillButtonStyle())
-                .accessibilityLabel("Cleanup off")
-                .accessibilityValue(isOffActive ? "Selected" : "")
-                .accessibilityHint("Inserts the transcript without cleanup.")
-                .accessibilityAddTraits(isOffActive ? .isSelected : [])
-
-                Button {
-                    showStyleTray = false
-                } label: {
-                    Image(systemName: "xmark")
-                        .font(.caption2.weight(.semibold))
-                        .foregroundStyle(p.textMuted)
-                        .frame(width: isAccessibilityText ? 34 : 28, height: isAccessibilityText ? 34 : 28)
-                        .background(p.chipIdleFill, in: Circle())
-                        .frame(width: isAccessibilityText ? 44 : 36, height: topBarHeight)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(KeyboardPillButtonStyle())
-                .accessibilityLabel("Close writing styles")
+                .padding(.trailing, max(0, horizontalInset - 4))
             }
-            .padding(.trailing, max(0, horizontalInset - 4))
+            .frame(height: topBarHeight)
         }
-        .frame(height: topBarHeight)
+    }
+
+    private func trayCloseButton(palette p: KeyboardChromePalette) -> some View {
+        Button {
+            pendingStyleForEnglishSwitch = nil
+            showStyleTray = false
+        } label: {
+            Image(systemName: "xmark")
+                .font(.caption2.weight(.semibold))
+                .foregroundStyle(p.textMuted)
+                .frame(width: isAccessibilityText ? 34 : 28, height: isAccessibilityText ? 34 : 28)
+                .background(p.chipIdleFill, in: Circle())
+                .frame(width: isAccessibilityText ? 44 : 36, height: topBarHeight)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(KeyboardPillButtonStyle())
+        .accessibilityLabel("Close writing styles")
     }
 
     // MARK: - Dictation key
@@ -859,6 +1015,24 @@ private struct KeyboardChromePalette {
             return isDark ? Color.white.opacity(0.24) : Color.black.opacity(0.18)
         }
         return isDark ? Color.white.opacity(0.16) : Color.black.opacity(0.12)
+    }
+
+    var trayPrimaryPillFill: Color {
+        if isDark {
+            return Color.white.opacity(isHighContrast ? 0.28 : 0.20)
+        }
+        return Color.white.opacity(isHighContrast ? 1.0 : 0.94)
+    }
+
+    var trayPrimaryPillBorder: Color {
+        if isDark {
+            return Color.white.opacity(isHighContrast ? 0.26 : 0.12)
+        }
+        return Color.black.opacity(isHighContrast ? 0.24 : 0.12)
+    }
+
+    var trayPrimaryPillShadow: Color {
+        isDark ? .clear : Color.black.opacity(0.08)
     }
 
     var stageFill: Color {
