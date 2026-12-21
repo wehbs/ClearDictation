@@ -126,7 +126,7 @@ public enum LocalCleanupSpanRetriever {
         pattern: #"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b"#
     )
     private static let spokenEmailRegex = try! NSRegularExpression(
-        pattern: #"\b([A-Za-z0-9\u00C0-\u024F'\u2019]+(?:\s+(?:dot|underscore|dash|hyphen|plus|[A-Za-z0-9\u00C0-\u024F'\u2019]+)){0,7}\s+at\s+[A-Za-z0-9\u00C0-\u024F]+(?:(?:\s+dot\s+|\.|\s+)[A-Za-z0-9\u00C0-\u024F]+){0,4}(?:\s+dot\s+|\.)(?:"# + tldAlternation + #")(?:(?:\s+dot\s+|\.)(?:uk|au|nz|jp|in|br|za|mx|il|sg|hk|kr|ca))?)\b"#,
+        pattern: #"\b([A-Za-z0-9\u00C0-\u024F'\u2019]+(?:\s+(?:dot|underscore|dash|hyphen|plus|[A-Za-z0-9\u00C0-\u024F'\u2019]+)){0,7}\s+at\s+[A-Za-z0-9\u00C0-\u024F]+(?:-[A-Za-z0-9\u00C0-\u024F]+)*(?:(?:\s+dot\s+|\.|\s+)[A-Za-z0-9\u00C0-\u024F]+(?:-[A-Za-z0-9\u00C0-\u024F]+)*){0,4}(?:\s+dot\s+|\.)(?:"# + tldAlternation + #")(?:(?:\s+dot\s+|\.)(?:uk|au|nz|jp|in|br|za|mx|il|sg|hk|kr|ca))?)\b"#,
         options: [.caseInsensitive]
     )
     private static let fusedDomainRegex = try! NSRegularExpression(
@@ -138,7 +138,7 @@ public enum LocalCleanupSpanRetriever {
         options: [.caseInsensitive]
     )
     private static let emailCueRegex = try! NSRegularExpression(
-        pattern: #"(@|\bat\s+[a-z0-9]+(?:\s+[a-z0-9]+){0,2}(?:\s+dot\s+|\.)(?:"# + tldAlternation + #")\b|\b[a-z0-9._%+-]{4,}\.(?:"# + tldAlternation + #")\b|\b(?:gmail|icloud|outlook|yahoo|fastmail|proton|protonmail|hotmail)\b|\bemail\b)"#,
+        pattern: #"(@|\bat\s+[a-z0-9-]+(?:(?:\s+dot\s+|\.|\s+)[a-z0-9-]+){0,4}(?:\s+dot\s+|\.)(?:"# + tldAlternation + #")\b|\b[a-z0-9._%+-]{4,}\.(?:"# + tldAlternation + #")\b|\b(?:gmail|icloud|outlook|yahoo|fastmail|proton|protonmail|hotmail)\b|\bemail\b)"#,
         options: [.caseInsensitive]
     )
     private static let spokenURLRegex = try! NSRegularExpression(
@@ -174,7 +174,7 @@ public enum LocalCleanupSpanRetriever {
     private static let finalYRegex = try! NSRegularExpression(pattern: #"(?:ey|ie|ee|y)$"#)
     private static let ouOwRegex = try! NSRegularExpression(pattern: #"(?:ou|ow)"#)
     private static let eaEndRegex = try! NSRegularExpression(pattern: #"ea$"#)
-    private static let snapWordRegex = try! NSRegularExpression(pattern: #"\b[A-Za-z\u00C0-\u024F']{3,}\b"#)
+    private static let snapWordRegex = try! NSRegularExpression(pattern: #"\b[A-Za-z\u00C0-\u024F'\u2019]{3,}\b"#)
     private static let snapEmailRegex = try! NSRegularExpression(pattern: #"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}"#)
     private static let snapURLRegex = try! NSRegularExpression(pattern: #"[A-Za-z0-9.-]+\.[A-Za-z]{2,}(?:/[A-Za-z0-9._~/-]*)?"#)
     private static let snapHandleRegex = try! NSRegularExpression(pattern: #"(?<![A-Za-z0-9._%+-])@[A-Za-z0-9._-]{2,}"#)
@@ -1630,19 +1630,25 @@ public enum LocalCleanupSpanRetriever {
                 spDomRaw = ""
             }
 
-            // Respect explicitly spoken local-part separators (`dash`/`hyphen`/`plus`/`underscore`):
-            // e.g. "Lior dash Bloom dot UK plus events" must not be hijacked by an old dotted address
-            // lacking `-` or a general mailbox lacking `+`.
-            if useG2P && !spLocRaw.contains("@") {
-                let paddedLoc = " " + spLocRaw + " "
-                if (paddedLoc.contains(" dash ") || paddedLoc.contains(" hyphen ")) && !localPart.contains("-") {
-                    continue
-                }
-                if paddedLoc.contains(" plus ") && !localPart.contains("+") {
-                    continue
-                }
-                if paddedLoc.contains(" underscore ") && !localPart.contains("_") {
-                    continue
+            // Respect explicitly spoken or literal local-part separators (`dash`/`hyphen`/`plus`/`underscore`):
+            // e.g. "Lior dash Bloom dot UK plus events" or `team+billing@mint.dev` must not be hijacked
+            // by an old dotted address lacking `-` or a general mailbox lacking `+`.
+            if useG2P {
+                if spFold.contains("@") {
+                    if spLocRaw.contains("-") && !localPart.contains("-") { continue }
+                    if spLocRaw.contains("+") && !localPart.contains("+") { continue }
+                    if spLocRaw.contains("_") && !localPart.contains("_") { continue }
+                } else {
+                    let paddedLoc = " " + spLocRaw + " "
+                    if (paddedLoc.contains(" dash ") || paddedLoc.contains(" hyphen ")) && !localPart.contains("-") {
+                        continue
+                    }
+                    if paddedLoc.contains(" plus ") && !localPart.contains("+") {
+                        continue
+                    }
+                    if paddedLoc.contains(" underscore ") && !localPart.contains("_") {
+                        continue
+                    }
                 }
             }
 
@@ -2347,17 +2353,22 @@ public enum LocalCleanupSpanRetriever {
             let localParts = rawLocal.split(whereSeparator: \.isWhitespace)
             guard !localParts.isEmpty else { continue }
             let targetSlice: Substring
-            if let plusWordIdx = localParts.lastIndex(where: { $0.lowercased() == "plus" }), plusWordIdx > 0 {
+            if let plusWordIdx = localParts.lastIndex(where: { $0.lowercased() == "plus" }),
+               plusWordIdx > 0,
+               plusWordIdx < localParts.count - 1,
+               (localParts.count - 1 - plusWordIdx) <= 2,
+               !localParts[(plusWordIdx + 1)...].contains(where: { emailLeadStopwords.contains($0.lowercased()) }) {
                 targetSlice = localParts[plusWordIdx - 1]
             } else {
                 targetSlice = localParts.last!
             }
-            let trimmedLocal: String
+            let trimmedSlice: Substring
             if let plusCharIdx = targetSlice.firstIndex(of: "+") {
-                trimmedLocal = String(targetSlice[..<plusCharIdx])
+                trimmedSlice = targetSlice[..<plusCharIdx]
             } else {
-                trimmedLocal = String(targetSlice)
+                trimmedSlice = targetSlice
             }
+            let trimmedLocal = String(trimmedSlice)
             // Only decompose a single glued pure ASCII alphabetic token (separator-delimited
             // local-parts already produce individual word spans for normal retrieval).
             // Allow 5-char tokens strictly for single-letter initial + 4-letter surname (`jreed`).
@@ -2374,12 +2385,9 @@ public enum LocalCleanupSpanRetriever {
             // (e.g. `Rae` + `Byrne` -> `raebyrne`).
             let isKnownLexiconWord = useG2P && LocalCleanupPhonetics.shared.lookupWord(localLower) != nil
 
-            // Compute exact UTF-16 range of the glued local-part inside `transcript`.
-            let localSubRange = nsRaw.range(
-                of: trimmedLocal,
-                options: [.backwards],
-                range: NSRange(location: 0, length: sepLoc)
-            )
+            // Compute exact UTF-16 range directly from `trimmedSlice` inside `rawLocal` so `+tag`
+            // suffixes that echo the base local-part (e.g. `rayburn+rayburn2`) never skew the span.
+            let localSubRange = NSRange(trimmedSlice.startIndex..<trimmedSlice.endIndex, in: rawLocal)
             guard localSubRange.location != NSNotFound else { continue }
             let locStart = spStart + localSubRange.location
             let locEnd = locStart + localSubRange.length

@@ -1308,7 +1308,27 @@ public final class LocalCleanupRuntime: @unchecked Sendable {
                 return true
             }
             let customLower = config.customInstructions.lowercased()
-            return customLower.contains("quote") || customLower.contains("quotation")
+            let mentionsQuotes = customLower.contains("quote") || customLower.contains("quotation")
+            guard mentionsQuotes else { return false }
+            let forbidsQuotes = customLower.contains("no quote")
+                || customLower.contains("no quotation")
+                || customLower.contains("without quote")
+                || customLower.contains("without quotation")
+                || customLower.contains("never wrap")
+                || customLower.contains("never use quote")
+                || customLower.contains("never use quotation")
+                || customLower.contains("don't wrap")
+                || customLower.contains("don\u{2019}t wrap")
+                || customLower.contains("do not wrap")
+                || customLower.contains("don't use quote")
+                || customLower.contains("don\u{2019}t use quote")
+                || customLower.contains("do not use quote")
+                || customLower.contains("don't use quotation")
+                || customLower.contains("don\u{2019}t use quotation")
+                || customLower.contains("do not use quotation")
+                || customLower.contains("avoid quote")
+                || customLower.contains("avoid quotation")
+            return !forbidsQuotes
         }()
 
         let normalized = ClearDictationConstants.normalizeAppleCleanupOutput(

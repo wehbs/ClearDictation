@@ -366,9 +366,9 @@ Output ONLY the final cleaned dictation text — never translate, never echo <su
         guard text.hasSuffix("."), !text.hasSuffix("..") else { return text }
         let lower = text.lowercased()
         let protectedSuffixes = [
-            "mr.", "mrs.", "ms.", "dr.", "jr.", "sr.", "st.", "prof.", "rev.", "gen.", "sen.", "rep.", "gov.",
+            "mr.", "mrs.", "ms.", "dr.", "jr.", "sr.", "st.", "prof.", "rev.", "gen.", "sen.", "gov.",
             "a.m.", "p.m.", "e.g.", "i.e.", "etc.", "vs.", "u.s.", "u.k.", "d.c.", "ph.d.", "m.d.", "ee. uu.",
-            "inc.", "ltd.", "corp.", "co.", "no.", "ave.", "blvd.", "rd.", "ln.", "ct.", "pl.", "apt.", "ste.",
+            "inc.", "ltd.", "corp.", "co.", "ave.", "blvd.", "rd.", "ln.", "ct.", "pl.", "apt.", "ste.",
         ]
         func isValidAbbreviationBoundary(_ boundaryIdx: String.Index) -> Bool {
             guard boundaryIdx > lower.startIndex else { return true }

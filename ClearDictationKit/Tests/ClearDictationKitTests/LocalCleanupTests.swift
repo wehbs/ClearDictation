@@ -3349,6 +3349,87 @@ struct LocalCleanupTests {
                 candidates: possCands
             ) == "Meet Szymanski and review Szymanski's deck."
         )
+        #expect(
+            LocalCleanupSpanRetriever.postDecodeSpellSnap(
+                output: "Meet Szymanski and review Szymansky\u{2019}s deck.",
+                rawTranscript: "Meet Shemansky and review Shemansky\u{2019}s deck.",
+                candidates: possCands
+            ) == "Meet Szymanski and review Szymanski\u{2019}s deck."
+        )
+
+        // 7. Review hardening: "no." strips trailing period in very_casual & before `.`, negative
+        //    quote custom rules don't suppress quote stripping, +tag span offsets stay before `+`,
+        //    prose "plus" doesn't hijack glued local-parts, multi-word subdomain/hyphenated hosts
+        //    match emailCueRegex, and literal `+` local-part isn't hijacked by base mailbox.
+        #expect(
+            ClearDictationConstants.normalizeAppleCleanupOutput(
+                "i told him no.",
+                rawTranscript: "I told him no.",
+                style: .veryCasual
+            ) == "i told him no"
+        )
+        #expect(
+            ClearDictationConstants.normalizeAppleCleanupOutput(
+                "no.",
+                rawTranscript: "no.",
+                cursorContext: CursorContext(beforeCursor: "he said ", afterCursor: ".")!,
+                style: .naturalClean
+            ) == "no"
+        )
+
+        var noQuoteCfg = DictationConfig.default
+        noQuoteCfg.customInstructions = "Never wrap output in quotes."
+        #expect(
+            LocalCleanupRuntime.normalizeOutput(
+                "\"Hello world.\"",
+                rawTranscript: "Hello world.",
+                config: noQuoteCfg
+            ) == "Hello world."
+        )
+        var wrapQuoteCfg = DictationConfig.default
+        wrapQuoteCfg.customInstructions = "Wrap the output in quotation marks."
+        #expect(
+            LocalCleanupRuntime.normalizeOutput(
+                "\"Hello world.\"",
+                rawTranscript: "Hello world.",
+                config: wrapQuoteCfg
+            ) == "\"Hello world.\""
+        )
+
+        let echoTagTranscript = "Send to rayburn+rayburn2@ink.dev."
+        let echoTagCands = LocalCleanupSpanRetriever.retrieveCandidates(
+            vocabulary: ["Rae": "illustrator (sounds like 'ray')", "Byrne": "surname (sounds like 'burn')"],
+            transcript: echoTagTranscript
+        )
+        let echoMatch = echoTagCands.first(where: { $0.term == "raebyrne" })
+        #expect(echoMatch?.span == "rayburn")
+        #expect(echoMatch?.spanStart == 8)
+        #expect(echoMatch?.spanEnd == 15)
+
+        let prosePlusCands = LocalCleanupSpanRetriever.retrieveCandidates(
+            vocabulary: ["Quinn": "designer", "Murphy": "surname"],
+            transcript: "Forward a plus one invite for quinnmurfee at kiln dot design."
+        )
+        #expect(prosePlusCands.contains(where: { $0.term == "quinnmurphy" }))
+
+        #expect(
+            LocalCleanupSpanRetriever.retrieveCandidates(
+                vocabulary: ["ops@mail.redpine.dev": "ops inbox"],
+                transcript: "Send it to ops at mail dot red pine dot dev."
+            ).contains(where: { $0.term == "ops@mail.redpine.dev" })
+        )
+        #expect(
+            LocalCleanupSpanRetriever.retrieveCandidates(
+                vocabulary: ["pat@o-brien.law": "counsel"],
+                transcript: "Send it to pat at o-brien dot law."
+            ).contains(where: { $0.term == "pat@o-brien.law" })
+        )
+        #expect(
+            !LocalCleanupSpanRetriever.retrieveCandidates(
+                vocabulary: ["team@mint.dev": "prod inbox"],
+                transcript: "Send it to team+billing@mint.dev."
+            ).contains(where: { $0.term == "team@mint.dev" })
+        )
     }
 
     private func makeMinimalByteLevelTokenizer() throws -> (LocalCleanupTokenizer, URL, [URL]) {
