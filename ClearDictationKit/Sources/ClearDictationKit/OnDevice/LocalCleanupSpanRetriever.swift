@@ -84,11 +84,25 @@ public enum LocalCleanupSpanRetriever {
         "seven": "7",
         "eight": "8",
         "nine": "9",
+        "zeros": "0s",
+        "ones": "1s",
+        "twos": "2s",
+        "threes": "3s",
+        "fours": "4s",
+        "fives": "5s",
+        "sixes": "6s",
+        "sevens": "7s",
+        "eights": "8s",
+        "nines": "9s",
     ]
 
     private static let emailTLDs: [String] = [
-        "ai", "app", "ca", "co", "com", "dev", "edu", "gov", "health", "io",
-        "law", "me", "net", "org", "tech", "uk", "us", "xyz",
+        "agency", "ai", "app", "art", "au", "biz", "br", "ca", "ch", "cloud", "club", "co", "com",
+        "de", "design", "dev", "digital", "edu", "email", "es", "eu", "fm", "fr", "gg", "gov",
+        "group", "health", "in", "info", "io", "it", "jp", "law", "life", "live", "me", "media",
+        "mx", "net", "news", "nl", "nyc", "nz", "org", "page", "press", "pro", "se", "sh", "shop",
+        "site", "so", "social", "store", "studio", "team", "tech", "tv", "uk", "us", "vc", "work",
+        "world", "xyz",
     ]
 
     private static let emailLeadStopwords: Set<String> = [
@@ -112,7 +126,7 @@ public enum LocalCleanupSpanRetriever {
         pattern: #"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b"#
     )
     private static let spokenEmailRegex = try! NSRegularExpression(
-        pattern: #"\b([A-Za-z0-9\u00C0-\u024F'\u2019]+(?:\s+(?:dot|underscore|dash|hyphen|[A-Za-z0-9\u00C0-\u024F'\u2019]+)){0,4}\s+at\s+[A-Za-z0-9\u00C0-\u024F]+(?:\s+[A-Za-z0-9\u00C0-\u024F]+){0,2}(?:\s+dot\s+|\.)(?:"# + tldAlternation + #"))\b"#,
+        pattern: #"\b([A-Za-z0-9\u00C0-\u024F'\u2019]+(?:\s+(?:dot|underscore|dash|hyphen|plus|[A-Za-z0-9\u00C0-\u024F'\u2019]+)){0,7}\s+at\s+[A-Za-z0-9\u00C0-\u024F]+(?:-[A-Za-z0-9\u00C0-\u024F]+)*(?:(?:\s+dot\s+|\.|\s+)[A-Za-z0-9\u00C0-\u024F]+(?:-[A-Za-z0-9\u00C0-\u024F]+)*){0,4}(?:\s+dot\s+|\.)(?:"# + tldAlternation + #")(?:(?:\s+dot\s+|\.)(?:uk|au|nz|jp|in|br|za|mx|il|sg|hk|kr|ca))?)\b"#,
         options: [.caseInsensitive]
     )
     private static let fusedDomainRegex = try! NSRegularExpression(
@@ -124,7 +138,7 @@ public enum LocalCleanupSpanRetriever {
         options: [.caseInsensitive]
     )
     private static let emailCueRegex = try! NSRegularExpression(
-        pattern: #"(@|\bat\s+[a-z0-9]+(?:\s+[a-z0-9]+){0,2}(?:\s+dot\s+|\.)(?:"# + tldAlternation + #")\b|\b[a-z0-9._%+-]{4,}\.(?:"# + tldAlternation + #")\b|\b(?:gmail|icloud|outlook|yahoo|fastmail|proton|protonmail|hotmail)\b|\bemail\b)"#,
+        pattern: #"(@|\bat\s+[a-z0-9-]+(?:(?:\s+dot\s+|\.|\s+)[a-z0-9-]+){0,4}(?:\s+dot\s+|\.)(?:"# + tldAlternation + #")\b|\b[a-z0-9._%+-]{4,}\.(?:"# + tldAlternation + #")\b|\b(?:gmail|icloud|outlook|yahoo|fastmail|proton|protonmail|hotmail)\b|\bemail\b)"#,
         options: [.caseInsensitive]
     )
     private static let spokenURLRegex = try! NSRegularExpression(
@@ -143,10 +157,10 @@ public enum LocalCleanupSpanRetriever {
         options: [.caseInsensitive]
     )
     private static let quotedHintRegex = try! NSRegularExpression(
-        pattern: #"['\u2018\u2019"\u201C\u201D/]([A-Za-z0-9\u00C0-\u024F ]{2,28})['\u2018\u2019"\u201C\u201D/]"#
+        pattern: #"['\u2018\u2019"\u201C\u201D/]([A-Za-z0-9\u00C0-\u024F -]{2,28})['\u2018\u2019"\u201C\u201D/]"#
     )
     private static let parenQuotedRegex = try! NSRegularExpression(
-        pattern: #"\([^)]*['\u2018\u2019"\u201C\u201D]([A-Za-z0-9\u00C0-\u024F ]{2,28})['\u2018\u2019"\u201C\u201D][^)]*\)"#
+        pattern: #"\([^)]*['\u2018\u2019"\u201C\u201D]([A-Za-z0-9\u00C0-\u024F -]{2,28})['\u2018\u2019"\u201C\u201D][^)]*\)"#
     )
     private static let leadArticleRegex = try! NSRegularExpression(
         pattern: #"^(?:the\s+word\s+|a\s+)"#,
@@ -160,9 +174,18 @@ public enum LocalCleanupSpanRetriever {
     private static let finalYRegex = try! NSRegularExpression(pattern: #"(?:ey|ie|ee|y)$"#)
     private static let ouOwRegex = try! NSRegularExpression(pattern: #"(?:ou|ow)"#)
     private static let eaEndRegex = try! NSRegularExpression(pattern: #"ea$"#)
-    private static let snapWordRegex = try! NSRegularExpression(pattern: #"\b[A-Za-z\u00C0-\u024F']{3,}\b"#)
+    private static let snapWordRegex = try! NSRegularExpression(pattern: #"\b[A-Za-z\u00C0-\u024F'\u2019]{3,}\b"#)
     private static let snapEmailRegex = try! NSRegularExpression(pattern: #"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}"#)
     private static let snapURLRegex = try! NSRegularExpression(pattern: #"[A-Za-z0-9.-]+\.[A-Za-z]{2,}(?:/[A-Za-z0-9._~/-]*)?"#)
+    private static let snapHandleRegex = try! NSRegularExpression(pattern: #"(?<![A-Za-z0-9._%+-])@[A-Za-z0-9._-]{2,}"#)
+    private static let spelledLettersRegex = try! NSRegularExpression(
+        pattern: #"\b[a-z](?:\s+[a-z]){1,15}\b"#,
+        options: [.caseInsensitive]
+    )
+    private static let unquotedHintStopwords: Set<String> = [
+        "my", "our", "your", "his", "her", "their", "the", "a", "an", "is", "are", "was", "who",
+        "which", "that", "works", "in", "on", "at", "from", "for", "with", "and", "but", "not",
+    ]
     private static let composedEmailCueRegex = try! NSRegularExpression(
         pattern: #"\bat\s+[a-z0-9-]+(?:\s+[a-z0-9-]+){0,2}(?:\s+dot\s+|\.)[a-z]{2,16}\b"#,
         options: [.caseInsensitive]
@@ -304,16 +327,30 @@ public enum LocalCleanupSpanRetriever {
                         }
                     }
                 } else {
-                    var piece = tail.split(
+                    let clause = tail.split(
                         maxSplits: 1,
                         omittingEmptySubsequences: false,
-                        whereSeparator: { ",;).!?".contains($0) }
-                    ).first.map(String.init)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-                    piece = replaceRegex(leadArticleRegex, in: piece, with: "")
-                        .trimmingCharacters(in: .whitespacesAndNewlines)
-                    let wordCount = piece.split(whereSeparator: \.isWhitespace).count
-                    if wordCount >= 1 && wordCount <= 3 {
-                        addHint(piece)
+                        whereSeparator: { ";).!?".contains($0) }
+                    ).first.map(String.init) ?? ""
+                    let commaPieces = clause.split(separator: ",")
+                    for (pieceIdx, rawPiece) in commaPieces.enumerated() {
+                        var piece = String(rawPiece).trimmingCharacters(in: .whitespacesAndNewlines)
+                        piece = replaceRegex(leadArticleRegex, in: piece, with: "")
+                            .trimmingCharacters(in: .whitespacesAndNewlines)
+                        let pieceWords = piece.split(whereSeparator: \.isWhitespace)
+                        if pieceIdx == 0 {
+                            if pieceWords.count >= 1 && pieceWords.count <= 3 {
+                                addHint(piece)
+                            }
+                        } else {
+                            let lowerWords = pieceWords.map { $0.lowercased() }
+                            if pieceWords.count >= 1 && pieceWords.count <= 2
+                                && !lowerWords.contains(where: { unquotedHintStopwords.contains($0) }) {
+                                addHint(piece)
+                            } else {
+                                break
+                            }
+                        }
                     }
                 }
             }
@@ -350,12 +387,44 @@ public enum LocalCleanupSpanRetriever {
         let fullRange = NSRange(location: 0, length: nsTranscript.length)
         let foldedTr = LocalCleanupPromptBuilder.foldASCII(transcript)
         let tokens = tokenizeWords(transcript)
-        let ngramSpans = buildNgramSpans(transcript: transcript, tokens: tokens, maxN: 3, useG2P: useG2P)
+        let ngramSpans = buildNgramSpans(transcript: transcript, tokens: tokens, maxN: useG2P ? 4 : 3, useG2P: useG2P)
 
         // Pre-extract literal and spoken email spans.
         var emailSpans: [(span: String, start: Int, end: Int)] = []
         for m in literalEmailRegex.matches(in: transcript, range: fullRange) {
-            let r = m.range
+            var r = m.range
+            if useG2P, let swiftRange = Range(r, in: transcript) {
+                var tokStart = swiftRange.lowerBound
+                while tokStart > transcript.startIndex {
+                    let prev = transcript.index(before: tokStart)
+                    if transcript[prev].isWhitespace { break }
+                    tokStart = prev
+                }
+                var tokEnd = swiftRange.upperBound
+                while tokEnd < transcript.endIndex && !transcript[tokEnd].isWhitespace {
+                    tokEnd = transcript.index(after: tokEnd)
+                }
+                let token = transcript[tokStart..<tokEnd]
+                // Reject Mastodon/ActivityPub federated handles (`@user@host.tld`), URL userinfo,
+                // or matches glued after a non-ASCII letter (`césar@host.tld`).
+                if token.hasPrefix("@") || token.contains("://") || token.contains("/") {
+                    continue
+                }
+                if swiftRange.lowerBound > transcript.startIndex {
+                    let prevChar = transcript[transcript.index(before: swiftRange.lowerBound)]
+                    if prevChar.isLetter || prevChar.isNumber {
+                        continue
+                    }
+                    // Recover ASR doubled-local-part stutters (`user@user@gmail.com`) by expanding
+                    // the span to cover the full whitespace token when it does not start with `@`.
+                    if prevChar == "@" {
+                        let expanded = NSRange(tokStart..<swiftRange.upperBound, in: transcript)
+                        if expanded.location != NSNotFound {
+                            r = expanded
+                        }
+                    }
+                }
+            }
             emailSpans.append((nsTranscript.substring(with: r), r.location, r.location + r.length))
         }
         for m in spokenEmailRegex.matches(in: transcript, range: fullRange) where m.numberOfRanges > 1 {
@@ -376,6 +445,19 @@ public enum LocalCleanupSpanRetriever {
                     range: NSRange(location: 0, length: nsLeft.length)
                 )
                 var trimStart = 0
+                // In G2P mode, if an explicit recipient preposition/verb ("to", "cc", "bcc", "email")
+                // precedes the local-part inside a longer prose prefix (e.g. "redlines to nakahara at ..."),
+                // advance past the last recipient cue so preceding object nouns don't pollute the local-part.
+                if useG2P && leftMatches.count >= 2 {
+                    let recipientCues: Set<String> = ["to", "cc", "bcc", "email", "mail"]
+                    for idx in stride(from: leftMatches.count - 2, through: 0, by: -1) {
+                        let w = nsLeft.substring(with: leftMatches[idx].range).lowercased()
+                        if recipientCues.contains(w) {
+                            trimStart = idx + 1
+                            break
+                        }
+                    }
+                }
                 while leftMatches.count - trimStart > 1 {
                     let word = nsLeft.substring(with: leftMatches[trimStart].range).lowercased()
                     if emailLeadStopwords.contains(word) {
@@ -421,6 +503,19 @@ public enum LocalCleanupSpanRetriever {
             }
         }
 
+        // Pre-compute single-word non-email dictionary entries (clean lowercase) so email scoring
+        // can avoid letting a 1-vowel sibling email (e.g. `mila.grant@redmill.org`) hijack an exact
+        // spoken sibling name (`Milo`).
+        var exactSingleWordVocab: Set<String> = []
+        if useG2P {
+            for term in vocabulary.keys where !term.contains("@") && !term.contains(" ") && !term.contains(".") {
+                let c = cleanAlnum(term)
+                if c.count >= 3 && isASCIIAlpha(c) {
+                    exactSingleWordVocab.insert(c)
+                }
+            }
+        }
+
         var rawMatches: [RawMatch] = []
         for (term, clue) in vocabulary {
             if term.contains("@") {
@@ -430,7 +525,9 @@ public enum LocalCleanupSpanRetriever {
                     transcript: transcript,
                     foldedTr: foldedTr,
                     emailSpans: emailSpans,
-                    emailsByLocal: emailsByLocal
+                    emailsByLocal: emailsByLocal,
+                    exactSingleWordVocab: exactSingleWordVocab,
+                    useG2P: useG2P
                 ) {
                     rawMatches.append(match)
                 }
@@ -547,12 +644,13 @@ public enum LocalCleanupSpanRetriever {
             let topScore = cl[0].score
             let topReason = cl[0].reason
             var kept: [RawMatch] = []
+            var keptCountBySpan: [String: Int] = [:]
+            let clusterSafetyLimit = useG2P ? max(maxPerSpan * 2, 6) : maxPerSpan
             for item in cl {
-                if hasStrongEmail && item.reason != "email_span" {
-                    continue
-                }
-                if hasStrongURL && item.reason != "url_span" {
-                    continue
+                if hasStrongEmail {
+                    if item.reason != "email_span" { continue }
+                } else if hasStrongURL {
+                    if item.reason != "url_span" { continue }
                 }
                 // Drop non-exact partial sub-span noise inside an exact multi-word/hyphenated match
                 // (e.g. 'Jean' -> John/Jon inside 'Jean-Luc' -> Jean-Luc exact:100).
@@ -564,9 +662,10 @@ public enum LocalCleanupSpanRetriever {
                     continue
                 }
                 // Preserve strong first-sound-matching phonetic_d1 spelling siblings competing
-                // against an exact sibling on the same span (e.g. Alisha/Alicia, Zackary/Zachary,
-                // Nikolas/Nicholas, Freyja/Freya, Kowalski/Kovalski).
-                let isExactSiblingPhoneticD1 = topReason == "exact" && item.reason == "phonetic_d1" && item.score >= 68
+                // against an exact or g2p_exact sibling on the same span (e.g. Alisha/Alicia,
+                // Zackary/Zachary, Nikolas/Nicholas, Freyja/Freya, Kowalski/Kovalski, Bret/Brex).
+                let isExactSiblingPhoneticD1 = (topReason == "exact" || (useG2P && topReason == "g2p_exact"))
+                    && item.reason == "phonetic_d1" && item.score >= 68
                 let isWeakFuzzy = (item.reason == "phonetic_d1" && !isExactSiblingPhoneticD1)
                     || item.reason == "phonetic_d2"
                     || item.reason == "char_d2"
@@ -578,9 +677,22 @@ public enum LocalCleanupSpanRetriever {
                 if useG2P && topScore >= 85 && isWeakFuzzy && item.score <= topScore - 18 {
                     continue
                 }
-                kept.append(item)
-                if kept.count >= maxPerSpan {
-                    break
+                if useG2P {
+                    let spanKey = "\(item.start):\(item.end)"
+                    let spanLimit = item.score >= 85 ? max(maxPerSpan, 5) : maxPerSpan
+                    if (keptCountBySpan[spanKey] ?? 0) >= spanLimit {
+                        continue
+                    }
+                    kept.append(item)
+                    keptCountBySpan[spanKey, default: 0] += 1
+                    if kept.count >= clusterSafetyLimit {
+                        break
+                    }
+                } else {
+                    kept.append(item)
+                    if kept.count >= maxPerSpan {
+                        break
+                    }
                 }
             }
             selected.append(contentsOf: kept)
@@ -597,8 +709,16 @@ public enum LocalCleanupSpanRetriever {
         }
 
         // Enforce global cap maxTotal while preserving transcript appearance order.
+        // In G2P mode, prioritize differing candidates (genuine ASR misspellings like
+        // "Shemansky" => Szymanski) ahead of exact identity homophones ("dawn" => Dawn)
+        // so common-word homophones can never starve actual spelling corrections.
         if finalItems.count > maxTotal {
             let rankedIndices = finalItems.indices.sorted { i, j in
+                if useG2P {
+                    let iDiff = finalItems[i].span.lowercased() != finalItems[i].term.lowercased()
+                    let jDiff = finalItems[j].span.lowercased() != finalItems[j].term.lowercased()
+                    if iDiff != jDiff { return iDiff }
+                }
                 if finalItems[i].score != finalItems[j].score {
                     return finalItems[i].score > finalItems[j].score
                 }
@@ -661,18 +781,27 @@ public enum LocalCleanupSpanRetriever {
             rawWordsLower.insert(w)
         }
         let candTermsExact = Set(candidates.map(\.term))
+        let candTermsLowerSet = Set(candidates.map { $0.term.lowercased() })
+        let nonEmailCandTermsLower = Set(
+            candidates.map(\.term)
+                .filter { !$0.contains("@") && !$0.contains("/") && !$0.contains(" ") }
+                .map { cleanAlnum($0) }
+                .filter { $0.count >= 3 }
+        )
+        let rawLower = rawTranscript.lowercased()
         var out = output
 
         // 1. Glued FirstLast split guard (e.g. "Shamirwehbe" -> "Shamir Wehbe").
-        // Guard against email/URL delimiters (`@`, `.`, `/`, `_`, `%`, `+`, `-`) so valid emails
-        // and domains like `shamirwehbe@gmail.com` or `shamirwehbe.com` are never split.
+        // Guard against email/URL delimiters (`@`, `.`, `/`, `_`, `%`, `+`, `-`) and never split
+        // a token that is itself an explicit dictionary candidate (e.g. `WordPress` when both
+        // `Word` and `Press` are also in `<dict>`).
         let nameTerms = candidates.map(\.term).filter {
             !$0.contains("@") && !$0.contains("/") && !$0.contains(" ") && $0.count >= 3
         }
         for a in nameTerms {
             for b in nameTerms where a != b {
                 let glued = (a + b).lowercased()
-                guard !rawWordsLower.contains(glued) else { continue }
+                guard !rawWordsLower.contains(glued), !candTermsLowerSet.contains(glued) else { continue }
                 let escaped = NSRegularExpression.escapedPattern(for: a + b)
                 let pattern = #"(?<![@/A-Za-z0-9_%+-])(?<![A-Za-z0-9]\.)"# + escaped + #"(?![@/A-Za-z0-9_%+-])(?!\.[A-Za-z0-9])"#
                 if let pat = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) {
@@ -695,20 +824,46 @@ public enum LocalCleanupSpanRetriever {
         for c in candidates {
             let term = c.term
             if term.contains(" ") || term.count < 3 { continue }
-            if out.contains(term) { continue }
 
             // 2a. Email / URL near-miss snap (only if the model actually emitted an email/URL token).
             if term.contains("@") || Self.isURLTerm(term, useG2P: true) {
-                let regex = term.contains("@") ? snapEmailRegex : snapURLRegex
+                if out.contains(term) { continue }
+                let isEmail = term.contains("@")
+                let regex = isEmail ? snapEmailRegex : snapURLRegex
                 let tLow = term.lowercased()
-                let tDomain = term.contains("@") ? tLow.split(separator: "@", maxSplits: 1).last.map(String.init) : nil
+                let tDomain = isEmail ? tLow.split(separator: "@", maxSplits: 1).last.map(String.init) : nil
                 let nsOut = out as NSString
                 for m in regex.matches(in: out, range: NSRange(location: 0, length: nsOut.length)) {
-                    let w = nsOut.substring(with: m.range)
-                    if candTermsExact.contains(w) || rawWordsLower.contains(w.lowercased()) {
+                    if isEmail && !isStandaloneEmailMatch(m.range, in: out) {
                         continue
                     }
+                    let w = nsOut.substring(with: m.range)
                     let wLow = w.lowercased()
+                    if candTermsExact.contains(w)
+                        || rawWordsLower.contains(wLow)
+                        || rawTranscript.localizedCaseInsensitiveContains(w) {
+                        continue
+                    }
+                    if isEmail {
+                        if wLow.contains("-") && !tLow.contains("-") && (rawLower.contains("dash") || rawLower.contains("hyphen")) {
+                            continue
+                        }
+                        if wLow.contains("_") && !tLow.contains("_") && rawLower.contains("underscore") {
+                            continue
+                        }
+                        if wLow.contains("+") && !tLow.contains("+") && rawLower.contains("plus") {
+                            continue
+                        }
+                        if let wLoc = wLow.split(separator: "@", maxSplits: 1).first.map(String.init),
+                           let tLoc = tLow.split(separator: "@", maxSplits: 1).first.map(String.init) {
+                            let wParts = splitAlnumTokens(wLoc)
+                            let tParts = splitAlnumTokens(tLoc)
+                            let conflictsExactOtherName = zip(wParts, tParts).contains { wp, tp in
+                                wp != tp && nonEmailCandTermsLower.contains(wp)
+                            }
+                            if conflictsExactOtherName { continue }
+                        }
+                    }
                     if LocalCleanupPromptBuilder.levenshtein(wLow, tLow, maxDistance: 2) <= 2 {
                         if let tDomain {
                             let wDomain = wLow.split(separator: "@", maxSplits: 1).last.map(String.init)
@@ -729,20 +884,35 @@ public enum LocalCleanupSpanRetriever {
 
             let nsOut = out as NSString
             let protected = protectedEmailAndURLRanges(in: out)
-            for m in snapWordRegex.matches(in: out, range: NSRange(location: 0, length: nsOut.length)) {
+            let wordMatches = snapWordRegex.matches(in: out, range: NSRange(location: 0, length: nsOut.length))
+            var replacements: [(range: NSRange, value: String)] = []
+            for m in wordMatches {
                 guard !rangeOverlapsAny(m.range, protected) else { continue }
                 let w = nsOut.substring(with: m.range)
                 if candTermsExact.contains(w) || rawWordsLower.contains(w.lowercased()) {
                     continue
                 }
-                let wClean = cleanAlnum(w)
+                let possessiveSuffix: String
+                let wBase: String
+                if !term.hasSuffix("'s") && !term.hasSuffix("\u{2019}s")
+                    && w.count >= 5 && (w.hasSuffix("'s") || w.hasSuffix("\u{2019}s")) {
+                    possessiveSuffix = String(w.suffix(2))
+                    wBase = String(w.dropLast(2))
+                } else {
+                    possessiveSuffix = ""
+                    wBase = w
+                }
+                if candTermsExact.contains(wBase) || rawWordsLower.contains(wBase.lowercased()) {
+                    continue
+                }
+                let wClean = cleanAlnum(wBase)
                 if wClean.count < 3 || abs(wClean.count - tClean.count) > 2 {
                     continue
                 }
                 let cDist = LocalCleanupPromptBuilder.levenshtein(wClean, tClean, maxDistance: 2)
                 let sameAnagram = (wClean.count == tClean.count && wClean.sorted() == tSorted && cDist <= 2)
-                let samePhonetic = (!tPK1.isEmpty && LocalCleanupPromptBuilder.phoneticKey(w) == tPK1)
-                    || (!tPK2.isEmpty && secondaryPhoneticKey(w) == tPK2)
+                let samePhonetic = (!tPK1.isEmpty && LocalCleanupPromptBuilder.phoneticKey(wBase) == tPK1)
+                    || (!tPK2.isEmpty && secondaryPhoneticKey(wBase) == tPK2)
                 let droppedInitialDigraphH: Bool = {
                     guard cDist == 1, tClean.count >= 4, wClean.count == tClean.count - 1 else { return false }
                     for prefix in ["sh", "ch", "th", "wh", "kh"] {
@@ -753,10 +923,16 @@ public enum LocalCleanupSpanRetriever {
                     }
                     return false
                 }()
-                if (cDist == 1 && samePhonetic) || (sameAnagram && w.first?.lowercased() == tFirstLower) || droppedInitialDigraphH {
-                    out = nsOut.replacingCharacters(in: m.range, with: term)
-                    break
+                if (cDist == 1 && samePhonetic) || (sameAnagram && wBase.first?.lowercased() == tFirstLower) || droppedInitialDigraphH {
+                    replacements.append((m.range, term + possessiveSuffix))
                 }
+            }
+            if !replacements.isEmpty {
+                let mutable = NSMutableString(string: out)
+                for rep in replacements.reversed() {
+                    mutable.replaceCharacters(in: rep.range, with: rep.value)
+                }
+                out = mutable as String
             }
         }
 
@@ -832,6 +1008,14 @@ public enum LocalCleanupSpanRetriever {
             let run = nsFoldedRaw.substring(with: m.range).lowercased()
             if !run.isEmpty {
                 untouchedRawAlpha.insert(run)
+            }
+        }
+        // Protect explicitly spelled-out letter sequences (e.g. "M I L E S" -> "miles",
+        // "A B E L" -> "abel") so they are treated as verbatim user spelling.
+        for m in spelledLettersRegex.matches(in: foldedRaw, range: fullFoldedRange) {
+            let joined = cleanAlnum(nsFoldedRaw.substring(with: m.range))
+            if joined.count >= 2 {
+                untouchedRawAlpha.insert(joined)
             }
         }
 
@@ -1100,38 +1284,10 @@ public enum LocalCleanupSpanRetriever {
         )
         guard !emailMatches.isEmpty else { return output }
 
-        func isStandaloneEmailMatch(_ range: NSRange) -> Bool {
-            guard let swiftRange = Range(range, in: output) else { return false }
-            // Reject matches glued to a preceding Unicode letter (e.g. `césar@company.com`),
-            // `@` (e.g. `@webe@mastodon.social`), `/` or `:` (URL userinfo).
-            if swiftRange.lowerBound > output.startIndex {
-                let prevChar = output[output.index(before: swiftRange.lowerBound)]
-                if prevChar.isLetter || prevChar.isNumber || "@/:_%+-".contains(prevChar) {
-                    return false
-                }
-            }
-            // Reject URLs containing `://` or a path `/...` in the same whitespace token.
-            var tokStart = swiftRange.lowerBound
-            while tokStart > output.startIndex {
-                let before = output.index(before: tokStart)
-                if output[before].isWhitespace { break }
-                tokStart = before
-            }
-            var tokEnd = swiftRange.upperBound
-            while tokEnd < output.endIndex && !output[tokEnd].isWhitespace {
-                tokEnd = output.index(after: tokEnd)
-            }
-            let token = output[tokStart..<tokEnd]
-            if token.contains("://") || token.contains("/") {
-                return false
-            }
-            return true
-        }
-
         let mutable = NSMutableString(string: output)
         var changed = false
         for m in emailMatches.reversed() {
-            guard isStandaloneEmailMatch(m.range) else { continue }
+            guard isStandaloneEmailMatch(m.range, in: output) else { continue }
             let email = nsOut.substring(with: m.range)
             let emailLow = email.lowercased()
             if candTermsLowerExact.contains(emailLow) || rawLower.contains(emailLow) {
@@ -1141,14 +1297,26 @@ public enum LocalCleanupSpanRetriever {
             let local = String(email[..<atIdx])
             let domain = String(email[atIdx...])
 
-            let nsLocal = local as NSString
+            // Never rewrite `+tag` sub-address labels (e.g. `travel+miles@willow.net`): only inspect
+            // alphabetic runs in the base mailbox prefix before `+`.
+            let baseLocal: String
+            let plusSuffix: String
+            if let plusIdx = local.firstIndex(of: "+") {
+                baseLocal = String(local[..<plusIdx])
+                plusSuffix = String(local[plusIdx...])
+            } else {
+                baseLocal = local
+                plusSuffix = ""
+            }
+
+            let nsLocal = baseLocal as NSString
             let runMatches = emailAlphaRunRegex.matches(
-                in: local,
+                in: baseLocal,
                 range: NSRange(location: 0, length: nsLocal.length)
             )
             guard !runMatches.isEmpty else { continue }
             let exactRunsLower = Set(runMatches.map { nsLocal.substring(with: $0.range).lowercased() })
-            let mutableLocal = NSMutableString(string: local)
+            let mutableLocal = NSMutableString(string: baseLocal)
             var localChanged = false
             for rm in runMatches.reversed() {
                 let run = nsLocal.substring(with: rm.range)
@@ -1159,11 +1327,39 @@ public enum LocalCleanupSpanRetriever {
                 }
             }
             if localChanged {
-                mutable.replaceCharacters(in: m.range, with: (mutableLocal as String) + domain)
+                mutable.replaceCharacters(in: m.range, with: (mutableLocal as String) + plusSuffix + domain)
                 changed = true
             }
         }
         return changed ? (mutable as String) : output
+    }
+
+    private static func isStandaloneEmailMatch(_ range: NSRange, in text: String) -> Bool {
+        guard let swiftRange = Range(range, in: text) else { return false }
+        // Reject matches glued to a preceding Unicode letter (e.g. `césar@company.com`),
+        // `@` (e.g. `@cass@glasshouse.social`), `/` or `:` (URL userinfo).
+        if swiftRange.lowerBound > text.startIndex {
+            let prevChar = text[text.index(before: swiftRange.lowerBound)]
+            if prevChar.isLetter || prevChar.isNumber || "@/:_%+-".contains(prevChar) {
+                return false
+            }
+        }
+        // Reject URLs containing `://` or a path `/...` in the same whitespace token.
+        var tokStart = swiftRange.lowerBound
+        while tokStart > text.startIndex {
+            let before = text.index(before: tokStart)
+            if text[before].isWhitespace { break }
+            tokStart = before
+        }
+        var tokEnd = swiftRange.upperBound
+        while tokEnd < text.endIndex && !text[tokEnd].isWhitespace {
+            tokEnd = text.index(after: tokEnd)
+        }
+        let token = text[tokStart..<tokEnd]
+        if token.contains("://") || token.contains("/") {
+            return false
+        }
+        return true
     }
 
     private static func isASCIIAlpha(_ s: String) -> Bool {
@@ -1375,7 +1571,9 @@ public enum LocalCleanupSpanRetriever {
         transcript: String,
         foldedTr: String,
         emailSpans: [(span: String, start: Int, end: Int)],
-        emailsByLocal: [String: [String]]
+        emailsByLocal: [String: [String]],
+        exactSingleWordVocab: Set<String> = [],
+        useG2P: Bool = true
     ) -> RawMatch? {
         guard hasRegexMatch(emailCueRegex, in: foldedTr) else { return nil }
         let parts = LocalCleanupPromptBuilder.foldASCII(term).split(separator: "@", maxSplits: 1)
@@ -1383,10 +1581,10 @@ public enum LocalCleanupSpanRetriever {
         let localPart = String(parts[0])
         let domainPart = String(parts[1])
         let localClean = cleanAlnum(localPart)
-        let domLabels = splitAlnumTokens(domainPart)
-        let domHost = domLabels.first ?? ""
-        let domHostFull = domLabels.count >= 2 ? domLabels.dropLast().joined() : domHost
-        let domTLD = domLabels.count >= 2 ? (domLabels.last ?? "") : ""
+        let domDotParts = domainPart.split(separator: ".").map { cleanAlnum(String($0)) }.filter { !$0.isEmpty }
+        let domHost = domDotParts.first ?? ""
+        let domHostFull = domDotParts.count >= 2 ? domDotParts.dropLast().joined() : domHost
+        let domTLD = domDotParts.count >= 2 ? (domDotParts.last ?? "") : ""
         let domClean = cleanAlnum(domainPart)
         let domHostPK1 = LocalCleanupPromptBuilder.phoneticKey(domHostFull)
 
@@ -1403,13 +1601,23 @@ public enum LocalCleanupSpanRetriever {
         }
         guard !searchSpans.isEmpty else { return nil }
 
+        let hasExplicitEmailWord = foldedTr.contains("@") || foldedTr.contains("email") || foldedTr.contains("mail")
+        let localSubParts = splitAlnumTokens(localPart)
+
         var best: RawMatch?
         for (rawSp, spStart, spEnd) in searchSpans {
             let spFold = LocalCleanupPromptBuilder.foldASCII(rawSp)
             let spLocRaw: String
             let spDomRaw: String
-            if let atIdx = spFold.firstIndex(of: "@") {
-                spLocRaw = String(spFold[..<atIdx])
+            if let atIdx = spFold.lastIndex(of: "@") {
+                let rawLocal = String(spFold[..<atIdx])
+                if let prevAt = rawLocal.lastIndex(of: "@") {
+                    // ASR doubled-local-part stutter (`user@user@gmail.com`): score against the
+                    // final local segment while keeping the full span for replacement.
+                    spLocRaw = String(rawLocal[rawLocal.index(after: prevAt)...])
+                } else {
+                    spLocRaw = rawLocal
+                }
                 spDomRaw = String(spFold[spFold.index(after: atIdx)...])
             } else if let atRange = spFold.range(of: " at ", options: .backwards) {
                 spLocRaw = String(spFold[..<atRange.lowerBound])
@@ -1422,7 +1630,29 @@ public enum LocalCleanupSpanRetriever {
                 spDomRaw = ""
             }
 
-            let skipWords: Set<String> = ["dot", "underscore", "dash", "hyphen"]
+            // Respect explicitly spoken or literal local-part separators (`dash`/`hyphen`/`plus`/`underscore`):
+            // e.g. "Lior dash Bloom dot UK plus events" or `team+billing@mint.dev` must not be hijacked
+            // by an old dotted address lacking `-` or a general mailbox lacking `+`.
+            if useG2P {
+                if spFold.contains("@") {
+                    if spLocRaw.contains("-") && !localPart.contains("-") { continue }
+                    if spLocRaw.contains("+") && !localPart.contains("+") { continue }
+                    if spLocRaw.contains("_") && !localPart.contains("_") { continue }
+                } else {
+                    let paddedLoc = " " + spLocRaw + " "
+                    if (paddedLoc.contains(" dash ") || paddedLoc.contains(" hyphen ")) && !localPart.contains("-") {
+                        continue
+                    }
+                    if paddedLoc.contains(" plus ") && !localPart.contains("+") {
+                        continue
+                    }
+                    if paddedLoc.contains(" underscore ") && !localPart.contains("_") {
+                        continue
+                    }
+                }
+            }
+
+            let skipWords: Set<String> = ["dot", "underscore", "dash", "hyphen", "plus"]
             let spLocWords = splitAlnumTokens(spLocRaw).filter { !skipWords.contains($0) }
             let spLocClean = spLocWords.joined()
             let spDomNorm = spDomRaw.replacingOccurrences(of: " dot ", with: ".")
@@ -1431,18 +1661,26 @@ public enum LocalCleanupSpanRetriever {
             let spDomTLD = spDomDotParts.count >= 2 ? (spDomDotParts.last ?? "") : ""
             let spDomClean = cleanAlnum(spDomRaw.replacingOccurrences(of: " dot ", with: ""))
 
+            // Require matching full domain/host labels so subdomains (e.g. `staging.mint.dev`) do NOT
+            // falsely score as exact matches for parent domains (`mint.dev`).
             let domExact = !spDomClean.isEmpty && (
                 spDomClean == domClean
                     || (!domHostFull.isEmpty && !domTLD.isEmpty && spDomHostFull == domHostFull && spDomTLD == domTLD)
-                    || (!domHost.isEmpty && !domTLD.isEmpty && domLabels.count == 2 && spDomRaw.contains(domHost) && spDomRaw.contains(domTLD))
             )
 
-            // Reject explicitly spoken mismatched domains (e.g. spoken `icloud.com` vs saved `gmail.com`),
-            // while still permitting close ASR mishearings on the same TLD (e.g. `obian.law` <-> `o-brien.law`).
+            // Reject explicitly spoken mismatched domains (e.g. spoken `icloud.com` vs saved `gmail.com`,
+            // or `staging.mint.dev` vs `mint.dev`), while still permitting close ASR mishearings on
+            // the same TLD (e.g. `obian.law` <-> `o-brien.law`).
             if !spDomClean.isEmpty && !domExact {
                 let compatibleDomain: Bool = {
                     guard !spDomHostFull.isEmpty, !domHostFull.isEmpty else { return false }
                     if !spDomTLD.isEmpty && !domTLD.isEmpty && spDomTLD != domTLD {
+                        return false
+                    }
+                    // Reject subdomain count mismatch (e.g. `staging.mint.dev` vs `mint.dev`),
+                    // comparing dot-delimited domain labels so hyphenated hosts like `o-brien.law`
+                    // still compare cleanly against `obian.law`.
+                    if spDomDotParts.count != domDotParts.count && spDomDotParts.count >= 2 && domDotParts.count >= 2 {
                         return false
                     }
                     let minHostLen = min(spDomHostFull.count, domHostFull.count)
@@ -1476,9 +1714,11 @@ public enum LocalCleanupSpanRetriever {
                     let sibDom = String(sibParts[1])
                     let sibDomClean = cleanAlnum(sibDom)
                     let sibLabels = splitAlnumTokens(sibDom)
+                    let sibHostFull = sibLabels.count >= 2 ? sibLabels.dropLast().joined() : (sibLabels.first ?? "")
+                    let sibTLD = sibLabels.count >= 2 ? (sibLabels.last ?? "") : ""
                     let matchesSpDom = !spDomClean.isEmpty && (
                         spDomClean == sibDomClean
-                            || (sibLabels.count >= 2 && spDomRaw.contains(sibLabels[0]) && spDomRaw.contains(sibLabels.last!))
+                            || (!sibHostFull.isEmpty && !sibTLD.isEmpty && spDomHostFull == sibHostFull && spDomTLD == sibTLD)
                     )
                     let matchesFusedSuffix = spDomClean.isEmpty && !sibDom.isEmpty && spFold.hasSuffix(sibDom)
                     if matchesSpDom || matchesFusedSuffix {
@@ -1488,6 +1728,25 @@ public enum LocalCleanupSpanRetriever {
                 }
                 if anySiblingExact {
                     continue
+                }
+            }
+
+            // Reject 1-vowel sibling hijacks (e.g. spoken "Milo dot Grant at redmill dot org" vs
+            // saved `mila.grant@redmill.org` when `Milo` is an explicit dictionary entry whose vowel
+            // skeleton differs from `mila`).
+            if useG2P && !exactSingleWordVocab.isEmpty && spLocClean != localClean && localSubParts.count >= 2 {
+                let tailSpWords = spLocWords.count >= localSubParts.count
+                    ? Array(spLocWords.suffix(localSubParts.count))
+                    : spLocWords
+                if tailSpWords.count == localSubParts.count {
+                    let conflictsExactSibling = zip(tailSpWords, localSubParts).contains { sw, lp in
+                        sw != lp
+                            && exactSingleWordVocab.contains(sw)
+                            && vowelPhoneticKey(sw) != vowelPhoneticKey(lp)
+                    }
+                    if conflictsExactSibling {
+                        continue
+                    }
                 }
             }
 
@@ -1526,6 +1785,13 @@ public enum LocalCleanupSpanRetriever {
                         guard let matchRange = localClean.range(of: matchedWord) else { return false }
                         let localPrefix = String(localClean[..<matchRange.lowerBound])
                         let localSuffix = String(localClean[matchRange.upperBound...])
+
+                        // Reject ordinary prose phrases preceding a website URL (e.g. "You can
+                        // still buy tickets at amber stage dot com" matching `tickets@amberstage.com`).
+                        if useG2P && !hasExplicitEmailWord && localPrefix.isEmpty && localSuffix.isEmpty
+                            && firstMatchIdx >= 2 && spLocClean.count >= localClean.count * 2 {
+                            return false
+                        }
 
                         func partsResemble(_ target: String, _ spoken: String) -> Bool {
                             guard !target.isEmpty, !spoken.isEmpty else { return false }
@@ -1586,8 +1852,10 @@ public enum LocalCleanupSpanRetriever {
                             }
                             if hit { partHits += 1 }
                         }
+                        let isProseURLPhrase = useG2P && !hasExplicitEmailWord && locParts.count == 1
+                            && spLocWords.count >= 3 && spLocClean.count >= localClean.count * 2
                         let requiredHits = (locParts.count >= 2 && spLocWords.count >= 2) ? 2 : 1
-                        if partHits >= requiredHits && !locParts.isEmpty {
+                        if !isProseURLPhrase && partHits >= requiredHits && !locParts.isEmpty {
                             locScore = 65
                         }
                     }
@@ -1620,12 +1888,20 @@ public enum LocalCleanupSpanRetriever {
     ) -> [RawMatch] {
         let tClean = cleanAlnum(term)
         guard !tClean.isEmpty else { return [] }
-        // For ampersand terms ("AT&T", "P&L", "R&D") in G2P mode, compute phonetic keys against the
-        // spoken "and" expansion ("AT and T", "P and L") so stripping "&" doesn't collapse "AT&T"
-        // into "AT" and falsely match the ordinary preposition "at".
-        let phoneticTerm = (useG2P && term.contains("&"))
-            ? term.replacingOccurrences(of: "&", with: " and ")
-            : term
+        // For symbol terms ("AT&T", "S&P 500", "P&L", "CI/CD", "C#") in G2P mode, compute spoken
+        // expansions so "&" / "/" / "#" match spoken transcripts ("A T and T", "S and P 500",
+        // "CI slash CD") without stripping "&" into "AT" and colliding with ordinary prepositions.
+        let hasSpokenSymbol = term.contains("&") || term.contains("/") || term.contains("#") || term.contains("+")
+        let phoneticTerm: String = {
+            guard useG2P && hasSpokenSymbol else { return term }
+            var s = term
+            if s.contains("++") { s = s.replacingOccurrences(of: "++", with: " plus plus ") }
+            if s.contains("#") { s = s.replacingOccurrences(of: "#", with: " sharp ") }
+            if s.contains("&") { s = s.replacingOccurrences(of: "&", with: " and ") }
+            if s.contains("/"), !s.contains("://") { s = s.replacingOccurrences(of: "/", with: " slash ") }
+            return s
+        }()
+        let tExpandedClean = (useG2P && hasSpokenSymbol) ? cleanAlnum(phoneticTerm) : ""
         let tPhoneticCleanLen = cleanAlnum(phoneticTerm).count
         let tPK1 = LocalCleanupPromptBuilder.phoneticKey(phoneticTerm)
         let tPK2 = secondaryPhoneticKey(phoneticTerm)
@@ -1644,14 +1920,26 @@ public enum LocalCleanupSpanRetriever {
         }
         let nsTerm = term as NSString
         let nTermWords = max(1, wordSpanRegex.numberOfMatches(in: term, range: NSRange(location: 0, length: nsTerm.length)))
+        let termHasAcronymUpper = term.filter(\.isUppercase).count >= 2
 
         var hits: [RawMatch] = []
         for sp in ngramSpans {
+            let spWords = sp.raw.split(whereSeparator: \.isWhitespace)
+            let nSpWords = max(1, spWords.count)
+            // When the user explicitly spells out 3+ single ASCII letters (e.g. "R E N E", "A B E L",
+            // "M I L E S"), only allow acronyms (>=2 uppercase letters like qPCR/JFK/CEO) or explicit
+            // pronunciation-hint matches — never overwrite spelled letters with ordinary person names.
+            if useG2P && nSpWords >= 3 && !termHasAcronymUpper
+                && spWords.allSatisfy({ $0.count == 1 && isASCIIAlpha(String($0)) })
+                && !hintData.contains(where: { $0.hc == sp.clean }) {
+                continue
+            }
             var bestScore = 0
             var reason = ""
 
-            // 1. Exact clean or spoken-digit normalized match.
-            if sp.clean == tClean || sp.cleanNum == tClean {
+            // 1. Exact clean, spoken-digit normalized, or spoken-symbol expanded match.
+            if sp.clean == tClean || sp.cleanNum == tClean
+                || (!tExpandedClean.isEmpty && (sp.clean == tExpandedClean || sp.cleanNum == tExpandedClean)) {
                 bestScore = 100
                 reason = "exact"
             }
@@ -1671,19 +1959,19 @@ public enum LocalCleanupSpanRetriever {
                             bestScore = 86
                             reason = "hint_g2p"
                         }
-                    } else if !hpk1.isEmpty && hpk1.count >= 2 && hpk1 == sp.pk1
+                    } else if nSpWords <= 3 && !hpk1.isEmpty && hpk1.count >= 2 && hpk1 == sp.pk1
                         && abs(hc.count - sp.clean.count) <= max(3, hc.count / 2) {
                         if 80 > bestScore {
                             bestScore = 80
                             reason = "hint_phonetic"
                         }
-                    } else if !hpk2.isEmpty && hpk2.count >= 2 && hpk2 == sp.pk2
+                    } else if nSpWords <= 3 && !hpk2.isEmpty && hpk2.count >= 2 && hpk2 == sp.pk2
                         && abs(hc.count - sp.clean.count) <= max(3, hc.count / 2) {
                         if 72 > bestScore {
                             bestScore = 72
                             reason = "hint_phonetic2"
                         }
-                    } else if hpk1.count >= 3 && sp.pk1.count >= 3
+                    } else if nSpWords <= 3 && hpk1.count >= 3 && sp.pk1.count >= 3
                         && LocalCleanupPromptBuilder.levenshtein(hpk1, sp.pk1, maxDistance: 1) == 1
                         && abs(hc.count - sp.clean.count) <= 3 {
                         if 60 > bestScore {
@@ -1694,15 +1982,30 @@ public enum LocalCleanupSpanRetriever {
                 }
             }
 
-            // 3. Exact G2P phoneme match (Niamh == Neve, Siobhan == Shavon, Colonel == kernel, SQL == sequel, C# == C sharp).
-            let nSpWords = max(1, sp.raw.split(whereSeparator: \.isWhitespace).count)
+            // 3. Exact G2P phoneme match (Niamh == Neve, Siobhan == Shavon, Colonel == kernel, SQL == sequel, C# == C sharp, CI/CD == CI slash CD).
             if useG2P && bestScore < 88 && tPhonemes.count >= 2 && tPhonemes == sp.phonemes {
-                // Prevent 1-phoneme/tiny noise while allowing multi-word spoken forms ("C sharp" -> "C#", "P and L" -> "P&L").
-                let symbolExpanded = term.contains("#") || term.contains("+") || term.contains("&")
-                if nSpWords <= nTermWords + (symbolExpanded ? 2 : 1) {
+                // Prevent 1-phoneme/tiny noise while allowing multi-word spoken forms ("C sharp" -> "C#", "P and L" -> "P&L", "S and P 500" -> "S&P 500").
+                if nSpWords <= nTermWords + (hasSpokenSymbol ? 2 : 1) {
                     bestScore = 88
                     reason = "g2p_exact"
                 }
+            }
+
+            // 4-word spans are strictly reserved for exact/digit/symbol/hint-exact/g2p-exact matches above
+            // so 4-word prose phrases never trigger loose phonetic skeleton or fuzzy hits.
+            if nSpWords >= 4 {
+                if bestScore >= 86 {
+                    hits.append(RawMatch(
+                        start: sp.start,
+                        end: sp.end,
+                        span: sp.raw,
+                        term: term,
+                        clue: clue,
+                        score: bestScore,
+                        reason: reason
+                    ))
+                }
+                continue
             }
 
             // 3b. Primary phonetic skeleton exact match.
@@ -1730,20 +2033,39 @@ public enum LocalCleanupSpanRetriever {
                 }
             }
 
-            // 4b. Common CLI/tech abbreviation expansion ("kube control" -> "kubectl").
+            // 4b. Common CLI/tech abbreviation expansion ("kube control" / "cube cuddle" -> "kubectl").
+            // Scope strictly to dictionary terms that actually contain the target abbreviation token
+            // and match whole spoken words so prose like "controller on" never collides with names.
             if bestScore < 75 && nSpWords == 2 && nTermWords == 1 && tClean.count >= 5 {
-                let spAbbr = sp.clean
-                    .replacingOccurrences(of: "control", with: "ctl")
-                    .replacingOccurrences(of: "config", with: "cfg")
-                    .replacingOccurrences(of: "library", with: "lib")
-                if spAbbr == tClean || (LocalCleanupPromptBuilder.phoneticKey(spAbbr) == tPK1 && tPK1.count >= 3) {
-                    bestScore = 78
-                    reason = "abbr_exact"
+                let targetHasAbbr = tClean.contains("ctl") || tClean.contains("cfg") || tClean.contains("lib")
+                if !useG2P || targetHasAbbr {
+                    let spToks = splitAlnumTokens(LocalCleanupPromptBuilder.foldASCII(sp.raw))
+                    let mappedToks = spToks.map { tok -> String in
+                        if tok == "control" || (useG2P && (tok == "cuddle" || tok == "cuttle")) {
+                            return "ctl"
+                        }
+                        if tok == "config" { return "cfg" }
+                        if tok == "library" { return "lib" }
+                        return tok
+                    }
+                    let spAbbr = mappedToks.joined()
+                    if spAbbr != sp.clean,
+                       spAbbr == tClean || (LocalCleanupPromptBuilder.phoneticKey(spAbbr) == tPK1 && tPK1.count >= 3) {
+                        bestScore = 78
+                        reason = "abbr_exact"
+                    }
                 }
             }
 
-            // 4c. Tight weighted G2P phoneme near-match (e.g. single voicing/vowel shift: Fusus <-> Fuses).
-            if useG2P && bestScore < 76 && min(tPhonemes.count, sp.phonemes.count) >= 3 && (nSpWords == 1 || nTermWords > 1) {
+            // 4c. Tight weighted G2P phoneme near-match (e.g. single voicing/vowel shift: Fusus <-> Fuses,
+            // or multi-syllable OOV splits like "za relto" -> "Xarelto").
+            let allowMultiWordOOVNear = nSpWords <= 3 && nTermWords == 1
+                && tPhonemes.count >= 5 && sp.phonemes.count >= 5
+                && tPhonemes.first == sp.phonemes.first
+                && abs(tClean.count - sp.clean.count) <= 3
+                && LocalCleanupPhonetics.shared.lookupWord(tClean) == nil
+            if useG2P && bestScore < 76 && min(tPhonemes.count, sp.phonemes.count) >= 3
+                && (nSpWords == 1 || nTermWords > 1 || allowMultiWordOOVNear) {
                 let phDist = LocalCleanupPhonetics.scaledPhonemeDistance(tPhonemes, sp.phonemes, maxScaledDistance: 2)
                 if phDist == 1 {
                     bestScore = 76
@@ -1759,10 +2081,12 @@ public enum LocalCleanupSpanRetriever {
 
             // 5. Bounded fuzzy phonetic + char distance (strictly requires len(pk) >= 3 on both sides).
             // When the user supplied explicit pronunciation aliases in G2P mode (e.g. Siobhan -> "Shavonne"),
-            // skip weak raw-spelling consonant-skeleton fuzz so silent-letter spellings don't hijack
-            // unrelated words like "Sloan" (which sounds nothing like "Shavonne").
+            // suppress weak raw-spelling fuzz against ordinary lexicon words (e.g. "Sloan"), while still
+            // permitting tight first-sound OOV near-misses (e.g. "Newyen" -> "Nguyen").
             let allowWeakRawSpellingFuzzy = !(useG2P && !hintData.isEmpty)
-            if allowWeakRawSpellingFuzzy && bestScore < 68 && sp.clean.count >= 3 && tClean.count >= 3 {
+            let allowOOVTightFuzzyWithHint = useG2P && !hintData.isEmpty && nSpWords == 1
+                && LocalCleanupPhonetics.shared.lookupWord(sp.clean) == nil
+            if (allowWeakRawSpellingFuzzy || allowOOVTightFuzzyWithHint) && bestScore < 68 && sp.clean.count >= 3 && tClean.count >= 3 {
                 let lenGap = abs(tClean.count - sp.clean.count)
                 let maxLenGap = max(3, tClean.count / 2 + 1)
                 if lenGap <= maxLenGap {
@@ -1775,7 +2099,12 @@ public enum LocalCleanupSpanRetriever {
                     let firstMatch = (!tPK1.isEmpty && !sp.pk1.isEmpty && tPK1.first == sp.pk1.first)
                         || (!tPK2.isEmpty && !sp.pk2.isEmpty && tPK2.first == sp.pk2.first)
                     let maxCDist = max(3, (max(tClean.count, sp.clean.count) + 1) / 2)
-                    if dPK == 1 && cDist <= maxCDist {
+                    if allowOOVTightFuzzyWithHint && !allowWeakRawSpellingFuzzy {
+                        if firstMatch && dPK <= 1 && cDist <= 2 && 68 > bestScore {
+                            bestScore = 68
+                            reason = "phonetic_d1"
+                        }
+                    } else if dPK == 1 && cDist <= maxCDist {
                         let sc = firstMatch ? 68 : 56
                         if sc > bestScore {
                             bestScore = sc
@@ -2018,31 +2347,47 @@ public enum LocalCleanupSpanRetriever {
             guard sepLoc > 0 else { continue }
 
             let rawLocal = nsRaw.substring(to: sepLoc)
-            // Take the token immediately preceding `@` / ` at ` so leading non-stopword prose
-            // (e.g. "ask astridwebby at iCloud.com") does not block glued local-part decomposition.
+            // Take the mailbox local-part token preceding `@` / ` at `, stepping before spoken
+            // ` plus <tag>` or literal `+tag` so plus-addressed aliases (e.g. "rozlinpark plus
+            // events at red pine dot dev") still decompose their glued base name.
             let localParts = rawLocal.split(whereSeparator: \.isWhitespace)
-            guard let lastLocalSlice = localParts.last else { continue }
-            let trimmedLocal = String(lastLocalSlice)
+            guard !localParts.isEmpty else { continue }
+            let targetSlice: Substring
+            if let plusWordIdx = localParts.lastIndex(where: { $0.lowercased() == "plus" }),
+               plusWordIdx > 0,
+               plusWordIdx < localParts.count - 1,
+               (localParts.count - 1 - plusWordIdx) <= 2,
+               !localParts[(plusWordIdx + 1)...].contains(where: { emailLeadStopwords.contains($0.lowercased()) }) {
+                targetSlice = localParts[plusWordIdx - 1]
+            } else {
+                targetSlice = localParts.last!
+            }
+            let trimmedSlice: Substring
+            if let plusCharIdx = targetSlice.firstIndex(of: "+") {
+                trimmedSlice = targetSlice[..<plusCharIdx]
+            } else {
+                trimmedSlice = targetSlice
+            }
+            let trimmedLocal = String(trimmedSlice)
             // Only decompose a single glued pure ASCII alphabetic token (separator-delimited
             // local-parts already produce individual word spans for normal retrieval).
-            guard trimmedLocal.count >= 6, trimmedLocal.count <= 36, isASCIIAlpha(trimmedLocal) else {
+            // Allow 5-char tokens strictly for single-letter initial + 4-letter surname (`jreed`).
+            guard trimmedLocal.count >= 5, trimmedLocal.count <= 36, isASCIIAlpha(trimmedLocal) else {
                 continue
             }
             let localLower = trimmedLocal.lowercased()
             if vocabExactClean.contains(localLower) {
                 continue
             }
-            // Never split genuine single English dictionary words (e.g. "webmaster", "marketing").
-            if useG2P && LocalCleanupPhonetics.shared.lookupWord(localLower) != nil {
-                continue
-            }
+            // Remember whether `localLower` is a known English lexicon word (e.g. "webmaster",
+            // "marketing", or surname "rayburn"): Priority 1 never splits known words, while
+            // Priority 2 still fires when BOTH halves strongly match distinct dictionary entries
+            // (e.g. `Rae` + `Byrne` -> `raebyrne`).
+            let isKnownLexiconWord = useG2P && LocalCleanupPhonetics.shared.lookupWord(localLower) != nil
 
-            // Compute exact UTF-16 range of the glued local-part inside `transcript`.
-            let localSubRange = nsRaw.range(
-                of: trimmedLocal,
-                options: [.backwards],
-                range: NSRange(location: 0, length: sepLoc)
-            )
+            // Compute exact UTF-16 range directly from `trimmedSlice` inside `rawLocal` so `+tag`
+            // suffixes that echo the base local-part (e.g. `rayburn+rayburn2`) never skew the span.
+            let localSubRange = NSRange(trimmedSlice.startIndex..<trimmedSlice.endIndex, in: rawLocal)
             guard localSubRange.location != NSNotFound else { continue }
             let locStart = spStart + localSubRange.location
             let locEnd = locStart + localSubRange.length
@@ -2071,10 +2416,10 @@ public enum LocalCleanupSpanRetriever {
 
                 // Priority 2: Both halves match distinct dictionary terms (e.g. "astrid" + "webby" -> "astridwehbe").
                 if left.count >= 3 && right.count >= 3 {
-                    if let mL = matchSegment(left, allowExact: true, allowPhoneticD1: true),
-                       let mR = matchSegment(right, allowExact: true, allowPhoneticD1: true),
+                    if let mL = matchSegment(left, allowExact: true, allowPhoneticD1: !isKnownLexiconWord),
+                       let mR = matchSegment(right, allowExact: true, allowPhoneticD1: !isKnownLexiconWord),
                        mL.term.tClean != mR.term.tClean,
-                       max(mL.score, mR.score) >= 85 {
+                       (isKnownLexiconWord ? (min(mL.score, mR.score) >= 88) : (max(mL.score, mR.score) >= 85)) {
                         if mL.ambiguous || mR.ambiguous {
                             sawAmbiguityP2 = true
                         } else if mL.term.tClean != left || mR.term.tClean != right {
@@ -2089,13 +2434,17 @@ public enum LocalCleanupSpanRetriever {
                     }
                 }
 
+                guard !isKnownLexiconWord else { continue }
+
                 // Priority 1: Single-letter initial or real English word + strongly matched >=4-char dictionary term
-                // (e.g. "johnwebby" -> "johnwehbe", "jwebby" -> "jwehbe").
+                // (e.g. "johnwebby" -> "johnwehbe", "jwebby" -> "jwehbe", "jreed" -> "jreid").
                 let leftIsWordAnchor = left.count == 1
                     || (left.count >= 3 && useG2P && LocalCleanupPhonetics.shared.lookupWord(left) != nil)
+                let minP1Score = trimmedLocal.count == 5 ? 88 : 0
                 if leftIsWordAnchor && right.count >= 4,
                    let mR = matchSegment(right, allowExact: false),
-                   mR.term.tClean.count >= 4 {
+                   mR.term.tClean.count >= 4,
+                   mR.score >= minP1Score {
                     if mR.ambiguous {
                         sawAmbiguityP1 = true
                     } else {
@@ -2109,7 +2458,7 @@ public enum LocalCleanupSpanRetriever {
                 }
 
                 let rightIsWordAnchor = right.count >= 3 && useG2P && LocalCleanupPhonetics.shared.lookupWord(right) != nil
-                if rightIsWordAnchor && left.count >= 4,
+                if trimmedLocal.count >= 6 && rightIsWordAnchor && left.count >= 4,
                    let mL = matchSegment(left, allowExact: false),
                    mL.term.tClean.count >= 4 {
                     if mL.ambiguous {
@@ -2263,8 +2612,10 @@ public enum LocalCleanupSpanRetriever {
         }
         guard !spans.isEmpty else { return nil }
 
-        let tClean = cleanAlnum(stripURLSchemeAndWWW(term))
-        let tHostPart = stripURLSchemeAndWWW(term).split(separator: "/").first.map(String.init) ?? stripURLSchemeAndWWW(term)
+        let tStripped = stripURLSchemeAndWWW(term)
+        let tClean = cleanAlnum(tStripped)
+        let tHostPart = tStripped.split(separator: "/").first.map(String.init) ?? tStripped
+        let tPathPart = tStripped.firstIndex(of: "/").map { String(tStripped[$0...]).lowercased() } ?? ""
         let tHostBase = tHostPart.split(separator: ".").dropLast().joined(separator: "")
         let tHostPK1 = LocalCleanupPromptBuilder.phoneticKey(tHostBase)
         let tHostPK2 = secondaryPhoneticKey(tHostBase)
@@ -2280,7 +2631,15 @@ public enum LocalCleanupSpanRetriever {
             let strippedSp = stripURLSchemeAndWWW(normalized)
             let spClean = cleanAlnum(strippedSp)
             let spHostPart = strippedSp.split(separator: "/").first.map(String.init) ?? strippedSp
+            let spPathPart = strippedSp.firstIndex(of: "/").map { String(strippedSp[$0...]).lowercased() } ?? ""
             let spHostBase = cleanAlnum(spHostPart.split(separator: ".").dropLast().joined(separator: ""))
+
+            // Never rewrite a verbatim literal URL route on the exact same host to a different route
+            // (e.g. literal `orbit.dev/guide` must not be matched to saved `orbit.dev/guides`).
+            if rawSp.contains("/") && !tPathPart.isEmpty && !spPathPart.isEmpty
+                && spHostBase == cleanAlnum(tHostBase) && spPathPart != tPathPart {
+                continue
+            }
 
             var score = 0
             if spClean == tClean {
@@ -2333,7 +2692,7 @@ public enum LocalCleanupSpanRetriever {
         return false
     }
 
-    private static func protectedEmailAndURLRanges(in text: String) -> [NSRange] {
+    internal static func protectedEmailAndURLRanges(in text: String) -> [NSRange] {
         let ns = text as NSString
         let full = NSRange(location: 0, length: ns.length)
         var ranges: [NSRange] = []
@@ -2341,6 +2700,9 @@ public enum LocalCleanupSpanRetriever {
             ranges.append(m.range)
         }
         for m in snapURLRegex.matches(in: text, range: full) {
+            ranges.append(m.range)
+        }
+        for m in snapHandleRegex.matches(in: text, range: full) {
             ranges.append(m.range)
         }
         return ranges

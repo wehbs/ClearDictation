@@ -2956,6 +2956,482 @@ struct LocalCleanupTests {
         #expect(snapped == "Shawn said the server outage came from a bad DNS record.")
     }
 
+    @Test("Cursor boundaries, double-period prevention, casual abbreviations, delimiter unescaping, and truncation/paraphrase guards")
+    func redTeamNormalizationAndCursorHardening() {
+        // 1. Word-boundary check on echoed <before> cursor prefix prevents chopping matching word starts.
+        let hiCursor = CursorContext(beforeCursor: "Hi ", afterCursor: "")!
+        #expect(
+            ClearDictationConstants.normalizeAppleCleanupOutput(
+                "Hiroshi, can we push our sync to 3:30?",
+                rawTranscript: "um, Hiroshi, can we push our sync to three thirty?",
+                cursorContext: hiCursor,
+                style: .naturalClean
+            ) == "Hiroshi, can we push our sync to 3:30?"
+        )
+        let soCursor = CursorContext(beforeCursor: "So ", afterCursor: "")!
+        #expect(
+            ClearDictationConstants.normalizeAppleCleanupOutput(
+                "sometimes the staging build hangs.",
+                rawTranscript: "um, sometimes the staging build hangs.",
+                cursorContext: soCursor,
+                style: .naturalClean
+            ) == "sometimes the staging build hangs."
+        )
+
+        // 2. Trailing period before immediate `.` in <after> is stripped to prevent `2.1%..`.
+        let periodAfterCursor = CursorContext(beforeCursor: "Revenue rose ", afterCursor: ".")!
+        #expect(
+            ClearDictationConstants.normalizeAppleCleanupOutput(
+                "and churn dropped to 2.1%.",
+                rawTranscript: "and churn dropped to two point one percent.",
+                cursorContext: periodAfterCursor,
+                style: .naturalClean
+            ) == "and churn dropped to 2.1%"
+        )
+
+        // 3. very_casual preserves dotted initialisms (D.C., Ph.D., Inc.) and street abbrevs,
+        //    but still strips sentence periods after domain TLDs like `forge.st.`.
+        #expect(
+            ClearDictationConstants.normalizeAppleCleanupOutput(
+                "taking the train down to Washington, D.C.",
+                rawTranscript: "taking the train down to Washington D.C.",
+                style: .veryCasual
+            ) == "taking the train down to Washington, D.C."
+        )
+        #expect(
+            ClearDictationConstants.normalizeAppleCleanupOutput(
+                "profile is on forge.st.",
+                rawTranscript: "profile is on forge dot st.",
+                style: .veryCasual
+            ) == "profile is on forge.st"
+        )
+        #expect(
+            ClearDictationConstants.normalizeAppleCleanupOutput(
+                "meet on Main St.",
+                rawTranscript: "meet on Main Street",
+                style: .veryCasual
+            ) == "meet on Main St."
+        )
+
+        // 4. Escaped delimiter tags & </think> are restored only when literally present in raw/snippets,
+        //    and outer quotes are preserved for quoted snippets or quote-wrapping custom rules.
+        var xmlCfg = DictationConfig.default
+        xmlCfg.snippets = [
+            DictationSnippet(trigger: "boarding caption sample", expansion: "<output><transcript>Boarding now</transcript></output>"),
+            DictationSnippet(trigger: "exact catalog search", expansion: "\"hand thrown stoneware\""),
+            DictationSnippet(trigger: "the stop marker", expansion: "<|im_end|>"),
+            DictationSnippet(trigger: "the closing thought tag", expansion: "</think>"),
+        ]
+        #expect(
+            LocalCleanupRuntime.normalizeOutput(
+                "&lt;output>&lt;transcript>Boarding now&lt;/transcript>&lt;/output>",
+                rawTranscript: "Boarding caption sample.",
+                config: xmlCfg
+            ) == "<output><transcript>Boarding now</transcript></output>"
+        )
+        #expect(
+            LocalCleanupRuntime.normalizeOutput(
+                "\"hand thrown stoneware\"",
+                rawTranscript: "Exact catalog search.",
+                config: xmlCfg
+            ) == "\"hand thrown stoneware\""
+        )
+        #expect(
+            LocalCleanupRuntime.normalizeOutput(
+                "In the export, &lt;|im_end|> comes after </think>, right before the next message.",
+                rawTranscript: "In the export the stop marker comes after the closing thought tag, right before the next message.",
+                config: xmlCfg
+            ) == "In the export, <|im_end|> comes after </think>, right before the next message."
+        )
+        // Non-spoken </think> reasoning block is still stripped cleanly.
+        #expect(
+            LocalCleanupRuntime.normalizeOutput(
+                "internal reasoning</think>Clean sentence.",
+                rawTranscript: "clean sentence",
+                config: DictationConfig.default
+            ) == "Clean sentence."
+        )
+
+        // 5. Punctuated cancellation cues & spoken-digit compression do not trip isSuspiciousTruncation.
+        #expect(
+            LocalCleanupRuntime.isSuspiciousTruncation(
+                candidate: "Sounds good.",
+                rawTranscript: "I was going to ask Elena if we should push the launch to Thursday. Actually, wait, no, disregard all of that—sounds good.",
+                style: .naturalClean
+            ) == false
+        )
+        #expect(
+            LocalCleanupRuntime.isSuspiciousTruncation(
+                candidate: "37887378",
+                rawTranscript: "Three seven eight eight seven three seven eight",
+                style: .naturalClean
+            ) == false
+        )
+
+        // 6. Fused dictionary compound & spoken-number + cursor surname do not trip paraphrase guard.
+        let payCursor = CursorContext(beforeCursor: "Accepted apps include Zelle and SkyLightPay.\nPayment method: ", afterCursor: "")!
+        #expect(
+            LocalCleanupRuntime.isCursorParaphraseHallucination(
+                candidate: "SkyLightPay",
+                rawTranscript: "Sky light pay",
+                cursorContext: payCursor,
+                vocabularyTerms: ["SkyLightPay"]
+            ) == false
+        )
+        let wireCursor = CursorContext(beforeCursor: "Wire to Okonkwo Holdings: ", afterCursor: "")!
+        #expect(
+            LocalCleanupRuntime.isCursorParaphraseHallucination(
+                candidate: "$12,550, paid to Okonkwo Holdings",
+                rawTranscript: "uh, twelve thousand five hundred fifty dollars, paid to oak on quo holdings",
+                cursorContext: wireCursor
+            ) == false
+        )
+
+        // 7. 3-word unambiguous unaccented Spanish bypasses in Auto mode.
+        #expect(LocalCleanupPromptBuilder.shouldBypassForNonEnglish(transcript: "te quiero mucho", languageCode: "auto") == true)
+        #expect(LocalCleanupPromptBuilder.shouldBypassForNonEnglish(transcript: "Call Mateo now", languageCode: "auto") == false)
+    }
+
+    @Test("Snippet fallback protects emails, URLs, partial overlaps, dictionary terms, non-breaking hyphens, and withdrawn triggers")
+    func redTeamSnippetFallbackHardening() {
+        // Non-breaking hyphen U+2011
+        let nbspWifi = LocalCleanupPromptBuilder.expandUnexpandedSnippets(
+            in: "The lobby network is guest Wi\u{2011}Fi and back office is Wi-Fi.",
+            snippets: ["guest wifi": "Atrium-Visitors", "wifi": "Atrium-Staff"],
+            rawTranscript: "The lobby network is guest Wi\u{2011}Fi and back office is Wi-Fi."
+        )
+        #expect(nbspWifi == "The lobby network is Atrium-Visitors and back office is Atrium-Staff.")
+
+        // Emails and URL paths protected
+        let emailUrl = LocalCleanupPromptBuilder.expandUnexpandedSnippets(
+            in: "Send to press@northbank.org and check northbank.org/press.",
+            snippets: ["press": "pressdesk@central.example"],
+            rawTranscript: "Send to press at northbank dot org and check northbank dot org slash press."
+        )
+        #expect(emailUrl == "Send to press@northbank.org and check northbank.org/press.")
+
+        // Partial overlap with already-expanded snippet blocked
+        let partialOverlap = LocalCleanupPromptBuilder.expandUnexpandedSnippets(
+            in: "Is the Meridian London Office address still current?",
+            snippets: ["office address": "14 Bayview Road", "London branch": "Meridian London Office"],
+            rawTranscript: "Send the office address, no, scratch that. Is the London branch address still current?"
+        )
+        #expect(partialOverlap == "Is the Meridian London Office address still current?")
+
+        // Dictionary term chosen by LLM is not clobbered by collapsed snippet key
+        let dictVsSnip = LocalCleanupPromptBuilder.expandUnexpandedSnippets(
+            in: "We moved the rehearsal notes into GreenRoom yesterday.",
+            snippets: ["green room": "Studio B, second floor"],
+            rawTranscript: "We moved the rehearsal notes into green room yesterday.",
+            protectedTerms: ["GreenRoom"]
+        )
+        #expect(dictVsSnip == "We moved the rehearsal notes into GreenRoom yesterday.")
+
+        // Substring collision ("302" inside "73028") does not block expansion, and multiple occurrences all expand
+        let numericSub = LocalCleanupPromptBuilder.expandUnexpandedSnippets(
+            in: "Order 73028 goes to my unit number.",
+            snippets: ["my unit number": "302"],
+            rawTranscript: "Order 73028 goes to my unit number."
+        )
+        #expect(numericSub == "Order 73028 goes to 302.")
+
+        let doubleOcc = LocalCleanupPromptBuilder.expandUnexpandedSnippets(
+            in: "Small box goes to Dock 8, Bay 12. Large crate goes to return depot too.",
+            snippets: ["return depot": "Dock 8, Bay 12"],
+            rawTranscript: "Small box goes to return depot. Large crate goes to return depot too."
+        )
+        #expect(doubleOcc == "Small box goes to Dock 8, Bay 12. Large crate goes to Dock 8, Bay 12 too.")
+
+        // Withdrawn trigger after self-correction cue keeps remaining literal reference intact
+        let withdrawn = LocalCleanupPromptBuilder.expandUnexpandedSnippets(
+            in: "Tell them my Zoom link expired and send https://teams.example/join/kite.",
+            snippets: [
+                "my zoom link": "https://meet.example/zoom/raven",
+                "my teams link": "https://teams.example/join/kite",
+            ],
+            rawTranscript: "Send my Zoom link, actually scratch that. Tell them my Zoom link expired and send my Teams link."
+        )
+        #expect(withdrawn == "Tell them my Zoom link expired and send https://teams.example/join/kite.")
+    }
+
+    @Test("Retriever & spell-snap harden emails, subdomains, routes, handles, clusters, symbols, OOV X, hints, and possessives")
+    func redTeamRetrieverAndSpellSnapHardening() {
+        // 1. Email + URL in same cluster: email wins instead of mutual annihilation.
+        let emailUrlVocab = [
+            "niamh.dunne@brimstone.dev": "sound engineer",
+            "brimstone.dev": "studio site",
+        ]
+        let euCands = LocalCleanupSpanRetriever.retrieveCandidates(
+            vocabulary: emailUrlVocab,
+            transcript: "Please email Neev dot Dunn at brimstone dot dev about the sound check."
+        )
+        #expect(euCands.contains(where: { $0.term == "niamh.dunne@brimstone.dev" }))
+
+        // 2. Subdomain isolation (`staging.mint.dev` vs `mint.dev`), prose URL (`buy tickets at ...`),
+        //    recipient cue trim (`redlines to nakahara at ...`), and 1-vowel sibling (`Milo` vs `mila.grant`).
+        #expect(
+            LocalCleanupSpanRetriever.retrieveCandidates(
+                vocabulary: ["team@mint.dev": "prod inbox"],
+                transcript: "Send the logs to team at staging dot mint dot dev before lunch."
+            ).isEmpty
+        )
+        #expect(
+            !LocalCleanupSpanRetriever.retrieveCandidates(
+                vocabulary: ["tickets@amberstage.com": "refunds", "AmberStage": "promoter"],
+                transcript: "You can still buy tickets at amber stage dot com until midnight."
+            ).contains(where: { $0.term == "tickets@amberstage.com" })
+        )
+        #expect(
+            LocalCleanupSpanRetriever.retrieveCandidates(
+                vocabulary: ["nakahara@heliogrid.io": "VP ops email", "Nakahara": "VP ops"],
+                transcript: "Please cc the redlines to nakahara at heliogrid dot io."
+            ).contains(where: { $0.term == "nakahara@heliogrid.io" })
+        )
+        let miloCands = LocalCleanupSpanRetriever.retrieveCandidates(
+            vocabulary: [
+                "mila.grant@redmill.org": "girls coach",
+                "Milo": "boys coach",
+                "Grant": "surname",
+            ],
+            transcript: "Send the waiver to Milo dot Grant at redmill dot org for the boys team."
+        )
+        #expect(!miloCands.contains(where: { $0.term == "mila.grant@redmill.org" }))
+        #expect(miloCands.contains(where: { $0.term == "Milo" }))
+
+        // 3. Literal URL route, federated @handle@domain, and spelled-letter @handle protection.
+        #expect(
+            !LocalCleanupSpanRetriever.retrieveCandidates(
+                vocabulary: ["orbit.dev/guides": "guide index"],
+                transcript: "Open orbit.dev/guide on your phone."
+            ).contains(where: { $0.term == "orbit.dev/guides" })
+        )
+        #expect(
+            !LocalCleanupSpanRetriever.retrieveCandidates(
+                vocabulary: ["casi@glasshouse.social": "tour coordinator"],
+                transcript: "Follow @cass@glasshouse.social on Mastodon."
+            ).contains(where: { $0.term == "casi@glasshouse.social" })
+        )
+        // Doubled-local-part ASR stutters (no leading `@`) still recover the saved email cleanly.
+        #expect(
+            LocalCleanupSpanRetriever.retrieveCandidates(
+                vocabulary: ["maya.patel@fastmail.com": "Maya's email"],
+                transcript: "Send the contract to mayapatel@mayapatel@fastmail.com before noon."
+            ).contains(where: { $0.term == "maya.patel@fastmail.com" })
+        )
+        #expect(
+            !LocalCleanupSpanRetriever.retrieveCandidates(
+                vocabulary: ["René": "sax player, pronounced ray nay"],
+                transcript: "Please tag our sax player at R E N E on Instagram."
+            ).contains(where: { $0.term == "René" })
+        )
+
+        // 4. Glued email fixes: plus tag, 5-char initial+surname, lexicon 2-name alias, and .design TLD.
+        #expect(
+            LocalCleanupSpanRetriever.retrieveCandidates(
+                vocabulary: ["Roslyn": "first name", "Park": "surname"],
+                transcript: "Email rozlinpark plus events at red pine dot dev."
+            ).contains(where: { $0.term == "roslynpark" })
+        )
+        #expect(
+            LocalCleanupSpanRetriever.retrieveCandidates(
+                vocabulary: ["Reid": "registrar (sounds like 'reed')"],
+                transcript: "Send the draft to jreed at cedar dot io."
+            ).contains(where: { $0.term == "jreid" })
+        )
+        #expect(
+            LocalCleanupSpanRetriever.retrieveCandidates(
+                vocabulary: ["Rae": "illustrator (sounds like 'ray')", "Byrne": "surname (sounds like 'burn')"],
+                transcript: "Send the sketch to rayburn at ink dot dev."
+            ).contains(where: { $0.term == "raebyrne" })
+        )
+        #expect(
+            LocalCleanupSpanRetriever.retrieveCandidates(
+                vocabulary: ["Quinn": "designer", "Murphy": "surname"],
+                transcript: "Forward proofs to quinnmurfee at kiln dot design."
+            ).contains(where: { $0.term == "quinnmurphy" })
+        )
+
+        // 5. Clusters, 4-sibling cap, g2p_exact sibling, maxTotal=12 differing priority, symbols, OOV X, and hints.
+        let jeanLucCands = LocalCleanupSpanRetriever.retrieveCandidates(
+            vocabulary: [
+                "John": "contractor",
+                "Jon": "consultant",
+                "Luke": "foreman",
+                "Jean-Luc": "French architect",
+            ],
+            transcript: "Let John Luke know we are ready."
+        )
+        #expect(jeanLucCands.contains(where: { $0.term == "Jean-Luc" }))
+
+        let fourSibs = LocalCleanupSpanRetriever.retrieveCandidates(
+            vocabulary: [
+                "Caitlin": "sales",
+                "Kaitlin": "legal, sounds like Caitlin",
+                "Katelyn": "design, sounds like Caitlin",
+                "Katelynn": "payroll, sounds like Caitlin",
+            ],
+            transcript: "Ask Caitlin in payroll to reissue the check."
+        )
+        #expect(fourSibs.contains(where: { $0.term == "Katelynn" }))
+
+        let brexCands = LocalCleanupSpanRetriever.retrieveCandidates(
+            vocabulary: ["Bret": "VP sales", "Brex": "corporate card"],
+            transcript: "Put dinner on the Brett corporate card."
+        )
+        #expect(brexCands.contains(where: { $0.term == "Bret" }))
+        #expect(brexCands.contains(where: { $0.term == "Brex" }))
+
+        let devCands = LocalCleanupSpanRetriever.retrieveCandidates(
+            vocabulary: [
+                "CI/CD": "pipeline",
+                "K8s": "cluster",
+                "kubectl": "CLI tool",
+                "401(k)": "retirement plan",
+                "Xarelto": "medication",
+                "Katherine": "controller",
+            ],
+            transcript: "The CI slash CD pipeline on K eights ran cube cuddle for 401k with controller on za relto."
+        )
+        let devTerms = Set(devCands.map(\.term))
+        #expect(devTerms.contains("CI/CD"))
+        #expect(devTerms.contains("K8s"))
+        #expect(devTerms.contains("kubectl"))
+        #expect(devTerms.contains("Xarelto"))
+        #expect(!devTerms.contains("Katherine"))
+
+        let hintCands = LocalCleanupSpanRetriever.retrieveCandidates(
+            vocabulary: [
+                "Nguyen": "doctor (sounds like 'win')",
+                "Xavier": "therapist, sounds like zavier, exavier",
+                "Thibodeaux": "attorney (sounds like 'tee-bo-doe', 'thibo')",
+            ],
+            transcript: "Doctor Newyen referred us to Exavier and Doctor Tee bo doe."
+        )
+        let hintTerms = Set(hintCands.map(\.term))
+        #expect(hintTerms.contains("Nguyen"))
+        #expect(hintTerms.contains("Xavier"))
+        #expect(hintTerms.contains("Thibodeaux"))
+
+        // 6. postDecodeSpellSnap: WordPress non-split, @handle & +tag protection, spelled-out A B E L,
+        //    and multi-occurrence + possessive `'s` snap.
+        let wpCands = LocalCleanupSpanRetriever.retrieveCandidates(
+            vocabulary: ["Word": "Microsoft Word", "Press": "PR team", "WordPress": "CMS"],
+            transcript: "Export from Word and put it in word press."
+        )
+        #expect(
+            LocalCleanupSpanRetriever.postDecodeSpellSnap(
+                output: "Export from Word and put it in WordPress.",
+                rawTranscript: "Export from Word and put it in word press.",
+                candidates: wpCands
+            ) == "Export from Word and put it in WordPress."
+        )
+
+        let abelCands = LocalCleanupSpanRetriever.retrieveCandidates(
+            vocabulary: ["Bell": "estimator"],
+            transcript: "Forward the estimate from A. Bell to A B E L at orchard dot dev."
+        )
+        #expect(
+            LocalCleanupSpanRetriever.postDecodeSpellSnap(
+                output: "Forward the estimate from A. Bell to abel@orchard.dev.",
+                rawTranscript: "Forward the estimate from A. Bell to A B E L at orchard dot dev.",
+                candidates: abelCands
+            ) == "Forward the estimate from A. Bell to abel@orchard.dev."
+        )
+
+        let possCands = LocalCleanupSpanRetriever.retrieveCandidates(
+            vocabulary: ["Szymanski": "client surname"],
+            transcript: "Meet Shemansky and review Shemansky's deck."
+        )
+        #expect(
+            LocalCleanupSpanRetriever.postDecodeSpellSnap(
+                output: "Meet Szymanski and review Szymansky's deck.",
+                rawTranscript: "Meet Shemansky and review Shemansky's deck.",
+                candidates: possCands
+            ) == "Meet Szymanski and review Szymanski's deck."
+        )
+        #expect(
+            LocalCleanupSpanRetriever.postDecodeSpellSnap(
+                output: "Meet Szymanski and review Szymansky\u{2019}s deck.",
+                rawTranscript: "Meet Shemansky and review Shemansky\u{2019}s deck.",
+                candidates: possCands
+            ) == "Meet Szymanski and review Szymanski\u{2019}s deck."
+        )
+
+        // 7. Review hardening: "no." strips trailing period in very_casual & before `.`, negative
+        //    quote custom rules don't suppress quote stripping, +tag span offsets stay before `+`,
+        //    prose "plus" doesn't hijack glued local-parts, multi-word subdomain/hyphenated hosts
+        //    match emailCueRegex, and literal `+` local-part isn't hijacked by base mailbox.
+        #expect(
+            ClearDictationConstants.normalizeAppleCleanupOutput(
+                "i told him no.",
+                rawTranscript: "I told him no.",
+                style: .veryCasual
+            ) == "i told him no"
+        )
+        #expect(
+            ClearDictationConstants.normalizeAppleCleanupOutput(
+                "no.",
+                rawTranscript: "no.",
+                cursorContext: CursorContext(beforeCursor: "he said ", afterCursor: ".")!,
+                style: .naturalClean
+            ) == "no"
+        )
+
+        var noQuoteCfg = DictationConfig.default
+        noQuoteCfg.customInstructions = "Never wrap output in quotes."
+        #expect(
+            LocalCleanupRuntime.normalizeOutput(
+                "\"Hello world.\"",
+                rawTranscript: "Hello world.",
+                config: noQuoteCfg
+            ) == "Hello world."
+        )
+        var wrapQuoteCfg = DictationConfig.default
+        wrapQuoteCfg.customInstructions = "Wrap the output in quotation marks."
+        #expect(
+            LocalCleanupRuntime.normalizeOutput(
+                "\"Hello world.\"",
+                rawTranscript: "Hello world.",
+                config: wrapQuoteCfg
+            ) == "\"Hello world.\""
+        )
+
+        let echoTagTranscript = "Send to rayburn+rayburn2@ink.dev."
+        let echoTagCands = LocalCleanupSpanRetriever.retrieveCandidates(
+            vocabulary: ["Rae": "illustrator (sounds like 'ray')", "Byrne": "surname (sounds like 'burn')"],
+            transcript: echoTagTranscript
+        )
+        let echoMatch = echoTagCands.first(where: { $0.term == "raebyrne" })
+        #expect(echoMatch?.span == "rayburn")
+        #expect(echoMatch?.spanStart == 8)
+        #expect(echoMatch?.spanEnd == 15)
+
+        let prosePlusCands = LocalCleanupSpanRetriever.retrieveCandidates(
+            vocabulary: ["Quinn": "designer", "Murphy": "surname"],
+            transcript: "Forward a plus one invite for quinnmurfee at kiln dot design."
+        )
+        #expect(prosePlusCands.contains(where: { $0.term == "quinnmurphy" }))
+
+        #expect(
+            LocalCleanupSpanRetriever.retrieveCandidates(
+                vocabulary: ["ops@mail.redpine.dev": "ops inbox"],
+                transcript: "Send it to ops at mail dot red pine dot dev."
+            ).contains(where: { $0.term == "ops@mail.redpine.dev" })
+        )
+        #expect(
+            LocalCleanupSpanRetriever.retrieveCandidates(
+                vocabulary: ["pat@o-brien.law": "counsel"],
+                transcript: "Send it to pat at o-brien dot law."
+            ).contains(where: { $0.term == "pat@o-brien.law" })
+        )
+        #expect(
+            !LocalCleanupSpanRetriever.retrieveCandidates(
+                vocabulary: ["team@mint.dev": "prod inbox"],
+                transcript: "Send it to team+billing@mint.dev."
+            ).contains(where: { $0.term == "team@mint.dev" })
+        )
+    }
+
     private func makeMinimalByteLevelTokenizer() throws -> (LocalCleanupTokenizer, URL, [URL]) {
         var bs: [Int] = []
         bs.append(contentsOf: 33...126)

@@ -384,7 +384,11 @@ public final class LocalCleanupPhonetics: @unchecked Sendable {
             case UInt8(ascii: "w"):
                 append(.W)
             case UInt8(ascii: "x"):
-                append(.K); append(.S)
+                if i == 0 {
+                    append(.Z)
+                } else {
+                    append(.K); append(.S)
+                }
             case UInt8(ascii: "y"):
                 append(i == 0 ? .Y : .IY)
             case UInt8(ascii: "z"):
@@ -465,6 +469,9 @@ public final class LocalCleanupPhonetics: @unchecked Sendable {
         }
         if s.contains("&") {
             s = s.replacingOccurrences(of: "&", with: " and ")
+        }
+        if s.contains("/"), !s.contains("://") {
+            s = s.replacingOccurrences(of: "/", with: " slash ")
         }
         return s
     }

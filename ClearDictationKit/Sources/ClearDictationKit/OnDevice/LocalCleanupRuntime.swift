@@ -80,8 +80,9 @@ public final class LocalCleanupRuntime: @unchecked Sendable {
         maxSeqLen: Int,
         extraSnippetTokens: Int = 0
     ) -> Int {
-        let scaled = (transcriptTokens * 6) / 5 + 24 + max(0, extraSnippetTokens)
-        let cap = max(160, (maxSeqLen * 45) / 100)
+        let extra = max(0, extraSnippetTokens)
+        let scaled = (transcriptTokens * 6) / 5 + 24 + extra
+        let cap = max(160, (maxSeqLen * 45) / 100 + min(extra, maxSeqLen / 4))
         return min(cap, max(48, scaled))
     }
 
@@ -612,17 +613,18 @@ public final class LocalCleanupRuntime: @unchecked Sendable {
         snippets: [String: String]
     ) -> Int {
         guard !snippets.isEmpty else { return 0 }
-        let folded = transcript.lowercased()
         var extra = 0
         for (rawTrigger, expansion) in snippets {
             let trig = rawTrigger.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !trig.isEmpty, folded.contains(trig.lowercased()) else { continue }
+            guard !trig.isEmpty else { continue }
+            let matchCount = LocalCleanupPromptBuilder.matchingSnippetRanges(trigger: trig, in: transcript).count
+            guard matchCount > 0 else { continue }
             let diff = tokenizer.encode(expansion).count - tokenizer.encode(trig).count
             if diff > 0 {
-                extra += diff
+                extra += diff * matchCount
             }
         }
-        return min(extra, 64)
+        return min(extra, max(64, architecture.maxSeqLen / 2))
     }
 
     private func cleanSingleChunk(
@@ -655,6 +657,7 @@ public final class LocalCleanupRuntime: @unchecked Sendable {
             try runAutoregressiveDecode(
                 promptIDs: promptIDs,
                 maxNewTokens: maxNewTokens,
+                rawTranscriptLower: rawTranscript.lowercased(),
                 onPartialText: onPartialText
             )
         }
@@ -676,7 +679,8 @@ public final class LocalCleanupRuntime: @unchecked Sendable {
             postProcessed = LocalCleanupPromptBuilder.expandUnexpandedSnippets(
                 in: spellSnapped,
                 snippets: effectiveSnippets,
-                rawTranscript: rawTranscript
+                rawTranscript: rawTranscript,
+                protectedTerms: Set(retrievedCandidates.map(\.term))
             )
         } else {
             postProcessed = spellSnapped
@@ -686,7 +690,8 @@ public final class LocalCleanupRuntime: @unchecked Sendable {
             postProcessed,
             rawTranscript: rawTranscript,
             config: config,
-            cursorContext: cursorContext
+            cursorContext: cursorContext,
+            retrievedTerms: retrievedCandidates.map(\.term)
         )
     }
 
@@ -784,6 +789,7 @@ public final class LocalCleanupRuntime: @unchecked Sendable {
     private func runAutoregressiveDecode(
         promptIDs: [Int32],
         maxNewTokens: Int,
+        rawTranscriptLower: String = "",
         onPartialText: (@Sendable (String) -> Void)?
     ) throws -> String {
         let arch = architecture
@@ -1208,9 +1214,24 @@ public final class LocalCleanupRuntime: @unchecked Sendable {
             }
 
             generated.append(Int32(nextToken))
-            if let trimCount = Self.detectNGramLoopTail(in: generated) {
-                generated.removeLast(trimCount)
-                break
+            if let loop = Self.detectNGramLoopTailDetails(in: generated) {
+                var shouldBreak = true
+                if !rawTranscriptLower.isEmpty {
+                    let unitTokens = Array(generated[(generated.count - loop.period)...])
+                    let unitText = tokenizer.decode(unitTokens, skipSpecialTokens: true)
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                        .lowercased()
+                    if unitText.count >= 2 {
+                        let rawRepeats = Self.countNonOverlappingOccurrences(of: unitText, in: rawTranscriptLower)
+                        if rawRepeats >= 3 && loop.repeatCount <= rawRepeats + 1 {
+                            shouldBreak = false
+                        }
+                    }
+                }
+                if shouldBreak {
+                    generated.removeLast(loop.trimCount)
+                    break
+                }
             }
 
             if let onPartialText, generated.count >= 4, generated.count % 4 == 0 {
@@ -1237,41 +1258,135 @@ public final class LocalCleanupRuntime: @unchecked Sendable {
 
     // MARK: - Output Normalization & Truncation Guard
 
-    /// Normalizes model output, strips any accidental thinking tags, applies shared cursor/style
-    /// normalization, and guards against rare catastrophic 1-word truncations.
+    /// Normalizes model output, strips any accidental thinking tags, restores any delimiter tags
+    /// that literally appeared in `rawTranscript` or matched snippet expansions, applies shared
+    /// cursor/style normalization, and guards against rare catastrophic truncations.
     public static func normalizeOutput(
         _ candidate: String,
         rawTranscript: String,
         config: DictationConfig,
-        cursorContext: CursorContext? = nil
+        cursorContext: CursorContext? = nil,
+        retrievedTerms: [String] = []
     ) -> String {
         var text = candidate.trimmingCharacters(in: .whitespacesAndNewlines)
-        if let closeThink = text.range(of: "</think>", options: [.caseInsensitive]) {
+        let effectiveSnippets = config.effectiveSnippets
+        let matchedSnippetExpansions: [String] = effectiveSnippets.compactMap { trigger, expansion in
+            let trimmedTrigger = trigger.trimmingCharacters(in: .whitespacesAndNewlines)
+            let trimmedExpansion = expansion.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmedTrigger.isEmpty, !trimmedExpansion.isEmpty else { return nil }
+            return LocalCleanupPromptBuilder.matchingSnippetRanges(trigger: trimmedTrigger, in: rawTranscript).isEmpty
+                ? nil
+                : trimmedExpansion
+        }
+        let literalSources = [rawTranscript] + matchedSnippetExpansions
+
+        let literalMentionsCloseThink = literalSources.contains {
+            $0.localizedCaseInsensitiveContains("</think>")
+        }
+        if !literalMentionsCloseThink,
+           let closeThink = text.range(of: "</think>", options: [.caseInsensitive]) {
             text = String(text[closeThink.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
         }
+
+        // Restore `&lt;...>` delimiter escapes ONLY for exact tags / `<|` control markers that
+        // literally appeared in `rawTranscript` or a matched snippet expansion.
+        if text.contains("&lt;") {
+            text = restoreLiteralEscapedDelimiters(in: text, literalSources: literalSources)
+        }
+
+        let preserveLiteralTags = literalSources.contains { source in
+            source.localizedCaseInsensitiveContains("<output>")
+                || source.localizedCaseInsensitiveContains("</output>")
+                || source.localizedCaseInsensitiveContains("<transcript>")
+                || source.localizedCaseInsensitiveContains("</transcript>")
+        }
+        let preserveOuterQuotes: Bool = {
+            if matchedSnippetExpansions.contains(where: { exp in
+                (exp.hasPrefix("\"") && exp.hasSuffix("\""))
+                    || (exp.hasPrefix("\u{201C}") && exp.hasSuffix("\u{201D}"))
+            }) {
+                return true
+            }
+            let customLower = config.customInstructions.lowercased()
+            let mentionsQuotes = customLower.contains("quote") || customLower.contains("quotation")
+            guard mentionsQuotes else { return false }
+            let forbidsQuotes = customLower.contains("no quote")
+                || customLower.contains("no quotation")
+                || customLower.contains("without quote")
+                || customLower.contains("without quotation")
+                || customLower.contains("never wrap")
+                || customLower.contains("never use quote")
+                || customLower.contains("never use quotation")
+                || customLower.contains("don't wrap")
+                || customLower.contains("don\u{2019}t wrap")
+                || customLower.contains("do not wrap")
+                || customLower.contains("don't use quote")
+                || customLower.contains("don\u{2019}t use quote")
+                || customLower.contains("do not use quote")
+                || customLower.contains("don't use quotation")
+                || customLower.contains("don\u{2019}t use quotation")
+                || customLower.contains("do not use quotation")
+                || customLower.contains("avoid quote")
+                || customLower.contains("avoid quotation")
+            return !forbidsQuotes
+        }()
+
         let normalized = ClearDictationConstants.normalizeAppleCleanupOutput(
             text,
             rawTranscript: rawTranscript,
             cursorContext: cursorContext,
-            style: config.style
+            style: config.style,
+            preserveLiteralTags: preserveLiteralTags,
+            preserveOuterQuotes: preserveOuterQuotes
         )
         if normalized.isEmpty {
             return rawTranscript.trimmingCharacters(in: .whitespacesAndNewlines)
         }
+        let vocabTerms = retrievedTerms.isEmpty ? Array(config.effectiveVocabulary.keys) : retrievedTerms
         if isSuspiciousTruncation(
             candidate: normalized,
             rawTranscript: rawTranscript,
             style: config.style,
-            snippets: config.effectiveSnippets
+            snippets: effectiveSnippets
         ) || isCursorParaphraseHallucination(
             candidate: normalized,
             rawTranscript: rawTranscript,
             cursorContext: cursorContext,
-            snippets: config.effectiveSnippets
+            snippets: effectiveSnippets,
+            vocabularyTerms: vocabTerms
         ) {
             return rawTranscript.trimmingCharacters(in: .whitespacesAndNewlines)
         }
         return normalized
+    }
+
+    private static func restoreLiteralEscapedDelimiters(
+        in text: String,
+        literalSources: [String]
+    ) -> String {
+        var result = text
+        if literalSources.contains(where: { $0.contains("<|") }) {
+            result = result.replacingOccurrences(of: "&lt;|", with: "<|")
+        }
+        for tag in LocalCleanupPromptBuilder.protectedTags {
+            let openLiteral = "<\(tag)>"
+            if literalSources.contains(where: { $0.localizedCaseInsensitiveContains(openLiteral) }) {
+                result = result.replacingOccurrences(
+                    of: "&lt;\(tag)>",
+                    with: openLiteral,
+                    options: [.caseInsensitive]
+                )
+            }
+            let closeLiteral = "</\(tag)>"
+            if literalSources.contains(where: { $0.localizedCaseInsensitiveContains(closeLiteral) }) {
+                result = result.replacingOccurrences(
+                    of: "&lt;/\(tag)>",
+                    with: closeLiteral,
+                    options: [.caseInsensitive]
+                )
+            }
+        }
+        return result
     }
 
     private static let cursorGuardStopwords: Set<String> = [
@@ -1282,6 +1397,45 @@ public final class LocalCleanupRuntime: @unchecked Sendable {
         "could", "should", "with", "from", "into", "out", "up", "down", "so", "just", "um", "uh",
         "like", "well", "not", "no", "yes",
     ]
+
+    private static let spokenNumberWords: Set<String> = [
+        "zero", "oh", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine",
+        "ten", "eleven", "twelve", "thirteen", "fourteen", "fifteen", "sixteen", "seventeen",
+        "eighteen", "nineteen", "twenty", "thirty", "forty", "fifty", "sixty", "seventy",
+        "eighty", "ninety", "hundred", "thousand", "million", "billion", "point", "dot",
+        "dollar", "dollars", "cent", "cents", "percent", "double", "triple",
+    ]
+
+    private static let singleWordCancellationCues: Set<String> = [
+        "scratch", "cancel", "delete", "forget", "nevermind", "actually", "wait", "no",
+        "drop", "skip", "nix", "instead", "disregard", "strike", "kill",
+    ]
+
+    internal static func containsCancellationCue(in text: String) -> Bool {
+        let folded = LocalCleanupPromptBuilder.foldASCII(text)
+        var words: [String] = []
+        var cur = ""
+        for byte in folded.utf8 {
+            if byte >= 97 && byte <= 122 {
+                cur.append(Character(UnicodeScalar(byte)))
+            } else if !cur.isEmpty {
+                words.append(cur)
+                cur.removeAll(keepingCapacity: true)
+            }
+        }
+        if !cur.isEmpty {
+            words.append(cur)
+        }
+        for i in words.indices {
+            if singleWordCancellationCues.contains(words[i]) {
+                return true
+            }
+            if i + 1 < words.count && words[i] == "never" && words[i + 1] == "mind" {
+                return true
+            }
+        }
+        return false
+    }
 
     private static func contentWords(in text: String) -> [String] {
         let folded = LocalCleanupPromptBuilder.foldASCII(text)
@@ -1307,24 +1461,30 @@ public final class LocalCleanupRuntime: @unchecked Sendable {
     /// instead of cleaning `<transcript>` (introducing content words from cursor context while
     /// retaining fewer than 25% of `rawTranscript`'s non-stopword content words).
     /// Normal cursor-inheritance spelling edits (e.g. inheriting `"AeroSync"` into
-    /// `"AeroSync cut sync latency in half."`) retain the utterance content and are never tripped.
+    /// `"AeroSync cut sync latency in half."`), fused compound dictionary hits (`"Sky light pay"` ->
+    /// `"SkyLightPay"`), and spoken-number-to-digit rewrites are never tripped.
     public static func isCursorParaphraseHallucination(
         candidate: String,
         rawTranscript: String,
         cursorContext: CursorContext?,
-        snippets: [String: String] = [:]
+        snippets: [String: String] = [:],
+        vocabularyTerms: [String] = []
     ) -> Bool {
         guard let cursorContext else { return false }
         let before = cursorContext.beforeCursor.trimmingCharacters(in: .whitespacesAndNewlines)
         let after = cursorContext.afterCursor.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !before.isEmpty || !after.isEmpty else { return false }
 
-        let rawContent = contentWords(in: rawTranscript)
+        let candTrimmed = candidate.trimmingCharacters(in: .whitespacesAndNewlines)
+        let candHasDigits = candTrimmed.contains(where: \.isNumber)
+        let rawContentAll = contentWords(in: rawTranscript)
+        let rawContent = candHasDigits
+            ? rawContentAll.filter { !spokenNumberWords.contains($0) }
+            : rawContentAll
         guard rawContent.count >= 2 else { return false }
         let candContent = contentWords(in: candidate)
         guard !candContent.isEmpty else { return false }
 
-        let candTrimmed = candidate.trimmingCharacters(in: .whitespacesAndNewlines)
         if !snippets.isEmpty,
            snippets.values.contains(where: {
                let exp = $0.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1347,6 +1507,29 @@ public final class LocalCleanupRuntime: @unchecked Sendable {
             return false
         }
 
+        // Check fused multi-word spans in rawTranscript (e.g. "Sky light pay" -> "SkyLightPay")
+        // and retrieved dictionary terms so compound spelling fixes count as retained content.
+        var fusedRawSpans = Set<String>()
+        if rawContent.count >= 2 {
+            for i in 0..<(rawContent.count - 1) {
+                fusedRawSpans.insert(rawContent[i] + rawContent[i + 1])
+                if i + 2 < rawContent.count {
+                    fusedRawSpans.insert(rawContent[i] + rawContent[i + 1] + rawContent[i + 2])
+                }
+            }
+        }
+        let vocabCleanSet = Set(vocabularyTerms.map { LocalCleanupSpanRetriever.cleanAlnum($0) }.filter { $0.count >= 3 })
+        if introducedFromCursor.allSatisfy({ fusedRawSpans.contains($0) || vocabCleanSet.contains($0) }) {
+            let fusedCoversRaw = rawContent.indices.contains { idx in
+                if idx + 1 < rawContent.count && candSet.contains(rawContent[idx] + rawContent[idx + 1]) { return true }
+                if idx + 2 < rawContent.count && candSet.contains(rawContent[idx] + rawContent[idx + 1] + rawContent[idx + 2]) { return true }
+                return false
+            }
+            if fusedCoversRaw {
+                return false
+            }
+        }
+
         let retainedCount = rawContent.filter { rawWord in
             if candSet.contains(rawWord) { return true }
             if rawWord.count >= 5 {
@@ -1360,7 +1543,8 @@ public final class LocalCleanupRuntime: @unchecked Sendable {
     }
 
     /// Catches extreme collapse (e.g. a 12-word sentence collapsing to a single acronym like "HIPAA")
-    /// when no self-correction cancellation cue, concise style, or snippet expansion explains it.
+    /// when no self-correction cancellation cue, concise style, spoken-digit compression, or snippet
+    /// expansion explains it.
     public static func isSuspiciousTruncation(
         candidate: String,
         rawTranscript: String,
@@ -1381,15 +1565,21 @@ public final class LocalCleanupRuntime: @unchecked Sendable {
             return false
         }
 
-        // If the raw transcript includes a spoken cancellation/self-correction cue, short output
-        // can legitimately result from cancelling most of the utterance.
-        let lowerRaw = " " + rawTrimmed.lowercased() + " "
-        let cancellationCues = [
-            " scratch ", " cancel ", " delete ", " forget ", " never mind", " nevermind",
-            " actually ", " wait ", " no ", " drop ", " skip ", " nix ", " instead",
-        ]
-        if cancellationCues.contains(where: { lowerRaw.contains($0) }) {
+        // If the raw transcript includes a spoken cancellation/self-correction cue (even followed by
+        // punctuation such as commas or em-dashes), short output can legitimately result from
+        // cancelling most of the utterance.
+        if containsCancellationCue(in: rawTrimmed) {
             return false
+        }
+
+        // Spoken digit/code sequences (e.g. "Three seven eight eight seven three seven eight" ->
+        // "37887378") legitimately compress by >5x in character count.
+        if candTrimmed.contains(where: \.isNumber) {
+            let cleanRawWords = rawWords.map { LocalCleanupSpanRetriever.cleanAlnum(String($0)) }.filter { !$0.isEmpty }
+            let numericCount = cleanRawWords.filter { spokenNumberWords.contains($0) || $0.allSatisfy(\.isNumber) }.count
+            if !cleanRawWords.isEmpty && numericCount * 2 >= cleanRawWords.count {
+                return false
+            }
         }
 
         // If a snippet expansion matches the output, do not treat it as truncation.
@@ -1871,25 +2061,45 @@ public final class LocalCleanupRuntime: @unchecked Sendable {
     }
 
     static func detectNGramLoopTail(in tokens: [Int32]) -> Int? {
+        detectNGramLoopTailDetails(in: tokens)?.trimCount
+    }
+
+    static func detectNGramLoopTailDetails(in tokens: [Int32]) -> (period: Int, repeatCount: Int, trimCount: Int)? {
         let count = tokens.count
         for period in 2...4 {
             let required = period * maxNGramRepeatCount
             guard count >= required else { continue }
-            let start = count - required
-            var allMatch = true
-            for rep in 1..<maxNGramRepeatCount {
-                let repStart = start + rep * period
-                for i in 0..<period where tokens[start + i] != tokens[repStart + i] {
-                    allMatch = false
+            let unitStart = count - period
+            var repeats = 1
+            while count - (repeats + 1) * period >= 0 {
+                let prevStart = count - (repeats + 1) * period
+                var match = true
+                for i in 0..<period where tokens[prevStart + i] != tokens[unitStart + i] {
+                    match = false
                     break
                 }
-                if !allMatch { break }
+                if match {
+                    repeats += 1
+                } else {
+                    break
+                }
             }
-            if allMatch {
-                return period * (maxNGramRepeatCount - 1)
+            if repeats >= maxNGramRepeatCount {
+                return (period, repeats, period * (repeats - 1))
             }
         }
         return nil
+    }
+
+    private static func countNonOverlappingOccurrences(of needle: String, in haystack: String) -> Int {
+        guard !needle.isEmpty else { return 0 }
+        var count = 0
+        var searchStart = haystack.startIndex
+        while let found = haystack.range(of: needle, range: searchStart..<haystack.endIndex) {
+            count += 1
+            searchStart = found.upperBound
+        }
+        return count
     }
 
     internal static func splitLongTranscript(
