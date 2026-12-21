@@ -2260,6 +2260,115 @@ struct KeyboardViewModelTests {
         #expect(counter.vm2Clears == 1)
     }
 
+    @Test("Delayed teardown owner epoch does not evict a newer controller's runtime, and verificationInconclusive keeps Retry + WAV available")
+    func delayedTeardownOwnershipAndInconclusiveRetryability() async throws {
+        let suite = "test.keyboard.ane.retry.\(UUID().uuidString)"
+        let store = DictationSettingsStore(suiteName: suite)
+        defer { UserDefaults.standard.removePersistentDomain(forName: suite) }
+
+        var cfg = DictationConfig.default
+        cfg.provider = .off
+        cfg.transcriptionEngine = .cohereNano
+        cfg.hapticsEnabled = false
+        cfg.saveHistory = false
+        cfg.autoStartOnOpen = false
+        store.saveConfig(cfg)
+
+        // 1. Coordinator-backed SharedCacheOwnership advances owner epoch on VC2 takeover so VC1's
+        // delayed teardown check sees a stale epoch and preserves VC2's runtime.
+        let coordinator = OnDeviceModelCoordinator()
+        let ownership = KeyboardViewModel.SharedCacheOwnership(coordinator: coordinator)
+        let vm1 = KeyboardViewModel(
+            settingsStore: store,
+            webCapture: MockAudioCapture(),
+            localTranscriber: { _, _ in "ok" },
+            privateCloudPrewarmer: { _ in },
+            privateCloudCacheClearer: {},
+            sharedCacheOwnership: ownership
+        )
+        let epoch1 = coordinator.currentOwnerEpoch()
+        #expect(coordinator.isCurrentOwnerEpoch(epoch1) == true)
+
+        vm1.teardown()
+        let vm2 = KeyboardViewModel(
+            settingsStore: store,
+            webCapture: MockAudioCapture(),
+            localTranscriber: { _, _ in "ok" },
+            privateCloudPrewarmer: { _ in },
+            privateCloudCacheClearer: {},
+            sharedCacheOwnership: ownership
+        )
+        let epoch2 = coordinator.currentOwnerEpoch()
+        #expect(epoch2 != epoch1)
+        #expect(coordinator.isCurrentOwnerEpoch(epoch1) == false)
+        #expect(coordinator.isCurrentOwnerEpoch(epoch2) == true)
+
+        // Reactivating epoch1 and spawning VC3 must allocate a strictly newer epoch3 != epoch2.
+        ownership.activeOwnerToken = epoch1
+        #expect(coordinator.isCurrentOwnerEpoch(epoch1) == true)
+        let vm3 = KeyboardViewModel(
+            settingsStore: store,
+            webCapture: MockAudioCapture(),
+            localTranscriber: { _, _ in "ok" },
+            privateCloudPrewarmer: { _ in },
+            privateCloudCacheClearer: {},
+            sharedCacheOwnership: ownership
+        )
+        let epoch3 = coordinator.currentOwnerEpoch()
+        #expect(epoch3 > epoch2)
+        #expect(epoch3 != epoch2)
+        #expect(coordinator.isCurrentOwnerEpoch(epoch2) == false)
+        #expect(coordinator.isCurrentOwnerEpoch(epoch3) == true)
+        vm2.teardown()
+        vm3.teardown()
+
+        // 2. CohereNanoRuntimeError.verificationInconclusive & .loadFailed keep Retry + captured WAV available,
+        // whereas affirmative .neuralEngineUnavailable does not offer Retry.
+        let capture = MockAudioCapture()
+        let proxy = MockTextProxy()
+        final class ErrorBox: @unchecked Sendable {
+            var nextError: Error = CohereNanoRuntimeError.verificationInconclusive
+        }
+        let errorBox = ErrorBox()
+        let vm = KeyboardViewModel(
+            settingsStore: store,
+            webCapture: capture,
+            localTranscriber: { _, _ in
+                throw errorBox.nextError
+            },
+            retryableAudioTTL: .seconds(30)
+        )
+        vm.bind(proxyProvider: { proxy }, advanceInputMode: {}, handleInputModeList: { _, _ in })
+        vm.handleAppear(hostView: UIView(), hasFullAccess: true, needsInputModeSwitchKey: false)
+
+        vm.beginHoldToTalk()
+        #expect(await waitUntil { vm.state.isActiveCapture && capture.startCalls == 1 })
+        vm.finishRecording()
+        #expect(await waitUntil {
+            if case .error = vm.state { return true }
+            return false
+        })
+        #expect(vm.canRetryLastCapture == true)
+
+        // Retry with generic .loadFailed also remains retryable.
+        errorBox.nextError = CohereNanoRuntimeError.loadFailed
+        vm.retryLastDictation()
+        #expect(await waitUntil {
+            if case .error(let msg) = vm.state, msg.contains("couldn't start") { return true }
+            return false
+        })
+        #expect(vm.canRetryLastCapture == true)
+
+        // Affirmative .neuralEngineUnavailable is non-retryable and discards WAV.
+        errorBox.nextError = CohereNanoRuntimeError.neuralEngineUnavailable
+        vm.retryLastDictation()
+        #expect(await waitUntil {
+            if case .error(let msg) = vm.state, msg.contains("Apple Neural Engine") { return true }
+            return false
+        })
+        #expect(vm.canRetryLastCapture == false)
+    }
+
     @Test("StreamingInsertionSession reconciles streamed unexpanded snippet trigger to expanded final text")
     func streamingReconciliationForPostDecodeSnippetExpansion() {
         // 1. Mid-sentence expansion with leading smart spacing reconciles minimally without leaving stale trigger text.

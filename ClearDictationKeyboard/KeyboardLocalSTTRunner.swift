@@ -20,11 +20,20 @@ final class KeyboardLocalSTTRunner {
 
     private static let logger = Logger(subsystem: "wehbellc.ClearDictation", category: "LocalSTT")
     static let reloadCooldownAfterMemoryWarning: TimeInterval = 20
+    static let reloadCooldownAfterInconclusive: TimeInterval = 15
     /// Minimum free headroom (`48 MB`: `24 MB` for deferred `WKWebView` boot + `24 MB` transcribe
     /// floor) required to retain a freshly compiled runtime in RAM if a memory warning fired mid-load.
     static let minimumRetainAfterWarningHeadroom: UInt64 =
         CohereNanoModelStore.minimumKeyboardAvailableMemory
         + CohereNanoModelStore.minimumKeyboardTranscribeHeadroom
+
+    private init() {
+        OnDeviceModelCoordinator.shared.registerEvictor(for: .cohereKeyboard) { [weak self] in
+            await MainActor.run {
+                self?.evictIfIdleForPeer() ?? false
+            }
+        }
+    }
 
     static func shouldSkipForMemoryWarningCooldown(
         lastMemoryWarningAt: Date?,
@@ -37,12 +46,82 @@ final class KeyboardLocalSTTRunner {
         return now.timeIntervalSince(warnedAt) < reloadCooldownAfterMemoryWarning
     }
 
-    static func canRetainRuntimeAfterMemoryWarning(
-        snapshot: CohereNanoModelStore.KeyboardMemorySnapshot
+    static func shouldSkipForInconclusiveCooldown(
+        lastInconclusiveAt: Date?,
+        now: Date = Date(),
+        isUserInitiated: Bool,
+        isColdCompile: Bool = false
     ) -> Bool {
-        guard !(snapshot.footprint == 0 && snapshot.available == 0) else { return true }
-        return snapshot.limit >= CohereNanoModelStore.minimumKeyboardProcessLimit
-            && snapshot.available >= minimumRetainAfterWarningHeadroom
+        guard !isUserInitiated, !isColdCompile, let failedAt = lastInconclusiveAt else {
+            return false
+        }
+        return now.timeIntervalSince(failedAt) < reloadCooldownAfterInconclusive
+    }
+
+    /// Skips warm speculative reloads when a peer model (Clear Local) is resident and headroom is
+    /// below the co-residency threshold (`72 MiB`), preventing post-dictation eviction/reload ping-pong.
+    /// Never blocks user-initiated recording/Retry or Twin Dials cold E5RT warmup.
+    nonisolated static func shouldSkipSpeculativeWarmLoadForCoResidency(
+        isUserInitiated: Bool,
+        isColdCompile: Bool,
+        peerResident: Bool,
+        snapshot: CohereNanoModelStore.KeyboardMemorySnapshot,
+        allowUnconstrainedZeroTelemetry: Bool = {
+            #if os(macOS) || targetEnvironment(simulator)
+            return true
+            #else
+            return false
+            #endif
+        }()
+    ) -> Bool {
+        guard !isUserInitiated, !isColdCompile, peerResident else { return false }
+        if allowUnconstrainedZeroTelemetry && snapshot.footprint == 0 && snapshot.available == 0 {
+            return false
+        }
+        return snapshot.available < LocalCleanupModelStore.minimumKeyboardCoResidentHeadroom
+    }
+
+    /// True when a user-initiated or cold Cohere Nano load is below the co-residency floor (`72 MiB`)
+    /// and can safely evict an idle resident peer (Clear Local) before checking load headroom.
+    nonisolated static func canReclaimIdlePeerBeforeLoad(
+        isUserInitiated: Bool,
+        isColdCompile: Bool,
+        peerStatus: OnDeviceModelCoordinator.PeerStatus,
+        snapshot: CohereNanoModelStore.KeyboardMemorySnapshot,
+        allowUnconstrainedZeroTelemetry: Bool = {
+            #if os(macOS) || targetEnvironment(simulator)
+            return true
+            #else
+            return false
+            #endif
+        }()
+    ) -> Bool {
+        guard isUserInitiated || isColdCompile else { return false }
+        guard peerStatus.resident, peerStatus.allIdle else { return false }
+        if allowUnconstrainedZeroTelemetry && snapshot.footprint == 0 && snapshot.available == 0 {
+            return false
+        }
+        guard !snapshot.hasTaskVMInfo || snapshot.limit >= CohereNanoModelStore.minimumKeyboardProcessLimit else {
+            return false
+        }
+        return snapshot.available < LocalCleanupModelStore.minimumKeyboardCoResidentHeadroom
+    }
+
+    static func canRetainRuntimeAfterMemoryWarning(
+        snapshot: CohereNanoModelStore.KeyboardMemorySnapshot,
+        allowUnconstrainedZeroTelemetry: Bool = {
+            #if os(macOS) || targetEnvironment(simulator)
+            return true
+            #else
+            return false
+            #endif
+        }()
+    ) -> Bool {
+        if allowUnconstrainedZeroTelemetry && snapshot.footprint == 0 && snapshot.available == 0 {
+            return true
+        }
+        guard snapshot.available >= minimumRetainAfterWarningHeadroom else { return false }
+        return !snapshot.hasTaskVMInfo || snapshot.limit >= CohereNanoModelStore.minimumKeyboardProcessLimit
     }
 
     private struct LiveChunkSession {
@@ -71,9 +150,15 @@ final class KeyboardLocalSTTRunner {
     private var liveAppleSpeechLanguage: String?
     private var lastRuntimeWorkTask: Task<Void, Never>?
     private var isTranscribing = false
+    private var activeLiveChunkCount = 0
     private var releaseAfterTranscription = false
     private var lastMemoryWarningAt: Date?
+    private var lastInconclusiveAt: Date?
     private var usedAppleSpeechInProcess = false
+
+    private var isActivelyInferring: Bool {
+        isTranscribing || activeLiveChunkCount > 0 || liveSession?.inFlightTask != nil
+    }
 
     struct LoadState: Equatable, Sendable {
         let isLoading: Bool
@@ -130,7 +215,17 @@ final class KeyboardLocalSTTRunner {
            Date().timeIntervalSince(warnedAt) < Self.reloadCooldownAfterMemoryWarning {
             return false
         }
-        return CohereNanoModelStore.allowsKeyboardModelLoad()
+        let memory = CohereNanoModelStore.KeyboardMemorySnapshot.current()
+        if CohereNanoModelStore.allowsKeyboardModelLoad(snapshot: memory) {
+            return true
+        }
+        let peerStatus = OnDeviceModelCoordinator.shared.peerStatus(excluding: .cohereKeyboard)
+        return Self.canReclaimIdlePeerBeforeLoad(
+            isUserInitiated: false,
+            isColdCompile: true,
+            peerStatus: peerStatus,
+            snapshot: memory
+        )
     }
 
     func warmUpIfNeeded(
@@ -151,7 +246,7 @@ final class KeyboardLocalSTTRunner {
         }
         guard cachedRuntime == nil, loadTask == nil else { return }
 
-        if setAsideInProcess {
+        if setAsideInProcess || CohereNanoModelStore.isANEPlanMarkedUnsupported() {
             lastLoadError = lastLoadError ?? .neuralEngineUnavailable
             return
         }
@@ -171,6 +266,7 @@ final class KeyboardLocalSTTRunner {
             return
         }
 
+        let isColdCompile = !CohereNanoModelStore.isKeyboardRuntimeWarmed()
         if Self.shouldSkipForMemoryWarningCooldown(
             lastMemoryWarningAt: lastMemoryWarningAt,
             isUserInitiated: isUserInitiated
@@ -179,8 +275,38 @@ final class KeyboardLocalSTTRunner {
             return
         }
 
+        if Self.shouldSkipForInconclusiveCooldown(
+            lastInconclusiveAt: lastInconclusiveAt,
+            isUserInitiated: isUserInitiated,
+            isColdCompile: isColdCompile
+        ) {
+            lastLoadError = .verificationInconclusive
+            return
+        }
+
+        let coordinator = OnDeviceModelCoordinator.shared
         let memory = CohereNanoModelStore.KeyboardMemorySnapshot.current()
-        guard CohereNanoModelStore.allowsKeyboardModelLoad(snapshot: memory) else {
+        let peerStatus = coordinator.peerStatus(excluding: .cohereKeyboard)
+
+        if Self.shouldSkipSpeculativeWarmLoadForCoResidency(
+            isUserInitiated: isUserInitiated,
+            isColdCompile: isColdCompile,
+            peerResident: peerStatus.resident,
+            snapshot: memory
+        ) {
+            Self.logger.notice(
+                "cohere-nano: skipping speculative warm reload while Clear Local is resident (avail=\(memory.available >> 20, privacy: .public)MB)"
+            )
+            return
+        }
+
+        let canReclaimPeer = Self.canReclaimIdlePeerBeforeLoad(
+            isUserInitiated: isUserInitiated,
+            isColdCompile: isColdCompile,
+            peerStatus: peerStatus,
+            snapshot: memory
+        )
+        if !CohereNanoModelStore.allowsKeyboardModelLoad(snapshot: memory) && !canReclaimPeer {
             let msg = "Low headroom (\(memory.available >> 20) MB free / \(memory.limit >> 20) MB limit)"
             loadGuard.recordDiagnostic(msg)
             lastLoadError = .lowMemoryHeadroom
@@ -189,9 +315,12 @@ final class KeyboardLocalSTTRunner {
         }
 
         guard Self.hasNeuralEngine else {
-            setAsideInProcess = true
-            lastLoadError = .neuralEngineUnavailable
-            Self.logger.notice("cohere-nano: no Neural Engine available")
+            // Every 8 GB+ iPhone physically includes an Apple Neural Engine; missing `.neuralEngine`
+            // from `availableComputeDevices` indicates a transient `aned` restart/glitch, not permanent incompatibility.
+            lastInconclusiveAt = Date()
+            lastLoadError = .verificationInconclusive
+            loadGuard.recordFailureDiagnostic("Neural Engine compute device transiently unavailable")
+            Self.logger.notice("cohere-nano: Neural Engine device transiently unavailable; retryable")
             return
         }
 
@@ -199,7 +328,6 @@ final class KeyboardLocalSTTRunner {
         loadGeneration &+= 1
         let activeGen = loadGeneration
         let startedAt = Date()
-        let isColdCompile = !CohereNanoModelStore.isKeyboardRuntimeWarmed()
         updateLoadState(LoadState(isLoading: true, startedAt: startedAt, isColdCompile: isColdCompile))
         let guardCopy = loadGuard
 
@@ -208,93 +336,261 @@ final class KeyboardLocalSTTRunner {
 
         enum LoadOutcome: Sendable {
             case notInstalled
+            case skippedSpeculative
             case lowMemory
-            case notOnNeuralEngine
+            case unsupportedOnNeuralEngine
+            case verificationInconclusive
             case warmedOnDisk
-            case loaded(CohereNanoRuntime)
+            case committed
         }
 
-        let work = Task.detached(priority: .userInitiated) { () async throws -> LoadOutcome in
+        let work = Task.detached(priority: .userInitiated) { [weak self] () async throws -> LoadOutcome in
             // Serialize Core ML loads so a cancelled prior load exits before another 418 MB load starts.
             await priorLoadWork?.value
             try Task.checkCancellation()
-            guard let installed = CohereNanoModelStore.installed() else { return .notInstalled }
 
-            let preMem = CohereNanoModelStore.KeyboardMemorySnapshot.current()
-            guard CohereNanoModelStore.allowsKeyboardModelLoad(snapshot: preMem) else {
-                guardCopy.recordDiagnostic("Low headroom (\(preMem.available >> 20) MB free / \(preMem.limit >> 20) MB limit)")
-                return .lowMemory
-            }
+            return try await coordinator.withSerializedLoad { [weak self] in
+                try Task.checkCancellation()
+                guard let installed = CohereNanoModelStore.installed() else { return .notInstalled }
+                guard !CohereNanoModelStore.isANEPlanMarkedUnsupported() else { return .unsupportedOnNeuralEngine }
 
-            // Atomically verify the keyboard has not dismissed before arming LoadGuard so
-            // `handleDisappear()` cannot interleave `markCleanDismissal()` ahead of `beginLoad()`.
-            let armedLoad = dismissedGenBox.withLock { dismissedGen -> Bool in
-                guard dismissedGen < activeGen else { return false }
-                guardCopy.recordDiagnostic("Loading (\(preMem.footprint >> 20) MB used, \(preMem.available >> 20) MB free / \(preMem.limit >> 20) MB limit)")
-                guardCopy.beginLoad()
-                return true
-            }
-            guard armedLoad else {
-                throw CancellationError()
-            }
-            var finishedOK = false
-            defer { guardCopy.finishLoad(succeeded: finishedOK) }
-
-            let neuralBefore = preMem.neural
-            var runtime: CohereNanoRuntime? = try CohereNanoRuntime(installed: installed)
-            try Task.checkCancellation()
-            let after = CohereNanoModelStore.KeyboardMemorySnapshot.current()
-
-            let onEngine: Bool
-            if after.neural >= neuralBefore,
-               after.neural - neuralBefore >= CohereNanoModelStore.minimumNeuralEngineLedgerDelta {
-                CohereNanoModelStore.markANEPlanVerified()
-                onEngine = true
-            } else if after.neural == 0 {
-                if CohereNanoModelStore.isANEPlanVerified() {
-                    // Already verified on Neural Engine in the companion app; avoid unloading and double-loading in keyboard.
+                var preMem = CohereNanoModelStore.KeyboardMemorySnapshot.current()
+                let initialPeerStatus = coordinator.peerStatus(excluding: .cohereKeyboard)
+                // Re-check speculative co-residency AFTER acquiring the serialized load lock in case
+                // a peer became resident while queued.
+                if Self.shouldSkipSpeculativeWarmLoadForCoResidency(
+                    isUserInitiated: isUserInitiated,
+                    isColdCompile: isColdCompile,
+                    peerResident: initialPeerStatus.resident,
+                    snapshot: preMem
+                ) {
+                    return .skippedSpeculative
+                }
+                if Self.canReclaimIdlePeerBeforeLoad(
+                    isUserInitiated: isUserInitiated,
+                    isColdCompile: isColdCompile,
+                    peerStatus: initialPeerStatus,
+                    snapshot: preMem
+                ) {
+                    _ = await coordinator.evictIdlePeers(excluding: .cohereKeyboard)
                     try Task.checkCancellation()
-                    onEngine = true
-                } else {
-                    // Release before inspecting MLComputePlan so encoder weights are never resident twice.
-                    runtime = nil
-                    if await Self.plansNeuralEngine(installed.encoder) {
+                    let dismissedAfterEvict = dismissedGenBox.withLock { $0 >= activeGen }
+                    guard !dismissedAfterEvict else { throw CancellationError() }
+                    preMem = CohereNanoModelStore.KeyboardMemorySnapshot.current()
+                }
+
+                guard CohereNanoModelStore.allowsKeyboardModelLoad(snapshot: preMem) else {
+                    guardCopy.recordDiagnostic("Low headroom (\(preMem.available >> 20) MB free / \(preMem.limit >> 20) MB limit)")
+                    return .lowMemory
+                }
+
+                enum AttemptStep {
+                    case finished(LoadOutcome)
+                    case commitReady(CohereNanoRuntime)
+                    case runComputePlan
+                    case evictPeerAndRetry(neuralBeforeEvict: UInt64)
+                }
+
+                var ranComputePlan = false
+                var evictedPeer = false
+
+                for attempt in 1...3 {
+                    let step: AttemptStep = try {
+                        let attemptPre = CohereNanoModelStore.KeyboardMemorySnapshot.current()
+                        coordinator.recordNeuralLedgerObservation(
+                            attemptPre.neural,
+                            hasTaskVMInfo: attemptPre.hasTaskVMInfo
+                        )
+
+                        // Atomically verify the keyboard has not dismissed before arming LoadGuard so
+                        // `handleDisappear()` cannot interleave `markCleanDismissal()` ahead of `beginLoad()`.
+                        let armedLoad = dismissedGenBox.withLock { dismissedGen -> Bool in
+                            guard dismissedGen < activeGen, !Task.isCancelled else { return false }
+                            guardCopy.recordDiagnostic("Loading (\(attemptPre.footprint >> 20) MB used, \(attemptPre.available >> 20) MB free / \(attemptPre.limit >> 20) MB limit)")
+                            guardCopy.beginLoad()
+                            return true
+                        }
+                        guard armedLoad else {
+                            throw CancellationError()
+                        }
+                        var finishedOK = false
+                        defer { guardCopy.finishLoad(succeeded: finishedOK) }
+
+                        var runtime: CohereNanoRuntime? = try CohereNanoRuntime(installed: installed)
                         try Task.checkCancellation()
-                        CohereNanoModelStore.markANEPlanVerified()
-                        runtime = try CohereNanoRuntime(installed: installed)
+                        let after = CohereNanoModelStore.KeyboardMemorySnapshot.current()
+                        coordinator.recordNeuralLedgerObservation(
+                            after.neural,
+                            hasTaskVMInfo: after.hasTaskVMInfo
+                        )
+
+                        let peerStatus = coordinator.peerStatus(excluding: .cohereKeyboard)
+                        let planVerified = CohereNanoModelStore.isANEPlanVerified()
+                        let runtimeVerified = CohereNanoModelStore.isANERuntimeVerified()
+                        let observedNonZero = coordinator.hasObservedNonZeroNeuralLedger()
+                        let decision = NeuralEnginePlacementVerifier.evaluate(
+                            model: .cohereNano,
+                            before: attemptPre,
+                            after: after,
+                            minDelta: CohereNanoModelStore.minimumNeuralEngineLedgerDelta,
+                            isolatedFloor: CohereNanoModelStore.minimumIsolatedNeuralBytes,
+                            coResidentFloor: nil,
+                            peerResident: peerStatus.resident,
+                            peerIsIdle: peerStatus.allIdle,
+                            peerRecentlyEvicted: evictedPeer,
+                            hasTrustedPlan: planVerified,
+                            hasRuntimeVerification: runtimeVerified,
+                            observedNonZeroLedgerOnOS: observedNonZero,
+                            allowOnDemandComputePlan: !ranComputePlan
+                        )
+
+                        switch decision {
+                        case .accepted(let source):
+                            if source == .ledgerDelta {
+                                CohereNanoModelStore.markANERuntimeVerified()
+                            }
+                            finishedOK = true
+                            CohereNanoModelStore.markKeyboardRuntimeWarmed()
+                            guardCopy.recordDiagnostic("Ready (\(after.footprint >> 20) MB used, \(after.available >> 20) MB free, \(after.neural >> 20) MB ANE)")
+                            if isColdCompile && releaseAfterColdWarmup {
+                                // Stage 2 (Clear Local) is queued immediately next in the 2-stage warmup sequence:
+                                // release Cohere Nano's runtime right here on the worker thread so its Core ML
+                                // allocations begin reclaiming before Stage 2 measures Jetsam headroom.
+                                runtime = nil
+                                return .finished(.warmedOnDisk)
+                            }
+                            try Task.checkCancellation()
+                            guard let readyRuntime = runtime else {
+                                return .finished(.verificationInconclusive)
+                            }
+                            return .commitReady(readyRuntime)
+
+                        case .needsComputePlan where !ranComputePlan:
+                            // Release encoder weights before inspecting MLComputePlan; LoadGuard unwinds on scope exit.
+                            runtime = nil
+                            return .runComputePlan
+
+                        case .needsPeerEvictionRetry where !evictedPeer:
+                            runtime = nil
+                            return .evictPeerAndRetry(neuralBeforeEvict: attemptPre.neural)
+
+                        case .inconclusive(let reason):
+                            runtime = nil
+                            let delta = OnDeviceModelCoordinator.formatSignedDeltaMiB(
+                                before: attemptPre.neural,
+                                after: after.neural
+                            )
+                            guardCopy.recordFailureDiagnostic(
+                                "ANE inconclusive (\(reason.rawValue), attempt=\(attempt), pre=\(attemptPre.neural >> 20) MB, post=\(after.neural >> 20) MB, delta=\(delta) MB, footprint=\(after.footprint >> 20) MB, avail=\(after.available >> 20) MB, peer=\(peerStatus.resident ? "resident" : "none"), plan=\(planVerified), rt=\(runtimeVerified))"
+                            )
+                            return .finished(.verificationInconclusive)
+
+                        case .needsComputePlan, .needsPeerEvictionRetry:
+                            runtime = nil
+                            let delta = OnDeviceModelCoordinator.formatSignedDeltaMiB(
+                                before: attemptPre.neural,
+                                after: after.neural
+                            )
+                            guardCopy.recordFailureDiagnostic(
+                                "ANE inconclusive (exhausted, attempt=\(attempt), pre=\(attemptPre.neural >> 20) MB, post=\(after.neural >> 20) MB, delta=\(delta) MB, footprint=\(after.footprint >> 20) MB, avail=\(after.available >> 20) MB, peer=\(peerStatus.resident ? "resident" : "none"), plan=\(planVerified), rt=\(runtimeVerified))"
+                            )
+                            return .finished(.verificationInconclusive)
+                        }
+                    }()
+
+                    switch step {
+                    case .finished(let outcome):
+                        return outcome
+
+                    case .commitReady(let readyRuntime):
+                        // Commit directly onto MainActor while still holding `withSerializedLoad`
+                        // so `cachedRuntime` and `coordinator.setResident(true)` flip atomically;
+                        // if superseded or rejected, `readyRuntime` deallocates here off MainActor.
+                        var heldRuntime: CohereNanoRuntime? = readyRuntime
+                        let committed = await MainActor.run { [weak self] () -> Bool in
+                            guard let self, self.loadGeneration == activeGen, !Task.isCancelled else {
+                                return false
+                            }
+                            let finalMem = CohereNanoModelStore.KeyboardMemorySnapshot.current()
+                            let warnedDuringLoad = self.lastMemoryWarningAt.map { $0 >= startedAt } ?? false
+                            if warnedDuringLoad,
+                               !Self.canRetainRuntimeAfterMemoryWarning(snapshot: finalMem) {
+                                self.cachedRuntime = nil
+                                coordinator.setResident(false, for: .cohereKeyboard)
+                                self.lastLoadError = nil
+                                Self.logger.notice(
+                                    "cohere-nano: E5RT warmed on disk; releasing runtime after memory warning (footprint=\(finalMem.footprint >> 20, privacy: .public)MB avail=\(finalMem.available >> 20, privacy: .public)MB)"
+                                )
+                                return false
+                            }
+                            self.lastLoadError = nil
+                            self.lastInconclusiveAt = nil
+                            self.cachedRuntime = readyRuntime
+                            coordinator.setResident(true, for: .cohereKeyboard)
+                            let elapsed = Date().timeIntervalSince(startedAt)
+                            Self.logger.notice(
+                                "cohere-nano: ready in \(elapsed, format: .fixed(precision: 2), privacy: .public)s (footprint=\(finalMem.footprint >> 20, privacy: .public)MB avail=\(finalMem.available >> 20, privacy: .public)MB neural=\(finalMem.neural >> 20, privacy: .public)MB)"
+                            )
+                            return true
+                        }
+                        if !committed {
+                            heldRuntime = nil
+                        }
+                        _ = heldRuntime
+                        return .committed
+
+                    case .runComputePlan:
+                        ranComputePlan = true
                         try Task.checkCancellation()
-                        onEngine = true
-                    } else {
+                        guard dismissedGenBox.withLock({ $0 < activeGen }) else {
+                            throw CancellationError()
+                        }
+                        switch await NeuralEngineComputePlanInspector.verifyCohereEncoder(at: installed.encoder) {
+                        case .supported:
+                            CohereNanoModelStore.markANEPlanVerified()
+                        case .unsupported(let detail):
+                            CohereNanoModelStore.markANEPlanUnsupported()
+                            guardCopy.recordFailureDiagnostic("Unsupported on Neural Engine (\(detail))")
+                            return .unsupportedOnNeuralEngine
+                        case .inconclusive(let detail):
+                            guardCopy.recordFailureDiagnostic("Compute plan inconclusive (\(detail))")
+                            return .verificationInconclusive
+                        }
                         try Task.checkCancellation()
-                        onEngine = false
+                        guard dismissedGenBox.withLock({ $0 < activeGen }) else {
+                            throw CancellationError()
+                        }
+                        let retryMem = CohereNanoModelStore.KeyboardMemorySnapshot.current()
+                        guard CohereNanoModelStore.allowsKeyboardModelLoad(snapshot: retryMem) else {
+                            guardCopy.recordDiagnostic("Low headroom (\(retryMem.available >> 20) MB free / \(retryMem.limit >> 20) MB limit)")
+                            return .lowMemory
+                        }
+
+                    case .evictPeerAndRetry(let neuralBeforeEvict):
+                        evictedPeer = true
+                        _ = await coordinator.evictIdlePeers(excluding: .cohereKeyboard)
+                        await OnDeviceModelCoordinator.waitForNeuralDrain(
+                            targetFloor: CohereNanoModelStore.minimumIsolatedNeuralBytes,
+                            neuralBeforeEvict: neuralBeforeEvict,
+                            minDrop: CohereNanoModelStore.minimumNeuralEngineLedgerDelta
+                        )
+                        try Task.checkCancellation()
+                        guard dismissedGenBox.withLock({ $0 < activeGen }) else {
+                            throw CancellationError()
+                        }
+                        let retryMem = CohereNanoModelStore.KeyboardMemorySnapshot.current()
+                        guard CohereNanoModelStore.allowsKeyboardModelLoad(snapshot: retryMem) else {
+                            guardCopy.recordDiagnostic("Low headroom (\(retryMem.available >> 20) MB free / \(retryMem.limit >> 20) MB limit)")
+                            return .lowMemory
+                        }
                     }
                 }
-            } else {
-                onEngine = false
+                return .verificationInconclusive
             }
-
-            guard onEngine, let readyRuntime = runtime else {
-                runtime = nil
-                guardCopy.recordDiagnostic("Did not land on Neural Engine (neural=\(after.neural >> 20) MB)")
-                return .notOnNeuralEngine
-            }
-            finishedOK = true
-            CohereNanoModelStore.markKeyboardRuntimeWarmed()
-            guardCopy.recordDiagnostic("Ready (\(after.footprint >> 20) MB used, \(after.available >> 20) MB free, \(after.neural >> 20) MB ANE)")
-            if isColdCompile && releaseAfterColdWarmup {
-                // Stage 2 (Clear Local) is queued immediately next in the 2-stage warmup sequence:
-                // release Cohere Nano's runtime right here on the worker thread so its Core ML
-                // allocations begin reclaiming before Stage 2 measures Jetsam headroom.
-                runtime = nil
-                return .warmedOnDisk
-            }
-            return .loaded(readyRuntime)
         }
         lastLoadWorkTask = Task { _ = try? await work.value }
 
         loadTask = Task { [weak self] in
-            // Execute load & outcome consumption in an inner scope so any `CohereNanoRuntime`
-            // held inside `outcome` is released BEFORE notifying observers of `.idle`.
             do {
                 let outcome = try await withTaskCancellationHandler {
                     try await work.value
@@ -302,54 +598,40 @@ final class KeyboardLocalSTTRunner {
                     work.cancel()
                 }
                 guard let self, self.loadGeneration == activeGen else { return }
-
                 switch outcome {
                 case .notInstalled:
                     self.lastLoadError = .modelNotInstalled
+                case .skippedSpeculative:
+                    self.lastLoadError = nil
                 case .lowMemory:
                     self.lastLoadError = .lowMemoryHeadroom
-                case .notOnNeuralEngine:
+                case .unsupportedOnNeuralEngine:
                     self.setAsideInProcess = true
                     self.lastLoadError = .neuralEngineUnavailable
-                    Self.logger.notice("cohere-nano: model did not land on Neural Engine")
+                    Self.logger.notice("cohere-nano: affirmative compute plan rejected Neural Engine")
+                case .verificationInconclusive:
+                    self.lastInconclusiveAt = Date()
+                    self.lastLoadError = .verificationInconclusive
+                    Self.logger.notice("cohere-nano: ANE placement verification inconclusive; retryable")
                 case .warmedOnDisk:
-                    self.cachedRuntime = nil
+                    self.releaseCachedRuntime()
                     self.lastLoadError = nil
+                    self.lastInconclusiveAt = nil
                     let finalMem = CohereNanoModelStore.KeyboardMemorySnapshot.current()
                     let elapsed = Date().timeIntervalSince(startedAt)
                     Self.logger.notice(
                         "cohere-nano: cold E5RT warmed on disk in \(elapsed, format: .fixed(precision: 2), privacy: .public)s; yielded runtime for Clear Local (footprint=\(finalMem.footprint >> 20, privacy: .public)MB avail=\(finalMem.available >> 20, privacy: .public)MB)"
                     )
-                case .loaded(let readyRuntime):
-                    if !Task.isCancelled {
-                        let finalMem = CohereNanoModelStore.KeyboardMemorySnapshot.current()
-                        let warnedDuringLoad = self.lastMemoryWarningAt.map { $0 >= startedAt } ?? false
-                        if warnedDuringLoad,
-                           !Self.canRetainRuntimeAfterMemoryWarning(snapshot: finalMem) {
-                            // Cold E5RT compilation already wrote its on-disk cache and marked warmed,
-                            // but live RAM is still tight after the warning: release the runtime now so
-                            // the next user dictation does a fast warm load once memory settles.
-                            self.cachedRuntime = nil
-                            self.lastLoadError = nil
-                            Self.logger.notice(
-                                "cohere-nano: E5RT warmed on disk; releasing runtime after memory warning (footprint=\(finalMem.footprint >> 20, privacy: .public)MB avail=\(finalMem.available >> 20, privacy: .public)MB)"
-                            )
-                        } else {
-                            self.lastLoadError = nil
-                            self.cachedRuntime = readyRuntime
-                            let elapsed = Date().timeIntervalSince(startedAt)
-                            Self.logger.notice(
-                                "cohere-nano: ready in \(elapsed, format: .fixed(precision: 2), privacy: .public)s (footprint=\(finalMem.footprint >> 20, privacy: .public)MB avail=\(finalMem.available >> 20, privacy: .public)MB neural=\(finalMem.neural >> 20, privacy: .public)MB)"
-                            )
-                        }
-                    }
+                case .committed:
+                    break
                 }
             } catch is CancellationError {
                 // Clean cancellation.
             } catch {
                 if let self, self.loadGeneration == activeGen {
-                    self.setAsideInProcess = true
-                    self.lastLoadError = (error as? CohereNanoRuntimeError) ?? .invalidModelShape
+                    let mapped = (error as? CohereNanoRuntimeError) ?? .loadFailed
+                    self.lastLoadError = mapped
+                    self.loadGuard.recordFailureDiagnostic("Load failed (\(error.localizedDescription))")
                     Self.logger.error("cohere-nano: load failed: \(error.localizedDescription, privacy: .public)")
                 }
             }
@@ -418,7 +700,7 @@ final class KeyboardLocalSTTRunner {
             resumeAllLoadWaiters()
         }
         cancelLiveTranscription()
-        if isTranscribing {
+        if isActivelyInferring {
             releaseAfterTranscription = true
         } else {
             releaseCachedRuntime()
@@ -515,7 +797,20 @@ final class KeyboardLocalSTTRunner {
             session.emittedAnyChunk = true
             let previousTask = session.inFlightTask
             let priorRuntimeWork = lastRuntimeWorkTask
-            let nextTask = Task.detached(priority: .userInitiated) { () async throws -> [String] in
+            activeLiveChunkCount += 1
+            OnDeviceModelCoordinator.shared.beginInference(for: .cohereKeyboard)
+            let nextTask = Task.detached(priority: .userInitiated) { [weak self] () async throws -> [String] in
+                defer {
+                    OnDeviceModelCoordinator.shared.endInference(for: .cohereKeyboard)
+                    Task { @MainActor [weak self] in
+                        guard let self else { return }
+                        self.activeLiveChunkCount = max(0, self.activeLiveChunkCount - 1)
+                        if self.releaseAfterTranscription && !self.isActivelyInferring {
+                            self.releaseAfterTranscription = false
+                            self.releaseCachedRuntime()
+                        }
+                    }
+                }
                 await priorRuntimeWork?.value
                 var accumulated = try await (previousTask?.value ?? [])
                 try Task.checkCancellation()
@@ -577,9 +872,11 @@ final class KeyboardLocalSTTRunner {
 
                 if canUseLivePath {
                     isTranscribing = true
+                    OnDeviceModelCoordinator.shared.beginInference(for: .cohereKeyboard)
                     defer {
                         isTranscribing = false
-                        if releaseAfterTranscription {
+                        OnDeviceModelCoordinator.shared.endInference(for: .cohereKeyboard)
+                        if releaseAfterTranscription && !isActivelyInferring {
                             releaseAfterTranscription = false
                             releaseCachedRuntime()
                         }
@@ -658,9 +955,11 @@ final class KeyboardLocalSTTRunner {
             }
 
             isTranscribing = true
+            OnDeviceModelCoordinator.shared.beginInference(for: .cohereKeyboard)
             defer {
                 isTranscribing = false
-                if releaseAfterTranscription {
+                OnDeviceModelCoordinator.shared.endInference(for: .cohereKeyboard)
+                if releaseAfterTranscription && !isActivelyInferring {
                     releaseAfterTranscription = false
                     releaseCachedRuntime()
                 }
@@ -804,6 +1103,7 @@ final class KeyboardLocalSTTRunner {
     }
 
     private func cancelLoadAndRelease() {
+        cancelLiveTranscription()
         loadGeneration &+= 1
         loadTask?.cancel()
         loadTask = nil
@@ -811,7 +1111,8 @@ final class KeyboardLocalSTTRunner {
         resumeAllLoadWaiters()
         setAsideInProcess = false
         lastLoadError = nil
-        if isTranscribing {
+        lastInconclusiveAt = nil
+        if isActivelyInferring {
             releaseAfterTranscription = true
         } else {
             releaseCachedRuntime()
@@ -821,7 +1122,7 @@ final class KeyboardLocalSTTRunner {
     /// Releases the cached Cohere Nano runtime before loading Clear Local so both models never
     /// compete for peak keyboard extension memory.
     func releaseCachedRuntimeForLocalCleanupIfNeeded() {
-        guard cachedRuntime != nil, !isTranscribing, loadTask == nil else { return }
+        guard cachedRuntime != nil, !isActivelyInferring, loadTask == nil else { return }
         let mem = CohereNanoModelStore.KeyboardMemorySnapshot.current()
         Self.logger.notice(
             "cohere-nano: yielding cached runtime before Clear Local load (footprint=\(mem.footprint >> 20, privacy: .public)MB avail=\(mem.available >> 20, privacy: .public)MB)"
@@ -829,8 +1130,20 @@ final class KeyboardLocalSTTRunner {
         releaseCachedRuntime()
     }
 
+    @discardableResult
+    private func evictIfIdleForPeer() -> Bool {
+        guard cachedRuntime != nil, !isActivelyInferring, loadTask == nil else { return false }
+        releaseCachedRuntime()
+        return true
+    }
+
     private func releaseCachedRuntime() {
+        let dropped = cachedRuntime
         cachedRuntime = nil
+        OnDeviceModelCoordinator.shared.setResident(false, for: .cohereKeyboard)
+        if let dropped {
+            Task.detached(priority: .utility) { _ = dropped }
+        }
     }
 
     /// Estimates duration from the WAV header's actual byte rate (falling back to 16 kHz mono
@@ -861,29 +1174,6 @@ final class KeyboardLocalSTTRunner {
             return false
         }
         #endif
-    }
-
-    nonisolated private static func plansNeuralEngine(_ encoderURL: URL) async -> Bool {
-        let config = MLModelConfiguration()
-        config.computeUnits = .cpuAndNeuralEngine
-        guard let plan = try? await MLComputePlan.load(contentsOf: encoderURL, configuration: config),
-              case .program(let program) = plan.modelStructure else {
-            return false
-        }
-        var neural = 0.0
-        var total = 0.0
-        func walk(_ block: MLModelStructure.Program.Block) {
-            for operation in block.operations {
-                let weight = plan.estimatedCost(of: operation)?.weight ?? 0
-                total += weight
-                if case .neuralEngine = plan.deviceUsage(for: operation)?.preferred {
-                    neural += weight
-                }
-                operation.blocks.forEach(walk)
-            }
-        }
-        program.functions.values.forEach { walk($0.block) }
-        return total > 0 && neural / total >= 0.5
     }
 }
 
@@ -979,6 +1269,8 @@ final class KeyboardLocalCleanupWarmupRunner {
             }
             guard !Task.isCancelled, !isDismissed() else { return false }
             let totalAttempts = max(1, maxHeadroomRetries + 1)
+            var inconclusiveRetries = 0
+            let maxInconclusiveRetries = 2
             for attempt in 1...totalAttempts {
                 guard !Task.isCancelled, !isDismissed() else { return false }
                 do {
@@ -996,6 +1288,19 @@ final class KeyboardLocalCleanupWarmupRunner {
                     let mem = CohereNanoModelStore.KeyboardMemorySnapshot.current()
                     Self.logger.notice(
                         "clear-local: waiting for Jetsam headroom before retry \(attempt, privacy: .public)/\(maxHeadroomRetries, privacy: .public) (footprint=\(mem.footprint >> 20, privacy: .public)MB avail=\(mem.available >> 20, privacy: .public)MB)"
+                    )
+                    if usesDefaultPrewarm {
+                        KeyboardLocalSTTRunner.shared.releaseCachedRuntimeForLocalCleanupIfNeeded()
+                    }
+                    if retryDelay > .zero {
+                        try? await Task.sleep(for: retryDelay)
+                    }
+                } catch LocalCleanupRuntimeError.verificationInconclusive where inconclusiveRetries < maxInconclusiveRetries && attempt < totalAttempts {
+                    inconclusiveRetries += 1
+                    guard !Task.isCancelled, !isDismissed() else { return false }
+                    let mem = CohereNanoModelStore.KeyboardMemorySnapshot.current()
+                    Self.logger.notice(
+                        "clear-local: ANE verification inconclusive on attempt \(attempt, privacy: .public); retrying \(inconclusiveRetries, privacy: .public)/\(maxInconclusiveRetries, privacy: .public) (footprint=\(mem.footprint >> 20, privacy: .public)MB avail=\(mem.available >> 20, privacy: .public)MB neural=\(mem.neural >> 20, privacy: .public)MB)"
                     )
                     if usesDefaultPrewarm {
                         KeyboardLocalSTTRunner.shared.releaseCachedRuntimeForLocalCleanupIfNeeded()

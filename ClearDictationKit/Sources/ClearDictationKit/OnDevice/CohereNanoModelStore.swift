@@ -210,20 +210,28 @@ public enum CohereNanoModelStore {
         public let footprint: UInt64
         public let available: UInt64
         public let neural: UInt64
+        /// True when `task_info(TASK_VM_INFO)` succeeded and `footprint` / `neural` are valid live readings.
+        public let hasTaskVMInfo: Bool
 
         public var limit: UInt64 {
             footprint &+ available
         }
 
-        public init(footprint: UInt64, available: UInt64, neural: UInt64) {
+        public init(
+            footprint: UInt64,
+            available: UInt64,
+            neural: UInt64,
+            hasTaskVMInfo: Bool = true
+        ) {
             self.footprint = footprint
             self.available = available
             self.neural = neural
+            self.hasTaskVMInfo = hasTaskVMInfo
         }
 
         public static func current() -> KeyboardMemorySnapshot {
             #if os(macOS) || targetEnvironment(simulator)
-            return KeyboardMemorySnapshot(footprint: 0, available: 0, neural: 0)
+            return KeyboardMemorySnapshot(footprint: 0, available: 0, neural: 0, hasTaskVMInfo: false)
             #else
             var info = task_vm_info_data_t()
             var count = mach_msg_type_number_t(
@@ -236,14 +244,15 @@ public enum CohereNanoModelStore {
             }
             let avail = UInt64(max(0, os_proc_available_memory()))
             guard result == KERN_SUCCESS else {
-                return KeyboardMemorySnapshot(footprint: 0, available: avail, neural: 0)
+                return KeyboardMemorySnapshot(footprint: 0, available: avail, neural: 0, hasTaskVMInfo: false)
             }
             let neuralBytes = UInt64(max(0, info.ledger_tag_neural_nofootprint))
                 &+ UInt64(max(0, info.ledger_tag_neural_nofootprint_compressed))
             return KeyboardMemorySnapshot(
                 footprint: info.phys_footprint,
                 available: avail,
-                neural: neuralBytes
+                neural: neuralBytes,
+                hasTaskVMInfo: true
             )
             #endif
         }
@@ -270,6 +279,9 @@ public enum CohereNanoModelStore {
     public static let maxKeyboardAudioDuration: TimeInterval = 35.0
     /// Minimum Neural Engine ledger delta confirming Core ML loaded onto ANE rather than CPU.
     public static let minimumNeuralEngineLedgerDelta: UInt64 = 20 << 20
+    /// Conservative isolated Neural Engine floor confirming Cohere Nano (~426 MiB real ANE footprint)
+    /// is resident on ANE when no peer model is loaded (covers post-eviction drain & E5RT surface reuse).
+    public static let minimumIsolatedNeuralBytes: UInt64 = 200 << 20
 
     public static func currentAvailableMemory() -> UInt64 {
         #if os(macOS)
@@ -299,6 +311,10 @@ public enum CohereNanoModelStore {
     }
 
     private static let aneVerifiedSHAKey = "cleardictation.cohereNano.aneVerifiedSHA"
+    private static let anePlanVerifiedSHAKey = "cleardictation.cohereNano.anePlanVerifiedSHA"
+    private static let legacyCompanionANEWarmedSHAKey = "cleardictation.cohereNano.aneWarmedSHA"
+    private static let aneRuntimeVerifiedSHAKey = "cleardictation.cohereNano.aneRuntimeVerifiedSHA"
+    private static let anePlanUnsupportedSHAKey = "cleardictation.cohereNano.anePlanUnsupportedSHA"
     private static let keyboardWarmedTokenKey = "cleardictation.cohereNano.keyboardWarmedToken"
     private static let keyboardWarmupActiveAtKey = "cleardictation.cohereNano.keyboardWarmupActiveAt"
     private static let keyboardWarmupMarkerFilename = "cleardictation.cohereNano.e5rt-warmed.txt"
@@ -311,6 +327,14 @@ public enum CohereNanoModelStore {
         osVersion: String = ProcessInfo.processInfo.operatingSystemVersionString
     ) -> String {
         "\(sha256)|\(osVersion)"
+    }
+
+    public static func aneUnsupportedToken(
+        for sha256: String = release.sha256,
+        osVersion: String = ProcessInfo.processInfo.operatingSystemVersionString,
+        policyVersion: String = NeuralEngineComputePlanInspector.policyVersion
+    ) -> String {
+        "\(sha256)|\(osVersion)|\(policyVersion)"
     }
 
     public static let currentKeyboardBinaryUUID: String? = keyboardBinaryUUID(bundle: .main)
@@ -434,25 +458,88 @@ public enum CohereNanoModelStore {
         UserDefaults(suiteName: ClearDictationConstants.appGroupID) ?? .standard
     }
 
+    /// True when an actual `MLComputePlan` inspection verified Cohere Nano for this artifact & OS.
+    /// Reads through the untainted legacy companion `aneWarmedSHA` key for seamless upgrade migration.
     public static func isANEPlanVerified(
         for sha256: String = release.sha256,
+        osVersion: String = ProcessInfo.processInfo.operatingSystemVersionString,
         defaults: UserDefaults? = nil
     ) -> Bool {
+        let expected = aneVerificationToken(for: sha256, osVersion: osVersion)
         let store = defaults ?? sharedDefaults
-        return store.string(forKey: aneVerifiedSHAKey) == aneVerificationToken(for: sha256)
+        return store.string(forKey: anePlanVerifiedSHAKey) == expected
+            || store.string(forKey: legacyCompanionANEWarmedSHAKey) == expected
     }
 
+    /// Records an affirmative `MLComputePlan` verification (never called from runtime ledger deltas).
     public static func markANEPlanVerified(
         for sha256: String = release.sha256,
+        osVersion: String = ProcessInfo.processInfo.operatingSystemVersionString,
         defaults: UserDefaults? = nil
     ) {
+        let token = aneVerificationToken(for: sha256, osVersion: osVersion)
         let store = defaults ?? sharedDefaults
-        store.set(aneVerificationToken(for: sha256), forKey: aneVerifiedSHAKey)
+        store.removeObject(forKey: anePlanUnsupportedSHAKey)
+        store.set(token, forKey: anePlanVerifiedSHAKey)
+        store.set(token, forKey: aneVerifiedSHAKey)
+    }
+
+    /// True when an affirmative `MLComputePlan` inspection rejected Cohere Nano for this artifact,
+    /// OS version, and verification policy version.
+    public static func isANEPlanMarkedUnsupported(
+        for sha256: String = release.sha256,
+        osVersion: String = ProcessInfo.processInfo.operatingSystemVersionString,
+        policyVersion: String = NeuralEngineComputePlanInspector.policyVersion,
+        defaults: UserDefaults? = nil
+    ) -> Bool {
+        let expected = aneUnsupportedToken(for: sha256, osVersion: osVersion, policyVersion: policyVersion)
+        let store = defaults ?? sharedDefaults
+        return store.string(forKey: anePlanUnsupportedSHAKey) == expected
+    }
+
+    /// Persists an affirmative `.unsupported` compute plan decision and clears positive markers.
+    public static func markANEPlanUnsupported(
+        for sha256: String = release.sha256,
+        osVersion: String = ProcessInfo.processInfo.operatingSystemVersionString,
+        policyVersion: String = NeuralEngineComputePlanInspector.policyVersion,
+        defaults: UserDefaults? = nil
+    ) {
+        clearANEPlanVerification(defaults: defaults)
+        clearKeyboardRuntimeWarmup(defaults: defaults)
+        let token = aneUnsupportedToken(for: sha256, osVersion: osVersion, policyVersion: policyVersion)
+        let store = defaults ?? sharedDefaults
+        store.set(token, forKey: anePlanUnsupportedSHAKey)
+    }
+
+    /// True when a serialized keyboard load observed a `>= 20 MiB` ANE ledger delta for this artifact & OS.
+    public static func isANERuntimeVerified(
+        for sha256: String = release.sha256,
+        osVersion: String = ProcessInfo.processInfo.operatingSystemVersionString,
+        defaults: UserDefaults? = nil
+    ) -> Bool {
+        let expected = aneVerificationToken(for: sha256, osVersion: osVersion)
+        let store = defaults ?? sharedDefaults
+        return store.string(forKey: aneRuntimeVerifiedSHAKey) == expected
+    }
+
+    /// Records runtime ANE ledger confirmation separately from `MLComputePlan` verification.
+    public static func markANERuntimeVerified(
+        for sha256: String = release.sha256,
+        osVersion: String = ProcessInfo.processInfo.operatingSystemVersionString,
+        defaults: UserDefaults? = nil
+    ) {
+        let token = aneVerificationToken(for: sha256, osVersion: osVersion)
+        let store = defaults ?? sharedDefaults
+        store.set(token, forKey: aneRuntimeVerifiedSHAKey)
     }
 
     public static func clearANEPlanVerification(defaults: UserDefaults? = nil) {
         let store = defaults ?? sharedDefaults
+        store.removeObject(forKey: anePlanVerifiedSHAKey)
         store.removeObject(forKey: aneVerifiedSHAKey)
+        store.removeObject(forKey: legacyCompanionANEWarmedSHAKey)
+        store.removeObject(forKey: aneRuntimeVerifiedSHAKey)
+        store.removeObject(forKey: anePlanUnsupportedSHAKey)
     }
 
     /// True when the keyboard extension has already completed E5RT compilation for the current
@@ -551,7 +638,14 @@ public enum CohereNanoModelStore {
     /// True when the keyboard extension has enough Jetsam budget (`limit >= 131 MB`) and free
     /// headroom (`available >= 58 MB`) to load Cohere Nano safely without risking an OOM kill.
     public static func allowsKeyboardModelLoad(
-        snapshot: KeyboardMemorySnapshot? = nil
+        snapshot: KeyboardMemorySnapshot? = nil,
+        allowUnconstrainedZeroTelemetry: Bool = {
+            #if os(macOS) || targetEnvironment(simulator)
+            return true
+            #else
+            return false
+            #endif
+        }()
     ) -> Bool {
         let mem: KeyboardMemorySnapshot
         if let snapshot {
@@ -563,16 +657,26 @@ public enum CohereNanoModelStore {
             mem = .current()
             #endif
         }
-        // Only treat an all-zero telemetry snapshot (macOS/simulator) as unconstrained; on a real
-        // iOS device, `footprint > 0 && available == 0` means the process is at/over its Jetsam cap.
-        guard !(mem.footprint == 0 && mem.available == 0) else { return true }
-        return mem.limit >= minimumKeyboardProcessLimit && mem.available >= minimumKeyboardLoadHeadroom
+        // Only treat an all-zero telemetry snapshot as unconstrained on macOS/Simulator; on a real
+        // iOS device, `available == 0` (even if `task_info` failed) must never bypass Jetsam gating.
+        if allowUnconstrainedZeroTelemetry && mem.footprint == 0 && mem.available == 0 {
+            return true
+        }
+        guard mem.available >= minimumKeyboardLoadHeadroom else { return false }
+        return !mem.hasTaskVMInfo || mem.limit >= minimumKeyboardProcessLimit
     }
 
     /// True when the keyboard has enough headroom (`>= 72 MB` free) to kick off Cohere Nano
     /// warm-up immediately alongside `WKWebView` prewarm without risking peak-RAM overlap.
     public static func allowsParallelKeyboardWarmup(
-        snapshot: KeyboardMemorySnapshot? = nil
+        snapshot: KeyboardMemorySnapshot? = nil,
+        allowUnconstrainedZeroTelemetry: Bool = {
+            #if os(macOS) || targetEnvironment(simulator)
+            return true
+            #else
+            return false
+            #endif
+        }()
     ) -> Bool {
         let mem: KeyboardMemorySnapshot
         if let snapshot {
@@ -584,9 +688,11 @@ public enum CohereNanoModelStore {
             mem = .current()
             #endif
         }
-        guard !(mem.footprint == 0 && mem.available == 0) else { return true }
-        return mem.limit >= minimumKeyboardProcessLimit
-            && mem.available >= minimumKeyboardParallelWarmupHeadroom
+        if allowUnconstrainedZeroTelemetry && mem.footprint == 0 && mem.available == 0 {
+            return true
+        }
+        guard mem.available >= minimumKeyboardParallelWarmupHeadroom else { return false }
+        return !mem.hasTaskVMInfo || mem.limit >= minimumKeyboardProcessLimit
     }
 
     /// True when a single-window recording (`<= 35 s`) can safely run through Cohere Nano inside the keyboard.
@@ -602,7 +708,14 @@ public enum CohereNanoModelStore {
     /// per-chunk KV release) fits safely within the keyboard's live Jetsam headroom.
     public static func allowsKeyboardChunkedTranscription(
         audioSeconds: Double,
-        snapshot: KeyboardMemorySnapshot? = nil
+        snapshot: KeyboardMemorySnapshot? = nil,
+        allowUnconstrainedZeroTelemetry: Bool = {
+            #if os(macOS) || targetEnvironment(simulator)
+            return true
+            #else
+            return false
+            #endif
+        }()
     ) -> Bool {
         guard audioSeconds >= 0 else { return false }
         let mem: KeyboardMemorySnapshot
@@ -615,11 +728,14 @@ public enum CohereNanoModelStore {
             mem = .current()
             #endif
         }
-        guard !(mem.footprint == 0 && mem.available == 0) else { return true }
+        if allowUnconstrainedZeroTelemetry && mem.footprint == 0 && mem.available == 0 {
+            return true
+        }
         // Each 30 s Core ML window reuses ~16 MB working memory; total PCM stays ~64 KB/s (budgeted at 128 KB/s).
         let audioHeadroom = UInt64(max(0, audioSeconds) * Double(keyboardAudioCostPerSecondBytes))
         let requiredAvailable = minimumKeyboardTranscribeHeadroom &+ audioHeadroom
-        return mem.limit >= minimumKeyboardProcessLimit && mem.available >= requiredAvailable
+        guard mem.available >= requiredAvailable else { return false }
+        return !mem.hasTaskVMInfo || mem.limit >= minimumKeyboardProcessLimit
     }
 
     // MARK: - File & Checksum Utilities
@@ -762,13 +878,28 @@ public struct CohereNanoLoadGuard: Sendable {
     private var interruptedAtKey: String { "\(keyPrefix).interruptedAt" }
     private var interruptedBuildKey: String { "\(keyPrefix).interruptedBuild" }
     private var diagnosticKey: String { "\(keyPrefix).diagnostic" }
+    private var lastFailureDiagnosticKey: String { "\(keyPrefix).lastFailureDiagnostic" }
 
     public var lastDiagnostic: String? {
         defaults.string(forKey: diagnosticKey)
     }
 
+    public var lastFailureDiagnostic: String? {
+        defaults.string(forKey: lastFailureDiagnosticKey)
+    }
+
     public func recordDiagnostic(_ message: String) {
         defaults.set(message, forKey: diagnosticKey)
+    }
+
+    /// Persists a failure diagnostic separately so subsequent `Ready (...)` statuses never erase it.
+    public func recordFailureDiagnostic(_ message: String) {
+        defaults.set(message, forKey: diagnosticKey)
+        defaults.set(message, forKey: lastFailureDiagnosticKey)
+    }
+
+    public func clearFailureDiagnostic() {
+        defaults.removeObject(forKey: lastFailureDiagnosticKey)
     }
 
     public var lastLoadWasInterrupted: Bool {
@@ -836,11 +967,14 @@ public struct CohereNanoLoadGuard: Sendable {
         }
     }
 
-    public func reset() {
+    public func reset(clearFailureDiagnostic: Bool = true) {
         let store = defaults
         store.removeObject(forKey: loadingKey)
         store.removeObject(forKey: loadingBuildKey)
         store.removeObject(forKey: diagnosticKey)
+        if clearFailureDiagnostic {
+            store.removeObject(forKey: lastFailureDiagnosticKey)
+        }
         clearInterruptionState()
     }
 

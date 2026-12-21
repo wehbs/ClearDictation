@@ -670,14 +670,42 @@ final class KeyboardViewModel {
 
     @MainActor
     final class SharedCacheOwnership {
-        static let shared = SharedCacheOwnership()
+        static let shared = SharedCacheOwnership(coordinator: .shared)
+        private let coordinator: OnDeviceModelCoordinator?
         private var nextToken: UInt64 = 0
-        var activeOwnerToken: UInt64 = 0
+        var activeOwnerToken: UInt64 = 0 {
+            didSet {
+                if let coordinator {
+                    coordinator.activateOwnerEpoch(activeOwnerToken)
+                    if coordinator === OnDeviceModelCoordinator.shared {
+                        DictationPipeline.cancelScheduledBatchEviction()
+                    }
+                }
+            }
+        }
+
+        init(coordinator: OnDeviceModelCoordinator? = nil) {
+            self.coordinator = coordinator
+        }
 
         func claimNextToken() -> UInt64 {
+            if let coordinator {
+                let epoch = coordinator.claimNextOwnerEpoch()
+                nextToken = epoch
+                activeOwnerToken = epoch
+                return epoch
+            }
             nextToken &+= 1
             activeOwnerToken = nextToken
             return nextToken
+        }
+
+        func scheduleBatchEvictionIfCoordinated(for token: UInt64) {
+            guard let coordinator, coordinator === OnDeviceModelCoordinator.shared else { return }
+            DictationPipeline.scheduleOwnerGuardedBatchEviction(
+                expectedOwnerEpoch: token,
+                coordinator: coordinator
+            )
         }
     }
 
@@ -1335,9 +1363,13 @@ final class KeyboardViewModel {
         // MLModel loading is non-interruptible and letting it finish prevents redundant cold loads.
         // Mark the dismissal cleanly so routine OS background termination isn't miscounted as OOM,
         // and stop any pending Stage 1 -> Stage 2 / settle-retry transition from arming `beginLoad()`.
-        KeyboardLocalSTTRunner.shared.handleDisappear()
-        KeyboardWarmupSequenceCoordinator.shared.handleDisappear()
-        LocalCleanupRuntimeCache.shared.markCleanDismissal()
+        // Only touch process-wide warmup/load-guard dismissal state when this controller is still
+        // the active owner so a disappearing stale VC never disrupts a newly active controller.
+        if ownerToken == sharedCacheOwnership.activeOwnerToken {
+            KeyboardLocalSTTRunner.shared.handleDisappear()
+            KeyboardWarmupSequenceCoordinator.shared.handleDisappear()
+            LocalCleanupRuntimeCache.shared.markCleanDismissal()
+        }
         // If actively connecting or recording when keyboard dismisses, release the mic cleanly.
         // If already transcribing/cleaning up, roll back any partial streamed text while the host
         // proxy is still attached so completion saves a clean, non-duplicated HeldDictation.
@@ -1417,7 +1449,7 @@ final class KeyboardViewModel {
         // deallocating older `KeyboardViewController` never wipes a newer controller's warmed cache.
         if ownerToken == sharedCacheOwnership.activeOwnerToken {
             privateCloudCacheClearer()
-            DictationPipeline.releaseCachedBatchRuntime()
+            sharedCacheOwnership.scheduleBatchEvictionIfCoordinated(for: ownerToken)
         }
         if usesDefaultLocalSTTRunner {
             if let id = warmupSequenceObserverID {
@@ -1432,7 +1464,7 @@ final class KeyboardViewModel {
                 KeyboardLocalCleanupWarmupRunner.shared.removeObserver(id)
                 localCleanupWarmupObserverID = nil
             }
-            if wasBusy {
+            if wasBusy && ownerToken == sharedCacheOwnership.activeOwnerToken {
                 KeyboardLocalSTTRunner.shared.cancelLiveTranscription()
             }
         }
@@ -2444,7 +2476,7 @@ final class KeyboardViewModel {
             switch cohereError {
             case .modelNotInstalled, .hardwareUnsupported, .keyboardLoadPaused, .neuralEngineUnavailable:
                 return false
-            case .lowMemoryHeadroom, .invalidResourceSize, .invalidTokenizer, .invalidModelShape, .invalidAudio, .nonFiniteLogits, .missingOutput:
+            case .lowMemoryHeadroom, .verificationInconclusive, .loadFailed, .invalidResourceSize, .invalidTokenizer, .invalidModelShape, .invalidAudio, .nonFiniteLogits, .missingOutput:
                 return true
             }
         }
@@ -2452,7 +2484,7 @@ final class KeyboardViewModel {
             switch localCleanupError {
             case .modelNotInstalled, .hardwareUnsupported, .keyboardLoadPaused, .neuralEngineUnavailable:
                 return false
-            case .lowMemoryHeadroom, .invalidResourceSize, .invalidTokenizer, .invalidModelShape, .nonFiniteLogits, .missingOutput:
+            case .lowMemoryHeadroom, .verificationInconclusive, .invalidResourceSize, .invalidTokenizer, .invalidModelShape, .nonFiniteLogits, .missingOutput:
                 return true
             }
         }
