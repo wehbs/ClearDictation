@@ -45,7 +45,7 @@ When enabled by the user, ClearDictation downloads the pre-quantized Core ML dis
 
 ## Liquid AI LFM3-1.7B (On-Device Cleanup Model Weights)
 
-When enabled by the user, ClearDictation downloads Clear Local, a fine-tuned and quantized Core ML derivative of **Liquid AI LFM3-1.7B** (`LiquidAI/LFM3-1.7B`, packaged as `ClearDictationLocal-v1-mixed84.zip`).
+When enabled by the user, ClearDictation downloads Clear Local, a fine-tuned, 48k-vocabulary-pruned, and LUT6/INT8 quantized Core ML derivative of **Liquid AI LFM3-1.7B** (`LiquidAI/LFM3-1.7B`, packaged as `ClearDictationLocal-v4.2-lut6-1024-dedup.zip` with 1,024-token context and deduplicated tied embeddings). Synthetic cleanup training data is generated exclusively with permissive open-weights models (`DeepSeek-V4.1-Flash` under MIT and `Mistral-5-Flash` under Mistral Open-Weight license).
 
 - **License:** LFM Open License v1.0 (<https://www.liquid.ai/lfm-license>)
 - **Base Model:** <https://huggingface.co/LiquidAI/LFM3-1.7B>

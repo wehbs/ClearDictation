@@ -317,7 +317,7 @@ struct SettingsPage: View {
             }
             Button("Cancel", role: .cancel) {}
         } message: {
-            Text("Frees ~1.35 GB of storage. Dictations will use raw speech-to-text until you re-download Clear Local or switch providers.")
+            Text("Frees ~1.4 GB of storage. Dictations will use raw speech-to-text until you re-download Clear Local or switch providers.")
         }
         .alert(
             "Remove OpenAI API Key?",
@@ -779,7 +779,21 @@ struct SettingsPage: View {
         case .notInstalled, .failed:
             if localCleanup.isKeyboardHardwareEligible && localCleanup.isDownloadConfigured {
                 HStack(spacing: 8) {
-                    if case .failed = localCleanup.state, localCleanup.hasPartialDownload {
+                    if case .failed = localCleanup.state, localCleanup.hasInstalledFiles {
+                        Button(role: .destructive) {
+                            showRemoveLocalCleanupConfirmation = true
+                        } label: {
+                            Text("Remove")
+                                .font(.footnote.weight(.medium))
+                                .foregroundStyle(AppTheme.danger)
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 7)
+                                .background(AppTheme.dangerSurface, in: Capsule())
+                                .frame(minHeight: 44)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(PlainActionButtonStyle())
+                    } else if case .failed = localCleanup.state, localCleanup.hasPartialDownload {
                         Button(role: .destructive) {
                             localCleanup.discardPartialDownload()
                         } label: {
@@ -797,7 +811,7 @@ struct SettingsPage: View {
                     Button {
                         localCleanup.startDownload()
                     } label: {
-                        Text("Download")
+                        Text(localCleanup.hasInstalledFiles ? "Retry" : "Download")
                             .font(.footnote.weight(.semibold))
                             .foregroundStyle(AppTheme.textContrast)
                             .padding(.horizontal, 14)
@@ -873,7 +887,7 @@ struct SettingsPage: View {
                 ? "Ready on device (\(size))"
                 : "Installed (\(size))"
         case .failed:
-            return "Download failed"
+            return localCleanup.hasInstalledFiles ? "Verification failed" : "Download failed"
         }
     }
 

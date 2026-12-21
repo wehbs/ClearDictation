@@ -65,16 +65,26 @@ public final class LocalCleanupTokenizer: @unchecked Sendable {
     public let endOfTextTokenID: Int32
 
     /// Loads the tokenizer from a pre-compiled `tokenizer.bin` (mmap'd `.mappedIfSafe`) when
-    /// available, falling back cleanly to parsing `tokenizer.json`.
-    public convenience init(jsonURL: URL, cacheURL: URL? = nil) throws {
+    /// available, falling back cleanly to parsing `tokenizer.json` unless `requireBinaryCache`
+    /// is `true` (enforced inside the keyboard extension so JSON parsing can never spike RAM).
+    public convenience init(
+        jsonURL: URL,
+        cacheURL: URL? = nil,
+        requireBinaryCache: Bool = false
+    ) throws {
         if let cacheURL,
            FileManager.default.fileExists(atPath: cacheURL.path) {
             do {
                 try self.init(binaryCacheURL: cacheURL)
                 return
             } catch {
+                if requireBinaryCache {
+                    throw error
+                }
                 // Fall back to JSON if cache is corrupt or from an older format version.
             }
+        } else if requireBinaryCache {
+            throw TokenizerError.invalidBinaryCache("tokenizer.bin cache missing")
         }
         let binaryData = try autoreleasepool {
             try Self.compileBinaryData(fromJSONURL: jsonURL)
@@ -296,6 +306,12 @@ public final class LocalCleanupTokenizer: @unchecked Sendable {
             let bytesPtr = base.advanced(by: decodeBytesOffset).assumingMemoryBound(to: UInt8.self)
 
             for id in ids {
+                if let added = addedTokensByID[id] {
+                    if !skipSpecialTokens || !added.isSpecial {
+                        out.append(contentsOf: added.utf8Bytes)
+                    }
+                    continue
+                }
                 let idx = Int(id)
                 if idx >= 0 && idx < vocabSize {
                     let start = Int(Int32(littleEndian: offsetsPtr[idx]))
@@ -305,10 +321,6 @@ public final class LocalCleanupTokenizer: @unchecked Sendable {
                         if count > 0 {
                             out.append(contentsOf: UnsafeBufferPointer(start: bytesPtr.advanced(by: start), count: count))
                         }
-                    }
-                } else if let added = addedTokensByID[id] {
-                    if !skipSpecialTokens || !added.isSpecial {
-                        out.append(contentsOf: added.utf8Bytes)
                     }
                 }
             }

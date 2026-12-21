@@ -3,7 +3,7 @@ import Darwin
 import Foundation
 
 /// Shared App Group storage, hardware/Jetsam gates, and crash guard for Clear Dictation's
-/// custom on-device English cleanup & contextual-dictionary LLM (`LFM3-1.7B mixed_8_4`, 100% ANE).
+/// custom on-device English cleanup & contextual-dictionary LLM (`LFM3-1.7B LUT6/INT8`, 100% ANE).
 ///
 /// The companion app downloads and compiles `.mlpackage` -> `.mlmodelc` (and builds the
 /// mmap-backed `tokenizer.bin` cache) into the shared App Group; the keyboard extension only
@@ -36,21 +36,36 @@ public enum LocalCleanupModelStore {
         }
     }
 
-    /// Release manifest for the `LFM3-1.7B mixed_8_4` QAT v3 Multi-Function (`prefill64` + `decode`)
-    /// 100%-ANE cleanup bundle with grounded per-span contextual dictionary (`span_direct` contract).
+    /// Release manifest for the `LFM3-1.7B` v4.2 (`soup_r2r5_r3ep10_lut6`: `LUT6 g=16` FFN + `INT8`
+    /// attention/conv/LM-head/deduped `embed_tokens.int8`, 48k vocab, `1024`-token context)
+    /// Multi-Function (`prefill64` + `decode`) 100%-ANE cleanup bundle (`span_direct` contract).
     public static let release = Release(
-        tag: "clear-local-v3",
-        asset: "ClearDictationLocal-v3-mixed84-fast.zip",
-        bytes: 1_192_925_992,
-        sha256: "220723a2d71bbbdea6b6ff10302f17302f24ff154d09d1d76ae6d9f84166f251"
+        tag: "clear-local-v4",
+        asset: "ClearDictationLocal-v4.2-lut6-1024-dedup.zip",
+        bytes: 1_226_247_758,
+        sha256: "107a0a66cd4ccf834e3ddf88bd1d5b3b10555af0e827f8a5c269ca5be05b8b22"
     )
 
-    public static let folderName = "clear-local-v3"
-    public static let legacyFolderNames = ["clear-local-v1", "clear-local-v2"]
+    public enum EmbedDType: String, Codable, Equatable, Sendable {
+        case int8
+        case int4
+
+        public var fileName: String {
+            switch self {
+            case .int8: LocalCleanupModelStore.embedTokensName
+            case .int4: LocalCleanupModelStore.embedTokensInt4Name
+            }
+        }
+    }
+
+    public static let folderName = "clear-local-v4"
+    public static let legacyFolderNames = ["clear-local-v1", "clear-local-v2", "clear-local-v3"]
     public static let modelPackageName = "ClearLocalCleanup.mlpackage"
     public static let fallbackCompiledModelName = "ClearLocalCleanup.mlmodelc"
     public static let rawExportCompiledModelName = "model.mlmodelc"
     public static let embedTokensName = "embed_tokens.int8"
+    public static let embedTokensInt4Name = "embed_tokens.int4"
+    public static let embedDedupManifestName = "embed_dedup_manifest.json"
     public static let embedScalesName = "embed_scales.fp16"
     public static let ropeCosFullName = "rope_cos_full.fp16"
     public static let ropeSinFullName = "rope_sin_full.fp16"
@@ -80,6 +95,8 @@ public enum LocalCleanupModelStore {
     public static let archiveEntries = [
         modelPackageName,
         licensesName,
+        embedTokensInt4Name,
+        embedDedupManifestName,
     ] + requiredFiles
 
     public static var modelsRoot: URL {
@@ -107,15 +124,127 @@ public enum LocalCleanupModelStore {
         try? folder.setResourceValues(values)
     }
 
+    private struct StoreMetadata: Decodable {
+        let modelType: String?
+        let hasSlidingAttention: Bool?
+        let embedDType: String?
+        let prefillChunkLen: Int?
+
+        enum CodingKeys: String, CodingKey {
+            case modelType = "model_type"
+            case hasSlidingAttention = "has_sliding_attention"
+            case embedDType = "embed_dtype"
+            case prefillChunkLen = "prefill_chunk_len"
+        }
+    }
+
+    internal struct ResolvedSidecars: Equatable, Sendable {
+        let embedTokens: URL
+        let embedDType: EmbedDType
+        let embedScales: URL
+        let ropeCosFull: URL
+        let ropeSinFull: URL
+        let ropeCosSliding: URL?
+        let ropeSinSliding: URL?
+        let metadata: URL
+    }
+
+    /// Returns `true` when `meta.json` declares a multi-token prefill chunk (`prefill_chunk_len > 1`).
+    public static func metadataDeclaresPrefillChunk(at metadataURL: URL) -> Bool {
+        guard let data = try? Data(contentsOf: metadataURL),
+              let meta = try? JSONDecoder().decode(StoreMetadata.self, from: data),
+              let chunkLen = meta.prefillChunkLen else {
+            return false
+        }
+        return chunkLen > 1
+    }
+
+    internal static func resolveSidecars(
+        in directory: URL,
+        fm: FileManager = .default
+    ) -> ResolvedSidecars? {
+        let metadataURL = directory.appendingPathComponent(metadataName)
+        let embedScalesURL = directory.appendingPathComponent(embedScalesName)
+        let ropeCosFullURL = directory.appendingPathComponent(ropeCosFullName)
+        let ropeSinFullURL = directory.appendingPathComponent(ropeSinFullName)
+        guard isRegularFile(metadataURL, fm),
+              isRegularFile(embedScalesURL, fm),
+              isRegularFile(ropeCosFullURL, fm),
+              isRegularFile(ropeSinFullURL, fm) else {
+            return nil
+        }
+
+        let meta: StoreMetadata? = (try? Data(contentsOf: metadataURL))
+            .flatMap { try? JSONDecoder().decode(StoreMetadata.self, from: $0) }
+
+        let int8URL = directory.appendingPathComponent(embedTokensName)
+        let int4URL = directory.appendingPathComponent(embedTokensInt4Name)
+        let hasInt8 = isRegularFile(int8URL, fm)
+        let hasInt4 = isRegularFile(int4URL, fm)
+
+        let resolvedEmbedURL: URL
+        let resolvedEmbedDType: EmbedDType
+        if let declaredDType = meta?.embedDType {
+            switch declaredDType {
+            case EmbedDType.int4.rawValue:
+                guard hasInt4 else { return nil }
+                resolvedEmbedURL = int4URL
+                resolvedEmbedDType = .int4
+            case EmbedDType.int8.rawValue:
+                guard hasInt8 else { return nil }
+                resolvedEmbedURL = int8URL
+                resolvedEmbedDType = .int8
+            default:
+                return nil
+            }
+        } else if hasInt8 {
+            resolvedEmbedURL = int8URL
+            resolvedEmbedDType = .int8
+        } else if hasInt4 {
+            resolvedEmbedURL = int4URL
+            resolvedEmbedDType = .int4
+        } else {
+            return nil
+        }
+
+        let requiresSlidingRope: Bool
+        if let hasSliding = meta?.hasSlidingAttention {
+            requiresSlidingRope = hasSliding
+        } else if meta?.modelType == "lfm2" {
+            requiresSlidingRope = false
+        } else {
+            requiresSlidingRope = true
+        }
+
+        let cosSlidingURL = directory.appendingPathComponent(ropeCosSlidingName)
+        let sinSlidingURL = directory.appendingPathComponent(ropeSinSlidingName)
+        let hasBothSliding = isRegularFile(cosSlidingURL, fm) && isRegularFile(sinSlidingURL, fm)
+        if requiresSlidingRope && !hasBothSliding {
+            return nil
+        }
+
+        return ResolvedSidecars(
+            embedTokens: resolvedEmbedURL,
+            embedDType: resolvedEmbedDType,
+            embedScales: embedScalesURL,
+            ropeCosFull: ropeCosFullURL,
+            ropeSinFull: ropeSinFullURL,
+            ropeCosSliding: hasBothSliding ? cosSlidingURL : nil,
+            ropeSinSliding: hasBothSliding ? sinSlidingURL : nil,
+            metadata: metadataURL
+        )
+    }
+
     public struct Installed: Equatable, Sendable {
         public let directory: URL
         public let model: URL
         public let embedTokens: URL
+        public let embedDType: EmbedDType
         public let embedScales: URL
         public let ropeCosFull: URL
         public let ropeSinFull: URL
-        public let ropeCosSliding: URL
-        public let ropeSinSliding: URL
+        public let ropeCosSliding: URL?
+        public let ropeSinSliding: URL?
         public let tokenizer: URL
         public let tokenizerCache: URL?
         public let metadata: URL
@@ -126,11 +255,12 @@ public enum LocalCleanupModelStore {
             directory: URL,
             model: URL,
             embedTokens: URL,
+            embedDType: EmbedDType = .int8,
             embedScales: URL,
             ropeCosFull: URL,
             ropeSinFull: URL,
-            ropeCosSliding: URL,
-            ropeSinSliding: URL,
+            ropeCosSliding: URL?,
+            ropeSinSliding: URL?,
             tokenizer: URL,
             tokenizerCache: URL?,
             metadata: URL,
@@ -140,6 +270,7 @@ public enum LocalCleanupModelStore {
             self.directory = directory
             self.model = model
             self.embedTokens = embedTokens
+            self.embedDType = embedDType
             self.embedScales = embedScales
             self.ropeCosFull = ropeCosFull
             self.ropeSinFull = ropeSinFull
@@ -192,8 +323,8 @@ public enum LocalCleanupModelStore {
             return nil
         }
 
-        for name in sidecarFiles + [metadataName] {
-            guard isRegularFile(directory.appendingPathComponent(name), fm) else { return nil }
+        guard let sidecars = resolveSidecars(in: directory, fm: fm) else {
+            return nil
         }
 
         // Accept either `<dir>/tokenizer.json` or raw-export `<dir>/tokenizer/tokenizer.json`.
@@ -218,15 +349,16 @@ public enum LocalCleanupModelStore {
         return Installed(
             directory: directory,
             model: modelURL,
-            embedTokens: directory.appendingPathComponent(embedTokensName),
-            embedScales: directory.appendingPathComponent(embedScalesName),
-            ropeCosFull: directory.appendingPathComponent(ropeCosFullName),
-            ropeSinFull: directory.appendingPathComponent(ropeSinFullName),
-            ropeCosSliding: directory.appendingPathComponent(ropeCosSlidingName),
-            ropeSinSliding: directory.appendingPathComponent(ropeSinSlidingName),
+            embedTokens: sidecars.embedTokens,
+            embedDType: sidecars.embedDType,
+            embedScales: sidecars.embedScales,
+            ropeCosFull: sidecars.ropeCosFull,
+            ropeSinFull: sidecars.ropeSinFull,
+            ropeCosSliding: sidecars.ropeCosSliding,
+            ropeSinSliding: sidecars.ropeSinSliding,
             tokenizer: tokenizerURL,
             tokenizerCache: resolvedCache,
-            metadata: directory.appendingPathComponent(metadataName),
+            metadata: sidecars.metadata,
             licenses: resolvedLicenses,
             marker: markerValue
         )
@@ -257,11 +389,43 @@ public enum LocalCleanupModelStore {
     /// cold E5RT compilation or warm loading never overlaps peak memory inside the keyboard extension.
     public static let minimumKeyboardCoResidentHeadroom: UInt64 = 72 << 20
 
-    /// Free headroom required to execute a cleanup call (12.5 MB KV/conv buffers + ~11.5 MB margin).
-    public static let minimumKeyboardCleanupHeadroom: UInt64 = 24 << 20
+    /// Free headroom required to execute a cleanup call (22 MB 1024-ctx KV/conv buffers + 10 MB margin).
+    public static let minimumKeyboardCleanupHeadroom: UInt64 = 32 << 20
 
     /// Minimum Neural Engine ledger delta confirming Core ML loaded onto ANE rather than CPU.
     public static let minimumNeuralEngineLedgerDelta: UInt64 = 100 << 20
+
+    /// Verifies that Core ML model loading allocated at least `minimumNeuralEngineLedgerDelta`
+    /// in the off-Jetsam Neural Engine ledger (`ledger_tag_neural_nofootprint`).
+    /// Confirms Neural Engine placement after loading `LocalCleanupRuntime`:
+    /// - Passes immediately when the incremental `ledger_tag_neural_nofootprint` delta is `>= 100 MB`.
+    /// - When iOS reports `postMem.neural == 0` (e.g. hosts or OS builds where the neural ledger tag
+    ///   is unavailable), accepts ONLY if the companion app's strict 100%-ANE `MLComputePlan` check
+    ///   (`anePlanVerified`) already verified this exact artifact SHA + OS version.
+    /// - When `postMem.neural > 0` (ledger active) yet incremental delta is `< 100 MB`, rejects so a
+    ///   CPU fallback co-resident with Cohere Nano is always caught.
+    /// - On Simulator and macOS, passes unless `enforceOnHardware` is explicitly set to `true`.
+    public static func isNeuralEngineLedgerConfirmed(
+        before preMem: CohereNanoModelStore.KeyboardMemorySnapshot,
+        after postMem: CohereNanoModelStore.KeyboardMemorySnapshot,
+        anePlanVerified: Bool = false,
+        enforceOnHardware: Bool = {
+            #if os(macOS) || targetEnvironment(simulator)
+            return false
+            #else
+            return true
+            #endif
+        }()
+    ) -> Bool {
+        let delta = postMem.neural >= preMem.neural ? (postMem.neural - preMem.neural) : 0
+        if delta >= minimumNeuralEngineLedgerDelta {
+            return true
+        }
+        if postMem.neural == 0 && anePlanVerified {
+            return true
+        }
+        return !enforceOnHardware
+    }
 
     public static func isKeyboardEligible(
         physicalMemory: UInt64 = ProcessInfo.processInfo.physicalMemory

@@ -40,7 +40,7 @@ public enum LocalCleanupRuntimeError: Error, LocalizedError, Equatable {
     }
 }
 
-/// Core ML 100%-ANE runtime for Clear Dictation's fine-tuned `LFM3-1.7B` (`mixed_8_4` QAT)
+/// Core ML 100%-ANE runtime for Clear Dictation's fine-tuned `LFM3-1.7B` (`LUT6/INT8`)
 /// English cleanup & contextual-dictionary model.
 ///
 /// Key invariants:
@@ -69,28 +69,290 @@ public final class LocalCleanupRuntime: @unchecked Sendable {
     static let maxConsecutiveRepeat = 16
     static let maxNGramRepeatCount = 6
     private static let maskNegInf = Float16(-10_000.0)
-    private static let maxSingleChunkTranscriptTokens = 100
+    private static let fastSingleChunkTranscriptTokens = 100
 
-    private struct BundleMetadata: Decodable {
-        let prefillChunkLen: Int?
-        let promptContract: String?
+    /// Output token budget for a single decode pass given the transcript length and model context.
+    internal static func desiredOutputBudget(
+        forTranscriptTokens transcriptTokens: Int,
+        maxSeqLen: Int,
+        extraSnippetTokens: Int = 0
+    ) -> Int {
+        let scaled = (transcriptTokens * 6) / 5 + 24 + max(0, extraSnippetTokens)
+        let cap = max(160, (maxSeqLen * 45) / 100)
+        return min(cap, max(48, scaled))
+    }
 
-        enum CodingKeys: String, CodingKey {
-            case prefillChunkLen = "prefill_chunk_len"
-            case promptContract = "prompt_contract"
+    /// Minimum output headroom required to approve an un-degraded single-pass long dictation
+    /// without risking truncation or stripping `<dict>` / `<snippets>` / `<before>` / `<after>`.
+    internal static func singlePassRequiredOutputHeadroom(
+        forTranscriptTokens transcriptTokens: Int,
+        extraSnippetTokens: Int = 0
+    ) -> Int {
+        max(48, transcriptTokens + 24 + max(0, extraSnippetTokens))
+    }
+
+    /// Computes the first KV-cache decode slot after left-padded chunked prefill.
+    internal static func startSlot(
+        forPromptCount count: Int,
+        supportsChunkedPrefill: Bool,
+        prefillChunkLen: Int
+    ) -> Int {
+        if supportsChunkedPrefill && count > 1 && prefillChunkLen > 1 {
+            let prefixCount = count - 1
+            let numChunks = (prefixCount + prefillChunkLen - 1) / prefillChunkLen
+            return numChunks * prefillChunkLen + 1
+        }
+        return count
+    }
+
+    /// Returns `true` when the full, un-degraded prompt plus required output headroom fits
+    /// cleanly inside `maxSeqLen`, allowing cross-sentence self-corrections in one pass.
+    internal static func canRunSinglePass(
+        startSlot: Int,
+        transcriptTokens: Int,
+        maxSeqLen: Int,
+        extraSnippetTokens: Int = 0
+    ) -> Bool {
+        guard startSlot > 0, startSlot < maxSeqLen - 4 else { return false }
+        let needed = singlePassRequiredOutputHeadroom(
+            forTranscriptTokens: transcriptTokens,
+            extraSnippetTokens: extraSnippetTokens
+        )
+        return startSlot + needed <= maxSeqLen
+    }
+
+    /// Sentence-boundary chunk target used when a dictation exceeds the single-pass budget.
+    internal static func dynamicMaxTokensPerChunk(maxSeqLen: Int) -> Int {
+        max(85, min(115, (maxSeqLen - 280) / 2))
+    }
+
+    public static var isAppExtension: Bool {
+        Bundle.main.bundleURL.pathExtension == "appex"
+    }
+
+    /// Model architecture and tensor geometry parsed from `meta.json` (with legacy `LFM3-1.7B`
+    /// defaults whenever keys are omitted for 100% backward compatibility with `clear-local-v3`).
+    public struct ArchitectureConfig: Equatable, Sendable {
+        public let modelType: String
+        public let hiddenSize: Int
+        public let vocabSize: Int
+        public let numAttnLayers: Int
+        public let numConvLayers: Int
+        public let numKVHeads: Int
+        public let headDim: Int
+        public let kConv: Int
+        public let slidingWindow: Int
+        public let maxSeqLen: Int
+        public let numChunks: Int
+        public let chunkSizes: [Int]
+        public let prefillChunkLen: Int
+        public let promptContract: LocalCleanupPromptContract
+        public let embedDType: LocalCleanupModelStore.EmbedDType?
+        public let hasSlidingAttentionHint: Bool?
+
+        public var convStateWidth: Int { kConv - 1 }
+        public var maxLogitChunkSize: Int { chunkSizes.max() ?? LocalCleanupRuntime.logitChunkSize }
+        public var includeEmptyThinkTags: Bool { modelType != "lfm2" }
+
+        public init(
+            modelType: String,
+            hiddenSize: Int,
+            vocabSize: Int,
+            numAttnLayers: Int,
+            numConvLayers: Int,
+            numKVHeads: Int,
+            headDim: Int,
+            kConv: Int,
+            slidingWindow: Int,
+            maxSeqLen: Int,
+            numChunks: Int,
+            chunkSizes: [Int],
+            prefillChunkLen: Int,
+            promptContract: LocalCleanupPromptContract,
+            embedDType: LocalCleanupModelStore.EmbedDType? = nil,
+            hasSlidingAttentionHint: Bool? = nil
+        ) {
+            self.modelType = modelType
+            self.hiddenSize = hiddenSize
+            self.vocabSize = vocabSize
+            self.numAttnLayers = numAttnLayers
+            self.numConvLayers = numConvLayers
+            self.numKVHeads = numKVHeads
+            self.headDim = headDim
+            self.kConv = kConv
+            self.slidingWindow = slidingWindow
+            self.maxSeqLen = maxSeqLen
+            self.numChunks = numChunks
+            self.chunkSizes = chunkSizes
+            self.prefillChunkLen = prefillChunkLen
+            self.promptContract = promptContract
+            self.embedDType = embedDType
+            self.hasSlidingAttentionHint = hasSlidingAttentionHint
+        }
+
+        public static let defaultLFM3 = ArchitectureConfig(
+            modelType: "lfm3",
+            hiddenSize: LocalCleanupRuntime.hiddenSize,
+            vocabSize: LocalCleanupRuntime.vocabSize,
+            numAttnLayers: LocalCleanupRuntime.numAttnLayers,
+            numConvLayers: LocalCleanupRuntime.numConvLayers,
+            numKVHeads: LocalCleanupRuntime.numKVHeads,
+            headDim: LocalCleanupRuntime.headDim,
+            kConv: LocalCleanupRuntime.convStateWidth + 1,
+            slidingWindow: LocalCleanupRuntime.slidingWindow,
+            maxSeqLen: LocalCleanupRuntime.maxSeqLen,
+            numChunks: LocalCleanupRuntime.numLogitChunks,
+            chunkSizes: Array(repeating: LocalCleanupRuntime.logitChunkSize, count: LocalCleanupRuntime.numLogitChunks),
+            prefillChunkLen: 0,
+            promptContract: .flat,
+            embedDType: nil,
+            hasSlidingAttentionHint: nil
+        )
+
+        private struct RawMetadata: Decodable {
+            let modelType: String?
+            let hiddenSize: Int?
+            let vocabSize: Int?
+            let numAttnLayers: Int?
+            let numConvLayers: Int?
+            let numKVHeads: Int?
+            let headDim: Int?
+            let kConv: Int?
+            let slidingWindow: Int?
+            let maxSeqLen: Int?
+            let numChunks: Int?
+            let chunkSizes: [Int]?
+            let prefillChunkLen: Int?
+            let promptContract: String?
+            let embedDType: String?
+            let hasSlidingAttention: Bool?
+
+            enum CodingKeys: String, CodingKey {
+                case modelType = "model_type"
+                case hiddenSize = "hidden_size"
+                case vocabSize = "vocab_size"
+                case numAttnLayers = "num_attn_layers"
+                case numConvLayers = "num_conv_layers"
+                case numKVHeads = "num_kv_heads"
+                case headDim = "head_dim"
+                case kConv = "k_conv"
+                case slidingWindow = "sliding_window"
+                case maxSeqLen = "max_seq_len"
+                case numChunks = "num_chunks"
+                case chunkSizes = "chunk_sizes"
+                case prefillChunkLen = "prefill_chunk_len"
+                case promptContract = "prompt_contract"
+                case embedDType = "embed_dtype"
+                case hasSlidingAttention = "has_sliding_attention"
+            }
+        }
+
+        public static func parse(from data: Data) throws -> ArchitectureConfig {
+            let raw: RawMetadata
+            do {
+                raw = try JSONDecoder().decode(RawMetadata.self, from: data)
+            } catch {
+                throw LocalCleanupRuntimeError.invalidModelShape
+            }
+
+            let modelType = raw.modelType ?? "lfm3"
+            let hiddenSize = raw.hiddenSize ?? LocalCleanupRuntime.hiddenSize
+            let vocabSize = raw.vocabSize ?? LocalCleanupRuntime.vocabSize
+            let numAttnLayers = raw.numAttnLayers ?? LocalCleanupRuntime.numAttnLayers
+            let numConvLayers = raw.numConvLayers ?? LocalCleanupRuntime.numConvLayers
+            let numKVHeads = raw.numKVHeads ?? LocalCleanupRuntime.numKVHeads
+            let headDim = raw.headDim ?? LocalCleanupRuntime.headDim
+            let kConv = raw.kConv ?? (LocalCleanupRuntime.convStateWidth + 1)
+            let slidingWindow = raw.slidingWindow ?? LocalCleanupRuntime.slidingWindow
+            let maxSeqLen = raw.maxSeqLen ?? LocalCleanupRuntime.maxSeqLen
+            let prefillChunkLen = (raw.prefillChunkLen ?? 0) > 1 ? (raw.prefillChunkLen ?? 0) : 0
+            let promptContract = LocalCleanupPromptContract.resolved(from: raw.promptContract)
+
+            let embedDType: LocalCleanupModelStore.EmbedDType?
+            if let rawEmbedDType = raw.embedDType {
+                guard let parsed = LocalCleanupModelStore.EmbedDType(rawValue: rawEmbedDType) else {
+                    throw LocalCleanupRuntimeError.invalidModelShape
+                }
+                embedDType = parsed
+            } else {
+                embedDType = nil
+            }
+
+            let resolvedChunkSizes: [Int]
+            let resolvedNumChunks: Int
+            if let explicitSizes = raw.chunkSizes, !explicitSizes.isEmpty {
+                resolvedChunkSizes = explicitSizes
+                resolvedNumChunks = raw.numChunks ?? explicitSizes.count
+            } else if let explicitNumChunks = raw.numChunks {
+                guard explicitNumChunks > 0, vocabSize > 0, vocabSize % explicitNumChunks == 0 else {
+                    throw LocalCleanupRuntimeError.invalidModelShape
+                }
+                resolvedNumChunks = explicitNumChunks
+                resolvedChunkSizes = Array(repeating: vocabSize / explicitNumChunks, count: explicitNumChunks)
+            } else if vocabSize == LocalCleanupRuntime.vocabSize {
+                resolvedNumChunks = LocalCleanupRuntime.numLogitChunks
+                resolvedChunkSizes = Array(repeating: LocalCleanupRuntime.logitChunkSize, count: LocalCleanupRuntime.numLogitChunks)
+            } else {
+                resolvedNumChunks = 1
+                resolvedChunkSizes = [vocabSize]
+            }
+
+            guard hiddenSize > 0,
+                  vocabSize > 0,
+                  numAttnLayers > 0,
+                  numConvLayers > 0,
+                  numKVHeads > 0,
+                  headDim > 0,
+                  kConv >= 2,
+                  slidingWindow > 0,
+                  maxSeqLen > 0,
+                  resolvedNumChunks > 0,
+                  resolvedChunkSizes.count == resolvedNumChunks,
+                  resolvedChunkSizes.allSatisfy({ $0 > 0 }),
+                  resolvedChunkSizes.reduce(0, +) == vocabSize else {
+                throw LocalCleanupRuntimeError.invalidModelShape
+            }
+
+            return ArchitectureConfig(
+                modelType: modelType,
+                hiddenSize: hiddenSize,
+                vocabSize: vocabSize,
+                numAttnLayers: numAttnLayers,
+                numConvLayers: numConvLayers,
+                numKVHeads: numKVHeads,
+                headDim: headDim,
+                kConv: kConv,
+                slidingWindow: slidingWindow,
+                maxSeqLen: maxSeqLen,
+                numChunks: resolvedNumChunks,
+                chunkSizes: resolvedChunkSizes,
+                prefillChunkLen: prefillChunkLen,
+                promptContract: promptContract,
+                embedDType: embedDType,
+                hasSlidingAttentionHint: raw.hasSlidingAttention
+            )
+        }
+
+        public static func load(from url: URL) throws -> ArchitectureConfig {
+            let data = try Data(contentsOf: url)
+            return try parse(from: data)
         }
     }
 
     private let decodeModel: MLModel
     private let prefillModel: MLModel?
+    public let architecture: ArchitectureConfig
+    public var modelType: String { architecture.modelType }
+    public let embedDType: LocalCleanupModelStore.EmbedDType
+    public let hasSlidingAttention: Bool
     public let prefillChunkLen: Int
     public let promptContract: LocalCleanupPromptContract
     private let embedTokensData: Data
     private let embedScalesData: Data
     private let ropeCosFullData: Data
     private let ropeSinFullData: Data
-    private let ropeCosSlidingData: Data
-    private let ropeSinSlidingData: Data
+    private let ropeCosSlidingData: Data?
+    private let ropeSinSlidingData: Data?
     private let tokenizer: LocalCleanupTokenizer
     private let eosTokenIDs: Set<Int>
 
@@ -98,47 +360,75 @@ public final class LocalCleanupRuntime: @unchecked Sendable {
         prefillModel != nil && prefillChunkLen > 1
     }
 
-    public init(installed: LocalCleanupModelStore.Installed) throws {
+    /// Convenience initializer for loading directly from a local export or installed model directory
+    /// (used by macOS CLI benchmarks and local dev runs).
+    public convenience init(
+        localDirectory: URL,
+        requiresMarker: Bool = false,
+        requireBinaryCache: Bool = LocalCleanupRuntime.isAppExtension
+    ) throws {
+        guard let installed = LocalCleanupModelStore.installed(
+            in: localDirectory,
+            requiresMarker: requiresMarker
+        ) else {
+            throw LocalCleanupRuntimeError.modelNotInstalled
+        }
+        try self.init(installed: installed, requireBinaryCache: requireBinaryCache)
+    }
+
+    public init(
+        installed: LocalCleanupModelStore.Installed,
+        requireBinaryCache: Bool = LocalCleanupRuntime.isAppExtension
+    ) throws {
         try Task.checkCancellation()
+        let parsedArchitecture: ArchitectureConfig
+        if let metaData = try? Data(contentsOf: installed.metadata) {
+            parsedArchitecture = try ArchitectureConfig.parse(from: metaData)
+        } else {
+            parsedArchitecture = .defaultLFM3
+        }
+        architecture = parsedArchitecture
+        promptContract = parsedArchitecture.promptContract
+
+        if let declaredEmbedDType = parsedArchitecture.embedDType, declaredEmbedDType != installed.embedDType {
+            throw LocalCleanupRuntimeError.invalidModelShape
+        }
+        embedDType = installed.embedDType
+
+        let expectedEmbedBytes: Int
+        switch embedDType {
+        case .int8:
+            expectedEmbedBytes = parsedArchitecture.vocabSize * parsedArchitecture.hiddenSize
+        case .int4:
+            guard parsedArchitecture.hiddenSize % 2 == 0 else {
+                throw LocalCleanupRuntimeError.invalidModelShape
+            }
+            expectedEmbedBytes = parsedArchitecture.vocabSize * (parsedArchitecture.hiddenSize / 2)
+        }
         embedTokensData = try Self.mapFile(
             installed.embedTokens,
-            expectedBytes: Self.vocabSize * Self.hiddenSize
+            expectedBytes: expectedEmbedBytes
         )
         embedScalesData = try Self.mapFile(
             installed.embedScales,
-            expectedBytes: Self.vocabSize * MemoryLayout<Float16>.size
+            expectedBytes: parsedArchitecture.vocabSize * MemoryLayout<Float16>.size
         )
-        let ropeExpectedBytes = Self.maxSeqLen * Self.headDim * MemoryLayout<Float16>.size
+        let ropeExpectedBytes = parsedArchitecture.maxSeqLen * parsedArchitecture.headDim * MemoryLayout<Float16>.size
         ropeCosFullData = try Self.mapFile(installed.ropeCosFull, expectedBytes: ropeExpectedBytes)
         ropeSinFullData = try Self.mapFile(installed.ropeSinFull, expectedBytes: ropeExpectedBytes)
-        ropeCosSlidingData = try Self.mapFile(installed.ropeCosSliding, expectedBytes: ropeExpectedBytes)
-        ropeSinSlidingData = try Self.mapFile(installed.ropeSinSliding, expectedBytes: ropeExpectedBytes)
 
         do {
             tokenizer = try LocalCleanupTokenizer(
                 jsonURL: installed.tokenizer,
-                cacheURL: installed.tokenizerCache
+                cacheURL: installed.tokenizerCache,
+                requireBinaryCache: requireBinaryCache
             )
         } catch {
             throw LocalCleanupRuntimeError.invalidTokenizer(error.localizedDescription)
         }
         eosTokenIDs = [Int(tokenizer.imEndTokenID), Int(tokenizer.endOfTextTokenID)]
 
-        let declaredPrefillChunk: Int
-        let resolvedContract: LocalCleanupPromptContract
-        if let metaData = try? Data(contentsOf: installed.metadata),
-           let meta = try? JSONDecoder().decode(BundleMetadata.self, from: metaData) {
-            if let chunkLen = meta.prefillChunkLen, chunkLen > 1 {
-                declaredPrefillChunk = chunkLen
-            } else {
-                declaredPrefillChunk = 0
-            }
-            resolvedContract = LocalCleanupPromptContract.resolved(from: meta.promptContract)
-        } else {
-            declaredPrefillChunk = 0
-            resolvedContract = .flat
-        }
-        promptContract = resolvedContract
+        let declaredPrefillChunk = parsedArchitecture.prefillChunkLen
 
         try Task.checkCancellation()
         let decodeConfig = MLModelConfiguration()
@@ -158,10 +448,24 @@ public final class LocalCleanupRuntime: @unchecked Sendable {
         }
         decodeModel = loadedDecode
 
-        guard Self.matchesShape(decodeModel, input: "hidden_states", expected: [1, 1, Self.hiddenSize]),
-              Self.matchesShape(decodeModel, input: "k_cache", expected: [Self.numAttnLayers, Self.numKVHeads, Self.maxSeqLen, Self.headDim]),
-              Self.matchesShape(decodeModel, input: "conv_states", expected: [Self.numConvLayers, Self.hiddenSize, Self.convStateWidth]) else {
+        guard Self.matchesShape(decodeModel, input: "hidden_states", expected: [1, 1, parsedArchitecture.hiddenSize]),
+              Self.matchesShape(decodeModel, input: "k_cache", expected: [parsedArchitecture.numAttnLayers, parsedArchitecture.numKVHeads, parsedArchitecture.maxSeqLen, parsedArchitecture.headDim]),
+              Self.matchesShape(decodeModel, input: "conv_states", expected: [parsedArchitecture.numConvLayers, parsedArchitecture.hiddenSize, parsedArchitecture.convStateWidth]) else {
             throw LocalCleanupRuntimeError.invalidModelShape
+        }
+
+        let slidingPresent = decodeModel.modelDescription.inputDescriptionsByName["attn_bias_sliding"] != nil
+        hasSlidingAttention = slidingPresent
+        if slidingPresent {
+            guard let cosSlidingURL = installed.ropeCosSliding,
+                  let sinSlidingURL = installed.ropeSinSliding else {
+                throw LocalCleanupRuntimeError.invalidResourceSize("missing sliding RoPE tables")
+            }
+            ropeCosSlidingData = try Self.mapFile(cosSlidingURL, expectedBytes: ropeExpectedBytes)
+            ropeSinSlidingData = try Self.mapFile(sinSlidingURL, expectedBytes: ropeExpectedBytes)
+        } else {
+            ropeCosSlidingData = nil
+            ropeSinSlidingData = nil
         }
 
         var loadedPrefill: MLModel?
@@ -172,14 +476,22 @@ public final class LocalCleanupRuntime: @unchecked Sendable {
             prefillConfig.computeUnits = .cpuAndNeuralEngine
             prefillConfig.functionName = "prefill"
             if let candidate = try? MLModel(contentsOf: installed.model, configuration: prefillConfig),
-               Self.matchesShape(candidate, input: "hidden_states", expected: [1, declaredPrefillChunk, Self.hiddenSize]),
-               Self.matchesShape(candidate, input: "k_cache", expected: [Self.numAttnLayers, Self.numKVHeads, Self.maxSeqLen, Self.headDim]),
-               Self.matchesShape(candidate, input: "conv_states", expected: [Self.numConvLayers, Self.hiddenSize, Self.convStateWidth]),
-               Self.matchesShape(candidate, input: "attn_bias_full", expected: [1, 1, declaredPrefillChunk, Self.maxSeqLen + declaredPrefillChunk]),
-               Self.matchesShape(candidate, input: "attn_bias_sliding", expected: [1, 1, declaredPrefillChunk, Self.maxSeqLen + declaredPrefillChunk]),
-               Self.matchesShape(candidate, input: "rope_cos_full", expected: [1, 1, declaredPrefillChunk, Self.headDim]) {
-                loadedPrefill = candidate
-                resolvedPrefillChunk = declaredPrefillChunk
+               Self.matchesShape(candidate, input: "hidden_states", expected: [1, declaredPrefillChunk, parsedArchitecture.hiddenSize]),
+               Self.matchesShape(candidate, input: "k_cache", expected: [parsedArchitecture.numAttnLayers, parsedArchitecture.numKVHeads, parsedArchitecture.maxSeqLen, parsedArchitecture.headDim]),
+               Self.matchesShape(candidate, input: "conv_states", expected: [parsedArchitecture.numConvLayers, parsedArchitecture.hiddenSize, parsedArchitecture.convStateWidth]),
+               Self.matchesShape(candidate, input: "attn_bias_full", expected: [1, 1, declaredPrefillChunk, parsedArchitecture.maxSeqLen + declaredPrefillChunk]),
+               Self.matchesShape(candidate, input: "rope_cos_full", expected: [1, 1, declaredPrefillChunk, parsedArchitecture.headDim]) {
+                let slidingShapeOK = slidingPresent
+                    ? Self.matchesShape(
+                        candidate,
+                        input: "attn_bias_sliding",
+                        expected: [1, 1, declaredPrefillChunk, parsedArchitecture.maxSeqLen + declaredPrefillChunk]
+                    )
+                    : (candidate.modelDescription.inputDescriptionsByName["attn_bias_sliding"] == nil)
+                if slidingShapeOK {
+                    loadedPrefill = candidate
+                    resolvedPrefillChunk = declaredPrefillChunk
+                }
             }
         }
         prefillModel = loadedPrefill
@@ -198,18 +510,56 @@ public final class LocalCleanupRuntime: @unchecked Sendable {
         guard !trimmedRaw.isEmpty else { return "" }
 
         let rawTokenCount = tokenizer.encode(trimmedRaw).count
-        if rawTokenCount <= Self.maxSingleChunkTranscriptTokens {
+        let extraSnippetTokens = estimatedExtraSnippetTokens(for: trimmedRaw, snippets: config.effectiveSnippets)
+        if rawTokenCount <= Self.fastSingleChunkTranscriptTokens {
             return try cleanSingleChunk(
                 rawTranscript: trimmedRaw,
                 config: config,
                 cursorContext: cursorContext,
+                extraSnippetTokens: extraSnippetTokens,
                 onPartialText: onPartialText
             )
         }
 
-        // Long dictation (> ~75 words): split cleanly at sentence boundaries so each window keeps
-        // the full contextual dictionary comfortably inside the 512-token ANE context limit.
-        let chunks = Self.splitLongTranscript(trimmedRaw, tokenizer: tokenizer, maxTokensPerChunk: 85)
+        // Dynamic single-pass check: keep 100-165+ token dictations in ONE pass whenever the full,
+        // un-degraded prompt (all `<dict>`, `<snippets>`, `<before>`/`<after>`, `<custom>`) plus
+        // safe output headroom fits inside `architecture.maxSeqLen`. Preserves cross-sentence
+        // self-corrections ("scratch Tuesday...") without stripping `<dict>`.
+        let fullPrompt = buildPromptAttempt(
+            rawTranscript: trimmedRaw,
+            config: config,
+            cursorContext: cursorContext,
+            dictCap: LocalCleanupPromptBuilder.defaultMaxDictEntries,
+            snipCap: LocalCleanupPromptBuilder.defaultMaxSnippets,
+            includeCursor: true,
+            onlyDifferingDict: false,
+            includeCustomInstructions: true
+        )
+        let fullSlot = startSlot(forPromptCount: fullPrompt.ids.count)
+        if Self.canRunSinglePass(
+            startSlot: fullSlot,
+            transcriptTokens: rawTokenCount,
+            maxSeqLen: architecture.maxSeqLen,
+            extraSnippetTokens: extraSnippetTokens
+        ) {
+            return try cleanSingleChunk(
+                rawTranscript: trimmedRaw,
+                config: config,
+                cursorContext: cursorContext,
+                extraSnippetTokens: extraSnippetTokens,
+                prebuiltPrompt: fullPrompt,
+                onPartialText: onPartialText
+            )
+        }
+
+        // Genuinely long dictation exceeding single-pass capacity: split cleanly at sentence
+        // boundaries so each window keeps its full contextual dictionary inside `maxSeqLen`.
+        let maxTokensPerChunk = Self.dynamicMaxTokensPerChunk(maxSeqLen: architecture.maxSeqLen)
+        let chunks = Self.splitLongTranscript(
+            trimmedRaw,
+            tokenizer: tokenizer,
+            maxTokensPerChunk: maxTokensPerChunk
+        )
         var cleanedParts: [String] = []
         cleanedParts.reserveCapacity(chunks.count)
         for (idx, chunk) in chunks.enumerated() {
@@ -231,10 +581,12 @@ public final class LocalCleanupRuntime: @unchecked Sendable {
             } else {
                 chunkPartial = nil
             }
+            let chunkSnippetExtra = estimatedExtraSnippetTokens(for: chunk, snippets: config.effectiveSnippets)
             let part = try cleanSingleChunk(
                 rawTranscript: chunk,
                 config: config,
                 cursorContext: chunkCursor,
+                extraSnippetTokens: chunkSnippetExtra,
                 onPartialText: chunkPartial
             )
             if !part.isEmpty {
@@ -245,36 +597,57 @@ public final class LocalCleanupRuntime: @unchecked Sendable {
     }
 
     private func startSlot(forPromptCount count: Int) -> Int {
-        if supportsChunkedPrefill && count > 1 {
-            let prefixCount = count - 1
-            let numChunks = (prefixCount + prefillChunkLen - 1) / prefillChunkLen
-            return numChunks * prefillChunkLen + 1
+        Self.startSlot(
+            forPromptCount: count,
+            supportsChunkedPrefill: supportsChunkedPrefill,
+            prefillChunkLen: prefillChunkLen
+        )
+    }
+
+    private func estimatedExtraSnippetTokens(
+        for transcript: String,
+        snippets: [String: String]
+    ) -> Int {
+        guard !snippets.isEmpty else { return 0 }
+        let folded = transcript.lowercased()
+        var extra = 0
+        for (rawTrigger, expansion) in snippets {
+            let trig = rawTrigger.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trig.isEmpty, folded.contains(trig.lowercased()) else { continue }
+            let diff = tokenizer.encode(expansion).count - tokenizer.encode(trig).count
+            if diff > 0 {
+                extra += diff
+            }
         }
-        return count
+        return min(extra, 64)
     }
 
     private func cleanSingleChunk(
         rawTranscript: String,
         config: DictationConfig,
         cursorContext: CursorContext?,
+        extraSnippetTokens: Int = 0,
+        prebuiltPrompt: (ids: [Int32], candidates: [LocalCleanupSpanRetriever.Candidate])? = nil,
         onPartialText: (@Sendable (String) -> Void)?
     ) throws -> String {
         let transcriptTokens = tokenizer.encode(rawTranscript).count
-        // Cleaned dictation is roughly 0.9x-1.25x raw token length; reserve realistic headroom
-        // instead of starving <dict> on 50-90 word dictations.
-        let desiredOutputBudget = min(160, max(48, (transcriptTokens * 5) / 4 + 24))
-        let (promptIDs, retrievedCandidates) = buildFittingPromptIDs(
+        let desiredOutputBudget = Self.desiredOutputBudget(
+            forTranscriptTokens: transcriptTokens,
+            maxSeqLen: architecture.maxSeqLen,
+            extraSnippetTokens: extraSnippetTokens
+        )
+        let (promptIDs, retrievedCandidates) = prebuiltPrompt ?? buildFittingPromptIDs(
             rawTranscript: rawTranscript,
             config: config,
             cursorContext: cursorContext,
             desiredOutputBudget: desiredOutputBudget
         )
         let startSlot = self.startSlot(forPromptCount: promptIDs.count)
-        guard !promptIDs.isEmpty, startSlot < Self.maxSeqLen - 4 else {
+        guard !promptIDs.isEmpty, startSlot < architecture.maxSeqLen - 4 else {
             return rawTranscript
         }
 
-        let maxNewTokens = min(Self.maxSeqLen - startSlot, desiredOutputBudget)
+        let maxNewTokens = min(architecture.maxSeqLen - startSlot, desiredOutputBudget)
         let generatedText = try autoreleasepool {
             try runAutoregressiveDecode(
                 promptIDs: promptIDs,
@@ -314,6 +687,53 @@ public final class LocalCleanupRuntime: @unchecked Sendable {
         )
     }
 
+    private func buildPromptAttempt(
+        rawTranscript: String,
+        config: DictationConfig,
+        cursorContext: CursorContext?,
+        dictCap: Int,
+        snipCap: Int,
+        includeCursor: Bool,
+        onlyDifferingDict: Bool,
+        includeCustomInstructions: Bool
+    ) -> (ids: [Int32], candidates: [LocalCleanupSpanRetriever.Candidate]) {
+        let candidates: [LocalCleanupSpanRetriever.Candidate]
+        if promptContract == .spanDirect && dictCap > 0 {
+            let rawCands = LocalCleanupSpanRetriever.retrieveCandidates(
+                vocabulary: config.effectiveVocabulary,
+                transcript: rawTranscript,
+                maxTotal: min(dictCap, 12)
+            )
+            if onlyDifferingDict {
+                // Preserve candidates where the spoken text actually differs from the target
+                // spelling (e.g. "Fuses" => Fusus) before dropping exact already-spelled terms.
+                let diff = rawCands.filter { $0.span != $0.term }
+                candidates = diff.isEmpty ? rawCands : diff
+            } else {
+                candidates = rawCands
+            }
+        } else {
+            candidates = []
+        }
+        var attemptConfig = config
+        if !includeCustomInstructions {
+            attemptConfig.customInstructions = ""
+        }
+        let prompt = LocalCleanupPromptBuilder.renderChatPrompt(
+            transcript: rawTranscript,
+            config: attemptConfig,
+            cursorContext: includeCursor ? cursorContext : nil,
+            filterDictionary: true,
+            maxDictEntries: dictCap,
+            maxSnippets: snipCap,
+            contract: promptContract,
+            precomputedCandidates: promptContract == .spanDirect ? candidates : nil,
+            includeEmptyThinkTags: architecture.includeEmptyThinkTags
+        )
+        let ids = tokenizer.encode(prompt)
+        return (ids, candidates)
+    }
+
     private func buildFittingPromptIDs(
         rawTranscript: String,
         config: DictationConfig,
@@ -331,43 +751,20 @@ public final class LocalCleanupRuntime: @unchecked Sendable {
         var lastIDs: [Int32] = []
         var lastCandidates: [LocalCleanupSpanRetriever.Candidate] = []
         for attempt in attempts {
-            let candidates: [LocalCleanupSpanRetriever.Candidate]
-            if promptContract == .spanDirect && attempt.dictCap > 0 {
-                let rawCands = LocalCleanupSpanRetriever.retrieveCandidates(
-                    vocabulary: config.effectiveVocabulary,
-                    transcript: rawTranscript,
-                    maxTotal: min(attempt.dictCap, 12)
-                )
-                if attempt.onlyDifferingDict {
-                    // Preserve candidates where the spoken text actually differs from the target
-                    // spelling (e.g. "Fuses" => Fusus) before dropping exact already-spelled terms.
-                    let diff = rawCands.filter { $0.span != $0.term }
-                    candidates = diff.isEmpty ? rawCands : diff
-                } else {
-                    candidates = rawCands
-                }
-            } else {
-                candidates = []
-            }
-            var attemptConfig = config
-            if !attempt.includeCustomInstructions {
-                attemptConfig.customInstructions = ""
-            }
-            let prompt = LocalCleanupPromptBuilder.renderChatPrompt(
-                transcript: rawTranscript,
-                config: attemptConfig,
-                cursorContext: attempt.includeCursor ? cursorContext : nil,
-                filterDictionary: true,
-                maxDictEntries: attempt.dictCap,
-                maxSnippets: attempt.snipCap,
-                contract: promptContract,
-                precomputedCandidates: promptContract == .spanDirect ? candidates : nil
+            let (ids, candidates) = buildPromptAttempt(
+                rawTranscript: rawTranscript,
+                config: config,
+                cursorContext: cursorContext,
+                dictCap: attempt.dictCap,
+                snipCap: attempt.snipCap,
+                includeCursor: attempt.includeCursor,
+                onlyDifferingDict: attempt.onlyDifferingDict,
+                includeCustomInstructions: attempt.includeCustomInstructions
             )
-            let ids = tokenizer.encode(prompt)
             lastIDs = ids
             lastCandidates = candidates
             let slot = self.startSlot(forPromptCount: ids.count)
-            if slot + desiredOutputBudget <= Self.maxSeqLen {
+            if slot + desiredOutputBudget <= architecture.maxSeqLen {
                 return (ids, candidates)
             }
         }
@@ -375,7 +772,7 @@ public final class LocalCleanupRuntime: @unchecked Sendable {
         // even the minimal framing exceeds `maxSeqLen`, let `cleanSingleChunk` fall back cleanly
         // to returning `rawTranscript`.
         let finalSlot = self.startSlot(forPromptCount: lastIDs.count)
-        guard finalSlot < Self.maxSeqLen - 16 else {
+        guard finalSlot < architecture.maxSeqLen - 16 else {
             return ([], lastCandidates)
         }
         return (lastIDs, lastCandidates)
@@ -386,22 +783,23 @@ public final class LocalCleanupRuntime: @unchecked Sendable {
         maxNewTokens: Int,
         onPartialText: (@Sendable (String) -> Void)?
     ) throws -> String {
-        let kvCount = Self.numAttnLayers * Self.numKVHeads * Self.maxSeqLen * Self.headDim
+        let arch = architecture
+        let kvCount = arch.numAttnLayers * arch.numKVHeads * arch.maxSeqLen * arch.headDim
         let kCache = try MLMultiArray(
             shape: [
-                NSNumber(value: Self.numAttnLayers),
-                NSNumber(value: Self.numKVHeads),
-                NSNumber(value: Self.maxSeqLen),
-                NSNumber(value: Self.headDim),
+                NSNumber(value: arch.numAttnLayers),
+                NSNumber(value: arch.numKVHeads),
+                NSNumber(value: arch.maxSeqLen),
+                NSNumber(value: arch.headDim),
             ],
             dataType: .float16
         )
         let vCache = try MLMultiArray(
             shape: [
-                NSNumber(value: Self.numAttnLayers),
-                NSNumber(value: Self.numKVHeads),
-                NSNumber(value: Self.maxSeqLen),
-                NSNumber(value: Self.headDim),
+                NSNumber(value: arch.numAttnLayers),
+                NSNumber(value: arch.numKVHeads),
+                NSNumber(value: arch.maxSeqLen),
+                NSNumber(value: arch.headDim),
             ],
             dataType: .float16
         )
@@ -410,42 +808,34 @@ public final class LocalCleanupRuntime: @unchecked Sendable {
         memset(kPtr, 0, kvCount * MemoryLayout<Float16>.size)
         memset(vPtr, 0, kvCount * MemoryLayout<Float16>.size)
 
-        let convCount = Self.numConvLayers * Self.hiddenSize * Self.convStateWidth
+        let convCount = arch.numConvLayers * arch.hiddenSize * arch.convStateWidth
         let convStates = try MLMultiArray(
             shape: [
-                NSNumber(value: Self.numConvLayers),
-                NSNumber(value: Self.hiddenSize),
-                NSNumber(value: Self.convStateWidth),
+                NSNumber(value: arch.numConvLayers),
+                NSNumber(value: arch.hiddenSize),
+                NSNumber(value: arch.convStateWidth),
             ],
             dataType: .float16
         )
         let convPtr = convStates.dataPointer.bindMemory(to: Float16.self, capacity: convCount)
         memset(convPtr, 0, convCount * MemoryLayout<Float16>.size)
 
-        let hiddenStates = try MLMultiArray(shape: [1, 1, NSNumber(value: Self.hiddenSize)], dataType: .float16)
-        let ropeCosFull = try MLMultiArray(shape: [1, 1, 1, NSNumber(value: Self.headDim)], dataType: .float16)
-        let ropeSinFull = try MLMultiArray(shape: [1, 1, 1, NSNumber(value: Self.headDim)], dataType: .float16)
-        let ropeCosSliding = try MLMultiArray(shape: [1, 1, 1, NSNumber(value: Self.headDim)], dataType: .float16)
-        let ropeSinSliding = try MLMultiArray(shape: [1, 1, 1, NSNumber(value: Self.headDim)], dataType: .float16)
-        let attnBiasFull = try MLMultiArray(shape: [1, 1, 1, NSNumber(value: Self.maxSeqLen + 1)], dataType: .float16)
-        let attnBiasSliding = try MLMultiArray(shape: [1, 1, 1, NSNumber(value: Self.maxSeqLen + 1)], dataType: .float16)
+        let hiddenStates = try MLMultiArray(shape: [1, 1, NSNumber(value: arch.hiddenSize)], dataType: .float16)
+        let ropeCosFull = try MLMultiArray(shape: [1, 1, 1, NSNumber(value: arch.headDim)], dataType: .float16)
+        let ropeSinFull = try MLMultiArray(shape: [1, 1, 1, NSNumber(value: arch.headDim)], dataType: .float16)
+        let attnBiasFull = try MLMultiArray(shape: [1, 1, 1, NSNumber(value: arch.maxSeqLen + 1)], dataType: .float16)
 
-        let hiddenPtr = hiddenStates.dataPointer.bindMemory(to: Float16.self, capacity: Self.hiddenSize)
-        let cosFPtr = ropeCosFull.dataPointer.bindMemory(to: Float16.self, capacity: Self.headDim)
-        let sinFPtr = ropeSinFull.dataPointer.bindMemory(to: Float16.self, capacity: Self.headDim)
-        let cosSPtr = ropeCosSliding.dataPointer.bindMemory(to: Float16.self, capacity: Self.headDim)
-        let sinSPtr = ropeSinSliding.dataPointer.bindMemory(to: Float16.self, capacity: Self.headDim)
-        let biasFPtr = attnBiasFull.dataPointer.bindMemory(to: Float16.self, capacity: Self.maxSeqLen + 1)
-        let biasSPtr = attnBiasSliding.dataPointer.bindMemory(to: Float16.self, capacity: Self.maxSeqLen + 1)
+        let hiddenPtr = hiddenStates.dataPointer.bindMemory(to: Float16.self, capacity: arch.hiddenSize)
+        let cosFPtr = ropeCosFull.dataPointer.bindMemory(to: Float16.self, capacity: arch.headDim)
+        let sinFPtr = ropeSinFull.dataPointer.bindMemory(to: Float16.self, capacity: arch.headDim)
+        let biasFPtr = attnBiasFull.dataPointer.bindMemory(to: Float16.self, capacity: arch.maxSeqLen + 1)
 
-        for i in 0..<Self.maxSeqLen {
+        for i in 0..<arch.maxSeqLen {
             biasFPtr[i] = Self.maskNegInf
-            biasSPtr[i] = Self.maskNegInf
         }
-        biasFPtr[Self.maxSeqLen] = Float16(0.0)
-        biasSPtr[Self.maxSeqLen] = Float16(0.0)
+        biasFPtr[arch.maxSeqLen] = Float16(0.0)
 
-        let provider = try MLDictionaryFeatureProvider(dictionary: [
+        var decodeFeatures: [String: Any] = [
             "hidden_states": MLFeatureValue(multiArray: hiddenStates),
             "rope_cos_full": MLFeatureValue(multiArray: ropeCosFull),
             "rope_sin_full": MLFeatureValue(multiArray: ropeSinFull),
@@ -453,13 +843,34 @@ public final class LocalCleanupRuntime: @unchecked Sendable {
             "k_cache": MLFeatureValue(multiArray: kCache),
             "v_cache": MLFeatureValue(multiArray: vCache),
             "conv_states": MLFeatureValue(multiArray: convStates),
-            "rope_cos_sliding": MLFeatureValue(multiArray: ropeCosSliding),
-            "rope_sin_sliding": MLFeatureValue(multiArray: ropeSinSliding),
-            "attn_bias_sliding": MLFeatureValue(multiArray: attnBiasSliding),
-        ])
+        ]
 
-        var embedScratch = [Float](repeating: 0, count: Self.hiddenSize)
-        var chunkLogitsScratch = [Float](repeating: 0, count: Self.logitChunkSize)
+        var cosSPtr: UnsafeMutablePointer<Float16>?
+        var sinSPtr: UnsafeMutablePointer<Float16>?
+        var biasSPtr: UnsafeMutablePointer<Float16>?
+        if hasSlidingAttention {
+            let ropeCosSliding = try MLMultiArray(shape: [1, 1, 1, NSNumber(value: arch.headDim)], dataType: .float16)
+            let ropeSinSliding = try MLMultiArray(shape: [1, 1, 1, NSNumber(value: arch.headDim)], dataType: .float16)
+            let attnBiasSliding = try MLMultiArray(shape: [1, 1, 1, NSNumber(value: arch.maxSeqLen + 1)], dataType: .float16)
+            let cPtr = ropeCosSliding.dataPointer.bindMemory(to: Float16.self, capacity: arch.headDim)
+            let sPtr = ropeSinSliding.dataPointer.bindMemory(to: Float16.self, capacity: arch.headDim)
+            let bPtr = attnBiasSliding.dataPointer.bindMemory(to: Float16.self, capacity: arch.maxSeqLen + 1)
+            for i in 0..<arch.maxSeqLen {
+                bPtr[i] = Self.maskNegInf
+            }
+            bPtr[arch.maxSeqLen] = Float16(0.0)
+            cosSPtr = cPtr
+            sinSPtr = sPtr
+            biasSPtr = bPtr
+            decodeFeatures["rope_cos_sliding"] = MLFeatureValue(multiArray: ropeCosSliding)
+            decodeFeatures["rope_sin_sliding"] = MLFeatureValue(multiArray: ropeSinSliding)
+            decodeFeatures["attn_bias_sliding"] = MLFeatureValue(multiArray: attnBiasSliding)
+        }
+
+        let provider = try MLDictionaryFeatureProvider(dictionary: decodeFeatures)
+
+        var embedScratch = [Float](repeating: 0, count: arch.hiddenSize)
+        var chunkLogitsScratch = [Float](repeating: 0, count: arch.maxLogitChunkSize)
         var predictionOptions: MLPredictionOptions? = makeDecodePredictionOptions()
 
         func runDecodeStep(
@@ -471,32 +882,36 @@ public final class LocalCleanupRuntime: @unchecked Sendable {
             unmaskPrev: Bool = true
         ) throws -> Int {
             try Task.checkCancellation()
-            guard tokenID >= 0 && tokenID < Self.vocabSize else {
+            guard tokenID >= 0 && tokenID < arch.vocabSize else {
                 throw LocalCleanupRuntimeError.nonFiniteLogits
             }
             return try autoreleasepool {
                 fillTokenEmbedding(tokenID: tokenID, into: hiddenPtr, scratch: &embedScratch)
-                let ropeByteOffset = rpos * Self.headDim * MemoryLayout<Float16>.size
-                let ropeBytes = Self.headDim * MemoryLayout<Float16>.size
+                let ropeByteOffset = rpos * arch.headDim * MemoryLayout<Float16>.size
+                let ropeBytes = arch.headDim * MemoryLayout<Float16>.size
                 _ = ropeCosFullData.withUnsafeBytes { raw in
                     memcpy(cosFPtr, raw.baseAddress!.advanced(by: ropeByteOffset), ropeBytes)
                 }
                 _ = ropeSinFullData.withUnsafeBytes { raw in
                     memcpy(sinFPtr, raw.baseAddress!.advanced(by: ropeByteOffset), ropeBytes)
                 }
-                _ = ropeCosSlidingData.withUnsafeBytes { raw in
-                    memcpy(cosSPtr, raw.baseAddress!.advanced(by: ropeByteOffset), ropeBytes)
-                }
-                _ = ropeSinSlidingData.withUnsafeBytes { raw in
-                    memcpy(sinSPtr, raw.baseAddress!.advanced(by: ropeByteOffset), ropeBytes)
+                if let cosSPtr, let sinSPtr, let ropeCosSlidingData, let ropeSinSlidingData {
+                    _ = ropeCosSlidingData.withUnsafeBytes { raw in
+                        memcpy(cosSPtr, raw.baseAddress!.advanced(by: ropeByteOffset), ropeBytes)
+                    }
+                    _ = ropeSinSlidingData.withUnsafeBytes { raw in
+                        memcpy(sinSPtr, raw.baseAddress!.advanced(by: ropeByteOffset), ropeBytes)
+                    }
                 }
 
                 if unmaskPrev && slot > pad {
                     biasFPtr[slot - 1] = Float16(0.0)
-                    biasSPtr[slot - 1] = Float16(0.0)
-                    let evict = slot - Self.slidingWindow
-                    if evict >= pad {
-                        biasSPtr[evict] = Self.maskNegInf
+                    if let biasSPtr {
+                        biasSPtr[slot - 1] = Float16(0.0)
+                        let evict = slot - arch.slidingWindow
+                        if evict >= pad {
+                            biasSPtr[evict] = Self.maskNegInf
+                        }
                     }
                 }
 
@@ -518,12 +933,16 @@ public final class LocalCleanupRuntime: @unchecked Sendable {
                       let newConv = output.featureValue(for: "new_conv_states")?.multiArrayValue else {
                     throw LocalCleanupRuntimeError.missingOutput("state")
                 }
-                try Self.scatterKV(from: newK, into: kPtr, pos: slot)
-                try Self.scatterKV(from: newV, into: vPtr, pos: slot)
-                try Self.copyConvStates(from: newConv, into: convPtr, count: convCount)
+                try Self.scatterKV(from: newK, into: kPtr, pos: slot, arch: arch)
+                try Self.scatterKV(from: newV, into: vPtr, pos: slot, arch: arch)
+                try Self.copyConvStates(from: newConv, into: convPtr, count: convCount, arch: arch)
 
                 guard computeNextToken else { return 0 }
-                return try Self.argmaxChunkedLogits(from: output, scratch: &chunkLogitsScratch)
+                return try Self.argmaxChunkedLogits(
+                    from: output,
+                    chunkSizes: arch.chunkSizes,
+                    scratch: &chunkLogitsScratch
+                )
             }
         }
 
@@ -541,47 +960,32 @@ public final class LocalCleanupRuntime: @unchecked Sendable {
             let totalPre = numChunks * chunkLen
             let leftPad = totalPre - prefixCount
 
-            if totalPre < Self.maxSeqLen {
+            if totalPre < arch.maxSeqLen {
                 try autoreleasepool {
                     let hChunk = try MLMultiArray(
-                        shape: [1, NSNumber(value: chunkLen), NSNumber(value: Self.hiddenSize)],
+                        shape: [1, NSNumber(value: chunkLen), NSNumber(value: arch.hiddenSize)],
                         dataType: .float16
                     )
                     let cfChunk = try MLMultiArray(
-                        shape: [1, 1, NSNumber(value: chunkLen), NSNumber(value: Self.headDim)],
+                        shape: [1, 1, NSNumber(value: chunkLen), NSNumber(value: arch.headDim)],
                         dataType: .float16
                     )
                     let sfChunk = try MLMultiArray(
-                        shape: [1, 1, NSNumber(value: chunkLen), NSNumber(value: Self.headDim)],
+                        shape: [1, 1, NSNumber(value: chunkLen), NSNumber(value: arch.headDim)],
                         dataType: .float16
                     )
-                    let csChunk = try MLMultiArray(
-                        shape: [1, 1, NSNumber(value: chunkLen), NSNumber(value: Self.headDim)],
-                        dataType: .float16
-                    )
-                    let ssChunk = try MLMultiArray(
-                        shape: [1, 1, NSNumber(value: chunkLen), NSNumber(value: Self.headDim)],
-                        dataType: .float16
-                    )
-                    let biasRowLen = Self.maxSeqLen + chunkLen
+                    let biasRowLen = arch.maxSeqLen + chunkLen
                     let bfChunk = try MLMultiArray(
                         shape: [1, 1, NSNumber(value: chunkLen), NSNumber(value: biasRowLen)],
                         dataType: .float16
                     )
-                    let bsChunk = try MLMultiArray(
-                        shape: [1, 1, NSNumber(value: chunkLen), NSNumber(value: biasRowLen)],
-                        dataType: .float16
-                    )
 
-                    let hChunkPtr = hChunk.dataPointer.bindMemory(to: Float16.self, capacity: chunkLen * Self.hiddenSize)
-                    let cfPtr = cfChunk.dataPointer.bindMemory(to: Float16.self, capacity: chunkLen * Self.headDim)
-                    let sfPtr = sfChunk.dataPointer.bindMemory(to: Float16.self, capacity: chunkLen * Self.headDim)
-                    let csPtr = csChunk.dataPointer.bindMemory(to: Float16.self, capacity: chunkLen * Self.headDim)
-                    let ssPtr = ssChunk.dataPointer.bindMemory(to: Float16.self, capacity: chunkLen * Self.headDim)
+                    let hChunkPtr = hChunk.dataPointer.bindMemory(to: Float16.self, capacity: chunkLen * arch.hiddenSize)
+                    let cfPtr = cfChunk.dataPointer.bindMemory(to: Float16.self, capacity: chunkLen * arch.headDim)
+                    let sfPtr = sfChunk.dataPointer.bindMemory(to: Float16.self, capacity: chunkLen * arch.headDim)
                     let bfPtr = bfChunk.dataPointer.bindMemory(to: Float16.self, capacity: chunkLen * biasRowLen)
-                    let bsPtr = bsChunk.dataPointer.bindMemory(to: Float16.self, capacity: chunkLen * biasRowLen)
 
-                    let prefillProvider = try MLDictionaryFeatureProvider(dictionary: [
+                    var prefillFeatures: [String: Any] = [
                         "hidden_states": MLFeatureValue(multiArray: hChunk),
                         "rope_cos_full": MLFeatureValue(multiArray: cfChunk),
                         "rope_sin_full": MLFeatureValue(multiArray: sfChunk),
@@ -589,15 +993,38 @@ public final class LocalCleanupRuntime: @unchecked Sendable {
                         "k_cache": MLFeatureValue(multiArray: kCache),
                         "v_cache": MLFeatureValue(multiArray: vCache),
                         "conv_states": MLFeatureValue(multiArray: convStates),
-                        "rope_cos_sliding": MLFeatureValue(multiArray: csChunk),
-                        "rope_sin_sliding": MLFeatureValue(multiArray: ssChunk),
-                        "attn_bias_sliding": MLFeatureValue(multiArray: bsChunk),
-                    ])
+                    ]
+
+                    var csPtr: UnsafeMutablePointer<Float16>?
+                    var ssPtr: UnsafeMutablePointer<Float16>?
+                    var bsPtr: UnsafeMutablePointer<Float16>?
+                    if hasSlidingAttention {
+                        let csChunk = try MLMultiArray(
+                            shape: [1, 1, NSNumber(value: chunkLen), NSNumber(value: arch.headDim)],
+                            dataType: .float16
+                        )
+                        let ssChunk = try MLMultiArray(
+                            shape: [1, 1, NSNumber(value: chunkLen), NSNumber(value: arch.headDim)],
+                            dataType: .float16
+                        )
+                        let bsChunk = try MLMultiArray(
+                            shape: [1, 1, NSNumber(value: chunkLen), NSNumber(value: biasRowLen)],
+                            dataType: .float16
+                        )
+                        csPtr = csChunk.dataPointer.bindMemory(to: Float16.self, capacity: chunkLen * arch.headDim)
+                        ssPtr = ssChunk.dataPointer.bindMemory(to: Float16.self, capacity: chunkLen * arch.headDim)
+                        bsPtr = bsChunk.dataPointer.bindMemory(to: Float16.self, capacity: chunkLen * biasRowLen)
+                        prefillFeatures["rope_cos_sliding"] = MLFeatureValue(multiArray: csChunk)
+                        prefillFeatures["rope_sin_sliding"] = MLFeatureValue(multiArray: ssChunk)
+                        prefillFeatures["attn_bias_sliding"] = MLFeatureValue(multiArray: bsChunk)
+                    }
+
+                    let prefillProvider = try MLDictionaryFeatureProvider(dictionary: prefillFeatures)
                     var prefillOptions = makePrefillPredictionOptions(prefillModel: prefillModel, chunkLen: chunkLen)
 
-                    let hChunkBytes = chunkLen * Self.hiddenSize * MemoryLayout<Float16>.size
-                    let ropeChunkBytes = chunkLen * Self.headDim * MemoryLayout<Float16>.size
-                    let ropeRowBytes = Self.headDim * MemoryLayout<Float16>.size
+                    let hChunkBytes = chunkLen * arch.hiddenSize * MemoryLayout<Float16>.size
+                    let ropeChunkBytes = chunkLen * arch.headDim * MemoryLayout<Float16>.size
+                    let ropeRowBytes = arch.headDim * MemoryLayout<Float16>.size
                     let biasTotalCount = chunkLen * biasRowLen
 
                     for ci in 0..<numChunks {
@@ -606,63 +1033,75 @@ public final class LocalCleanupRuntime: @unchecked Sendable {
                         memset(hChunkPtr, 0, hChunkBytes)
                         memset(cfPtr, 0, ropeChunkBytes)
                         memset(sfPtr, 0, ropeChunkBytes)
-                        memset(csPtr, 0, ropeChunkBytes)
-                        memset(ssPtr, 0, ropeChunkBytes)
+                        if let csPtr, let ssPtr {
+                            memset(csPtr, 0, ropeChunkBytes)
+                            memset(ssPtr, 0, ropeChunkBytes)
+                        }
                         for idx in 0..<biasTotalCount {
                             bfPtr[idx] = Self.maskNegInf
-                            bsPtr[idx] = Self.maskNegInf
+                        }
+                        if let bsPtr {
+                            for idx in 0..<biasTotalCount {
+                                bsPtr[idx] = Self.maskNegInf
+                            }
                         }
 
                         for q in 0..<chunkLen {
                             let gpos = slotStart + q
                             let bfRow = bfPtr + q * biasRowLen
-                            let bsRow = bsPtr + q * biasRowLen
+                            let bsRow = bsPtr.map { $0 + q * biasRowLen }
                             if gpos < leftPad {
-                                bfRow[Self.maxSeqLen + q] = Float16(0.0)
-                                bsRow[Self.maxSeqLen + q] = Float16(0.0)
+                                bfRow[arch.maxSeqLen + q] = Float16(0.0)
+                                bsRow?[arch.maxSeqLen + q] = Float16(0.0)
                             } else {
                                 let tokenPos = gpos - leftPad
                                 let tid = Int(promptIDs[tokenPos])
-                                guard tid >= 0 && tid < Self.vocabSize else {
+                                guard tid >= 0 && tid < arch.vocabSize else {
                                     throw LocalCleanupRuntimeError.nonFiniteLogits
                                 }
                                 fillTokenEmbedding(
                                     tokenID: tid,
-                                    into: hChunkPtr + q * Self.hiddenSize,
+                                    into: hChunkPtr + q * arch.hiddenSize,
                                     scratch: &embedScratch
                                 )
                                 let ropeByteOffset = tokenPos * ropeRowBytes
                                 _ = ropeCosFullData.withUnsafeBytes { raw in
-                                    memcpy(cfPtr + q * Self.headDim, raw.baseAddress!.advanced(by: ropeByteOffset), ropeRowBytes)
+                                    memcpy(cfPtr + q * arch.headDim, raw.baseAddress!.advanced(by: ropeByteOffset), ropeRowBytes)
                                 }
                                 _ = ropeSinFullData.withUnsafeBytes { raw in
-                                    memcpy(sfPtr + q * Self.headDim, raw.baseAddress!.advanced(by: ropeByteOffset), ropeRowBytes)
+                                    memcpy(sfPtr + q * arch.headDim, raw.baseAddress!.advanced(by: ropeByteOffset), ropeRowBytes)
                                 }
-                                _ = ropeCosSlidingData.withUnsafeBytes { raw in
-                                    memcpy(csPtr + q * Self.headDim, raw.baseAddress!.advanced(by: ropeByteOffset), ropeRowBytes)
-                                }
-                                _ = ropeSinSlidingData.withUnsafeBytes { raw in
-                                    memcpy(ssPtr + q * Self.headDim, raw.baseAddress!.advanced(by: ropeByteOffset), ropeRowBytes)
+                                if let csPtr, let ssPtr, let ropeCosSlidingData, let ropeSinSlidingData {
+                                    _ = ropeCosSlidingData.withUnsafeBytes { raw in
+                                        memcpy(csPtr + q * arch.headDim, raw.baseAddress!.advanced(by: ropeByteOffset), ropeRowBytes)
+                                    }
+                                    _ = ropeSinSlidingData.withUnsafeBytes { raw in
+                                        memcpy(ssPtr + q * arch.headDim, raw.baseAddress!.advanced(by: ropeByteOffset), ropeRowBytes)
+                                    }
                                 }
 
                                 if slotStart > leftPad {
                                     for k in leftPad..<slotStart {
                                         bfRow[k] = Float16(0.0)
                                     }
-                                    let sLo = max(leftPad, gpos - Self.slidingWindow + 1)
-                                    if sLo < slotStart {
-                                        for k in sLo..<slotStart {
-                                            bsRow[k] = Float16(0.0)
+                                    if let bsRow {
+                                        let sLo = max(leftPad, gpos - arch.slidingWindow + 1)
+                                        if sLo < slotStart {
+                                            for k in sLo..<slotStart {
+                                                bsRow[k] = Float16(0.0)
+                                            }
                                         }
                                     }
                                 }
                                 let qLo = max(0, leftPad - slotStart)
                                 for k in qLo...q {
-                                    bfRow[Self.maxSeqLen + k] = Float16(0.0)
+                                    bfRow[arch.maxSeqLen + k] = Float16(0.0)
                                 }
-                                let qsLo = max(qLo, q - Self.slidingWindow + 1)
-                                for k in qsLo...q {
-                                    bsRow[Self.maxSeqLen + k] = Float16(0.0)
+                                if let bsRow {
+                                    let qsLo = max(qLo, q - arch.slidingWindow + 1)
+                                    for k in qsLo...q {
+                                        bsRow[arch.maxSeqLen + k] = Float16(0.0)
+                                    }
                                 }
                             }
                         }
@@ -684,9 +1123,9 @@ public final class LocalCleanupRuntime: @unchecked Sendable {
                               let newConv = prefillOut.featureValue(for: "new_conv_states")?.multiArrayValue else {
                             throw LocalCleanupRuntimeError.missingOutput("prefill_state")
                         }
-                        try Self.scatterKVChunk(from: newK, into: kPtr, slotStart: slotStart, chunkLen: chunkLen)
-                        try Self.scatterKVChunk(from: newV, into: vPtr, slotStart: slotStart, chunkLen: chunkLen)
-                        try Self.copyConvStates(from: newConv, into: convPtr, count: convCount)
+                        try Self.scatterKVChunk(from: newK, into: kPtr, slotStart: slotStart, chunkLen: chunkLen, arch: arch)
+                        try Self.scatterKVChunk(from: newV, into: vPtr, slotStart: slotStart, chunkLen: chunkLen, arch: arch)
+                        try Self.copyConvStates(from: newConv, into: convPtr, count: convCount, arch: arch)
                     }
                 }
 
@@ -694,9 +1133,11 @@ public final class LocalCleanupRuntime: @unchecked Sendable {
                     for k in leftPad..<totalPre {
                         biasFPtr[k] = Float16(0.0)
                     }
-                    let sLo = max(leftPad, totalPre - Self.slidingWindow + 1)
-                    for k in sLo..<totalPre {
-                        biasSPtr[k] = Float16(0.0)
+                    if let biasSPtr {
+                        let sLo = max(leftPad, totalPre - arch.slidingWindow + 1)
+                        for k in sLo..<totalPre {
+                            biasSPtr[k] = Float16(0.0)
+                        }
                     }
                 }
                 pad = leftPad
@@ -745,7 +1186,7 @@ public final class LocalCleanupRuntime: @unchecked Sendable {
         var prevToken = -1
         var repeatCount = 0
 
-        while generated.count < maxNewTokens && slot < Self.maxSeqLen && rpos < Self.maxSeqLen {
+        while generated.count < maxNewTokens && slot < arch.maxSeqLen && rpos < arch.maxSeqLen {
             if eosTokenIDs.contains(nextToken) {
                 break
             }
@@ -819,10 +1260,100 @@ public final class LocalCleanupRuntime: @unchecked Sendable {
             rawTranscript: rawTranscript,
             style: config.style,
             snippets: config.effectiveSnippets
+        ) || isCursorParaphraseHallucination(
+            candidate: normalized,
+            rawTranscript: rawTranscript,
+            cursorContext: cursorContext,
+            snippets: config.effectiveSnippets
         ) {
             return rawTranscript.trimmingCharacters(in: .whitespacesAndNewlines)
         }
         return normalized
+    }
+
+    private static let cursorGuardStopwords: Set<String> = [
+        "a", "an", "the", "and", "or", "but", "if", "in", "on", "at", "to", "for", "of", "by", "as",
+        "is", "am", "are", "was", "were", "be", "been", "being", "it", "its", "this", "that", "these",
+        "those", "i", "me", "my", "we", "us", "our", "you", "your", "he", "him", "his", "she", "her",
+        "they", "them", "their", "do", "does", "did", "have", "has", "had", "will", "would", "can",
+        "could", "should", "with", "from", "into", "out", "up", "down", "so", "just", "um", "uh",
+        "like", "well", "not", "no", "yes",
+    ]
+
+    private static func contentWords(in text: String) -> [String] {
+        let folded = LocalCleanupPromptBuilder.foldASCII(text)
+        var words: [String] = []
+        var cur = ""
+        for byte in folded.utf8 {
+            if (byte >= 97 && byte <= 122) || (byte >= 48 && byte <= 57) {
+                cur.append(Character(UnicodeScalar(byte)))
+            } else if !cur.isEmpty {
+                if cur.count >= 2 && !cursorGuardStopwords.contains(cur) {
+                    words.append(cur)
+                }
+                cur.removeAll(keepingCapacity: true)
+            }
+        }
+        if !cur.isEmpty && cur.count >= 2 && !cursorGuardStopwords.contains(cur) {
+            words.append(cur)
+        }
+        return words
+    }
+
+    /// Guards against rare cursor-paraphrase hallucinations where the model echoes `<before>`/`<after>`
+    /// instead of cleaning `<transcript>` (introducing content words from cursor context while
+    /// retaining fewer than 25% of `rawTranscript`'s non-stopword content words).
+    /// Normal cursor-inheritance spelling edits (e.g. inheriting `"AeroSync"` into
+    /// `"AeroSync cut sync latency in half."`) retain the utterance content and are never tripped.
+    public static func isCursorParaphraseHallucination(
+        candidate: String,
+        rawTranscript: String,
+        cursorContext: CursorContext?,
+        snippets: [String: String] = [:]
+    ) -> Bool {
+        guard let cursorContext else { return false }
+        let before = cursorContext.beforeCursor.trimmingCharacters(in: .whitespacesAndNewlines)
+        let after = cursorContext.afterCursor.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !before.isEmpty || !after.isEmpty else { return false }
+
+        let rawContent = contentWords(in: rawTranscript)
+        guard rawContent.count >= 2 else { return false }
+        let candContent = contentWords(in: candidate)
+        guard !candContent.isEmpty else { return false }
+
+        let candTrimmed = candidate.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !snippets.isEmpty,
+           snippets.values.contains(where: {
+               let exp = $0.trimmingCharacters(in: .whitespacesAndNewlines)
+               return !exp.isEmpty && candTrimmed.contains(exp)
+           }) {
+            return false
+        }
+
+        let rawSet = Set(rawContent)
+        let cursorSet = Set(contentWords(in: before) + contentWords(in: after))
+        guard !cursorSet.isEmpty else { return false }
+
+        let candSet = Set(candContent)
+        let introducedFromCursor = candSet.filter { cursorSet.contains($0) && !rawSet.contains($0) }
+        guard !introducedFromCursor.isEmpty else { return false }
+
+        // Protect tiny 1–2 content-word utterances where a single cursor-inherited term replaces
+        // a misheard compound (e.g. raw "arrow sink" -> candidate "AeroSync").
+        if rawContent.count <= 2 && introducedFromCursor.count < 2 {
+            return false
+        }
+
+        let retainedCount = rawContent.filter { rawWord in
+            if candSet.contains(rawWord) { return true }
+            if rawWord.count >= 5 {
+                let prefix = rawWord.prefix(4)
+                return candSet.contains(where: { $0.count >= 4 && $0.hasPrefix(prefix) })
+            }
+            return false
+        }.count
+
+        return retainedCount * 4 < rawContent.count
     }
 
     /// Catches extreme collapse (e.g. a 12-word sentence collapsing to a single acronym like "HIPAA")
@@ -868,43 +1399,80 @@ public final class LocalCleanupRuntime: @unchecked Sendable {
 
     // MARK: - Low-Level Tensor & Vectorized Helpers
 
-    private func fillTokenEmbedding(tokenID: Int, into dest: UnsafeMutablePointer<Float16>, scratch: inout [Float]) {
-        var scale: Float = embedScalesData.withUnsafeBytes { raw in
-            Float(raw.bindMemory(to: Float16.self)[tokenID])
+    /// Unpacks a signed two's-complement 4-bit embedding row (low nibble = even index, high nibble
+    /// = odd index) and multiplies by the per-row FP16 scale, bit-exact with Core ML `int4_pc`.
+    public static func decodeInt4EmbeddingRow(
+        packed: UnsafeBufferPointer<UInt8>,
+        scale: Float16,
+        into dest: UnsafeMutableBufferPointer<Float16>
+    ) {
+        let pairCount = min(packed.count, dest.count / 2)
+        let s = Float(scale)
+        for i in 0..<pairCount {
+            let byte = packed[i]
+            let lo = Int8(bitPattern: (byte & 0x0F) << 4) >> 4
+            let hi = Int8(bitPattern: byte & 0xF0) >> 4
+            dest[i &* 2] = Float16(Float(lo) * s)
+            dest[i &* 2 &+ 1] = Float16(Float(hi) * s)
         }
-        embedTokensData.withUnsafeBytes { raw in
-            let row = raw.baseAddress!
-                .advanced(by: tokenID * Self.hiddenSize)
-                .assumingMemoryBound(to: Int8.self)
-            let count = Self.hiddenSize
-            var vectorized = false
-            scratch.withUnsafeMutableBufferPointer { buf in
-                guard let dstF32 = buf.baseAddress else { return }
-                vDSP_vflt8(row, 1, dstF32, 1, vDSP_Length(count))
-                vDSP_vsmul(dstF32, 1, &scale, dstF32, 1, vDSP_Length(count))
-                var src = vImage_Buffer(
-                    data: UnsafeMutableRawPointer(dstF32),
-                    height: 1,
-                    width: vImagePixelCount(count),
-                    rowBytes: count * MemoryLayout<Float>.size
+    }
+
+    private func fillTokenEmbedding(tokenID: Int, into dest: UnsafeMutablePointer<Float16>, scratch: inout [Float]) {
+        let scale16: Float16 = embedScalesData.withUnsafeBytes { raw in
+            raw.bindMemory(to: Float16.self)[tokenID]
+        }
+        let count = architecture.hiddenSize
+
+        switch embedDType {
+        case .int4:
+            let packedStride = count / 2
+            embedTokensData.withUnsafeBytes { raw in
+                let row = raw.baseAddress!
+                    .advanced(by: tokenID * packedStride)
+                    .assumingMemoryBound(to: UInt8.self)
+                Self.decodeInt4EmbeddingRow(
+                    packed: UnsafeBufferPointer(start: row, count: packedStride),
+                    scale: scale16,
+                    into: UnsafeMutableBufferPointer(start: dest, count: count)
                 )
-                var dst = vImage_Buffer(
-                    data: UnsafeMutableRawPointer(dest),
-                    height: 1,
-                    width: vImagePixelCount(count),
-                    rowBytes: count * MemoryLayout<Float16>.size
-                )
-                vectorized = (vImageConvert_PlanarFtoPlanar16F(&src, &dst, 0) == kvImageNoError)
             }
-            if !vectorized {
-                for j in 0..<count {
-                    dest[j] = Float16(Float(row[j]) * scale)
+
+        case .int8:
+            var scale = Float(scale16)
+            embedTokensData.withUnsafeBytes { raw in
+                let row = raw.baseAddress!
+                    .advanced(by: tokenID * count)
+                    .assumingMemoryBound(to: Int8.self)
+                var vectorized = false
+                scratch.withUnsafeMutableBufferPointer { buf in
+                    guard let dstF32 = buf.baseAddress else { return }
+                    vDSP_vflt8(row, 1, dstF32, 1, vDSP_Length(count))
+                    vDSP_vsmul(dstF32, 1, &scale, dstF32, 1, vDSP_Length(count))
+                    var src = vImage_Buffer(
+                        data: UnsafeMutableRawPointer(dstF32),
+                        height: 1,
+                        width: vImagePixelCount(count),
+                        rowBytes: count * MemoryLayout<Float>.size
+                    )
+                    var dst = vImage_Buffer(
+                        data: UnsafeMutableRawPointer(dest),
+                        height: 1,
+                        width: vImagePixelCount(count),
+                        rowBytes: count * MemoryLayout<Float16>.size
+                    )
+                    vectorized = (vImageConvert_PlanarFtoPlanar16F(&src, &dst, 0) == kvImageNoError)
+                }
+                if !vectorized {
+                    for j in 0..<count {
+                        dest[j] = Float16(Float(row[j]) * scale)
+                    }
                 }
             }
         }
     }
 
     private func makeDecodePredictionOptions() -> MLPredictionOptions? {
+        let arch = architecture
         let outputs = decodeModel.modelDescription.outputDescriptionsByName
         guard let nkDesc = outputs["new_k"]?.multiArrayConstraint,
               let nvDesc = outputs["new_v"]?.multiArrayConstraint,
@@ -912,15 +1480,15 @@ public final class LocalCleanupRuntime: @unchecked Sendable {
             return nil
         }
         let kvShape: [NSNumber] = [
-            NSNumber(value: Self.numAttnLayers),
-            NSNumber(value: Self.numKVHeads),
+            NSNumber(value: arch.numAttnLayers),
+            NSNumber(value: arch.numKVHeads),
             1,
-            NSNumber(value: Self.headDim),
+            NSNumber(value: arch.headDim),
         ]
         let convShape: [NSNumber] = [
-            NSNumber(value: Self.numConvLayers),
-            NSNumber(value: Self.hiddenSize),
-            NSNumber(value: Self.convStateWidth),
+            NSNumber(value: arch.numConvLayers),
+            NSNumber(value: arch.hiddenSize),
+            NSNumber(value: arch.convStateWidth),
         ]
         guard let nkBacking = try? MLMultiArray(shape: kvShape, dataType: nkDesc.dataType),
               let nvBacking = try? MLMultiArray(shape: kvShape, dataType: nvDesc.dataType),
@@ -933,11 +1501,11 @@ public final class LocalCleanupRuntime: @unchecked Sendable {
             "new_v": nvBacking,
             "new_conv_states": convBacking,
         ]
-        for c in 0..<Self.numLogitChunks {
+        for (c, expectedSize) in arch.chunkSizes.enumerated() {
             let name = "logits_\(c)"
             guard let desc = outputs[name]?.multiArrayConstraint else { return nil }
             let shape = desc.shape.isEmpty
-                ? [1, 1, NSNumber(value: Self.logitChunkSize)]
+                ? [1, 1, NSNumber(value: expectedSize)]
                 : desc.shape
             guard let backing = try? MLMultiArray(shape: shape, dataType: desc.dataType) else {
                 return nil
@@ -951,6 +1519,7 @@ public final class LocalCleanupRuntime: @unchecked Sendable {
     }
 
     private func makePrefillPredictionOptions(prefillModel: MLModel, chunkLen: Int) -> MLPredictionOptions? {
+        let arch = architecture
         let outputs = prefillModel.modelDescription.outputDescriptionsByName
         guard let nkDesc = outputs["new_k"]?.multiArrayConstraint,
               let nvDesc = outputs["new_v"]?.multiArrayConstraint,
@@ -958,15 +1527,15 @@ public final class LocalCleanupRuntime: @unchecked Sendable {
             return nil
         }
         let kvShape: [NSNumber] = [
-            NSNumber(value: Self.numAttnLayers),
-            NSNumber(value: Self.numKVHeads),
+            NSNumber(value: arch.numAttnLayers),
+            NSNumber(value: arch.numKVHeads),
             NSNumber(value: chunkLen),
-            NSNumber(value: Self.headDim),
+            NSNumber(value: arch.headDim),
         ]
         let convShape: [NSNumber] = [
-            NSNumber(value: Self.numConvLayers),
-            NSNumber(value: Self.hiddenSize),
-            NSNumber(value: Self.convStateWidth),
+            NSNumber(value: arch.numConvLayers),
+            NSNumber(value: arch.hiddenSize),
+            NSNumber(value: arch.convStateWidth),
         ]
         guard let nkBacking = try? MLMultiArray(shape: kvShape, dataType: nkDesc.dataType),
               let nvBacking = try? MLMultiArray(shape: kvShape, dataType: nvDesc.dataType),
@@ -986,18 +1555,19 @@ public final class LocalCleanupRuntime: @unchecked Sendable {
         from src: MLMultiArray,
         into dst: UnsafeMutablePointer<Float16>,
         slotStart: Int,
-        chunkLen: Int
+        chunkLen: Int,
+        arch: ArchitectureConfig
     ) throws {
         let shape = src.shape
         let strides = src.strides
         guard shape.count == 4,
               strides.count == 4,
-              shape[0].intValue == numAttnLayers,
-              shape[1].intValue == numKVHeads,
+              shape[0].intValue == arch.numAttnLayers,
+              shape[1].intValue == arch.numKVHeads,
               shape[2].intValue == chunkLen,
-              shape[3].intValue == headDim,
+              shape[3].intValue == arch.headDim,
               slotStart >= 0,
-              slotStart + chunkLen <= maxSeqLen else {
+              slotStart + chunkLen <= arch.maxSeqLen else {
             throw LocalCleanupRuntimeError.invalidModelShape
         }
 
@@ -1005,19 +1575,19 @@ public final class LocalCleanupRuntime: @unchecked Sendable {
         let s1 = strides[1].intValue
         let s2 = strides[2].intValue
         let s3 = strides[3].intValue
-        let chunkElems = chunkLen * headDim
+        let chunkElems = chunkLen * arch.headDim
         let chunkBytes = chunkElems * MemoryLayout<Float16>.size
-        let layerHeads = numAttnLayers * numKVHeads
+        let layerHeads = arch.numAttnLayers * arch.numKVHeads
 
         if src.dataType == .float16,
            s3 == 1,
-           s2 == headDim,
+           s2 == arch.headDim,
            s1 == chunkElems,
-           s0 == numKVHeads * chunkElems {
+           s0 == arch.numKVHeads * chunkElems {
             let srcPtr = src.dataPointer.bindMemory(to: Float16.self, capacity: layerHeads * chunkElems)
             for lh in 0..<layerHeads {
                 memcpy(
-                    dst + (lh * maxSeqLen + slotStart) * headDim,
+                    dst + (lh * arch.maxSeqLen + slotStart) * arch.headDim,
                     srcPtr + lh * chunkElems,
                     chunkBytes
                 )
@@ -1025,21 +1595,21 @@ public final class LocalCleanupRuntime: @unchecked Sendable {
             return
         }
 
-        let srcSpan = (numAttnLayers - 1) * s0
-            + (numKVHeads - 1) * s1
+        let srcSpan = (arch.numAttnLayers - 1) * s0
+            + (arch.numKVHeads - 1) * s1
             + (chunkLen - 1) * s2
-            + (headDim - 1) * s3 + 1
+            + (arch.headDim - 1) * s3 + 1
         switch src.dataType {
         case .float16:
             let srcPtr = src.dataPointer.bindMemory(to: Float16.self, capacity: srcSpan)
-            for l in 0..<numAttnLayers {
-                for h in 0..<numKVHeads {
-                    let dstHead = dst + ((l * numKVHeads + h) * maxSeqLen + slotStart) * headDim
+            for l in 0..<arch.numAttnLayers {
+                for h in 0..<arch.numKVHeads {
+                    let dstHead = dst + ((l * arch.numKVHeads + h) * arch.maxSeqLen + slotStart) * arch.headDim
                     let headBase = l * s0 + h * s1
                     for t in 0..<chunkLen {
-                        let dstRow = dstHead + t * headDim
+                        let dstRow = dstHead + t * arch.headDim
                         let rowBase = headBase + t * s2
-                        for d in 0..<headDim {
+                        for d in 0..<arch.headDim {
                             dstRow[d] = srcPtr[rowBase + d * s3]
                         }
                     }
@@ -1047,14 +1617,14 @@ public final class LocalCleanupRuntime: @unchecked Sendable {
             }
         case .float32:
             let srcPtr = src.dataPointer.bindMemory(to: Float.self, capacity: srcSpan)
-            for l in 0..<numAttnLayers {
-                for h in 0..<numKVHeads {
-                    let dstHead = dst + ((l * numKVHeads + h) * maxSeqLen + slotStart) * headDim
+            for l in 0..<arch.numAttnLayers {
+                for h in 0..<arch.numKVHeads {
+                    let dstHead = dst + ((l * arch.numKVHeads + h) * arch.maxSeqLen + slotStart) * arch.headDim
                     let headBase = l * s0 + h * s1
                     for t in 0..<chunkLen {
-                        let dstRow = dstHead + t * headDim
+                        let dstRow = dstHead + t * arch.headDim
                         let rowBase = headBase + t * s2
-                        for d in 0..<headDim {
+                        for d in 0..<arch.headDim {
                             dstRow[d] = Float16(srcPtr[rowBase + d * s3])
                         }
                     }
@@ -1065,52 +1635,57 @@ public final class LocalCleanupRuntime: @unchecked Sendable {
         }
     }
 
-    private static func scatterKV(from src: MLMultiArray, into dst: UnsafeMutablePointer<Float16>, pos: Int) throws {
+    private static func scatterKV(
+        from src: MLMultiArray,
+        into dst: UnsafeMutablePointer<Float16>,
+        pos: Int,
+        arch: ArchitectureConfig
+    ) throws {
         let shape = src.shape
         let strides = src.strides
         guard shape.count == 4,
               strides.count == 4,
-              shape[0].intValue == numAttnLayers,
-              shape[1].intValue == numKVHeads,
+              shape[0].intValue == arch.numAttnLayers,
+              shape[1].intValue == arch.numKVHeads,
               shape[2].intValue == 1,
-              shape[3].intValue == headDim else {
+              shape[3].intValue == arch.headDim else {
             throw LocalCleanupRuntimeError.invalidModelShape
         }
 
         let s0 = strides[0].intValue
         let s1 = strides[1].intValue
         let s3 = strides[3].intValue
-        let rowBytes = headDim * MemoryLayout<Float16>.size
-        let layerHeads = numAttnLayers * numKVHeads
+        let rowBytes = arch.headDim * MemoryLayout<Float16>.size
+        let layerHeads = arch.numAttnLayers * arch.numKVHeads
 
-        if src.dataType == .float16, s3 == 1, s1 == headDim, s0 == numKVHeads * headDim {
-            let srcPtr = src.dataPointer.bindMemory(to: Float16.self, capacity: layerHeads * headDim)
+        if src.dataType == .float16, s3 == 1, s1 == arch.headDim, s0 == arch.numKVHeads * arch.headDim {
+            let srcPtr = src.dataPointer.bindMemory(to: Float16.self, capacity: layerHeads * arch.headDim)
             for lh in 0..<layerHeads {
-                memcpy(dst + (lh * maxSeqLen + pos) * headDim, srcPtr + lh * headDim, rowBytes)
+                memcpy(dst + (lh * arch.maxSeqLen + pos) * arch.headDim, srcPtr + lh * arch.headDim, rowBytes)
             }
             return
         }
 
-        let srcSpan = (numAttnLayers - 1) * s0 + (numKVHeads - 1) * s1 + (headDim - 1) * s3 + 1
+        let srcSpan = (arch.numAttnLayers - 1) * s0 + (arch.numKVHeads - 1) * s1 + (arch.headDim - 1) * s3 + 1
         switch src.dataType {
         case .float16:
             let srcPtr = src.dataPointer.bindMemory(to: Float16.self, capacity: srcSpan)
-            for l in 0..<numAttnLayers {
-                for h in 0..<numKVHeads {
-                    let dstRow = dst + ((l * numKVHeads + h) * maxSeqLen + pos) * headDim
+            for l in 0..<arch.numAttnLayers {
+                for h in 0..<arch.numKVHeads {
+                    let dstRow = dst + ((l * arch.numKVHeads + h) * arch.maxSeqLen + pos) * arch.headDim
                     let base = l * s0 + h * s1
-                    for d in 0..<headDim {
+                    for d in 0..<arch.headDim {
                         dstRow[d] = srcPtr[base + d * s3]
                     }
                 }
             }
         case .float32:
             let srcPtr = src.dataPointer.bindMemory(to: Float.self, capacity: srcSpan)
-            for l in 0..<numAttnLayers {
-                for h in 0..<numKVHeads {
-                    let dstRow = dst + ((l * numKVHeads + h) * maxSeqLen + pos) * headDim
+            for l in 0..<arch.numAttnLayers {
+                for h in 0..<arch.numKVHeads {
+                    let dstRow = dst + ((l * arch.numKVHeads + h) * arch.maxSeqLen + pos) * arch.headDim
                     let base = l * s0 + h * s1
-                    for d in 0..<headDim {
+                    for d in 0..<arch.headDim {
                         dstRow[d] = Float16(srcPtr[base + d * s3])
                     }
                 }
@@ -1120,14 +1695,19 @@ public final class LocalCleanupRuntime: @unchecked Sendable {
         }
     }
 
-    private static func copyConvStates(from src: MLMultiArray, into dst: UnsafeMutablePointer<Float16>, count: Int) throws {
+    private static func copyConvStates(
+        from src: MLMultiArray,
+        into dst: UnsafeMutablePointer<Float16>,
+        count: Int,
+        arch: ArchitectureConfig
+    ) throws {
         let shape = src.shape
         let strides = src.strides
         guard shape.count == 3,
               strides.count == 3,
-              shape[0].intValue == numConvLayers,
-              shape[1].intValue == hiddenSize,
-              shape[2].intValue == convStateWidth else {
+              shape[0].intValue == arch.numConvLayers,
+              shape[1].intValue == arch.hiddenSize,
+              shape[2].intValue == arch.convStateWidth else {
             throw LocalCleanupRuntimeError.invalidModelShape
         }
 
@@ -1135,20 +1715,20 @@ public final class LocalCleanupRuntime: @unchecked Sendable {
         let s1 = strides[1].intValue
         let s2 = strides[2].intValue
 
-        if src.dataType == .float16, s2 == 1, s1 == convStateWidth, s0 == hiddenSize * convStateWidth {
+        if src.dataType == .float16, s2 == 1, s1 == arch.convStateWidth, s0 == arch.hiddenSize * arch.convStateWidth {
             memcpy(dst, src.dataPointer, count * MemoryLayout<Float16>.size)
             return
         }
 
-        let srcSpan = (numConvLayers - 1) * s0 + (hiddenSize - 1) * s1 + (convStateWidth - 1) * s2 + 1
+        let srcSpan = (arch.numConvLayers - 1) * s0 + (arch.hiddenSize - 1) * s1 + (arch.convStateWidth - 1) * s2 + 1
         var outIdx = 0
         switch src.dataType {
         case .float16:
             let srcPtr = src.dataPointer.bindMemory(to: Float16.self, capacity: srcSpan)
-            for l in 0..<numConvLayers {
-                for h in 0..<hiddenSize {
+            for l in 0..<arch.numConvLayers {
+                for h in 0..<arch.hiddenSize {
                     let base = l * s0 + h * s1
-                    for k in 0..<convStateWidth {
+                    for k in 0..<arch.convStateWidth {
                         dst[outIdx] = srcPtr[base + k * s2]
                         outIdx += 1
                     }
@@ -1156,10 +1736,10 @@ public final class LocalCleanupRuntime: @unchecked Sendable {
             }
         case .float32:
             let srcPtr = src.dataPointer.bindMemory(to: Float.self, capacity: srcSpan)
-            for l in 0..<numConvLayers {
-                for h in 0..<hiddenSize {
+            for l in 0..<arch.numConvLayers {
+                for h in 0..<arch.hiddenSize {
                     let base = l * s0 + h * s1
-                    for k in 0..<convStateWidth {
+                    for k in 0..<arch.convStateWidth {
                         dst[outIdx] = Float16(srcPtr[base + k * s2])
                         outIdx += 1
                     }
@@ -1172,18 +1752,23 @@ public final class LocalCleanupRuntime: @unchecked Sendable {
 
     private static func argmaxChunkedLogits(
         from output: any MLFeatureProvider,
+        chunkSizes: [Int],
         scratch: inout [Float]
     ) throws -> Int {
         var bestVal = -Float.infinity
         var bestID = 0
         var offset = 0
 
-        for c in 0..<numLogitChunks {
+        for (c, expectedSize) in chunkSizes.enumerated() {
             let name = "logits_\(c)"
             guard let arr = output.featureValue(for: name)?.multiArrayValue else {
                 throw LocalCleanupRuntimeError.missingOutput(name)
             }
-            let (chunkMaxVal, chunkMaxIdx, n) = try argmaxSingleChunk(arr, scratch: &scratch)
+            let (chunkMaxVal, chunkMaxIdx, n) = try argmaxSingleChunk(
+                arr,
+                expectedChunkSize: expectedSize,
+                scratch: &scratch
+            )
             if chunkMaxVal > bestVal {
                 bestVal = chunkMaxVal
                 bestID = offset + chunkMaxIdx
@@ -1198,13 +1783,14 @@ public final class LocalCleanupRuntime: @unchecked Sendable {
 
     private static func argmaxSingleChunk(
         _ logits: MLMultiArray,
+        expectedChunkSize: Int,
         scratch: inout [Float]
     ) throws -> (value: Float, index: Int, count: Int) {
         guard let lastDim = logits.shape.last else {
             throw LocalCleanupRuntimeError.invalidModelShape
         }
         let n = lastDim.intValue
-        guard n == logitChunkSize else {
+        guard n == expectedChunkSize else {
             throw LocalCleanupRuntimeError.invalidModelShape
         }
         for i in 0..<(logits.shape.count - 1) where logits.shape[i].intValue != 1 {
@@ -1566,8 +2152,22 @@ public actor LocalCleanupRuntimeCache {
 
         let loaded = try LocalCleanupRuntime(installed: resolvedInstalled)
         let postMem = CohereNanoModelStore.KeyboardMemorySnapshot.current()
-        if postMem.neural >= preMem.neural,
-           postMem.neural - preMem.neural >= LocalCleanupModelStore.minimumNeuralEngineLedgerDelta {
+        let neuralDelta = postMem.neural >= preMem.neural ? (postMem.neural - preMem.neural) : 0
+        let ledgerDeltaPassed = neuralDelta >= LocalCleanupModelStore.minimumNeuralEngineLedgerDelta
+        let planVerified = LocalCleanupModelStore.isANEPlanVerified(for: resolvedInstalled.marker)
+        guard LocalCleanupModelStore.isNeuralEngineLedgerConfirmed(
+            before: preMem,
+            after: postMem,
+            anePlanVerified: planVerified
+        ) else {
+            LocalCleanupModelStore.clearANEPlanVerification()
+            LocalCleanupModelStore.clearKeyboardRuntimeWarmup()
+            loadGuard.recordDiagnostic(
+                "Did not land on Neural Engine (delta=\(neuralDelta >> 20) MB, neural=\(postMem.neural >> 20) MB, footprint=\(postMem.footprint >> 20) MB)"
+            )
+            throw LocalCleanupRuntimeError.neuralEngineUnavailable
+        }
+        if ledgerDeltaPassed {
             LocalCleanupModelStore.markANEPlanVerified(for: resolvedInstalled.marker)
         }
         succeeded = true
