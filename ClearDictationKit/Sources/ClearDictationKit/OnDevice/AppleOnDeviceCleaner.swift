@@ -36,18 +36,18 @@ public enum AppleOnDeviceAvailability: Equatable, Sendable {
     public var detailMessage: String {
         switch self {
         case .available:
-            "Uses Apple's on-device model with your Dictionary, Style, and Custom Instructions. Works 100% offline."
+            "Works offline with Apple Intelligence."
         case .deviceNotEligible:
-            "AI cleanup requires an Apple Intelligence–compatible iPhone (iPhone 15 Pro or newer). Clear Dictation still works on this iPhone using raw on-device transcription."
+            "Apple On-Device isn’t available on this iPhone."
         case .appleIntelligenceNotEnabled:
-            "Turn on Apple Intelligence in iOS Settings → Apple Intelligence & Siri for AI cleanup. Until then, Clear Dictation inserts your raw on-device transcript."
+            "Turn on Apple Intelligence in iOS Settings."
         case .modelNotReady:
-            "iOS is still preparing the on-device Apple model. Connect to Wi-Fi and check back shortly—Clear Dictation inserts your raw on-device transcript in the meantime."
+            "Apple Intelligence is getting ready. Connect to Wi-Fi."
         case .unsupportedPlatform:
             #if os(macOS)
-            "Apple On-Device cleanup requires macOS 26 or later."
+            "Requires macOS 26 or later."
             #else
-            "Apple On-Device cleanup requires iOS 27 or later."
+            "Requires iOS 27 or later."
             #endif
         }
     }
@@ -161,8 +161,9 @@ public enum AppleOnDeviceCleaner {
         if let styleInstruction = config.style.instruction {
             styleLines.append(styleInstruction)
         }
+        styleLines.append(contentsOf: config.formattingInstructions)
         let escapedCustom = ClearDictationConstants.escapeDelimiterTags(
-            config.customInstructions.trimmingCharacters(in: .whitespacesAndNewlines),
+            config.effectiveCustomInstructions,
             tags: ClearDictationConstants.protectedDelimiterTags
         )
         let custom = escapedCustom.count > maxCustomInstructionsCharacters
@@ -258,11 +259,12 @@ public enum AppleOnDeviceCleaner {
                         guard !cleaned.isEmpty else {
                             throw AppleOnDeviceCleanupError.recoverableFallback("On-device model returned empty text.")
                         }
-                        return LocalCleanupPromptBuilder.expandUnexpandedSnippets(
+                        let expanded = LocalCleanupPromptBuilder.expandUnexpandedSnippets(
                             in: cleaned,
                             snippets: config.effectiveSnippets,
                             rawTranscript: trimmed
                         )
+                        return config.style == .veryCasual ? expanded.lowercased() : expanded
                     }
                 )
             }
@@ -280,13 +282,14 @@ public enum AppleOnDeviceCleaner {
                 }
                 let hasRemovableContext = !config.effectiveVocabulary.isEmpty
                     || !config.effectiveSnippets.isEmpty
-                    || !config.customInstructions.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    || !config.effectiveCustomInstructions.isEmpty
                 if isContextWindowExceeded(error), hasRemovableContext {
                     var trimmedConfig = config
                     trimmedConfig.vocabulary = [:]
                     trimmedConfig.customDictionaries = []
                     trimmedConfig.snippets = []
                     trimmedConfig.customInstructions = ""
+                    trimmedConfig.customInstructionsEnabled = false
                     do {
                         return try await execute(instructions: buildInstructions(config: trimmedConfig, for: trimmed))
                     } catch is CancellationError {

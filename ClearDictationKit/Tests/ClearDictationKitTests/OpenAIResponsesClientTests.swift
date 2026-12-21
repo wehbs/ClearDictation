@@ -101,6 +101,7 @@ struct OpenAIResponsesClientTests {
         var config = DictationConfig.default
         config.provider = .openAIFast
         config.style = .conciseChat
+        config.customInstructionsEnabled = true
         config.customInstructions = "Prefer em dashes."
         config.vocabulary = ["Oso": "My dog"]
         config.snippets = [DictationSnippet(trigger: "my email", expansion: "shamir@example.com")]

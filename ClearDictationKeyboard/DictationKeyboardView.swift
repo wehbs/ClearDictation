@@ -224,7 +224,7 @@ struct DictationKeyboardView: View {
                !viewModel.config.provider.usesDirectAudio {
                 TimelineView(.periodic(from: warmupStart, by: 1.0)) { context in
                     let elapsed = context.date.timeIntervalSince(warmupStart)
-                    Text(elapsed >= 4.0 ? "Optimizing speech model…" : "Loading speech model…")
+                    Text(elapsed >= 4.0 ? "Preparing speech…" : "Loading speech model…")
                         .font(.footnote.weight(.medium))
                         .foregroundStyle(p.textMuted)
                         .lineLimit(1)
@@ -242,7 +242,7 @@ struct DictationKeyboardView: View {
                 TimelineView(.periodic(from: warmupStart, by: 1.0)) { context in
                     let elapsed = max(0, Int(context.date.timeIntervalSince(warmupStart)))
                     let showOneTime = viewModel.isLocalCleanupLoadingColdCompile || elapsed >= 2
-                    Text(showOneTime ? "One-time setup" : "Cleaning up…")
+                    Text(showOneTime ? "Setup" : "Cleaning up…")
                         .font(.footnote.weight(.medium))
                         .foregroundStyle(p.textMuted)
                         .lineLimit(1)
@@ -256,8 +256,8 @@ struct DictationKeyboardView: View {
 
         case .inserted(let status):
             let statusLabel: String = switch status {
-            case .rawFallback: "Inserted Raw"
-            case .onDeviceFallback: "Inserted On-Device"
+            case .rawFallback: "Transcript Inserted"
+            case .onDeviceFallback: "Cleaned on Device"
             case .cleaned: "Inserted"
             }
             HStack(spacing: 5) {
@@ -551,7 +551,7 @@ struct DictationKeyboardView: View {
                 .buttonStyle(KeyboardPillButtonStyle())
                 .accessibilityLabel("Cleanup off")
                 .accessibilityValue(isOffActive ? "Selected" : "")
-                .accessibilityHint("Turns off AI cleanup for faster speech-to-text")
+                .accessibilityHint("Inserts the transcript without cleanup.")
                 .accessibilityAddTraits(isOffActive ? .isSelected : [])
 
                 Button {

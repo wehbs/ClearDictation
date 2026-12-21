@@ -70,32 +70,30 @@ public enum ApplePrivateCloudAvailability: Equatable, Sendable {
         now: Date,
         calendar: Calendar = .current
     ) -> String {
-        let fallbackLabel = fallbackToOnDevice
-            ? "falls back to on-device cleanup"
-            : "inserts your raw local transcript"
+        let activeFallback = fallbackToOnDevice
+            ? "Trying on-device cleanup for now."
+            : "Using your transcript for now."
 
         switch self {
         case .available(let approaching):
             if approaching {
-                return "Uses Apple Private Cloud Compute with your Dictionary and Style. Nearing your daily iCloud limit—\(fallbackLabel) if reached."
+                return "Approaching your daily Private Cloud limit."
             }
-            return "Uses Apple Private Cloud Compute with your Dictionary and Style. \(fallbackLabel.prefix(1).uppercased() + fallbackLabel.dropFirst()) when offline."
+            return "Audio stays on your iPhone. Apple cleans up your text online."
         case .quotaLimitReached(let resetDate):
             if let resetDate,
                let resetClause = Self.formattedResetClause(for: resetDate, now: now, calendar: calendar)
             {
-                return "Daily Private Cloud limit reached (\(resetClause)). Dictations will \(fallbackToOnDevice ? "fall back to on-device cleanup" : "insert your raw local transcript") until reset."
+                let capitalizedReset = resetClause.prefix(1).uppercased() + resetClause.dropFirst()
+                return "Daily limit reached. \(capitalizedReset). \(activeFallback)"
             }
-            return "Daily Private Cloud limit reached. Dictations will \(fallbackToOnDevice ? "fall back to on-device cleanup" : "insert your raw local transcript") until your quota resets."
+            return "Daily limit reached. \(activeFallback)"
         case .deviceNotEligible:
-            if LocalCleanupModelStore.isKeyboardEligible() {
-                return "Apple Private Cloud isn’t supported on this device. Use Clear Local, a cloud provider, or raw on-device transcription instead."
-            }
-            return "Apple Private Cloud requires an Apple Intelligence–compatible iPhone (iPhone 15 Pro or newer). Choose a cloud provider or use raw on-device transcription instead."
+            return "Apple Private Cloud isn’t available on this iPhone."
         case .systemNotReady:
-            return "Apple Intelligence / Private Cloud Compute isn't ready yet. Check iOS Settings → Apple Intelligence & Siri and your internet connection. Until then, Clear Dictation \(fallbackLabel)."
+            return "Private Cloud isn’t ready. Check Apple Intelligence and your connection. \(activeFallback)"
         case .requiresIOS27:
-            return "Apple Private Cloud Compute requires iOS 27 or later. Clear Dictation still works using Clear Local or raw on-device transcription."
+            return "Apple Private Cloud requires iOS 27 or later."
         }
     }
 }
@@ -793,8 +791,9 @@ public enum ApplePrivateCloudCleaner {
         if let styleInstruction = config.style.instruction {
             styleLines.append(styleInstruction)
         }
+        styleLines.append(contentsOf: config.formattingInstructions)
         let custom = ClearDictationConstants.escapeDelimiterTags(
-            config.customInstructions.trimmingCharacters(in: .whitespacesAndNewlines),
+            config.effectiveCustomInstructions,
             tags: ClearDictationConstants.protectedDelimiterTags
         )
         if !custom.isEmpty {
@@ -1016,11 +1015,12 @@ public enum ApplePrivateCloudCleaner {
                                         rawTranscript: trimmed,
                                         cursorContext: cursorContext
                                     ) {
+                                        let styledStable = config.style == .veryCasual ? stable.lowercased() : stable
                                         sawFirstNonEmpty = true
-                                        if stable.utf8.count > lastEmitted.utf8.count && stable.hasPrefix(lastEmitted) {
-                                            lastEmitted = stable
+                                        if styledStable.utf8.count > lastEmitted.utf8.count && styledStable.hasPrefix(lastEmitted) {
+                                            lastEmitted = styledStable
                                             if !progress.isFinished {
-                                                onPartialText(stable)
+                                                onPartialText(styledStable)
                                             }
                                         }
                                     } else if !sawFirstNonEmpty {
@@ -1042,11 +1042,12 @@ public enum ApplePrivateCloudCleaner {
                         guard !normalized.isEmpty else {
                             throw ApplePrivateCloudCleanupError.recoverableFallback("Private Cloud returned empty text.")
                         }
-                        let cleaned = LocalCleanupPromptBuilder.expandUnexpandedSnippets(
+                        let expanded = LocalCleanupPromptBuilder.expandUnexpandedSnippets(
                             in: normalized,
                             snippets: config.effectiveSnippets,
                             rawTranscript: trimmed
                         )
+                        let cleaned = config.style == .veryCasual ? expanded.lowercased() : expanded
                         return (text: cleaned, cachedTokens: cachedCount > 0 ? cachedCount : nil)
                     } catch is CancellationError {
                         throw CancellationError()

@@ -114,10 +114,10 @@ final class KeyboardViewModel {
         }
 
         var topBarText: String {
-            guard includesBothStages else { return "One-time setup" }
+            guard includesBothStages else { return "Setup" }
             return (activeStage == .speech && !isCompleted)
-                ? "One-time setup · 1 of 2"
-                : "One-time setup · 2 of 2"
+                ? "Setup · 1 of 2"
+                : "Setup · 2 of 2"
         }
     }
 
@@ -343,9 +343,9 @@ final class KeyboardViewModel {
         } else if provider == .chatGPT, openAICleaner == nil, let issue = ChatGPTSessionStore.shared.status.issue {
             message = issue.message
         } else if provider.requiresOpenAIAPIKey && shouldCheckOpenAIKey && !openAIKeyChecker() {
-            message = "Add an OpenAI API key in Clear Dictation Settings"
+            message = "Add your OpenAI key in Clear Dictation"
         } else if provider.isGemini && shouldCheckGeminiKey && !geminiKeyChecker() {
-            message = "Add a Gemini API key in Clear Dictation Settings"
+            message = "Add your Gemini key in Clear Dictation"
         } else {
             return true
         }
@@ -389,7 +389,7 @@ final class KeyboardViewModel {
            shouldCheckLocalSpeechModelInstalled,
            !cohereModelInstalledChecker() {
             triggerNotification(.warning)
-            showTransientError("Download Cohere Nano or switch to Apple Speech in Settings", duration: 4.5)
+            showTransientError("Set up speech in Clear Dictation", duration: 4.5)
             return
         }
 
@@ -1557,7 +1557,7 @@ final class KeyboardViewModel {
             } else {
                 // User held and released before hardware mic went live; cancel cleanly instead of sending silence.
                 cancelActiveRecording()
-                showTransientError("Hold until mic is ready", duration: 2.0)
+                showTransientError("Keep holding…", duration: 2.0)
             }
 
         case .recording(let startedAt, let locked):
@@ -1691,7 +1691,7 @@ final class KeyboardViewModel {
         guard let wavURL = retryableWavURL else { return }
         guard FileManager.default.fileExists(atPath: wavURL.path) else {
             clearRetryableAudio()
-            showTransientError("Recording expired — please speak again", duration: 2.5)
+            showTransientError("Recording expired. Try again.", duration: 2.5)
             return
         }
 
@@ -1975,7 +1975,7 @@ final class KeyboardViewModel {
            shouldCheckLocalSpeechModelInstalled,
            !isCohereModelInstalledForDictation() {
             triggerNotification(.warning)
-            showTransientError("Download Cohere Nano or switch to Apple Speech in Settings", duration: 4.5)
+            showTransientError("Set up speech in Clear Dictation", duration: 4.5)
             return false
         }
         return true
@@ -2147,7 +2147,7 @@ final class KeyboardViewModel {
                     KeyboardLocalSTTRunner.shared.cancelLiveTranscription()
                 }
                 try? FileManager.default.removeItem(at: captureResult.wavURL)
-                self.showTransientError("Hold a little longer to speak", duration: 2.2)
+                self.showTransientError("Hold a little longer", duration: 2.2)
                 return
             }
 
@@ -2398,7 +2398,7 @@ final class KeyboardViewModel {
                 if let pipelineError = error as? DictationPipelineError,
                    pipelineError == .emptyTranscript,
                    captureMaxPeak == 0 {
-                    errorMessage = "Microphone received silence — try again"
+                    errorMessage = "No speech detected"
                 } else {
                     errorMessage = Self.userFriendlyError(error)
                 }

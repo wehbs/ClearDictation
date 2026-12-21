@@ -443,11 +443,13 @@ public enum GeminiAudioClient {
                            from: accumulated,
                            rawTranscript: rawTranscriptForNormalization,
                            cursorContext: cursorContext
-                       ),
-                       safePrefix.count > lastEmittedPrefix.count,
-                       safePrefix.hasPrefix(lastEmittedPrefix) {
-                        lastEmittedPrefix = safePrefix
-                        onPartialText(safePrefix)
+                       ) {
+                        let styledPrefix = style == .veryCasual ? safePrefix.lowercased() : safePrefix
+                        if styledPrefix.count > lastEmittedPrefix.count,
+                           styledPrefix.hasPrefix(lastEmittedPrefix) {
+                            lastEmittedPrefix = styledPrefix
+                            onPartialText(styledPrefix)
+                        }
                     }
                 }
             }
@@ -468,7 +470,8 @@ public enum GeminiAudioClient {
                 snippets: snippets,
                 rawTranscript: rawTranscriptForSnippets
             )
-            return ResponseResult(text: expanded, cachedTokens: cachedTokens)
+            let finalText = style == .veryCasual ? expanded.lowercased() : expanded
+            return ResponseResult(text: finalText, cachedTokens: cachedTokens)
         }
     }
 

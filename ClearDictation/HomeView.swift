@@ -70,11 +70,7 @@ struct HomeView: View {
             }
             Button("OK", role: .cancel) {}
         } message: {
-            Text(
-                viewModel.isCleanupProviderSupported(.applePrivateCloud)
-                    ? "Spanish passes through without cleanup. You can switch to Apple Private Cloud in Settings."
-                    : "Spanish passes through without cleanup. You can choose another cleanup provider in Settings."
-            )
+            Text("Clear Local only cleans up English.")
         }
     }
 
@@ -150,7 +146,7 @@ struct HomeView: View {
         } else if (needsCohereOpt || needsLocalCleanupOpt), viewModel.isKeyboardEnabled {
             let seconds = (needsCohereOpt && needsLocalCleanupOpt) ? 25 : (needsCohereOpt ? 20 : 15)
             OptimizeKeyboardBanner(
-                subtitle: "Open Scratchpad for about \(seconds) seconds to finish one-time setup."
+                subtitle: "Switch to Clear Dictation in Scratchpad. About \(seconds) seconds."
             ) {
                 viewModel.showScratchpad()
             }
@@ -285,7 +281,7 @@ private struct WritingOptions: View {
                 set: { _ in viewModel.setCleanupEnabled(false) }
             )) {
                 Text("Off")
-                Text("Speech only, no AI cleanup")
+                Text("Speech only")
             }
         } label: {
             optionLabel(
@@ -319,7 +315,7 @@ private struct HeldTextView: View {
     var body: some View {
         PlainCard {
             VStack(alignment: .leading, spacing: 8) {
-                Label("Unsent Dictation", systemImage: "doc.badge.clock")
+                Label("Saved Dictation", systemImage: "doc.badge.clock")
                     .font(.headline)
                 Text(held.text)
                     .lineLimit(4)
@@ -506,7 +502,7 @@ private struct OptimizeKeyboardBanner: View {
             Button(action: action) {
                 HStack(spacing: 12) {
                     VStack(alignment: .leading, spacing: 4) {
-                        Label("Optimize Keyboard", systemImage: "keyboard")
+                        Label("Finish Keyboard Setup", systemImage: "keyboard")
                             .font(.headline)
                             .foregroundStyle(AppTheme.textBase)
                         Text(subtitle)

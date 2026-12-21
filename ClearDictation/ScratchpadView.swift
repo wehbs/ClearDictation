@@ -34,10 +34,8 @@ struct ScratchpadView: View {
                 .overlay(alignment: .topLeading) {
                     if viewModel.playgroundText.isEmpty {
                         Group {
-                            if !viewModel.isKeyboardEnabled {
+                            if !viewModel.isKeyboardEnabled || (needsKeyboardOptimization && !localModels.isKeyboardWarmupInProgress) {
                                 Text("Hold \(Image(systemName: "globe")) and choose Clear Dictation.")
-                            } else if needsKeyboardOptimization && !localModels.isKeyboardWarmupInProgress {
-                                Text("Switch to Clear Dictation with \(Image(systemName: "globe")) to finish one-time setup.")
                             } else {
                                 Text("Start writing…")
                             }

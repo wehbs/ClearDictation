@@ -332,9 +332,13 @@ public enum LocalCleanupPromptBuilder {
             blocks.append("<style>\(styleName)</style>")
         }
 
-        let custom = escapeDelimiterTags(config.customInstructions.trimmingCharacters(in: .whitespacesAndNewlines))
+        var customParts: [String] = config.formattingInstructions
+        let custom = escapeDelimiterTags(config.effectiveCustomInstructions)
         if !custom.isEmpty {
-            blocks.append("<custom>\(custom)</custom>")
+            customParts.append(custom)
+        }
+        if !customParts.isEmpty {
+            blocks.append("<custom>\(customParts.joined(separator: "\n"))</custom>")
         }
 
         let vocabulary = config.effectiveVocabulary

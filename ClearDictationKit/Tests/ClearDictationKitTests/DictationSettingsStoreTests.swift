@@ -73,8 +73,91 @@ struct DictationSettingsStoreTests {
         #expect(DictationStyle.allCases.map(\.displayName) == ["Natural", "Concise", "Polished", "very casual"])
         #expect(DictationStyle.allCases.map(\.rawValue) == ["naturalClean", "conciseChat", "polishedEmail", "veryCasual"])
         #expect(DictationConfig.default.style == .naturalClean)
+        #expect(DictationConfig.default.numbersAsDigits == false)
+        #expect(DictationConfig.default.useBulletPoints == false)
+        #expect(DictationConfig.default.customInstructionsEnabled == false)
+        #expect(DictationConfig.default.hasActiveCustomInstructions == false)
+        #expect(DictationStyle.veryCasual.instruction?.contains("write every letter in lowercase") == true)
         #expect(CustomDictionary.defaultWork.name == "Work")
         #expect(CustomDictionary.defaultWork.linkedStyles == [.polishedEmail])
+    }
+
+    @Test("Formatting toggles and Custom Instructions toggle migrate, persist, and compose across all cleaners")
+    func formattingTogglesAndCustomInstructionsMigration() throws {
+        // 1. Legacy saved config with non-empty customInstructions auto-migrates enabled = true once.
+        let legacyNonEmpty = Data(#"{"customInstructions":"Use British spelling."}"#.utf8)
+        let migrated = try JSONDecoder().decode(DictationConfig.self, from: legacyNonEmpty)
+        #expect(migrated.numbersAsDigits == false)
+        #expect(migrated.useBulletPoints == false)
+        #expect(migrated.customInstructionsEnabled == true)
+        #expect(migrated.customInstructions == "Use British spelling.")
+        #expect(migrated.hasActiveCustomInstructions == true)
+        #expect(migrated.effectiveCustomInstructions == "Use British spelling.")
+
+        // 2. Legacy saved config with whitespace-only customInstructions stays disabled.
+        let legacyWhitespace = Data(#"{"customInstructions":"   \n  "}"#.utf8)
+        let migratedEmpty = try JSONDecoder().decode(DictationConfig.self, from: legacyWhitespace)
+        #expect(migratedEmpty.customInstructionsEnabled == false)
+        #expect(migratedEmpty.hasActiveCustomInstructions == false)
+
+        // 3. Explicit Off preserves saved text while suppressing prompt injection.
+        var disabledWithText = migrated
+        disabledWithText.numbersAsDigits = true
+        disabledWithText.useBulletPoints = true
+        disabledWithText.customInstructionsEnabled = false
+        let encoded = try JSONEncoder().encode(disabledWithText)
+        let roundTripped = try JSONDecoder().decode(DictationConfig.self, from: encoded)
+        #expect(roundTripped.numbersAsDigits == true)
+        #expect(roundTripped.useBulletPoints == true)
+        #expect(roundTripped.customInstructionsEnabled == false)
+        #expect(roundTripped.customInstructions == "Use British spelling.")
+        #expect(roundTripped.hasActiveCustomInstructions == false)
+        #expect(roundTripped.effectiveCustomInstructions.isEmpty)
+
+        // 4. Enabled toggle with empty/whitespace text still reports hasActiveCustomInstructions == false.
+        var enabledEmpty = DictationConfig.default
+        enabledEmpty.customInstructionsEnabled = true
+        enabledEmpty.customInstructions = "   "
+        #expect(enabledEmpty.hasActiveCustomInstructions == false)
+        #expect(enabledEmpty.effectiveCustomInstructions.isEmpty)
+
+        // 5. Formatting toggles inject across PCC, Apple On-Device, OpenAI/Gemini, and Local Cleanup even when Custom Instructions is Off.
+        let pcc = ApplePrivateCloudCleaner.buildInstructions(config: roundTripped)
+        #expect(pcc.contains(ClearDictationConstants.numbersAsDigitsInstruction))
+        #expect(pcc.contains(ClearDictationConstants.useBulletPointsInstruction))
+        #expect(!pcc.contains("Use British spelling."))
+
+        let onDevice = AppleOnDeviceCleaner.buildInstructions(config: roundTripped)
+        #expect(onDevice.contains("STYLE:"))
+        #expect(onDevice.contains(ClearDictationConstants.numbersAsDigitsInstruction))
+        #expect(onDevice.contains(ClearDictationConstants.useBulletPointsInstruction))
+        #expect(!onDevice.contains("Use British spelling."))
+
+        let openAI = OpenAIResponsesClient.buildDeveloperPrompt(config: roundTripped)
+        #expect(openAI.contains(ClearDictationConstants.numbersAsDigitsInstruction))
+        #expect(openAI.contains(ClearDictationConstants.useBulletPointsInstruction))
+        #expect(!openAI.contains("Use British spelling."))
+
+        let localPayload = LocalCleanupPromptBuilder.formatUserPayload(
+            transcript: "first buy three apples second buy five pears",
+            config: roundTripped
+        )
+        #expect(localPayload.contains("<custom>"))
+        #expect(localPayload.contains(ClearDictationConstants.numbersAsDigitsInstruction))
+        #expect(localPayload.contains(ClearDictationConstants.useBulletPointsInstruction))
+        #expect(!localPayload.contains("Use British spelling."))
+
+        // 6. Enabling Custom Instructions appends the saved free-text alongside the active formatting toggles.
+        var bothActive = roundTripped
+        bothActive.customInstructionsEnabled = true
+        #expect(bothActive.hasActiveCustomInstructions == true)
+        let localWithBoth = LocalCleanupPromptBuilder.formatUserPayload(
+            transcript: "first buy three apples",
+            config: bothActive
+        )
+        #expect(localWithBoth.contains(ClearDictationConstants.numbersAsDigitsInstruction))
+        #expect(localWithBoth.contains(ClearDictationConstants.useBulletPointsInstruction))
+        #expect(localWithBoth.contains("Use British spelling."))
     }
 
     @Test("Saved Work selections and dictionary links migrate together to Polished")

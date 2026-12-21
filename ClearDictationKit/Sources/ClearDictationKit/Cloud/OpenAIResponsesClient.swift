@@ -149,8 +149,9 @@ public enum OpenAIResponsesClient {
         if let styleInstruction = config.style.instruction {
             styleLines.append(styleInstruction)
         }
+        styleLines.append(contentsOf: config.formattingInstructions)
         let custom = ClearDictationConstants.escapeDelimiterTags(
-            config.customInstructions.trimmingCharacters(in: .whitespacesAndNewlines),
+            config.effectiveCustomInstructions,
             tags: ClearDictationConstants.protectedDelimiterTags
         )
         if !custom.isEmpty {
@@ -596,11 +597,13 @@ public enum OpenAIResponsesClient {
                            from: accumulated,
                            rawTranscript: rawTranscriptForNormalization,
                            cursorContext: cursorContext
-                       ),
-                       safePrefix.count > lastEmittedPrefix.count,
-                       safePrefix.hasPrefix(lastEmittedPrefix) {
-                        lastEmittedPrefix = safePrefix
-                        onPartialText(safePrefix)
+                       ) {
+                        let styledPrefix = style == .veryCasual ? safePrefix.lowercased() : safePrefix
+                        if styledPrefix.count > lastEmittedPrefix.count,
+                           styledPrefix.hasPrefix(lastEmittedPrefix) {
+                            lastEmittedPrefix = styledPrefix
+                            onPartialText(styledPrefix)
+                        }
                     }
                 }
                 if let completed = parsed.completedText {
@@ -627,7 +630,8 @@ public enum OpenAIResponsesClient {
                 snippets: snippets,
                 rawTranscript: rawTranscriptForSnippets
             )
-            return ResponseResult(text: expanded, cachedTokens: cachedTokens)
+            let finalText = style == .veryCasual ? expanded.lowercased() : expanded
+            return ResponseResult(text: finalText, cachedTokens: cachedTokens)
         }
     }
 

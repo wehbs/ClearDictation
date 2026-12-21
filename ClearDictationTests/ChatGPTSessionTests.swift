@@ -136,6 +136,7 @@ struct ChatGPTSessionTests {
     @Test func standardTextBody() throws {
         var config = DictationConfig.default
         config.provider = .chatGPT
+        config.customInstructionsEnabled = true
         config.customInstructions = "Spell out all months"
         let data = try OpenAIResponsesClient.buildTextCleanupBody(transcript: "hello", config: config)
         let body = try #require(JSONSerialization.jsonObject(with: data) as? [String: Any])

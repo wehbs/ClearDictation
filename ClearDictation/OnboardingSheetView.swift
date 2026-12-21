@@ -130,14 +130,11 @@ struct OnboardingSheetView: View {
     private var onboardingSummaryFooter: String? {
         guard !showsNonLocalCleanupStep else { return nil }
         if !viewModel.hardwareProfile.supportsAnyOnDeviceOrAppleCleanup && !viewModel.config.isCleanupEnabled {
-            return "Apple Speech with cleanup off is recommended for this iPhone."
+            return nil
         }
         if viewModel.config.provider == .applePrivateCloud && allRequiredModelsInstalled {
-            if viewModel.currentLanguage == .spanish {
-                return "Recommended for Spanish. Apple Private Cloud cleans up text online."
-            }
-            if viewModel.config.transcriptionEngine == .appleSpeech {
-                return "Apple Speech transcribes on this iPhone. Apple Private Cloud cleans up text online."
+            if viewModel.currentLanguage == .spanish || viewModel.config.transcriptionEngine == .appleSpeech {
+                return "Audio stays on your iPhone. Apple cleans up your text online."
             }
         }
         if !viewModel.config.isCleanupEnabled {
@@ -160,7 +157,7 @@ struct OnboardingSheetView: View {
                 PlainDivider(leading: 36)
                 SetupStep(title: modelStepTitle, complete: allRequiredModelsInstalled) {
                     if !isHardwareEligibleForRequiredModels {
-                        Text("On-device models require an 8 GB+ iPhone. Switch to recommended built-in settings instead.")
+                        Text("These models aren’t available on this iPhone.")
                         Button("Use Recommended Settings") {
                             viewModel.switchToHardwareRecommendedModels()
                         }
@@ -223,7 +220,7 @@ struct OnboardingSheetView: View {
 
             PlainDivider(leading: 36)
             SetupStep(title: "Keyboard & Full Access", complete: viewModel.isKeyboardEnabled) {
-                Text("In Keyboards, enable Clear Dictation and Allow Full Access. Use the globe key to switch to it once.")
+                Text("Turn on Clear Dictation and Allow Full Access under Keyboards.")
                 Button("Open iOS Settings") { openAppSettings() }
             }
 
@@ -270,8 +267,8 @@ struct OnboardingSheetView: View {
 
                 Text(
                     needsKeyboardOptimization
-                        ? "Switch to Clear Dictation in Scratchpad for one-time setup (about \(optimizationSecondsEstimate) seconds)."
-                        : "Hold Dictate while speaking or tap once for hands-free."
+                        ? "Switch keyboards to finish setup. About \(optimizationSecondsEstimate) seconds."
+                        : "Hold to dictate or tap for hands-free."
                 )
                     .font(.footnote)
                     .foregroundStyle(AppTheme.textMuted)
@@ -300,8 +297,8 @@ struct OnboardingSheetView: View {
         } message: {
             Text(
                 pendingCohere
-                    ? "Use Apple Speech and Apple Private Cloud now. Only text goes to Apple for cleanup. You can change models in Settings."
-                    : "Use Apple Private Cloud for cleanup now instead of downloading Clear Local. Only text goes to Apple for cleanup. You can change models in Settings."
+                    ? "Use Apple Speech and Apple Private Cloud without downloading models. Audio stays on your iPhone."
+                    : "Use Apple Private Cloud without downloading Clear Local. Audio stays on your iPhone."
             )
         }
     }
@@ -399,18 +396,18 @@ struct OnboardingSheetView: View {
 
     private var cleanupStepSubtitle: String {
         if viewModel.config.provider == .chatGPT {
-            return "Connect your ChatGPT plan in Settings, or choose another provider."
+            return "Sign in to ChatGPT."
         }
         if viewModel.config.provider.requiresOpenAIAPIKey {
-            return "Add your OpenAI API key in Settings, or choose another provider."
+            return "Add your OpenAI API key."
         }
         if viewModel.config.provider.isGemini {
-            return "Add your Gemini API key in Settings, or choose another provider."
+            return "Add your Gemini API key."
         }
         if viewModel.appleAvailability == .appleIntelligenceNotEnabled {
-            return "Turn on Apple Intelligence in iOS Settings, or switch cleanup providers."
+            return "Turn on Apple Intelligence in iOS Settings."
         }
-        return "\(viewModel.config.provider.displayName) isn't ready yet. You can still dictate without cleanup or pick another provider in Settings."
+        return "\(viewModel.config.provider.displayName) isn’t ready yet."
     }
 
     private func openAppSettings() {

@@ -17,6 +17,10 @@ struct ContentView: View {
                             SettingsPage(viewModel: viewModel)
                                 .onAppear { scroll.scrollTo(route, anchor: .center) }
                         }
+                    case .cleanupFallback:
+                        CleanupFallbackPage(viewModel: viewModel)
+                    case .customInstructions:
+                        CustomInstructionsPage(viewModel: viewModel)
                     case .licenses:
                         ThirdPartyLicensesPage()
                     case .dictionary:

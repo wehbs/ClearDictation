@@ -1451,7 +1451,7 @@ struct KeyboardViewModelTests {
         blockedVM.handleAppear(hostView: host, hasFullAccess: true, needsInputModeSwitchKey: true)
         blockedVM.toggleHandsFreeLock()
         if case .error(let msg) = blockedVM.state {
-            #expect(msg.contains("Gemini API key"))
+            #expect(msg.contains("Gemini key"))
         } else {
             Issue.record("Expected missing Gemini key error")
         }
@@ -1664,7 +1664,7 @@ struct KeyboardViewModelTests {
         #expect(await waitUntil { vm.state.isRecording })
         vm.finishRecording()
         #expect(await waitUntil {
-            if case .error("Microphone received silence — try again") = vm.state { return true }
+            if case .error("No speech detected") = vm.state { return true }
             return false
         })
 
@@ -1817,7 +1817,7 @@ struct KeyboardViewModelTests {
         #expect(vm.config.provider == .off)
         #expect(vm.config.style == .polishedEmail)
         if case .error(let msg) = vm.state {
-            #expect(msg.contains("OpenAI API key"))
+            #expect(msg.contains("OpenAI key"))
         } else {
             Issue.record("Expected missing OpenAI API key error on selectStyle, got \(vm.state)")
         }
@@ -1835,7 +1835,7 @@ struct KeyboardViewModelTests {
         vm.setCleanupEnabled(false)
         #expect(vm.config.provider == .off)
         if case .error(let msg) = vm.state {
-            #expect(msg.contains("Cohere Nano"))
+            #expect(msg.contains("Set up speech"))
         } else {
             Issue.record("Expected missing Cohere Nano error, got \(vm.state)")
         }
@@ -1843,7 +1843,7 @@ struct KeyboardViewModelTests {
         vm.toggleHandsFreeLock()
         #expect(vm.state.isRecording == false)
         if case .error(let msg) = vm.state {
-            #expect(msg.contains("Cohere Nano"))
+            #expect(msg.contains("Set up speech"))
         } else {
             Issue.record("Expected missing Cohere Nano error before recording, got \(vm.state)")
         }
@@ -1873,7 +1873,7 @@ struct KeyboardViewModelTests {
             vm.handleDidAppear()
 
             #expect(await waitUntil {
-                if case .error(let msg) = vm.state { return msg.contains("OpenAI API key") }
+                if case .error(let msg) = vm.state { return msg.contains("OpenAI key") }
                 return false
             })
             #expect(vm.state.isRecording == false)
@@ -1904,7 +1904,7 @@ struct KeyboardViewModelTests {
             vm.handleDidAppear()
 
             #expect(await waitUntil {
-                if case .error(let msg) = vm.state { return msg.contains("Cohere Nano") }
+                if case .error(let msg) = vm.state { return msg.contains("Set up speech") }
                 return false
             })
             #expect(vm.state.isRecording == false)
@@ -2020,7 +2020,7 @@ struct KeyboardViewModelTests {
         #expect(speechStage?.activeStage == .speech)
         #expect(speechStage?.speechCompletedInSequence == false)
         #expect(speechStage?.activeStartedAt == t1)
-        #expect(speechStage?.topBarText == "One-time setup")
+        #expect(speechStage?.topBarText == "Setup")
 
         // Chained Clear Local warmup after Speech -> 2 of 2 with Speech checked off.
         vm.updateSpeechModelWarmupState(isLoading: false, startedAt: nil, isColdCompile: false)
@@ -2030,7 +2030,7 @@ struct KeyboardViewModelTests {
         #expect(chainedCleanup?.activeStage == .cleanup)
         #expect(chainedCleanup?.includesBothStages == true)
         #expect(chainedCleanup?.speechCompletedInSequence == true)
-        #expect(chainedCleanup?.topBarText == "One-time setup · 2 of 2")
+        #expect(chainedCleanup?.topBarText == "Setup · 2 of 2")
 
         // Completion clears presentation cleanly.
         vm.updateLocalCleanupWarmupState(.idle)
@@ -2042,7 +2042,7 @@ struct KeyboardViewModelTests {
         #expect(standaloneCleanup?.activeStage == .cleanup)
         #expect(standaloneCleanup?.includesBothStages == false)
         #expect(standaloneCleanup?.speechCompletedInSequence == false)
-        #expect(standaloneCleanup?.topBarText == "One-time setup")
+        #expect(standaloneCleanup?.topBarText == "Setup")
 
         vm.updateLocalCleanupWarmupState(.idle)
         vm.teardown()
@@ -2082,7 +2082,7 @@ struct KeyboardViewModelTests {
         #expect(stage1?.cleanupDialStatus == .waiting)
         #expect(stage1?.connectorFilled == false)
         #expect(stage1?.isCompleted == false)
-        #expect(stage1?.topBarText == "One-time setup · 1 of 2")
+        #expect(stage1?.topBarText == "Setup · 1 of 2")
 
         // Stage 2: seamless handoff — Cohere Nano stays checked off, connector fills, Clear Local sweeps.
         let t2 = Date()
@@ -2094,7 +2094,7 @@ struct KeyboardViewModelTests {
         #expect(stage2?.cleanupDialStatus == .active)
         #expect(stage2?.connectorFilled == true)
         #expect(stage2?.isCompleted == false)
-        #expect(stage2?.topBarText == "One-time setup · 2 of 2")
+        #expect(stage2?.topBarText == "Setup · 2 of 2")
 
         // Completion beat: BOTH dials checked off ("Ready") with bright connector before Dictate appears.
         let t3 = Date()
@@ -2105,7 +2105,7 @@ struct KeyboardViewModelTests {
         #expect(doneBeat?.cleanupDialStatus == .done)
         #expect(doneBeat?.connectorFilled == true)
         #expect(doneBeat?.isCompleted == true)
-        #expect(doneBeat?.topBarText == "One-time setup · 2 of 2")
+        #expect(doneBeat?.topBarText == "Setup · 2 of 2")
 
         // Transition to idle reveals Dictate and triggers silent Cohere Nano warm reload.
         vm.updateWarmupSequencePhase(.idle)
@@ -3356,5 +3356,60 @@ struct AppViewModelCompatibilityTests {
         vm.setCleanupEnabled(true)
         #expect(vm.config.provider == .applePrivateCloud)
         #expect(vm.pccAvailability == .available(approachingLimit: true))
+    }
+
+    @Test("AppViewModel persists formatting toggles and Custom Instructions enable/clear state across cleanup off/on")
+    func appViewModelWritingTogglesAndCustomInstructions() {
+        let suiteName = "cleardictation.test.writing.appvm.\(UUID().uuidString)"
+        let store = DictationSettingsStore(suiteName: suiteName)
+        defer { UserDefaults(suiteName: suiteName)?.removePersistentDomain(forName: suiteName) }
+
+        let vm = AppViewModel(
+            settingsStore: store,
+            micPermission: .granted,
+            isKeyboardEnabled: true,
+            pccAvailability: .available(approachingLimit: false)
+        )
+
+        #expect(vm.config.numbersAsDigits == false)
+        #expect(vm.config.useBulletPoints == false)
+        #expect(vm.config.customInstructionsEnabled == false)
+        #expect(vm.config.hasActiveCustomInstructions == false)
+
+        vm.config.numbersAsDigits = true
+        vm.config.useBulletPoints = true
+        vm.config.customInstructionsEnabled = true
+        vm.config.customInstructions = "Use British spelling"
+        vm.saveConfig()
+
+        let persisted = store.loadConfig()
+        #expect(persisted.numbersAsDigits == true)
+        #expect(persisted.useBulletPoints == true)
+        #expect(persisted.customInstructionsEnabled == true)
+        #expect(persisted.customInstructions == "Use British spelling")
+        #expect(persisted.hasActiveCustomInstructions == true)
+
+        // Turning off Custom Instructions preserves saved text while deactivating it.
+        vm.config.customInstructionsEnabled = false
+        vm.saveConfig()
+        let disabledPersisted = store.loadConfig()
+        #expect(disabledPersisted.customInstructionsEnabled == false)
+        #expect(disabledPersisted.customInstructions == "Use British spelling")
+        #expect(disabledPersisted.hasActiveCustomInstructions == false)
+
+        // Turning cleanup off and back on keeps all Writing preferences intact.
+        vm.setCleanupEnabled(false)
+        vm.setCleanupEnabled(true)
+        #expect(vm.config.numbersAsDigits == true)
+        #expect(vm.config.useBulletPoints == true)
+        #expect(vm.config.customInstructions == "Use British spelling")
+        #expect(vm.config.customInstructionsEnabled == false)
+
+        // Clearing custom instructions wipes text cleanly.
+        vm.config.customInstructionsEnabled = true
+        vm.clearCustomInstructions()
+        #expect(vm.config.customInstructions.isEmpty)
+        #expect(vm.config.hasActiveCustomInstructions == false)
+        #expect(store.loadConfig().customInstructions.isEmpty)
     }
 }
