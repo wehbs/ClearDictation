@@ -596,24 +596,24 @@ public final class OnDeviceModelCoordinator: Sendable {
         state.withLock { $0.activeOwnerEpoch == epoch }
     }
 
-    /// Bounded post-eviction resample giving `aned` a brief window to reclaim a freshly evicted
-    /// peer's Neural Engine surfaces before measuring a retry load. Exits immediately once the
-    /// ledger drops below `targetFloor` or drops by at least `minDrop`.
+    /// Bounded post-eviction resample giving `aned` time to finish asynchronous Neural Engine
+    /// surface reclamation (which can drain a 2.3 GB peer in multiple chunks over ~150–300 ms)
+    /// before measuring a retry load. Exits immediately once `neural < targetFloor`.
     public static func waitForNeuralDrain(
         targetFloor: UInt64,
         neuralBeforeEvict: UInt64,
         minDrop: UInt64,
-        maxAttempts: Int = 4,
+        maxAttempts: Int = 10,
         interval: Duration = .milliseconds(75),
         sample: @Sendable () -> CohereNanoModelStore.KeyboardMemorySnapshot = { .current() }
     ) async {
         guard maxAttempts > 0 else { return }
+        _ = (neuralBeforeEvict, minDrop)
         for attempt in 0..<maxAttempts {
             if Task.isCancelled { return }
             let snap = sample()
             if !snap.hasTaskVMInfo { return }
-            let droppedEnough = neuralBeforeEvict >= snap.neural && (neuralBeforeEvict - snap.neural) >= minDrop
-            if snap.neural < targetFloor || droppedEnough {
+            if snap.neural < targetFloor {
                 return
             }
             if attempt + 1 < maxAttempts, interval > .zero {

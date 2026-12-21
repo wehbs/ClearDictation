@@ -651,7 +651,8 @@ struct OnDeviceANEVerificationTests {
             enforceOnHardware: true
         ) == .accepted(.coResidentFloor))
 
-        // 5. Bounded drain helper stops immediately once neural drops below floor or by `minDrop`.
+        // 5. Bounded drain helper waits past partial multi-chunk drains (2381 -> 1372 -> 0) and
+        //    exits immediately once neural drops below `targetFloor`.
         final class SampleBox: @unchecked Sendable {
             var calls = 0
             let sequence: [UInt64]
@@ -662,18 +663,18 @@ struct OnDeviceANEVerificationTests {
                 return OnDeviceANEVerificationTests.snapshot(neuralMiB: sequence[idx])
             }
         }
-        let draining = SampleBox([2381, 2381, 0, 0])
+        let draining = SampleBox([2381, 1372, 0, 0])
         await OnDeviceModelCoordinator.waitForNeuralDrain(
             targetFloor: 200 << 20,
             neuralBeforeEvict: 2381 << 20,
             minDrop: 20 << 20,
-            maxAttempts: 4,
+            maxAttempts: 10,
             interval: .milliseconds(1),
             sample: { draining.next() }
         )
         #expect(draining.calls == 3)
 
-        let stagnant = SampleBox([2381, 2381, 2381, 2381])
+        let stagnant = SampleBox([2381, 1372, 1372, 1372])
         await OnDeviceModelCoordinator.waitForNeuralDrain(
             targetFloor: 200 << 20,
             neuralBeforeEvict: 2381 << 20,
