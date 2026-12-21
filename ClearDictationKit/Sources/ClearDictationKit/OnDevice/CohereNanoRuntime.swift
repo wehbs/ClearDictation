@@ -12,6 +12,8 @@ public enum CohereNanoRuntimeError: Error, LocalizedError, Equatable {
     case keyboardLoadPaused
     case lowMemoryHeadroom
     case neuralEngineUnavailable
+    case verificationInconclusive
+    case loadFailed
     case invalidResourceSize(String)
     case invalidTokenizer
     case invalidModelShape
@@ -31,6 +33,10 @@ public enum CohereNanoRuntimeError: Error, LocalizedError, Equatable {
             "Keyboard memory is tight — tap Retry or try again."
         case .neuralEngineUnavailable:
             "Cohere Nano requires the Apple Neural Engine. Switch Model to Apple Speech in Settings."
+        case .verificationInconclusive:
+            "Speech model couldn't confirm Neural Engine — tap Retry."
+        case .loadFailed:
+            "Speech model couldn't start — tap Retry."
         case .invalidResourceSize:
             "The Cohere Nano speech model files are damaged."
         case .invalidTokenizer:

@@ -362,6 +362,48 @@ struct KeyboardLocalSTTRunnerTests {
         #expect(runner.isWarmingUp == false)
     }
 
+    @MainActor
+    private func waitUntilIdle(
+        _ coordinator: KeyboardWarmupSequenceCoordinator,
+        timeout: Duration = .seconds(10)
+    ) async {
+        guard coordinator.isActive else { return }
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            MainActor.assumeIsolated {
+                var resumed = false
+                var observerID: UUID?
+                var timeoutTask: Task<Void, Never>?
+
+                @MainActor
+                func finish() {
+                    guard !resumed else { return }
+                    resumed = true
+                    if let id = observerID {
+                        coordinator.removeObserver(id)
+                        observerID = nil
+                    }
+                    timeoutTask?.cancel()
+                    timeoutTask = nil
+                    continuation.resume()
+                }
+
+                observerID = coordinator.addObserver { phase in
+                    if phase == .idle {
+                        finish()
+                    }
+                }
+                if !coordinator.isActive {
+                    finish()
+                    return
+                }
+                timeoutTask = Task { @MainActor in
+                    try? await Task.sleep(for: timeout)
+                    finish()
+                }
+            }
+        }
+    }
+
     @Test("KeyboardWarmupSequenceCoordinator runs 2-stage warmup atomically with zero idle gap and survives observer teardown")
     @MainActor
     func warmupSequenceCoordinatorAtomicTwoStageFlow() async {
@@ -389,8 +431,8 @@ struct KeyboardLocalSTTRunnerTests {
         coordinator.startIfNeeded(
             needsSpeech: true,
             needsCleanup: true,
-            twoStageCompletionBeat: .milliseconds(30),
-            singleStageCompletionBeat: .milliseconds(20),
+            twoStageCompletionBeat: .milliseconds(10),
+            singleStageCompletionBeat: .milliseconds(10),
             onWarmupInProgressChanged: { active in
                 sharedInProgressHistory.append(active)
             },
@@ -398,22 +440,19 @@ struct KeyboardLocalSTTRunnerTests {
                 speechReleaseArg = releaseAfter
                 // Simulate VC #1 deallocating mid-Stage-1; VC #2 must still receive Stage 2 -> completed -> idle.
                 coordinator.removeObserver(vc1Observer)
-                try? await Task.sleep(for: .milliseconds(20))
+                await Task.yield()
                 return true
             },
             cleanupWork: { followedSpeech in
                 cleanupFollowedArg = followedSpeech
-                try? await Task.sleep(for: .milliseconds(20))
+                await Task.yield()
                 return true
             }
         )
 
         #expect(coordinator.isActive == true)
 
-        let deadline = ContinuousClock.now + .seconds(2)
-        while coordinator.isActive && ContinuousClock.now < deadline {
-            try? await Task.sleep(for: .milliseconds(10))
-        }
+        await waitUntilIdle(coordinator)
 
         #expect(coordinator.isActive == false)
         #expect(coordinator.didCompleteSequenceInProcess == true)
@@ -462,10 +501,7 @@ struct KeyboardLocalSTTRunnerTests {
                     return true
                 }
             )
-            let deadline = ContinuousClock.now + .seconds(2)
-            while coordinator.isActive && ContinuousClock.now < deadline {
-                try? await Task.sleep(for: .milliseconds(10))
-            }
+            await waitUntilIdle(coordinator)
             #expect(cleanupCalls == 0)
             #expect(coordinator.didCompleteSequenceInProcess == false)
             #expect(phases == ["speech(both:true)", "idle"])
@@ -488,10 +524,7 @@ struct KeyboardLocalSTTRunnerTests {
                 speechWork: { _ in true },
                 cleanupWork: { _ in false }
             )
-            let deadline = ContinuousClock.now + .seconds(2)
-            while coordinator.isActive && ContinuousClock.now < deadline {
-                try? await Task.sleep(for: .milliseconds(10))
-            }
+            await waitUntilIdle(coordinator)
             #expect(coordinator.didCompleteSequenceInProcess == false)
             #expect(phases == ["speech(both:true)", "cleanup(followed:true)", "idle"])
         }
@@ -512,7 +545,7 @@ struct KeyboardLocalSTTRunnerTests {
                 onWarmupInProgressChanged: { _ in },
                 speechWork: { _ in
                     coordinator.handleDisappear()
-                    try? await Task.sleep(for: .milliseconds(15))
+                    await Task.yield()
                     return true
                 },
                 cleanupWork: { _ in
@@ -520,10 +553,7 @@ struct KeyboardLocalSTTRunnerTests {
                     return true
                 }
             )
-            let deadline = ContinuousClock.now + .seconds(2)
-            while coordinator.isActive && ContinuousClock.now < deadline {
-                try? await Task.sleep(for: .milliseconds(10))
-            }
+            await waitUntilIdle(coordinator)
             #expect(cleanupCalls == 0)
             #expect(coordinator.didCompleteSequenceInProcess == false)
             #expect(phases == ["speech(both:true)", "idle"])
@@ -554,5 +584,199 @@ struct KeyboardLocalSTTRunnerTests {
         #expect(succeeded == false)
         #expect(counter.attempts == 1)
         #expect(runner.isWarmingUp == false)
+    }
+
+    @Test("Speculative warm Cohere reload skips at 58-71 MiB when Clear Local is resident, while cold warmup and user-initiated loads proceed and reclaim idle Clear Local")
+    @MainActor
+    func coResidencySpeculativeSkipVsUserReclamationAndCooldown() {
+        let midMem = CohereNanoModelStore.KeyboardMemorySnapshot(
+            footprint: 90 << 20,
+            available: 65 << 20,
+            neural: 1835 << 20
+        )
+        let tightMem = CohereNanoModelStore.KeyboardMemorySnapshot(
+            footprint: 95 << 20,
+            available: 50 << 20,
+            neural: 1835 << 20
+        )
+        let ampleMem = CohereNanoModelStore.KeyboardMemorySnapshot(
+            footprint: 90 << 20,
+            available: 86 << 20,
+            neural: 1835 << 20
+        )
+        let lowLimitMem = CohereNanoModelStore.KeyboardMemorySnapshot(
+            footprint: 60 << 20,
+            available: 50 << 20,
+            neural: 1835 << 20
+        )
+        let idlePeer = OnDeviceModelCoordinator.PeerStatus(resident: true, allIdle: true)
+        let busyPeer = OnDeviceModelCoordinator.PeerStatus(resident: true, allIdle: false)
+        let noPeer = OnDeviceModelCoordinator.PeerStatus(resident: false, allIdle: true)
+
+        // 1. Warm speculative reload at 65 MiB free while Clear Local is resident MUST skip.
+        #expect(KeyboardLocalSTTRunner.shouldSkipSpeculativeWarmLoadForCoResidency(
+            isUserInitiated: false,
+            isColdCompile: false,
+            peerResident: true,
+            snapshot: midMem
+        ) == true)
+
+        // 2. Ample headroom (>= 72 MiB), cold warmup (Twin Dials), user-initiated loads, or no peer do NOT skip.
+        #expect(KeyboardLocalSTTRunner.shouldSkipSpeculativeWarmLoadForCoResidency(
+            isUserInitiated: false,
+            isColdCompile: false,
+            peerResident: true,
+            snapshot: ampleMem
+        ) == false)
+        #expect(KeyboardLocalSTTRunner.shouldSkipSpeculativeWarmLoadForCoResidency(
+            isUserInitiated: false,
+            isColdCompile: true,
+            peerResident: true,
+            snapshot: midMem
+        ) == false)
+        #expect(KeyboardLocalSTTRunner.shouldSkipSpeculativeWarmLoadForCoResidency(
+            isUserInitiated: true,
+            isColdCompile: false,
+            peerResident: true,
+            snapshot: midMem
+        ) == false)
+        #expect(KeyboardLocalSTTRunner.shouldSkipSpeculativeWarmLoadForCoResidency(
+            isUserInitiated: false,
+            isColdCompile: false,
+            peerResident: false,
+            snapshot: midMem
+        ) == false)
+
+        // 3. User-initiated recording/Retry at 50 MiB free (below 58 MiB floor) CAN reclaim idle Clear Local.
+        #expect(KeyboardLocalSTTRunner.canReclaimIdlePeerBeforeLoad(
+            isUserInitiated: true,
+            isColdCompile: false,
+            peerStatus: idlePeer,
+            snapshot: tightMem
+        ) == true)
+        // Cold warmup (Twin Dials) can also reclaim idle Clear Local below 72 MiB.
+        #expect(KeyboardLocalSTTRunner.canReclaimIdlePeerBeforeLoad(
+            isUserInitiated: false,
+            isColdCompile: true,
+            peerStatus: idlePeer,
+            snapshot: midMem
+        ) == true)
+        // Healthy co-residency (>= 72 MiB) must NOT evict Clear Local.
+        #expect(KeyboardLocalSTTRunner.canReclaimIdlePeerBeforeLoad(
+            isUserInitiated: true,
+            isColdCompile: false,
+            peerStatus: idlePeer,
+            snapshot: ampleMem
+        ) == false)
+        // Busy peer, no peer, low process limit (< 131 MiB), or warm speculative load cannot reclaim.
+        #expect(KeyboardLocalSTTRunner.canReclaimIdlePeerBeforeLoad(
+            isUserInitiated: true,
+            isColdCompile: false,
+            peerStatus: busyPeer,
+            snapshot: tightMem
+        ) == false)
+        #expect(KeyboardLocalSTTRunner.canReclaimIdlePeerBeforeLoad(
+            isUserInitiated: true,
+            isColdCompile: false,
+            peerStatus: noPeer,
+            snapshot: tightMem
+        ) == false)
+        #expect(KeyboardLocalSTTRunner.canReclaimIdlePeerBeforeLoad(
+            isUserInitiated: true,
+            isColdCompile: false,
+            peerStatus: idlePeer,
+            snapshot: lowLimitMem
+        ) == false)
+        #expect(KeyboardLocalSTTRunner.canReclaimIdlePeerBeforeLoad(
+            isUserInitiated: false,
+            isColdCompile: false,
+            peerStatus: idlePeer,
+            snapshot: tightMem
+        ) == false)
+
+        // 4. Inconclusive cooldown throttles warm speculative retries but never blocks user-initiated or cold loads.
+        let failedAt = Date(timeIntervalSince1970: 2_000)
+        let during = failedAt.addingTimeInterval(5)
+        let after = failedAt.addingTimeInterval(KeyboardLocalSTTRunner.reloadCooldownAfterInconclusive + 1)
+        #expect(KeyboardLocalSTTRunner.shouldSkipForInconclusiveCooldown(
+            lastInconclusiveAt: failedAt,
+            now: during,
+            isUserInitiated: false,
+            isColdCompile: false
+        ) == true)
+        #expect(KeyboardLocalSTTRunner.shouldSkipForInconclusiveCooldown(
+            lastInconclusiveAt: failedAt,
+            now: during,
+            isUserInitiated: true,
+            isColdCompile: false
+        ) == false)
+        #expect(KeyboardLocalSTTRunner.shouldSkipForInconclusiveCooldown(
+            lastInconclusiveAt: failedAt,
+            now: during,
+            isUserInitiated: false,
+            isColdCompile: true
+        ) == false)
+        #expect(KeyboardLocalSTTRunner.shouldSkipForInconclusiveCooldown(
+            lastInconclusiveAt: failedAt,
+            now: after,
+            isUserInitiated: false,
+            isColdCompile: false
+        ) == false)
+    }
+
+    @Test("KeyboardLocalCleanupWarmupRunner retries transient verificationInconclusive up to 2 times and aborts cleanly on disappear")
+    @MainActor
+    func clearLocalWarmupRetriesInconclusiveBoundedAndRespectsDisappear() async {
+        final class Counter: @unchecked Sendable {
+            var attempts = 0
+        }
+
+        // 1. Succeeds on attempt 3 after 2 transient verificationInconclusive failures.
+        let runner1 = KeyboardLocalCleanupWarmupRunner()
+        let c1 = Counter()
+        let ok = await runner1.runAndAwait(
+            followedSpeechWarmup: true,
+            settleDelay: .zero,
+            retryDelay: .zero,
+            maxHeadroomRetries: 5
+        ) {
+            c1.attempts += 1
+            if c1.attempts < 3 {
+                throw LocalCleanupRuntimeError.verificationInconclusive
+            }
+        }
+        #expect(ok == true)
+        #expect(c1.attempts == 3)
+
+        // 2. Stops after 2 inconclusive retries (3 total attempts) instead of spinning forever.
+        let runner2 = KeyboardLocalCleanupWarmupRunner()
+        let c2 = Counter()
+        let failed = await runner2.runAndAwait(
+            followedSpeechWarmup: true,
+            settleDelay: .zero,
+            retryDelay: .zero,
+            maxHeadroomRetries: 8
+        ) {
+            c2.attempts += 1
+            throw LocalCleanupRuntimeError.verificationInconclusive
+        }
+        #expect(failed == false)
+        #expect(c2.attempts == 3)
+
+        // 3. Aborts immediately if handleDisappear fires during an inconclusive retry.
+        let runner3 = KeyboardLocalCleanupWarmupRunner()
+        let c3 = Counter()
+        let dismissed = await runner3.runAndAwait(
+            followedSpeechWarmup: true,
+            settleDelay: .zero,
+            retryDelay: .milliseconds(50),
+            maxHeadroomRetries: 5
+        ) {
+            c3.attempts += 1
+            await MainActor.run { runner3.handleDisappear() }
+            throw LocalCleanupRuntimeError.verificationInconclusive
+        }
+        #expect(dismissed == false)
+        #expect(c3.attempts == 1)
     }
 }

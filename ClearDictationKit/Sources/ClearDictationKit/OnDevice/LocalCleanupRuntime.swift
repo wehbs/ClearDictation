@@ -8,6 +8,7 @@ public enum LocalCleanupRuntimeError: Error, LocalizedError, Equatable {
     case keyboardLoadPaused
     case lowMemoryHeadroom
     case neuralEngineUnavailable
+    case verificationInconclusive
     case invalidResourceSize(String)
     case invalidTokenizer(String)
     case invalidModelShape
@@ -26,6 +27,8 @@ public enum LocalCleanupRuntimeError: Error, LocalizedError, Equatable {
             "Keyboard memory is tight for local cleanup."
         case .neuralEngineUnavailable:
             "Clear Local requires the Neural Engine."
+        case .verificationInconclusive:
+            "Clear Local couldn't confirm Neural Engine — try again."
         case .invalidResourceSize:
             "The Clear Local cleanup model files are damaged."
         case .invalidTokenizer:
@@ -1986,22 +1989,66 @@ public final class LocalCleanupRuntime: @unchecked Sendable {
     }
 }
 
-/// Serialized actor cache for `LocalCleanupRuntime` with idle eviction (`60 s`) and keyboard
-/// Jetsam crash-guard integration.
+/// Serialized actor cache for `LocalCleanupRuntime` with idle eviction (`60 s`),
+/// off-actor serialized loading & inference, single-owner in-gate runtime commit,
+/// `evictionEpoch` reentrancy protection, and keyboard Jetsam crash-guard integration.
 public actor LocalCleanupRuntimeCache {
-    public static let shared = LocalCleanupRuntimeCache()
-    private static let idleTTL: Duration = .seconds(60)
+    public static let shared = LocalCleanupRuntimeCache(coordinator: .shared)
+    private static let defaultIdleTTL: Duration = .seconds(60)
+    private static let deferredIdleRetryDelay: Duration = .seconds(5)
 
     private struct LoadCoordinationState {
         var notedLaunch = false
         var isLoading = false
     }
 
+    private final class InFlightLoad {
+        let id: UUID
+        let installed: LocalCleanupModelStore.Installed
+        let epoch: UInt64
+        let allowPrewarmAbort: OSAllocatedUnfairLock<Bool>
+        var task: Task<Void, Never>?
+        var waiters: [UUID: CheckedContinuation<LocalCleanupRuntime, Error>] = [:]
+        var terminalResult: Result<LocalCleanupRuntime, Error>?
+
+        init(
+            id: UUID,
+            installed: LocalCleanupModelStore.Installed,
+            epoch: UInt64,
+            allowPrewarmAbort: Bool
+        ) {
+            self.id = id
+            self.installed = installed
+            self.epoch = epoch
+            self.allowPrewarmAbort = OSAllocatedUnfairLock(initialState: allowPrewarmAbort)
+        }
+    }
+
     private var cachedInstalled: LocalCleanupModelStore.Installed?
     private var cachedRuntime: LocalCleanupRuntime?
     private var evictionTask: Task<Void, Never>?
     private var generation: UInt64 = 0
-    private let loadCoordination = OSAllocatedUnfairLock(initialState: LoadCoordinationState())
+    private var evictionEpoch: UInt64 = 0
+    private var inFlightLoad: InFlightLoad?
+    private var lastCleanWorkTask: Task<Void, Never>?
+    private var activeCleanCount = 0
+
+    nonisolated private let coordinator: OnDeviceModelCoordinator
+    nonisolated private let idleTTL: Duration
+    nonisolated private let loadCoordination = OSAllocatedUnfairLock(initialState: LoadCoordinationState())
+
+    /// Creates a cache bound explicitly to `coordinator` so tests with isolated coordinators never
+    /// overwrite `OnDeviceModelCoordinator.shared`'s registered evictor.
+    public init(
+        coordinator: OnDeviceModelCoordinator,
+        idleTTL: Duration = .seconds(60)
+    ) {
+        self.coordinator = coordinator
+        self.idleTTL = idleTTL
+        coordinator.registerEvictor(for: .localCleanup) { [weak self] in
+            await self?.evictIfIdleForPeer() ?? false
+        }
+    }
 
     /// Eagerly evaluates any lingering `loading` flag from a prior process so `lastLoadWasInterrupted`
     /// is accurate before pre-load mode selection or `markCleanDismissal()`.
@@ -2027,23 +2074,34 @@ public actor LocalCleanupRuntimeCache {
         }
     }
 
+    public func hasCachedRuntime(for installed: LocalCleanupModelStore.Installed? = nil) -> Bool {
+        guard cachedRuntime != nil else { return false }
+        if let installed {
+            return cachedInstalled == installed
+        }
+        return true
+    }
+
     /// Pre-loads and compiles the Neural Engine E5RT shader cache inside the active process
     /// sandbox so the user's first dictation completes in sub-second latency.
     public func prewarm(
         installed: LocalCleanupModelStore.Installed? = nil,
-        shouldAbortBeforeLoad: (@Sendable () -> Bool)? = nil
+        shouldAbortBeforeLoad: (@Sendable () -> Bool)? = nil,
+        beforeLoad: (@Sendable () async -> Void)? = nil
     ) async throws {
         evictionTask?.cancel()
         evictionTask = nil
         defer {
-            if cachedRuntime != nil {
+            if cachedRuntime != nil && activeCleanCount == 0 {
                 scheduleEviction()
             }
         }
         try Task.checkCancellation()
-        _ = try ensureLoaded(
+        _ = try await ensureLoaded(
             installed: installed,
-            shouldAbortBeforeLoad: shouldAbortBeforeLoad
+            beforeLoad: beforeLoad,
+            shouldAbortBeforeLoad: shouldAbortBeforeLoad,
+            isLiveCleanupRequest: false
         )
     }
 
@@ -2052,157 +2110,556 @@ public actor LocalCleanupRuntimeCache {
         config: DictationConfig,
         cursorContext: CursorContext? = nil,
         installed: LocalCleanupModelStore.Installed? = nil,
+        beforeLoad: (@Sendable () async -> Void)? = nil,
         onPartialText: (@Sendable (String) -> Void)? = nil,
         onModelLoadStateChanged: (@Sendable (Bool) -> Void)? = nil
     ) async throws -> String {
         evictionTask?.cancel()
         evictionTask = nil
+        activeCleanCount += 1
+        coordinator.beginInference(for: .localCleanup)
         defer {
-            if cachedRuntime != nil {
+            activeCleanCount = max(0, activeCleanCount - 1)
+            coordinator.endInference(for: .localCleanup)
+            if cachedRuntime != nil && activeCleanCount == 0 {
                 scheduleEviction()
             }
         }
         try Task.checkCancellation()
 
-        let runtime = try ensureLoaded(
-            installed: installed,
-            onLoadingChanged: onModelLoadStateChanged
-        )
-
-        let runMem = CohereNanoModelStore.KeyboardMemorySnapshot.current()
-        guard LocalCleanupModelStore.allowsKeyboardCleanup(snapshot: runMem) else {
-            // Release cached runtime immediately under tight headroom instead of pinning it in RAM.
-            evictNow()
-            throw LocalCleanupRuntimeError.lowMemoryHeadroom
+        let resolvedInstalled = try resolveInstalled(installed)
+        let runtime: LocalCleanupRuntime
+        if let existing = cachedRuntime, cachedInstalled == resolvedInstalled {
+            runtime = existing
+        } else {
+            runtime = try await ensureLoaded(
+                installed: resolvedInstalled,
+                beforeLoad: beforeLoad,
+                onLoadingChanged: onModelLoadStateChanged,
+                isLiveCleanupRequest: true
+            )
         }
 
-        return try runtime.clean(
-            rawTranscript: rawTranscript,
-            config: config,
-            cursorContext: cursorContext,
-            onPartialText: onPartialText
-        )
+        // Unified post-lookup headroom check (covering both cached and freshly-loaded runtimes):
+        // if below v4.2's 32 MiB cleanup floor, reclaim idle peers before falling back.
+        var runMem = CohereNanoModelStore.KeyboardMemorySnapshot.current()
+        if !LocalCleanupModelStore.allowsKeyboardCleanup(snapshot: runMem) {
+            await beforeLoad?()
+            _ = await coordinator.evictIdlePeers(excluding: .localCleanup)
+            try Task.checkCancellation()
+            runMem = CohereNanoModelStore.KeyboardMemorySnapshot.current()
+            guard LocalCleanupModelStore.allowsKeyboardCleanup(snapshot: runMem) else {
+                evictNow()
+                throw LocalCleanupRuntimeError.lowMemoryHeadroom
+            }
+        }
+
+        // Run inference off-actor (chained to keep single-caller safety on `runtime`) so actor
+        // control methods like `evictNow()` and `evictIfOwnerMatches()` never block behind clean().
+        let priorWork = lastCleanWorkTask
+        let work = Task.detached(priority: .userInitiated) { () async throws -> String in
+            await priorWork?.value
+            try Task.checkCancellation()
+            let execMem = CohereNanoModelStore.KeyboardMemorySnapshot.current()
+            guard LocalCleanupModelStore.allowsKeyboardCleanup(snapshot: execMem) else {
+                throw LocalCleanupRuntimeError.lowMemoryHeadroom
+            }
+            return try runtime.clean(
+                rawTranscript: rawTranscript,
+                config: config,
+                cursorContext: cursorContext,
+                onPartialText: onPartialText
+            )
+        }
+        lastCleanWorkTask = Task { _ = try? await work.value }
+        return try await withTaskCancellationHandler {
+            try await work.value
+        } onCancel: {
+            work.cancel()
+        }
+    }
+
+    private func resolveInstalled(
+        _ installed: LocalCleanupModelStore.Installed?
+    ) throws -> LocalCleanupModelStore.Installed {
+        if let installed {
+            return installed
+        }
+        if let defaultInstalled = LocalCleanupModelStore.installed() {
+            return defaultInstalled
+        }
+        throw LocalCleanupRuntimeError.modelNotInstalled
     }
 
     private func ensureLoaded(
         installed: LocalCleanupModelStore.Installed?,
+        beforeLoad: (@Sendable () async -> Void)? = nil,
         onLoadingChanged: (@Sendable (Bool) -> Void)? = nil,
-        shouldAbortBeforeLoad: (@Sendable () -> Bool)? = nil
-    ) throws -> LocalCleanupRuntime {
-        let resolvedInstalled: LocalCleanupModelStore.Installed
-        if let installed {
-            resolvedInstalled = installed
-        } else if let defaultInstalled = LocalCleanupModelStore.installed() {
-            resolvedInstalled = defaultInstalled
-        } else {
-            throw LocalCleanupRuntimeError.modelNotInstalled
-        }
+        shouldAbortBeforeLoad: (@Sendable () -> Bool)? = nil,
+        isLiveCleanupRequest: Bool = false
+    ) async throws -> LocalCleanupRuntime {
+        let resolvedInstalled = try resolveInstalled(installed)
 
         if let existing = cachedRuntime, cachedInstalled == resolvedInstalled {
             return existing
         }
-        if cachedRuntime != nil {
+        if let old = cachedRuntime {
             // Evict a superseded model version BEFORE measuring memory headroom or loading the replacement.
             cachedRuntime = nil
             cachedInstalled = nil
+            coordinator.setResident(false, for: .localCleanup)
+            Task.detached(priority: .utility) { _ = old }
+        }
+
+        if let active = inFlightLoad {
+            if active.installed == resolvedInstalled && active.epoch == evictionEpoch {
+                if isLiveCleanupRequest {
+                    // A live dictation joined an in-flight prewarm: never let keyboard-dismissal
+                    // prewarm abort cancel a live dictation's cleanup load.
+                    active.allowPrewarmAbort.withLock { $0 = false }
+                }
+                return try await awaitInFlightLoad(active)
+            } else {
+                // Cancel and fail any superseded version's in-flight load cleanly before replacing it.
+                evictionEpoch &+= 1
+                inFlightLoad = nil
+                active.task?.cancel()
+                failWaiters(of: active, with: LocalCleanupRuntimeError.lowMemoryHeadroom)
+            }
         }
 
         guard LocalCleanupModelStore.isKeyboardEligible() else {
             throw LocalCleanupRuntimeError.hardwareUnsupported
+        }
+        guard !LocalCleanupModelStore.isANEPlanMarkedUnsupported(for: resolvedInstalled.marker) else {
+            throw LocalCleanupRuntimeError.neuralEngineUnavailable
         }
         noteLaunchIfNeeded()
         let loadGuard = LocalCleanupModelStore.makeLoadGuard()
         guard !loadGuard.lastLoadWasInterrupted else {
             throw LocalCleanupRuntimeError.keyboardLoadPaused
         }
-        let preMem = CohereNanoModelStore.KeyboardMemorySnapshot.current()
-        guard LocalCleanupModelStore.allowsKeyboardModelLoad(snapshot: preMem) else {
-            loadGuard.recordDiagnostic(
-                "Low headroom (\(preMem.available >> 20) MB free / \(preMem.limit >> 20) MB limit)"
-            )
-            throw LocalCleanupRuntimeError.lowMemoryHeadroom
-        }
 
-        // Atomically verify dismissal has not intervened before arming `beginLoad()` so
-        // `handleDisappear()` can never interleave `markCleanDismissal()` ahead of `beginLoad()`.
-        let armed = loadCoordination.withLock { state -> Bool in
-            if shouldAbortBeforeLoad?() == true || Task.isCancelled {
-                return false
+        // Run caller-provided pre-load eviction hook BEFORE acquiring the FIFO load lock so an
+        // arbitrary callback can never deadlock `withSerializedLoad`.
+        let isColdCompile = !LocalCleanupModelStore.isKeyboardRuntimeWarmed(for: resolvedInstalled.marker)
+        let initialMem = CohereNanoModelStore.KeyboardMemorySnapshot.current()
+        if let beforeLoad,
+           isColdCompile || !LocalCleanupModelStore.allowsKeyboardModelLoad(snapshot: initialMem)
+            || initialMem.available < LocalCleanupModelStore.minimumKeyboardCoResidentHeadroom {
+            await beforeLoad()
+            try Task.checkCancellation()
+            if let existing = cachedRuntime, cachedInstalled == resolvedInstalled {
+                return existing
             }
-            loadGuard.recordDiagnostic(
-                "Loading (\(preMem.footprint >> 20) MB used, \(preMem.available >> 20) MB free / \(preMem.limit >> 20) MB limit)"
-            )
-            loadGuard.beginLoad()
-            state.isLoading = true
-            return true
-        }
-        guard armed else {
-            throw CancellationError()
-        }
-        var succeeded = false
-        onLoadingChanged?(true)
-        defer {
-            let didSucceed = succeeded
-            onLoadingChanged?(false)
-            loadCoordination.withLock { state in
-                state.isLoading = false
-                loadGuard.finishLoad(succeeded: didSucceed)
+            if let active = inFlightLoad, active.installed == resolvedInstalled, active.epoch == evictionEpoch {
+                if isLiveCleanupRequest {
+                    active.allowPrewarmAbort.withLock { $0 = false }
+                }
+                return try await awaitInFlightLoad(active)
             }
         }
 
-        let loaded = try LocalCleanupRuntime(installed: resolvedInstalled)
-        let postMem = CohereNanoModelStore.KeyboardMemorySnapshot.current()
-        let neuralDelta = postMem.neural >= preMem.neural ? (postMem.neural - preMem.neural) : 0
-        let ledgerDeltaPassed = neuralDelta >= LocalCleanupModelStore.minimumNeuralEngineLedgerDelta
-        let planVerified = LocalCleanupModelStore.isANEPlanVerified(for: resolvedInstalled.marker)
-        guard LocalCleanupModelStore.isNeuralEngineLedgerConfirmed(
-            before: preMem,
-            after: postMem,
-            anePlanVerified: planVerified
-        ) else {
-            LocalCleanupModelStore.clearANEPlanVerification()
-            LocalCleanupModelStore.clearKeyboardRuntimeWarmup()
-            loadGuard.recordDiagnostic(
-                "Did not land on Neural Engine (delta=\(neuralDelta >> 20) MB, neural=\(postMem.neural >> 20) MB, footprint=\(postMem.footprint >> 20) MB)"
-            )
-            throw LocalCleanupRuntimeError.neuralEngineUnavailable
-        }
-        if ledgerDeltaPassed {
-            LocalCleanupModelStore.markANEPlanVerified(for: resolvedInstalled.marker)
-        }
-        succeeded = true
-        LocalCleanupModelStore.markKeyboardRuntimeWarmed(for: resolvedInstalled.marker)
-        loadGuard.recordDiagnostic(
-            "Ready (\(postMem.footprint >> 20) MB used, \(postMem.available >> 20) MB free, \(postMem.neural >> 20) MB ANE)"
+        let startEpoch = evictionEpoch
+        let loadID = UUID()
+        let coordinatorRef = coordinator
+        let loadLock = loadCoordination
+        let flight = InFlightLoad(
+            id: loadID,
+            installed: resolvedInstalled,
+            epoch: startEpoch,
+            allowPrewarmAbort: !isLiveCleanupRequest && shouldAbortBeforeLoad != nil
         )
-        cachedInstalled = resolvedInstalled
+        let abortGate = flight.allowPrewarmAbort
+        inFlightLoad = flight
+
+        let loadTask = Task.detached(priority: .userInitiated) { [weak self] () async in
+            do {
+                let loaded = try await coordinatorRef.withSerializedLoad { [weak self] () async throws -> LocalCleanupRuntime in
+                    try Task.checkCancellation()
+                    guard !(abortGate.withLock { $0 } && shouldAbortBeforeLoad?() == true) else {
+                        throw CancellationError()
+                    }
+
+                    var preMem = CohereNanoModelStore.KeyboardMemorySnapshot.current()
+                    if isColdCompile
+                        || !LocalCleanupModelStore.allowsKeyboardModelLoad(snapshot: preMem)
+                        || preMem.available < LocalCleanupModelStore.minimumKeyboardCoResidentHeadroom {
+                        _ = await coordinatorRef.evictIdlePeers(excluding: .localCleanup)
+                        try Task.checkCancellation()
+                        guard !(abortGate.withLock { $0 } && shouldAbortBeforeLoad?() == true) else {
+                            throw CancellationError()
+                        }
+                        preMem = CohereNanoModelStore.KeyboardMemorySnapshot.current()
+                    }
+
+                    guard LocalCleanupModelStore.allowsKeyboardModelLoad(snapshot: preMem) else {
+                        loadGuard.recordDiagnostic(
+                            "Low headroom (\(preMem.available >> 20) MB free / \(preMem.limit >> 20) MB limit)"
+                        )
+                        throw LocalCleanupRuntimeError.lowMemoryHeadroom
+                    }
+
+                    let isolatedFloor = LocalCleanupModelStore.isolatedNeuralFloor(for: resolvedInstalled)
+                    let coResidentFloor = LocalCleanupModelStore.coResidentNeuralFloor(isolatedFloor: isolatedFloor)
+
+                    enum AttemptOutcome {
+                        case ready(LocalCleanupRuntime)
+                        case retryAfterPeerEviction(neuralBeforeEvict: UInt64)
+                    }
+
+                    var evictedPeer = false
+                    for attempt in 1...2 {
+                        let outcome: AttemptOutcome = try {
+                            // Atomically verify dismissal has not intervened before arming `beginLoad()` so
+                            // `handleDisappear()` can never interleave `markCleanDismissal()` ahead of `beginLoad()`.
+                            let attemptPre = CohereNanoModelStore.KeyboardMemorySnapshot.current()
+                            coordinatorRef.recordNeuralLedgerObservation(
+                                attemptPre.neural,
+                                hasTaskVMInfo: attemptPre.hasTaskVMInfo
+                            )
+                            let armed = loadLock.withLock { state -> Bool in
+                                if (abortGate.withLock { $0 } && shouldAbortBeforeLoad?() == true) || Task.isCancelled {
+                                    return false
+                                }
+                                loadGuard.recordDiagnostic(
+                                    "Loading (\(attemptPre.footprint >> 20) MB used, \(attemptPre.available >> 20) MB free / \(attemptPre.limit >> 20) MB limit)"
+                                )
+                                loadGuard.beginLoad()
+                                state.isLoading = true
+                                return true
+                            }
+                            guard armed else {
+                                throw CancellationError()
+                            }
+                            var succeeded = false
+                            onLoadingChanged?(true)
+                            defer {
+                                let didSucceed = succeeded
+                                onLoadingChanged?(false)
+                                loadLock.withLock { state in
+                                    state.isLoading = false
+                                    loadGuard.finishLoad(succeeded: didSucceed)
+                                }
+                            }
+
+                            var loaded: LocalCleanupRuntime? = try LocalCleanupRuntime(installed: resolvedInstalled)
+                            let postMem = CohereNanoModelStore.KeyboardMemorySnapshot.current()
+                            coordinatorRef.recordNeuralLedgerObservation(
+                                postMem.neural,
+                                hasTaskVMInfo: postMem.hasTaskVMInfo
+                            )
+
+                            let peerStatus = coordinatorRef.peerStatus(excluding: .localCleanup)
+                            let planVerified = LocalCleanupModelStore.isANEPlanVerified(for: resolvedInstalled.marker)
+                            let runtimeVerified = LocalCleanupModelStore.isANERuntimeVerified(for: resolvedInstalled.marker)
+                            let observedNonZero = coordinatorRef.hasObservedNonZeroNeuralLedger()
+                            let decision = NeuralEnginePlacementVerifier.evaluate(
+                                model: .localCleanup,
+                                before: attemptPre,
+                                after: postMem,
+                                minDelta: LocalCleanupModelStore.minimumNeuralEngineLedgerDelta,
+                                isolatedFloor: isolatedFloor,
+                                coResidentFloor: coResidentFloor,
+                                peerResident: peerStatus.resident,
+                                peerIsIdle: peerStatus.allIdle,
+                                peerRecentlyEvicted: evictedPeer,
+                                hasTrustedPlan: planVerified,
+                                hasRuntimeVerification: runtimeVerified,
+                                observedNonZeroLedgerOnOS: observedNonZero,
+                                allowOnDemandComputePlan: false
+                            )
+
+                            switch decision {
+                            case .accepted(let source):
+                                if source == .ledgerDelta {
+                                    LocalCleanupModelStore.markANERuntimeVerified(for: resolvedInstalled.marker)
+                                }
+                                succeeded = true
+                                LocalCleanupModelStore.markKeyboardRuntimeWarmed(for: resolvedInstalled.marker)
+                                loadGuard.recordDiagnostic(
+                                    "Ready (\(postMem.footprint >> 20) MB used, \(postMem.available >> 20) MB free, \(postMem.neural >> 20) MB ANE)"
+                                )
+                                try Task.checkCancellation()
+                                guard let readyRuntime = loaded else {
+                                    throw LocalCleanupRuntimeError.verificationInconclusive
+                                }
+                                return .ready(readyRuntime)
+
+                            case .needsPeerEvictionRetry where attempt == 1:
+                                loaded = nil
+                                return .retryAfterPeerEviction(neuralBeforeEvict: attemptPre.neural)
+
+                            case .inconclusive(let reason):
+                                loaded = nil
+                                let delta = OnDeviceModelCoordinator.formatSignedDeltaMiB(
+                                    before: attemptPre.neural,
+                                    after: postMem.neural
+                                )
+                                loadGuard.recordFailureDiagnostic(
+                                    "ANE inconclusive (\(reason.rawValue), attempt=\(attempt), pre=\(attemptPre.neural >> 20) MB, post=\(postMem.neural >> 20) MB, delta=\(delta) MB, footprint=\(postMem.footprint >> 20) MB, avail=\(postMem.available >> 20) MB, peer=\(peerStatus.resident ? "resident" : "none"), plan=\(planVerified), rt=\(runtimeVerified))"
+                                )
+                                throw LocalCleanupRuntimeError.verificationInconclusive
+
+                            case .needsPeerEvictionRetry, .needsComputePlan:
+                                loaded = nil
+                                let delta = OnDeviceModelCoordinator.formatSignedDeltaMiB(
+                                    before: attemptPre.neural,
+                                    after: postMem.neural
+                                )
+                                loadGuard.recordFailureDiagnostic(
+                                    "ANE inconclusive (exhausted, attempt=\(attempt), pre=\(attemptPre.neural >> 20) MB, post=\(postMem.neural >> 20) MB, delta=\(delta) MB, footprint=\(postMem.footprint >> 20) MB, avail=\(postMem.available >> 20) MB, peer=\(peerStatus.resident ? "resident" : "none"), plan=\(planVerified), rt=\(runtimeVerified))"
+                                )
+                                throw LocalCleanupRuntimeError.verificationInconclusive
+                            }
+                        }()
+
+                        switch outcome {
+                        case .ready(let readyRuntime):
+                            // Commit cachedRuntime + setResident(true) atomically on the actor BEFORE
+                            // releasing `withSerializedLoad`, eliminating any handoff/phantom-residency gap.
+                            guard let self else {
+                                throw CancellationError()
+                            }
+                            let committed = await self.commitLoadedRuntimeIfCurrent(
+                                readyRuntime,
+                                installed: resolvedInstalled,
+                                loadID: loadID,
+                                startEpoch: startEpoch
+                            )
+                            guard committed else {
+                                throw LocalCleanupRuntimeError.lowMemoryHeadroom
+                            }
+                            return readyRuntime
+
+                        case .retryAfterPeerEviction(let neuralBeforeEvict):
+                            evictedPeer = true
+                            _ = await coordinatorRef.evictIdlePeers(excluding: .localCleanup)
+                            await OnDeviceModelCoordinator.waitForNeuralDrain(
+                                targetFloor: isolatedFloor,
+                                neuralBeforeEvict: neuralBeforeEvict,
+                                minDrop: LocalCleanupModelStore.minimumNeuralEngineLedgerDelta
+                            )
+                            try Task.checkCancellation()
+                            guard !(abortGate.withLock { $0 } && shouldAbortBeforeLoad?() == true) else {
+                                throw CancellationError()
+                            }
+                            let retryMem = CohereNanoModelStore.KeyboardMemorySnapshot.current()
+                            guard LocalCleanupModelStore.allowsKeyboardModelLoad(snapshot: retryMem) else {
+                                loadGuard.recordDiagnostic(
+                                    "Low headroom (\(retryMem.available >> 20) MB free / \(retryMem.limit >> 20) MB limit)"
+                                )
+                                throw LocalCleanupRuntimeError.lowMemoryHeadroom
+                            }
+                        }
+                    }
+                    throw LocalCleanupRuntimeError.verificationInconclusive
+                }
+                await self?.completeInFlightLoad(id: loadID, result: .success(loaded))
+            } catch {
+                await self?.completeInFlightLoad(id: loadID, result: .failure(error))
+            }
+        }
+        flight.task = loadTask
+
+        return try await awaitInFlightLoad(flight)
+    }
+
+    private func awaitInFlightLoad(_ flight: InFlightLoad) async throws -> LocalCleanupRuntime {
+        let loadID = flight.id
+        let waiterID = UUID()
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                if Task.isCancelled {
+                    continuation.resume(throwing: CancellationError())
+                    if self.inFlightLoad?.id == loadID, flight.waiters.isEmpty {
+                        self.inFlightLoad = nil
+                        flight.task?.cancel()
+                    }
+                    return
+                }
+                if let terminal = flight.terminalResult {
+                    continuation.resume(with: terminal)
+                    return
+                }
+                guard self.inFlightLoad?.id == loadID else {
+                    continuation.resume(throwing: LocalCleanupRuntimeError.lowMemoryHeadroom)
+                    return
+                }
+                flight.waiters[waiterID] = continuation
+            }
+        } onCancel: {
+            Task { await self.cancelWaiter(loadID: loadID, waiterID: waiterID) }
+        }
+    }
+
+    /// Commits a freshly loaded runtime strictly while the matching load is still current and
+    /// un-evicted, guaranteeing `coordinator.setResident(true)` can never outlive `cachedRuntime`.
+    private func commitLoadedRuntimeIfCurrent(
+        _ loaded: LocalCleanupRuntime,
+        installed: LocalCleanupModelStore.Installed,
+        loadID: UUID,
+        startEpoch: UInt64
+    ) -> Bool {
+        guard let active = inFlightLoad,
+              active.id == loadID,
+              evictionEpoch == startEpoch,
+              !active.waiters.isEmpty else {
+            return false
+        }
+        cachedInstalled = installed
         cachedRuntime = loaded
-        return loaded
+        coordinator.setResident(true, for: .localCleanup)
+        return true
+    }
+
+    private func completeInFlightLoad(
+        id loadID: UUID,
+        result: Result<LocalCleanupRuntime, Error>
+    ) {
+        guard let active = inFlightLoad, active.id == loadID else { return }
+        inFlightLoad = nil
+        active.terminalResult = result
+        let waiters = active.waiters.values
+        active.waiters.removeAll()
+        for continuation in waiters {
+            continuation.resume(with: result)
+        }
+    }
+
+    private func cancelWaiter(loadID: UUID, waiterID: UUID) {
+        guard let active = inFlightLoad, active.id == loadID else { return }
+        guard let continuation = active.waiters.removeValue(forKey: waiterID) else { return }
+        continuation.resume(throwing: CancellationError())
+        if active.waiters.isEmpty {
+            inFlightLoad = nil
+            active.terminalResult = .failure(CancellationError())
+            active.task?.cancel()
+        }
+    }
+
+    private func failWaiters(of active: InFlightLoad, with error: Error) {
+        active.terminalResult = .failure(error)
+        let waiters = active.waiters.values
+        active.waiters.removeAll()
+        for continuation in waiters {
+            continuation.resume(throwing: error)
+        }
     }
 
     public func evictNow() {
         generation &+= 1
+        evictionEpoch &+= 1
+        evictionTask?.cancel()
+        evictionTask = nil
+        if let active = inFlightLoad {
+            inFlightLoad = nil
+            active.task?.cancel()
+            // Fail waiting callers with recoverable `.lowMemoryHeadroom` (not `CancellationError`)
+            // so a live dictation cleanly falls back to raw transcript instead of dropping.
+            failWaiters(of: active, with: LocalCleanupRuntimeError.lowMemoryHeadroom)
+        }
+        let dropped = cachedRuntime
+        cachedRuntime = nil
+        cachedInstalled = nil
+        coordinator.setResident(false, for: .localCleanup)
+        if let dropped {
+            Task.detached(priority: .utility) { _ = dropped }
+        }
+    }
+
+    /// Evicts the cached runtime only when the keyboard controller owner epoch is still current
+    /// and Clear Local is idle (used by delayed teardown eviction to avoid wiping a newer VC's runtime).
+    public func evictIfOwnerMatches(
+        expectedEpoch: UInt64,
+        coordinator: OnDeviceModelCoordinator = .shared
+    ) {
+        guard coordinator.isCurrentOwnerEpoch(expectedEpoch),
+              activeCleanCount == 0,
+              inFlightLoad == nil else {
+            return
+        }
+        guard cachedRuntime != nil else { return }
+        if coordinator.isLoadInFlight {
+            scheduleOwnerGuardedEvictionRetry(expectedEpoch: expectedEpoch, coordinator: coordinator)
+            return
+        }
+        evictNow()
+    }
+
+    /// Evicts the cached runtime only when idle so a peer model (e.g. Cohere Nano) can reclaim memory
+    /// or re-measure Neural Engine placement cleanly without disrupting an active cleanup call.
+    @discardableResult
+    public func evictIfIdleForPeer() -> Bool {
+        guard activeCleanCount == 0, inFlightLoad == nil, let dropped = cachedRuntime else {
+            return false
+        }
+        generation &+= 1
+        evictionEpoch &+= 1
         evictionTask?.cancel()
         evictionTask = nil
         cachedRuntime = nil
         cachedInstalled = nil
+        coordinator.setResident(false, for: .localCleanup)
+        Task.detached(priority: .utility) { _ = dropped }
+        return true
     }
 
-    private func scheduleEviction() {
+    private func scheduleOwnerGuardedEvictionRetry(
+        expectedEpoch: UInt64,
+        coordinator: OnDeviceModelCoordinator
+    ) {
         generation &+= 1
         let expectedGen = generation
         evictionTask?.cancel()
         evictionTask = Task { [weak self] in
-            try? await Task.sleep(for: Self.idleTTL)
+            try? await Task.sleep(for: Self.deferredIdleRetryDelay)
+            guard !Task.isCancelled, let self else { return }
+            await self.evictIfOwnerMatchesAfterDelay(
+                expectedGeneration: expectedGen,
+                expectedEpoch: expectedEpoch,
+                coordinator: coordinator
+            )
+        }
+    }
+
+    private func evictIfOwnerMatchesAfterDelay(
+        expectedGeneration: UInt64,
+        expectedEpoch: UInt64,
+        coordinator: OnDeviceModelCoordinator
+    ) {
+        guard generation == expectedGeneration else { return }
+        evictIfOwnerMatches(expectedEpoch: expectedEpoch, coordinator: coordinator)
+    }
+
+    private func scheduleEviction(delay: Duration? = nil) {
+        generation &+= 1
+        let expectedGen = generation
+        let waitDuration = delay ?? idleTTL
+        evictionTask?.cancel()
+        evictionTask = Task { [weak self] in
+            try? await Task.sleep(for: waitDuration)
             guard !Task.isCancelled, let self else { return }
             await self.evictIfIdle(expectedGeneration: expectedGen)
         }
     }
 
     private func evictIfIdle(expectedGeneration: UInt64) {
-        guard generation == expectedGeneration else { return }
+        guard generation == expectedGeneration, activeCleanCount == 0, inFlightLoad == nil else {
+            return
+        }
+        if coordinator.isLoadInFlight {
+            scheduleEviction(delay: Self.deferredIdleRetryDelay)
+            return
+        }
+        evictionEpoch &+= 1
+        let dropped = cachedRuntime
         cachedRuntime = nil
         cachedInstalled = nil
         evictionTask = nil
+        coordinator.setResident(false, for: .localCleanup)
+        if let dropped {
+            Task.detached(priority: .utility) { _ = dropped }
+        }
     }
 }

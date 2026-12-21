@@ -435,7 +435,7 @@ public struct DictationPipeline: Sendable {
                         attemptedCloudMs: nil
                     )
                 }
-                guard let installed = LocalCleanupModelStore.installed() else {
+                guard LocalCleanupModelStore.installed() != nil else {
                     return DictationResult(
                         rawTranscript: trimmedRaw,
                         cleanedText: trimmedRaw,
@@ -449,13 +449,6 @@ public struct DictationPipeline: Sendable {
                         fallbackDetail: LocalCleanupRuntimeError.modelNotInstalled.localizedDescription,
                         attemptedCloudMs: nil
                     )
-                }
-                let preMem = CohereNanoModelStore.KeyboardMemorySnapshot.current()
-                let isColdCompile = !LocalCleanupModelStore.isKeyboardRuntimeWarmed(for: installed.marker)
-                if !(preMem.footprint == 0 && preMem.available == 0),
-                   isColdCompile || preMem.available < LocalCleanupModelStore.minimumKeyboardCoResidentHeadroom {
-                    await CohereNanoBatchRuntimeCache.shared.evictNow()
-                    await beforeLocalCleanupLoad?()
                 }
             }
             onStage?(.cleaningUp)
@@ -491,6 +484,10 @@ public struct DictationPipeline: Sendable {
                             rawTranscript: trimmedRaw,
                             config: config,
                             cursorContext: cursorContext,
+                            beforeLoad: {
+                                _ = await CohereNanoBatchRuntimeCache.shared.evictIfIdleForPeer()
+                                await beforeLocalCleanupLoad?()
+                            },
                             onPartialText: partialForwarder,
                             onModelLoadStateChanged: onLocalCleanupLoadingChanged
                         )
@@ -544,7 +541,7 @@ public struct DictationPipeline: Sendable {
                 }
                 let reason: CleanupFallbackReason
                 switch error {
-                case .modelNotInstalled, .hardwareUnsupported, .keyboardLoadPaused, .lowMemoryHeadroom, .neuralEngineUnavailable:
+                case .modelNotInstalled, .hardwareUnsupported, .keyboardLoadPaused, .lowMemoryHeadroom, .neuralEngineUnavailable, .verificationInconclusive:
                     reason = .unavailable
                 case .invalidResourceSize, .invalidTokenizer, .invalidModelShape, .nonFiniteLogits, .missingOutput:
                     reason = .error
@@ -909,19 +906,16 @@ public struct DictationPipeline: Sendable {
                 clearLocalAppliesSnippetFallback = false
                 secondaryFailureNotes.append("Clear Local fallback unavailable (\(LocalCleanupRuntimeError.keyboardLoadPaused.localizedDescription)).")
             } else if let installed = LocalCleanupModelStore.installed() {
-                let preMem = CohereNanoModelStore.KeyboardMemorySnapshot.current()
-                let isColdCompile = !LocalCleanupModelStore.isKeyboardRuntimeWarmed(for: installed.marker)
-                if !(preMem.footprint == 0 && preMem.available == 0),
-                   isColdCompile || preMem.available < LocalCleanupModelStore.minimumKeyboardCoResidentHeadroom {
-                    await CohereNanoBatchRuntimeCache.shared.evictNow()
-                    await beforeLocalCleanupLoad?()
-                }
                 clearLocalClosure = { transcript, cfg in
                     try await LocalCleanupRuntimeCache.shared.clean(
                         rawTranscript: transcript,
                         config: cfg,
                         cursorContext: cursorContext,
                         installed: installed,
+                        beforeLoad: {
+                            _ = await CohereNanoBatchRuntimeCache.shared.evictIfIdleForPeer()
+                            await beforeLocalCleanupLoad?()
+                        },
                         onModelLoadStateChanged: onLocalCleanupLoadingChanged
                     )
                 }
@@ -1090,23 +1084,85 @@ public struct DictationPipeline: Sendable {
         }
     }
 
-    /// Releases any cached batch `CohereNanoRuntime` and `LocalCleanupRuntime` instances
-    /// held by `DictationPipeline` (e.g. on memory warnings or keyboard teardown).
+    private static let pendingTeardownEviction = OSAllocatedUnfairLock<Task<Void, Never>?>(initialState: nil)
+
+    /// Immediately and unconditionally releases any cached batch `CohereNanoRuntime` and
+    /// `LocalCleanupRuntime` instances (e.g. on memory warnings).
     public static func releaseCachedBatchRuntime() {
+        pendingTeardownEviction.withLock { task in
+            task?.cancel()
+            task = nil
+        }
         Task {
             await CohereNanoBatchRuntimeCache.shared.evictNow()
             await LocalCleanupRuntimeCache.shared.evictNow()
         }
     }
 
+    /// Cancels any pending teardown eviction timer once a new controller claims ownership.
+    public static func cancelScheduledBatchEviction() {
+        pendingTeardownEviction.withLock { task in
+            task?.cancel()
+            task = nil
+        }
+    }
+
+    /// Schedules an owner-epoch-guarded eviction after a short grace window (`2.5 s`, long enough
+    /// to survive `< 500 ms` split-screen VC recreations while still firing before iOS suspends a
+    /// genuinely dismissed keyboard extension).
+    public static func scheduleOwnerGuardedBatchEviction(
+        expectedOwnerEpoch: UInt64,
+        graceDelay: Duration = .milliseconds(2500),
+        coordinator: OnDeviceModelCoordinator = .shared
+    ) {
+        let task = Task {
+            if graceDelay > .zero {
+                try? await Task.sleep(for: graceDelay)
+            }
+            guard !Task.isCancelled, coordinator.isCurrentOwnerEpoch(expectedOwnerEpoch) else {
+                return
+            }
+            await CohereNanoBatchRuntimeCache.shared.evictIfOwnerMatches(
+                expectedEpoch: expectedOwnerEpoch,
+                coordinator: coordinator
+            )
+            await LocalCleanupRuntimeCache.shared.evictIfOwnerMatches(
+                expectedEpoch: expectedOwnerEpoch,
+                coordinator: coordinator
+            )
+        }
+        pendingTeardownEviction.withLock { existing in
+            existing?.cancel()
+            existing = task
+        }
+    }
+
     private actor CohereNanoBatchRuntimeCache {
         static let shared = CohereNanoBatchRuntimeCache()
         private static let idleTTL: Duration = .seconds(60)
+        private static let deferredIdleRetryDelay: Duration = .seconds(5)
+
+        private struct InFlightBatchLoad {
+            let id: UUID
+            let installed: CohereNanoModelStore.Installed
+            let epoch: UInt64
+            let task: Task<CohereNanoRuntime, Error>
+        }
 
         private var cachedInstalled: CohereNanoModelStore.Installed?
         private var cachedRuntime: CohereNanoRuntime?
         private var evictionTask: Task<Void, Never>?
         private var generation: UInt64 = 0
+        private var evictionEpoch: UInt64 = 0
+        private var activeTranscribeCount = 0
+        private var inFlightLoad: InFlightBatchLoad?
+        nonisolated private let coordinator = OnDeviceModelCoordinator.shared
+
+        init() {
+            coordinator.registerEvictor(for: .cohereBatch) { [weak self] in
+                await self?.evictIfIdleForPeer() ?? false
+            }
+        }
 
         func transcribe(
             installed: CohereNanoModelStore.Installed,
@@ -1116,51 +1172,188 @@ public struct DictationPipeline: Sendable {
         ) async throws -> String {
             evictionTask?.cancel()
             evictionTask = nil
+            activeTranscribeCount += 1
+            coordinator.beginInference(for: .cohereBatch)
+            defer {
+                activeTranscribeCount = max(0, activeTranscribeCount - 1)
+                coordinator.endInference(for: .cohereBatch)
+                if cachedRuntime != nil && activeTranscribeCount == 0 {
+                    scheduleEviction()
+                }
+            }
             try Task.checkCancellation()
 
-            let runtime: CohereNanoRuntime
-            if let existing = cachedRuntime, cachedInstalled == installed {
-                runtime = existing
-            } else {
-                let loaded = try CohereNanoRuntime(installed: installed)
-                cachedInstalled = installed
-                cachedRuntime = loaded
-                runtime = loaded
-            }
-
+            let runtime = try await ensureLoaded(installed: installed)
+            try Task.checkCancellation()
             let text = try runtime.transcribe(
                 audioURL: audioURL,
                 languageTokenID: languageTokenID,
                 transcriptMode: transcriptMode
             )
-            scheduleEviction()
             return text
+        }
+
+        private func ensureLoaded(
+            installed: CohereNanoModelStore.Installed
+        ) async throws -> CohereNanoRuntime {
+            if let existing = cachedRuntime, cachedInstalled == installed {
+                return existing
+            }
+            if let active = inFlightLoad, active.installed == installed, active.epoch == evictionEpoch {
+                let loaded = try await active.task.value
+                guard evictionEpoch == active.epoch else {
+                    throw CohereNanoRuntimeError.lowMemoryHeadroom
+                }
+                return loaded
+            }
+            if let active = inFlightLoad {
+                evictionEpoch &+= 1
+                inFlightLoad = nil
+                active.task.cancel()
+            }
+
+            let startEpoch = evictionEpoch
+            let loadID = UUID()
+            let coordinatorRef = coordinator
+            let loadTask = Task<CohereNanoRuntime, Error> { [weak self] in
+                let loaded = try await coordinatorRef.withSerializedLoad {
+                    try CohereNanoRuntime(installed: installed)
+                }
+                guard let self else { throw CancellationError() }
+                let committed = await self.commitLoaded(loaded, installed: installed, loadID: loadID, startEpoch: startEpoch)
+                guard committed else {
+                    throw CohereNanoRuntimeError.lowMemoryHeadroom
+                }
+                return loaded
+            }
+            inFlightLoad = InFlightBatchLoad(id: loadID, installed: installed, epoch: startEpoch, task: loadTask)
+            do {
+                let loaded = try await loadTask.value
+                clearInFlightIfMatching(loadID)
+                return loaded
+            } catch {
+                clearInFlightIfMatching(loadID)
+                throw error
+            }
+        }
+
+        private func commitLoaded(
+            _ loaded: CohereNanoRuntime,
+            installed: CohereNanoModelStore.Installed,
+            loadID: UUID,
+            startEpoch: UInt64
+        ) -> Bool {
+            guard inFlightLoad?.id == loadID, evictionEpoch == startEpoch else {
+                return false
+            }
+            cachedInstalled = installed
+            cachedRuntime = loaded
+            coordinator.setResident(true, for: .cohereBatch)
+            return true
+        }
+
+        private func clearInFlightIfMatching(_ loadID: UUID) {
+            if inFlightLoad?.id == loadID {
+                inFlightLoad = nil
+            }
         }
 
         func evictNow() {
             generation &+= 1
+            evictionEpoch &+= 1
             evictionTask?.cancel()
             evictionTask = nil
+            if let active = inFlightLoad {
+                inFlightLoad = nil
+                active.task.cancel()
+            }
+            let dropped = cachedRuntime
             cachedRuntime = nil
             cachedInstalled = nil
+            coordinator.setResident(false, for: .cohereBatch)
+            if let dropped {
+                Task.detached(priority: .utility) { _ = dropped }
+            }
         }
 
-        private func scheduleEviction() {
+        func evictIfOwnerMatches(
+            expectedEpoch: UInt64,
+            coordinator: OnDeviceModelCoordinator
+        ) {
+            guard coordinator.isCurrentOwnerEpoch(expectedEpoch),
+                  activeTranscribeCount == 0,
+                  inFlightLoad == nil,
+                  cachedRuntime != nil else {
+                return
+            }
+            if coordinator.isLoadInFlight {
+                scheduleOwnerGuardedEvictionRetry(expectedEpoch: expectedEpoch, coordinator: coordinator)
+                return
+            }
+            evictNow()
+        }
+
+        @discardableResult
+        func evictIfIdleForPeer() -> Bool {
+            guard activeTranscribeCount == 0, inFlightLoad == nil, cachedRuntime != nil else { return false }
+            evictNow()
+            return true
+        }
+
+        private func scheduleOwnerGuardedEvictionRetry(
+            expectedEpoch: UInt64,
+            coordinator: OnDeviceModelCoordinator
+        ) {
             generation &+= 1
             let expectedGen = generation
             evictionTask?.cancel()
             evictionTask = Task { [weak self] in
-                try? await Task.sleep(for: Self.idleTTL)
+                try? await Task.sleep(for: Self.deferredIdleRetryDelay)
+                guard !Task.isCancelled, let self else { return }
+                await self.evictIfOwnerMatchesAfterDelay(
+                    expectedGeneration: expectedGen,
+                    expectedEpoch: expectedEpoch,
+                    coordinator: coordinator
+                )
+            }
+        }
+
+        private func evictIfOwnerMatchesAfterDelay(
+            expectedGeneration: UInt64,
+            expectedEpoch: UInt64,
+            coordinator: OnDeviceModelCoordinator
+        ) {
+            guard generation == expectedGeneration else { return }
+            evictIfOwnerMatches(expectedEpoch: expectedEpoch, coordinator: coordinator)
+        }
+
+        private func scheduleEviction(delay: Duration? = nil) {
+            generation &+= 1
+            let expectedGen = generation
+            let waitDuration = delay ?? Self.idleTTL
+            evictionTask?.cancel()
+            evictionTask = Task { [weak self] in
+                try? await Task.sleep(for: waitDuration)
                 guard !Task.isCancelled, let self else { return }
                 await self.evictIfIdle(expectedGeneration: expectedGen)
             }
         }
 
         private func evictIfIdle(expectedGeneration: UInt64) {
-            guard generation == expectedGeneration else { return }
+            guard generation == expectedGeneration, activeTranscribeCount == 0, inFlightLoad == nil else { return }
+            if coordinator.isLoadInFlight {
+                scheduleEviction(delay: Self.deferredIdleRetryDelay)
+                return
+            }
+            evictionEpoch &+= 1
+            let dropped = cachedRuntime
             cachedRuntime = nil
             cachedInstalled = nil
             evictionTask = nil
+            coordinator.setResident(false, for: .cohereBatch)
+            if let dropped {
+                Task.detached(priority: .utility) { _ = dropped }
+            }
         }
     }
 

@@ -1,6 +1,7 @@
 import CryptoKit
 import Darwin
 import Foundation
+import os
 
 /// Shared App Group storage, hardware/Jetsam gates, and crash guard for Clear Dictation's
 /// custom on-device English cleanup & contextual-dictionary LLM (`LFM3-1.7B LUT6/INT8`, 100% ANE).
@@ -395,20 +396,60 @@ public enum LocalCleanupModelStore {
     /// Minimum Neural Engine ledger delta confirming Core ML loaded onto ANE rather than CPU.
     public static let minimumNeuralEngineLedgerDelta: UInt64 = 100 << 20
 
-    /// Verifies that Core ML model loading allocated at least `minimumNeuralEngineLedgerDelta`
-    /// in the off-Jetsam Neural Engine ledger (`ledger_tag_neural_nofootprint`).
-    /// Confirms Neural Engine placement after loading `LocalCleanupRuntime`:
-    /// - Passes immediately when the incremental `ledger_tag_neural_nofootprint` delta is `>= 100 MB`.
-    /// - When iOS reports `postMem.neural == 0` (e.g. hosts or OS builds where the neural ledger tag
-    ///   is unavailable), accepts ONLY if the companion app's strict 100%-ANE `MLComputePlan` check
-    ///   (`anePlanVerified`) already verified this exact artifact SHA + OS version.
-    /// - When `postMem.neural > 0` (ledger active) yet incremental delta is `< 100 MB`, rejects so a
-    ///   CPU fallback co-resident with Cohere Nano is always caught.
-    /// - On Simulator and macOS, passes unless `enforceOnHardware` is explicitly set to `true`.
+    /// Conservative isolated ANE floor (`600 MiB`, `174 MiB` above Cohere Nano's `426 MiB` ANE footprint)
+    /// for standard `LFM3-1.7B` bundles when no peer model is resident.
+    public static let defaultIsolatedNeuralBytes: UInt64 = 600 << 20
+
+    /// Margin added above the isolated floor when Cohere Nano (`~426 MiB`) is co-resident (`1050 MiB`
+    /// for standard bundles, well below the observed `2381 MiB` v4.2 co-resident footprint).
+    public static let coResidentPeerMarginBytes: UInt64 = 450 << 20
+
+    private static let cachedCompiledModelBytes = OSAllocatedUnfairLock<(marker: String, path: String, bytes: Int64)?>(initialState: nil)
+
+    public static func isolatedNeuralFloor(modelBytes: Int64? = nil) -> UInt64 {
+        guard let modelBytes, modelBytes > 0 else {
+            return defaultIsolatedNeuralBytes
+        }
+        let halfModel = UInt64(modelBytes) / 2
+        return min(defaultIsolatedNeuralBytes, max(minimumNeuralEngineLedgerDelta, halfModel))
+    }
+
+    /// Computes Clear Local's isolated ANE residency floor from the installed compiled model size,
+    /// caching the directory measurement per artifact marker so warm reloads avoid repeated walks.
+    public static func isolatedNeuralFloor(for installed: Installed) -> UInt64 {
+        let modelPath = installed.model.path
+        let bytes: Int64
+        if let cached = cachedCompiledModelBytes.withLock({ $0 }),
+           cached.marker == installed.marker,
+           cached.path == modelPath {
+            bytes = cached.bytes
+        } else {
+            let measured = CohereNanoModelStore.bytesOnDisk(at: installed.model)
+            cachedCompiledModelBytes.withLock { $0 = (installed.marker, modelPath, measured) }
+            bytes = measured
+        }
+        return isolatedNeuralFloor(modelBytes: bytes > 0 ? bytes : nil)
+    }
+
+    /// Co-resident ANE floor for Clear Local when Cohere Nano is resident. Disabled (`nil`) if a small
+    /// dev export's isolated floor is `< 500 MiB` so small models always verify via peer eviction instead.
+    public static func coResidentNeuralFloor(isolatedFloor: UInt64 = defaultIsolatedNeuralBytes) -> UInt64? {
+        guard isolatedFloor >= (500 << 20) else { return nil }
+        return isolatedFloor &+ coResidentPeerMarginBytes
+    }
+
+    /// Confirms Neural Engine placement after loading `LocalCleanupRuntime` by delegating to the
+    /// shared `NeuralEnginePlacementVerifier` policy (preserving v4.2 compatibility).
     public static func isNeuralEngineLedgerConfirmed(
         before preMem: CohereNanoModelStore.KeyboardMemorySnapshot,
         after postMem: CohereNanoModelStore.KeyboardMemorySnapshot,
         anePlanVerified: Bool = false,
+        aneRuntimeVerified: Bool = false,
+        peerResident: Bool = false,
+        peerIsIdle: Bool = true,
+        peerRecentlyEvicted: Bool = false,
+        observedNonZeroLedgerOnOS: Bool = false,
+        isolatedFloor: UInt64 = defaultIsolatedNeuralBytes,
         enforceOnHardware: Bool = {
             #if os(macOS) || targetEnvironment(simulator)
             return false
@@ -417,14 +458,22 @@ public enum LocalCleanupModelStore {
             #endif
         }()
     ) -> Bool {
-        let delta = postMem.neural >= preMem.neural ? (postMem.neural - preMem.neural) : 0
-        if delta >= minimumNeuralEngineLedgerDelta {
-            return true
-        }
-        if postMem.neural == 0 && anePlanVerified {
-            return true
-        }
-        return !enforceOnHardware
+        NeuralEnginePlacementVerifier.evaluate(
+            model: .localCleanup,
+            before: preMem,
+            after: postMem,
+            minDelta: minimumNeuralEngineLedgerDelta,
+            isolatedFloor: isolatedFloor,
+            coResidentFloor: coResidentNeuralFloor(isolatedFloor: isolatedFloor),
+            peerResident: peerResident,
+            peerIsIdle: peerIsIdle,
+            peerRecentlyEvicted: peerRecentlyEvicted,
+            hasTrustedPlan: anePlanVerified,
+            hasRuntimeVerification: aneRuntimeVerified,
+            observedNonZeroLedgerOnOS: observedNonZeroLedgerOnOS,
+            allowOnDemandComputePlan: false,
+            enforceOnHardware: enforceOnHardware
+        ).isAccepted
     }
 
     public static func isKeyboardEligible(
@@ -434,7 +483,14 @@ public enum LocalCleanupModelStore {
     }
 
     public static func allowsKeyboardModelLoad(
-        snapshot: CohereNanoModelStore.KeyboardMemorySnapshot? = nil
+        snapshot: CohereNanoModelStore.KeyboardMemorySnapshot? = nil,
+        allowUnconstrainedZeroTelemetry: Bool = {
+            #if os(macOS) || targetEnvironment(simulator)
+            return true
+            #else
+            return false
+            #endif
+        }()
     ) -> Bool {
         let mem: CohereNanoModelStore.KeyboardMemorySnapshot
         if let snapshot {
@@ -446,12 +502,22 @@ public enum LocalCleanupModelStore {
             mem = .current()
             #endif
         }
-        guard !(mem.footprint == 0 && mem.available == 0) else { return true }
-        return mem.limit >= minimumKeyboardProcessLimit && mem.available >= minimumKeyboardLoadHeadroom
+        if allowUnconstrainedZeroTelemetry && mem.footprint == 0 && mem.available == 0 {
+            return true
+        }
+        guard mem.available >= minimumKeyboardLoadHeadroom else { return false }
+        return !mem.hasTaskVMInfo || mem.limit >= minimumKeyboardProcessLimit
     }
 
     public static func allowsKeyboardCleanup(
-        snapshot: CohereNanoModelStore.KeyboardMemorySnapshot? = nil
+        snapshot: CohereNanoModelStore.KeyboardMemorySnapshot? = nil,
+        allowUnconstrainedZeroTelemetry: Bool = {
+            #if os(macOS) || targetEnvironment(simulator)
+            return true
+            #else
+            return false
+            #endif
+        }()
     ) -> Bool {
         let mem: CohereNanoModelStore.KeyboardMemorySnapshot
         if let snapshot {
@@ -463,13 +529,20 @@ public enum LocalCleanupModelStore {
             mem = .current()
             #endif
         }
-        guard !(mem.footprint == 0 && mem.available == 0) else { return true }
-        return mem.limit >= minimumKeyboardProcessLimit && mem.available >= minimumKeyboardCleanupHeadroom
+        if allowUnconstrainedZeroTelemetry && mem.footprint == 0 && mem.available == 0 {
+            return true
+        }
+        guard mem.available >= minimumKeyboardCleanupHeadroom else { return false }
+        return !mem.hasTaskVMInfo || mem.limit >= minimumKeyboardProcessLimit
     }
 
     // MARK: - ANE Verification & Crash Guard Tokens
 
     private static let aneVerifiedTokenKey = "cleardictation.localCleanup.aneVerifiedToken"
+    private static let anePlanVerifiedTokenKey = "cleardictation.localCleanup.anePlanVerifiedToken"
+    private static let legacyCompanionANEWarmedTokenKey = "cleardictation.localCleanup.aneWarmedToken"
+    private static let aneRuntimeVerifiedTokenKey = "cleardictation.localCleanup.aneRuntimeVerifiedToken"
+    private static let anePlanUnsupportedTokenKey = "cleardictation.localCleanup.anePlanUnsupportedToken"
     private static let keyboardWarmedTokenKey = "cleardictation.localCleanup.keyboardWarmedToken"
     private static let keyboardWarmupMarkerFilename = "cleardictation.localCleanup.e5rt-warmed.txt"
     public static let loadGuardKeyPrefix = "cleardictation.localCleanup.loadGuard"
@@ -509,6 +582,15 @@ public enum LocalCleanupModelStore {
         return "\(resolvedMarker)|\(osVersion)"
     }
 
+    public static func aneUnsupportedToken(
+        for marker: String? = nil,
+        osVersion: String = ProcessInfo.processInfo.operatingSystemVersionString,
+        policyVersion: String = NeuralEngineComputePlanInspector.policyVersion
+    ) -> String {
+        let resolvedMarker = marker ?? activeMarkerToken()
+        return "\(resolvedMarker)|\(osVersion)|\(policyVersion)"
+    }
+
     public static func keyboardWarmupToken(
         for marker: String? = nil,
         osVersion: String = ProcessInfo.processInfo.operatingSystemVersionString,
@@ -533,25 +615,88 @@ public enum LocalCleanupModelStore {
         UserDefaults(suiteName: ClearDictationConstants.appGroupID) ?? .standard
     }
 
+    /// True when an actual `MLComputePlan` inspection verified Clear Local for this artifact & OS.
+    /// Reads through the untainted legacy companion `aneWarmedToken` key for seamless upgrade migration.
     public static func isANEPlanVerified(
         for marker: String? = nil,
+        osVersion: String = ProcessInfo.processInfo.operatingSystemVersionString,
         defaults: UserDefaults? = nil
     ) -> Bool {
+        let expected = aneVerificationToken(for: marker, osVersion: osVersion)
         let store = defaults ?? sharedDefaults
-        return store.string(forKey: aneVerifiedTokenKey) == aneVerificationToken(for: marker)
+        return store.string(forKey: anePlanVerifiedTokenKey) == expected
+            || store.string(forKey: legacyCompanionANEWarmedTokenKey) == expected
     }
 
+    /// Records an affirmative `MLComputePlan` verification (never called from runtime ledger deltas).
     public static func markANEPlanVerified(
         for marker: String? = nil,
+        osVersion: String = ProcessInfo.processInfo.operatingSystemVersionString,
         defaults: UserDefaults? = nil
     ) {
+        let token = aneVerificationToken(for: marker, osVersion: osVersion)
         let store = defaults ?? sharedDefaults
-        store.set(aneVerificationToken(for: marker), forKey: aneVerifiedTokenKey)
+        store.removeObject(forKey: anePlanUnsupportedTokenKey)
+        store.set(token, forKey: anePlanVerifiedTokenKey)
+        store.set(token, forKey: aneVerifiedTokenKey)
+    }
+
+    /// True when an affirmative `MLComputePlan` inspection rejected Clear Local for this artifact,
+    /// OS version, and verification policy version.
+    public static func isANEPlanMarkedUnsupported(
+        for marker: String? = nil,
+        osVersion: String = ProcessInfo.processInfo.operatingSystemVersionString,
+        policyVersion: String = NeuralEngineComputePlanInspector.policyVersion,
+        defaults: UserDefaults? = nil
+    ) -> Bool {
+        let expected = aneUnsupportedToken(for: marker, osVersion: osVersion, policyVersion: policyVersion)
+        let store = defaults ?? sharedDefaults
+        return store.string(forKey: anePlanUnsupportedTokenKey) == expected
+    }
+
+    /// Persists an affirmative `.unsupported` compute plan decision and clears positive markers.
+    public static func markANEPlanUnsupported(
+        for marker: String? = nil,
+        osVersion: String = ProcessInfo.processInfo.operatingSystemVersionString,
+        policyVersion: String = NeuralEngineComputePlanInspector.policyVersion,
+        defaults: UserDefaults? = nil
+    ) {
+        clearANEPlanVerification(defaults: defaults)
+        clearKeyboardRuntimeWarmup(defaults: defaults)
+        let token = aneUnsupportedToken(for: marker, osVersion: osVersion, policyVersion: policyVersion)
+        let store = defaults ?? sharedDefaults
+        store.set(token, forKey: anePlanUnsupportedTokenKey)
+    }
+
+    /// True when a serialized keyboard load observed a `>= 100 MiB` ANE ledger delta for this artifact & OS.
+    public static func isANERuntimeVerified(
+        for marker: String? = nil,
+        osVersion: String = ProcessInfo.processInfo.operatingSystemVersionString,
+        defaults: UserDefaults? = nil
+    ) -> Bool {
+        let expected = aneVerificationToken(for: marker, osVersion: osVersion)
+        let store = defaults ?? sharedDefaults
+        return store.string(forKey: aneRuntimeVerifiedTokenKey) == expected
+    }
+
+    /// Records runtime ANE ledger confirmation separately from `MLComputePlan` verification.
+    public static func markANERuntimeVerified(
+        for marker: String? = nil,
+        osVersion: String = ProcessInfo.processInfo.operatingSystemVersionString,
+        defaults: UserDefaults? = nil
+    ) {
+        let token = aneVerificationToken(for: marker, osVersion: osVersion)
+        let store = defaults ?? sharedDefaults
+        store.set(token, forKey: aneRuntimeVerifiedTokenKey)
     }
 
     public static func clearANEPlanVerification(defaults: UserDefaults? = nil) {
         let store = defaults ?? sharedDefaults
+        store.removeObject(forKey: anePlanVerifiedTokenKey)
         store.removeObject(forKey: aneVerifiedTokenKey)
+        store.removeObject(forKey: legacyCompanionANEWarmedTokenKey)
+        store.removeObject(forKey: aneRuntimeVerifiedTokenKey)
+        store.removeObject(forKey: anePlanUnsupportedTokenKey)
     }
 
     public static func isKeyboardRuntimeWarmed(

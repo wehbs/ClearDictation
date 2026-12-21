@@ -1,0 +1,835 @@
+import Foundation
+import Testing
+@testable import ClearDictationKit
+
+@Suite("OnDevice ANE Verification & Model Coordinator")
+struct OnDeviceANEVerificationTests {
+    private static func snapshot(
+        footprintMiB: UInt64 = 80,
+        availableMiB: UInt64 = 90,
+        neuralMiB: UInt64,
+        hasTaskVMInfo: Bool = true
+    ) -> CohereNanoModelStore.KeyboardMemorySnapshot {
+        CohereNanoModelStore.KeyboardMemorySnapshot(
+            footprint: footprintMiB << 20,
+            available: availableMiB << 20,
+            neural: neuralMiB << 20,
+            hasTaskVMInfo: hasTaskVMInfo
+        )
+    }
+
+    @Test("Cohere Nano accepts post-eviction drain (2261->426), surface reuse (426->426), and iOS-update runtime token, while rejecting ambiguous tiny allocations")
+    func cohereNanoPlacementMatrix() {
+        let minDelta = CohereNanoModelStore.minimumNeuralEngineLedgerDelta
+        let isolatedFloor = CohereNanoModelStore.minimumIsolatedNeuralBytes
+
+        // 1. Clean cold/warm load: 0 -> 426 MiB passes via fast-path ledger delta.
+        #expect(NeuralEnginePlacementVerifier.evaluate(
+            model: .cohereNano,
+            before: Self.snapshot(neuralMiB: 0),
+            after: Self.snapshot(neuralMiB: 426),
+            minDelta: minDelta,
+            isolatedFloor: isolatedFloor,
+            coResidentFloor: nil,
+            peerResident: false,
+            peerIsIdle: true,
+            hasTrustedPlan: false,
+            hasRuntimeVerification: false,
+            observedNonZeroLedgerOnOS: true,
+            allowOnDemandComputePlan: true,
+            enforceOnHardware: true
+        ) == .accepted(.ledgerDelta))
+
+        // 2. Real iPhone Duo incident: Clear Local drained mid-load (2261 -> 426 MiB) with verified plan.
+        #expect(NeuralEnginePlacementVerifier.evaluate(
+            model: .cohereNano,
+            before: Self.snapshot(neuralMiB: 2261),
+            after: Self.snapshot(neuralMiB: 426),
+            minDelta: minDelta,
+            isolatedFloor: isolatedFloor,
+            coResidentFloor: nil,
+            peerResident: false,
+            peerIsIdle: true,
+            hasTrustedPlan: true,
+            hasRuntimeVerification: false,
+            observedNonZeroLedgerOnOS: true,
+            allowOnDemandComputePlan: true,
+            enforceOnHardware: true
+        ) == .accepted(.isolatedFloor))
+
+        // 3. E5RT surface reuse (426 -> 426 MiB) with verified plan -> accepted.
+        #expect(NeuralEnginePlacementVerifier.evaluate(
+            model: .cohereNano,
+            before: Self.snapshot(neuralMiB: 426),
+            after: Self.snapshot(neuralMiB: 426),
+            minDelta: minDelta,
+            isolatedFloor: isolatedFloor,
+            coResidentFloor: nil,
+            peerResident: false,
+            peerIsIdle: true,
+            hasTrustedPlan: true,
+            hasRuntimeVerification: false,
+            observedNonZeroLedgerOnOS: true,
+            allowOnDemandComputePlan: true,
+            enforceOnHardware: true
+        ) == .accepted(.isolatedFloor))
+
+        // 4. Overnight iOS update (keyboard-only user with runtime ledger verification, no companion plan yet).
+        #expect(NeuralEnginePlacementVerifier.evaluate(
+            model: .cohereNano,
+            before: Self.snapshot(neuralMiB: 426),
+            after: Self.snapshot(neuralMiB: 426),
+            minDelta: minDelta,
+            isolatedFloor: isolatedFloor,
+            coResidentFloor: nil,
+            peerResident: false,
+            peerIsIdle: true,
+            hasTrustedPlan: false,
+            hasRuntimeVerification: true,
+            observedNonZeroLedgerOnOS: true,
+            allowOnDemandComputePlan: true,
+            enforceOnHardware: true
+        ) == .accepted(.isolatedFloor))
+
+        // 5. Neither plan nor runtime token yet on 426 -> 426 triggers on-demand compute plan.
+        #expect(NeuralEnginePlacementVerifier.evaluate(
+            model: .cohereNano,
+            before: Self.snapshot(neuralMiB: 426),
+            after: Self.snapshot(neuralMiB: 426),
+            minDelta: minDelta,
+            isolatedFloor: isolatedFloor,
+            coResidentFloor: nil,
+            peerResident: false,
+            peerIsIdle: true,
+            hasTrustedPlan: false,
+            hasRuntimeVerification: false,
+            observedNonZeroLedgerOnOS: true,
+            allowOnDemandComputePlan: true,
+            enforceOnHardware: true
+        ) == .needsComputePlan)
+
+        // 6. Idle Clear Local still resident (2261 -> 2261) cannot attribute ANE to Cohere -> evict idle peer & retry.
+        #expect(NeuralEnginePlacementVerifier.evaluate(
+            model: .cohereNano,
+            before: Self.snapshot(neuralMiB: 2261),
+            after: Self.snapshot(neuralMiB: 2261),
+            minDelta: minDelta,
+            isolatedFloor: isolatedFloor,
+            coResidentFloor: nil,
+            peerResident: true,
+            peerIsIdle: true,
+            hasTrustedPlan: true,
+            hasRuntimeVerification: true,
+            observedNonZeroLedgerOnOS: true,
+            allowOnDemandComputePlan: true,
+            enforceOnHardware: true
+        ) == .needsPeerEvictionRetry)
+
+        // 7. Busy peer resident with ambiguous delta -> inconclusive (never evicts busy peer, never falsely accepts).
+        #expect(NeuralEnginePlacementVerifier.evaluate(
+            model: .cohereNano,
+            before: Self.snapshot(neuralMiB: 2261),
+            after: Self.snapshot(neuralMiB: 2261),
+            minDelta: minDelta,
+            isolatedFloor: isolatedFloor,
+            coResidentFloor: nil,
+            peerResident: true,
+            peerIsIdle: false,
+            hasTrustedPlan: true,
+            hasRuntimeVerification: true,
+            observedNonZeroLedgerOnOS: true,
+            allowOnDemandComputePlan: true,
+            enforceOnHardware: true
+        ) == .inconclusive(.ambiguousLedger))
+
+        // 8. Tiny ambiguous delta (0 -> 10 MiB) fails even with a verified plan.
+        #expect(NeuralEnginePlacementVerifier.evaluate(
+            model: .cohereNano,
+            before: Self.snapshot(neuralMiB: 0),
+            after: Self.snapshot(neuralMiB: 10),
+            minDelta: minDelta,
+            isolatedFloor: isolatedFloor,
+            coResidentFloor: nil,
+            peerResident: false,
+            peerIsIdle: true,
+            hasTrustedPlan: true,
+            hasRuntimeVerification: true,
+            observedNonZeroLedgerOnOS: true,
+            allowOnDemandComputePlan: true,
+            enforceOnHardware: true
+        ) == .inconclusive(.ambiguousLedger))
+    }
+
+    @Test("Clear Local accepts 2261->2261 co-resident and 1835->1835 isolated reuse, while blocking 426->426, 250->260, 0->50, and active-OS 0->0 CPU fallback")
+    func clearLocalPlacementMatrix() {
+        let minDelta = LocalCleanupModelStore.minimumNeuralEngineLedgerDelta
+        let isolatedFloor = LocalCleanupModelStore.defaultIsolatedNeuralBytes // 600 MiB
+        let coResidentFloor = LocalCleanupModelStore.coResidentNeuralFloor(isolatedFloor: isolatedFloor) // 1050 MiB
+        #expect(isolatedFloor == 600 << 20)
+        #expect(coResidentFloor == 1050 << 20)
+
+        // 1. Co-resident surface reuse (2261 -> 2261) with Cohere resident passes in one pass (no pointless churn).
+        #expect(NeuralEnginePlacementVerifier.evaluate(
+            model: .localCleanup,
+            before: Self.snapshot(neuralMiB: 2261),
+            after: Self.snapshot(neuralMiB: 2261),
+            minDelta: minDelta,
+            isolatedFloor: isolatedFloor,
+            coResidentFloor: coResidentFloor,
+            peerResident: true,
+            peerIsIdle: true,
+            hasTrustedPlan: true,
+            hasRuntimeVerification: false,
+            observedNonZeroLedgerOnOS: true,
+            allowOnDemandComputePlan: false,
+            enforceOnHardware: true
+        ) == .accepted(.coResidentFloor))
+
+        // 2. Post-Cohere-eviction drain (2261 -> 1835) with no peer passes via isolated floor.
+        #expect(NeuralEnginePlacementVerifier.evaluate(
+            model: .localCleanup,
+            before: Self.snapshot(neuralMiB: 2261),
+            after: Self.snapshot(neuralMiB: 1835),
+            minDelta: minDelta,
+            isolatedFloor: isolatedFloor,
+            coResidentFloor: coResidentFloor,
+            peerResident: false,
+            peerIsIdle: true,
+            hasTrustedPlan: false,
+            hasRuntimeVerification: true,
+            observedNonZeroLedgerOnOS: true,
+            allowOnDemandComputePlan: false,
+            enforceOnHardware: true
+        ) == .accepted(.isolatedFloor))
+
+        // 3. Clear Local CPU fallback with idle Cohere resident (426 -> 426): requests peer eviction retry...
+        #expect(NeuralEnginePlacementVerifier.evaluate(
+            model: .localCleanup,
+            before: Self.snapshot(neuralMiB: 426),
+            after: Self.snapshot(neuralMiB: 426),
+            minDelta: minDelta,
+            isolatedFloor: isolatedFloor,
+            coResidentFloor: coResidentFloor,
+            peerResident: true,
+            peerIsIdle: true,
+            hasTrustedPlan: true,
+            hasRuntimeVerification: true,
+            observedNonZeroLedgerOnOS: true,
+            allowOnDemandComputePlan: false,
+            enforceOnHardware: true
+        ) == .needsPeerEvictionRetry)
+
+        // 4. ...and after Cohere is evicted, Clear Local CPU fallback (0 -> 0) MUST reject on an active-ledger OS!
+        #expect(NeuralEnginePlacementVerifier.evaluate(
+            model: .localCleanup,
+            before: Self.snapshot(neuralMiB: 0),
+            after: Self.snapshot(neuralMiB: 0),
+            minDelta: minDelta,
+            isolatedFloor: isolatedFloor,
+            coResidentFloor: coResidentFloor,
+            peerResident: false,
+            peerIsIdle: true,
+            hasTrustedPlan: true,
+            hasRuntimeVerification: true,
+            observedNonZeroLedgerOnOS: true,
+            allowOnDemandComputePlan: false,
+            enforceOnHardware: true
+        ) == .inconclusive(.zeroLedgerOnActiveOS))
+
+        // 5. Clear Local with only Cohere-sized residual ANE (426 -> 426, no peer) MUST reject (< 600 MiB).
+        #expect(NeuralEnginePlacementVerifier.evaluate(
+            model: .localCleanup,
+            before: Self.snapshot(neuralMiB: 426),
+            after: Self.snapshot(neuralMiB: 426),
+            minDelta: minDelta,
+            isolatedFloor: isolatedFloor,
+            coResidentFloor: coResidentFloor,
+            peerResident: false,
+            peerIsIdle: true,
+            hasTrustedPlan: true,
+            hasRuntimeVerification: true,
+            observedNonZeroLedgerOnOS: true,
+            allowOnDemandComputePlan: false,
+            enforceOnHardware: true
+        ) == .inconclusive(.ambiguousLedger))
+
+        // 6. Co-resident 250 -> 260 MiB (busy peer) and 0 -> 50 MiB (no peer) both reject even with verified plan.
+        #expect(NeuralEnginePlacementVerifier.evaluate(
+            model: .localCleanup,
+            before: Self.snapshot(neuralMiB: 250),
+            after: Self.snapshot(neuralMiB: 260),
+            minDelta: minDelta,
+            isolatedFloor: isolatedFloor,
+            coResidentFloor: coResidentFloor,
+            peerResident: true,
+            peerIsIdle: false,
+            hasTrustedPlan: true,
+            hasRuntimeVerification: true,
+            observedNonZeroLedgerOnOS: true,
+            allowOnDemandComputePlan: false,
+            enforceOnHardware: true
+        ) == .inconclusive(.ambiguousLedger))
+
+        #expect(NeuralEnginePlacementVerifier.evaluate(
+            model: .localCleanup,
+            before: Self.snapshot(neuralMiB: 0),
+            after: Self.snapshot(neuralMiB: 50),
+            minDelta: minDelta,
+            isolatedFloor: isolatedFloor,
+            coResidentFloor: coResidentFloor,
+            peerResident: false,
+            peerIsIdle: true,
+            hasTrustedPlan: true,
+            hasRuntimeVerification: true,
+            observedNonZeroLedgerOnOS: true,
+            allowOnDemandComputePlan: false,
+            enforceOnHardware: true
+        ) == .inconclusive(.ambiguousLedger))
+
+        // 7. Genuine zero-ledger OS (never observed non-zero neural ledger) accepts 0 -> 0 ONLY with trusted plan.
+        #expect(NeuralEnginePlacementVerifier.evaluate(
+            model: .localCleanup,
+            before: Self.snapshot(neuralMiB: 0),
+            after: Self.snapshot(neuralMiB: 0),
+            minDelta: minDelta,
+            isolatedFloor: isolatedFloor,
+            coResidentFloor: coResidentFloor,
+            peerResident: false,
+            peerIsIdle: true,
+            hasTrustedPlan: true,
+            hasRuntimeVerification: false,
+            observedNonZeroLedgerOnOS: false,
+            allowOnDemandComputePlan: false,
+            enforceOnHardware: true
+        ) == .accepted(.trustedPlanZeroLedger))
+
+        #expect(NeuralEnginePlacementVerifier.evaluate(
+            model: .localCleanup,
+            before: Self.snapshot(neuralMiB: 0),
+            after: Self.snapshot(neuralMiB: 0),
+            minDelta: minDelta,
+            isolatedFloor: isolatedFloor,
+            coResidentFloor: coResidentFloor,
+            peerResident: false,
+            peerIsIdle: true,
+            hasTrustedPlan: false,
+            hasRuntimeVerification: true,
+            observedNonZeroLedgerOnOS: false,
+            allowOnDemandComputePlan: false,
+            enforceOnHardware: true
+        ) == .inconclusive(.computePlanUnavailable))
+
+        // 8. Small dev LFM2 bundle clamps isolated floor proportionally and disables coResidentFloor below 500 MiB.
+        let smallFloor = LocalCleanupModelStore.isolatedNeuralFloor(modelBytes: 300 << 20)
+        #expect(smallFloor == 150 << 20)
+        #expect(LocalCleanupModelStore.coResidentNeuralFloor(isolatedFloor: smallFloor) == nil)
+    }
+
+    @Test("Failed task_info returns inconclusive in ANE verifier and does not falsely trigger 131 MiB limit rejection")
+    func failedTaskInfoHandling() {
+        let failedPre = CohereNanoModelStore.KeyboardMemorySnapshot(
+            footprint: 0,
+            available: 90 << 20,
+            neural: 0,
+            hasTaskVMInfo: false
+        )
+        let validPost = Self.snapshot(footprintMiB: 80, availableMiB: 90, neuralMiB: 426, hasTaskVMInfo: true)
+        let failedPost = CohereNanoModelStore.KeyboardMemorySnapshot(
+            footprint: 0,
+            available: 90 << 20,
+            neural: 0,
+            hasTaskVMInfo: false
+        )
+
+        #expect(NeuralEnginePlacementVerifier.evaluate(
+            model: .cohereNano,
+            before: failedPre,
+            after: validPost,
+            minDelta: CohereNanoModelStore.minimumNeuralEngineLedgerDelta,
+            isolatedFloor: CohereNanoModelStore.minimumIsolatedNeuralBytes,
+            coResidentFloor: nil,
+            peerResident: false,
+            peerIsIdle: true,
+            hasTrustedPlan: true,
+            hasRuntimeVerification: true,
+            observedNonZeroLedgerOnOS: false,
+            allowOnDemandComputePlan: true,
+            enforceOnHardware: true
+        ) == .inconclusive(.taskInfoUnavailable))
+
+        #expect(NeuralEnginePlacementVerifier.evaluate(
+            model: .localCleanup,
+            before: Self.snapshot(neuralMiB: 0),
+            after: failedPost,
+            minDelta: LocalCleanupModelStore.minimumNeuralEngineLedgerDelta,
+            isolatedFloor: LocalCleanupModelStore.defaultIsolatedNeuralBytes,
+            coResidentFloor: LocalCleanupModelStore.coResidentNeuralFloor(),
+            peerResident: false,
+            peerIsIdle: true,
+            hasTrustedPlan: true,
+            hasRuntimeVerification: true,
+            observedNonZeroLedgerOnOS: false,
+            allowOnDemandComputePlan: false,
+            enforceOnHardware: true
+        ) == .inconclusive(.taskInfoUnavailable))
+
+        // When task_info fails, limit == 0 + available (90 MiB < 131 MiB), yet available >= 58 MiB / 44 MiB / 32 MiB passes.
+        #expect(CohereNanoModelStore.allowsKeyboardModelLoad(snapshot: failedPre) == true)
+        #expect(LocalCleanupModelStore.allowsKeyboardModelLoad(snapshot: failedPre) == true)
+        #expect(LocalCleanupModelStore.allowsKeyboardCleanup(snapshot: failedPre) == true)
+
+        // v4.2 1024-ctx cleanup headroom floor is 32 MiB: 28 MiB fails while 36 MiB passes.
+        let belowV42Floor = CohereNanoModelStore.KeyboardMemorySnapshot(
+            footprint: 0,
+            available: 28 << 20,
+            neural: 0,
+            hasTaskVMInfo: false
+        )
+        let aboveV42Floor = CohereNanoModelStore.KeyboardMemorySnapshot(
+            footprint: 0,
+            available: 36 << 20,
+            neural: 0,
+            hasTaskVMInfo: false
+        )
+        #expect(LocalCleanupModelStore.allowsKeyboardCleanup(snapshot: belowV42Floor) == false)
+        #expect(LocalCleanupModelStore.allowsKeyboardCleanup(snapshot: aboveV42Floor) == true)
+
+        // On real iOS hardware (`allowUnconstrainedZeroTelemetry: false`), an all-zero failed `task_info`
+        // reading MUST NOT bypass Jetsam memory gates.
+        let allZeroFailed = CohereNanoModelStore.KeyboardMemorySnapshot(
+            footprint: 0,
+            available: 0,
+            neural: 0,
+            hasTaskVMInfo: false
+        )
+        #expect(CohereNanoModelStore.allowsKeyboardModelLoad(snapshot: allZeroFailed, allowUnconstrainedZeroTelemetry: false) == false)
+        #expect(CohereNanoModelStore.allowsParallelKeyboardWarmup(snapshot: allZeroFailed, allowUnconstrainedZeroTelemetry: false) == false)
+        #expect(CohereNanoModelStore.allowsKeyboardChunkedTranscription(audioSeconds: 5, snapshot: allZeroFailed, allowUnconstrainedZeroTelemetry: false) == false)
+        #expect(LocalCleanupModelStore.allowsKeyboardModelLoad(snapshot: allZeroFailed, allowUnconstrainedZeroTelemetry: false) == false)
+        #expect(LocalCleanupModelStore.allowsKeyboardCleanup(snapshot: allZeroFailed, allowUnconstrainedZeroTelemetry: false) == false)
+
+        let tightFailed = CohereNanoModelStore.KeyboardMemorySnapshot(
+            footprint: 0,
+            available: 20 << 20,
+            neural: 0,
+            hasTaskVMInfo: false
+        )
+        #expect(CohereNanoModelStore.allowsKeyboardModelLoad(snapshot: tightFailed) == false)
+        #expect(LocalCleanupModelStore.allowsKeyboardCleanup(snapshot: tightFailed) == false)
+    }
+
+    @Test("Plan verification tokens stay separate from runtime ledger tokens and migrate untainted companion keys")
+    func separatePlanAndRuntimeTokensPlusDiagnostics() throws {
+        let suite = "test.ane.tokens.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { UserDefaults.standard.removePersistentDomain(forName: suite) }
+
+        let os = "Version 27.3 (Build 24C69)"
+        let cohereToken = CohereNanoModelStore.aneVerificationToken(for: "sha-cohere", osVersion: os)
+        let cleanupToken = LocalCleanupModelStore.aneVerificationToken(for: "sha-cleanup", osVersion: os)
+
+        // Legacy potentially-tainted keys alone must NOT count as MLComputePlan-verified.
+        defaults.set(cohereToken, forKey: "cleardictation.cohereNano.aneVerifiedSHA")
+        defaults.set(cleanupToken, forKey: "cleardictation.localCleanup.aneVerifiedToken")
+        #expect(CohereNanoModelStore.isANEPlanVerified(for: "sha-cohere", osVersion: os, defaults: defaults) == false)
+        #expect(LocalCleanupModelStore.isANEPlanVerified(for: "sha-cleanup", osVersion: os, defaults: defaults) == false)
+
+        // Untainted legacy companion keys DO read through as MLComputePlan-verified on upgrade.
+        defaults.set(cohereToken, forKey: "cleardictation.cohereNano.aneWarmedSHA")
+        defaults.set(cleanupToken, forKey: "cleardictation.localCleanup.aneWarmedToken")
+        #expect(CohereNanoModelStore.isANEPlanVerified(for: "sha-cohere", osVersion: os, defaults: defaults) == true)
+        #expect(LocalCleanupModelStore.isANEPlanVerified(for: "sha-cleanup", osVersion: os, defaults: defaults) == true)
+
+        // Clearing removes plan, legacy, and runtime tokens.
+        CohereNanoModelStore.clearANEPlanVerification(defaults: defaults)
+        LocalCleanupModelStore.clearANEPlanVerification(defaults: defaults)
+        #expect(CohereNanoModelStore.isANEPlanVerified(for: "sha-cohere", osVersion: os, defaults: defaults) == false)
+        #expect(LocalCleanupModelStore.isANEPlanVerified(for: "sha-cleanup", osVersion: os, defaults: defaults) == false)
+
+        // Runtime ledger verification does NOT taint plan verification.
+        CohereNanoModelStore.markANERuntimeVerified(for: "sha-cohere", osVersion: os, defaults: defaults)
+        LocalCleanupModelStore.markANERuntimeVerified(for: "sha-cleanup", osVersion: os, defaults: defaults)
+        #expect(CohereNanoModelStore.isANERuntimeVerified(for: "sha-cohere", osVersion: os, defaults: defaults) == true)
+        #expect(CohereNanoModelStore.isANEPlanVerified(for: "sha-cohere", osVersion: os, defaults: defaults) == false)
+        #expect(LocalCleanupModelStore.isANERuntimeVerified(for: "sha-cleanup", osVersion: os, defaults: defaults) == true)
+        #expect(LocalCleanupModelStore.isANEPlanVerified(for: "sha-cleanup", osVersion: os, defaults: defaults) == false)
+
+        // Failure diagnostics persist across subsequent Ready updates and routine resets, clearing only on explicit reset().
+        let guardStore = CohereNanoLoadGuard(suiteName: suite, keyPrefix: "test.guard", build: "22")
+        guardStore.recordFailureDiagnostic("ANE inconclusive (pre=2261 MB, post=426 MB, delta=-1835 MB)")
+        guardStore.recordDiagnostic("Ready (90 MB used, 86 MB free, 426 MB ANE)")
+        #expect(guardStore.lastDiagnostic == "Ready (90 MB used, 86 MB free, 426 MB ANE)")
+        #expect(guardStore.lastFailureDiagnostic?.contains("delta=-1835 MB") == true)
+
+        guardStore.reset(clearFailureDiagnostic: false)
+        #expect(guardStore.lastDiagnostic == nil)
+        #expect(guardStore.lastFailureDiagnostic?.contains("delta=-1835 MB") == true)
+
+        guardStore.reset()
+        #expect(guardStore.lastFailureDiagnostic == nil)
+    }
+
+    @Test("OnDeviceModelCoordinator serializes loads FIFO, handles cancelled waiters, evicts only idle peers, and tracks owner epochs")
+    func coordinatorSerializationEvictionAndEpochs() async throws {
+        let coordinator = OnDeviceModelCoordinator()
+        let suite = "test.ane.coord.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { UserDefaults.standard.removePersistentDomain(forName: suite) }
+
+        // 1. Monotonic non-zero ledger tracking ignores failed task_info and persists per OS.
+        #expect(coordinator.hasObservedNonZeroNeuralLedger(osVersion: "27.3", defaults: defaults) == false)
+        coordinator.recordNeuralLedgerObservation(426 << 20, hasTaskVMInfo: false, osVersion: "27.3", defaults: defaults)
+        #expect(coordinator.hasObservedNonZeroNeuralLedger(osVersion: "27.3", defaults: defaults) == false)
+        coordinator.recordNeuralLedgerObservation(426 << 20, hasTaskVMInfo: true, osVersion: "27.3", defaults: defaults)
+        #expect(coordinator.hasObservedNonZeroNeuralLedger(osVersion: "27.3", defaults: defaults) == true)
+        let freshCoordinator = OnDeviceModelCoordinator()
+        #expect(freshCoordinator.hasObservedNonZeroNeuralLedger(osVersion: "27.3", defaults: defaults) == true)
+        #expect(freshCoordinator.hasObservedNonZeroNeuralLedger(osVersion: "27.4", defaults: defaults) == false)
+
+        // 2. Peer residency & busy-inference gating.
+        final class Box: @unchecked Sendable {
+            var evictions = 0
+            var order: [Int] = []
+        }
+        let box = Box()
+        coordinator.registerEvictor(for: .localCleanup) {
+            box.evictions += 1
+            coordinator.setResident(false, for: .localCleanup)
+            return true
+        }
+        coordinator.setResident(true, for: .localCleanup)
+        coordinator.beginInference(for: .localCleanup)
+        #expect(coordinator.peerStatus(excluding: .cohereKeyboard) == .init(resident: true, allIdle: false))
+        #expect(await coordinator.evictIdlePeers(excluding: .cohereKeyboard) == false)
+        #expect(box.evictions == 0)
+
+        coordinator.endInference(for: .localCleanup)
+        #expect(coordinator.peerStatus(excluding: .cohereKeyboard) == .init(resident: true, allIdle: true))
+        #expect(await coordinator.evictIdlePeers(excluding: .cohereKeyboard) == true)
+        #expect(box.evictions == 1)
+        #expect(coordinator.isResident(.localCleanup) == false)
+
+        // 3. FIFO load serialization + cancelled queued waiter does not wedge subsequent loads.
+        let gate = AsyncStream<Void>.makeStream()
+        let firstEntered = AsyncStream<Void>.makeStream()
+        let firstTask = Task {
+            try await coordinator.withSerializedLoad {
+                #expect(coordinator.isLoadInFlight == true)
+                box.order.append(1)
+                firstEntered.continuation.yield()
+                for await _ in gate.stream { break }
+            }
+        }
+        for await _ in firstEntered.stream { break }
+
+        let cancelledTask = Task {
+            try await coordinator.withSerializedLoad {
+                box.order.append(2)
+            }
+        }
+        let thirdTask = Task {
+            try await coordinator.withSerializedLoad {
+                box.order.append(3)
+            }
+        }
+        try? await Task.sleep(for: .milliseconds(30))
+        cancelledTask.cancel()
+        gate.continuation.yield()
+        gate.continuation.finish()
+
+        try await firstTask.value
+        do {
+            try await cancelledTask.value
+            Issue.record("Expected cancelled queued waiter to throw CancellationError")
+        } catch is CancellationError {
+            // Expected.
+        }
+        try await thirdTask.value
+        #expect(box.order == [1, 3])
+        #expect(coordinator.isLoadInFlight == false)
+
+        // 4. Owner epoch tracking stays strictly monotonic across A -> B -> A -> C reactivations (never colliding with B).
+        let epochA = coordinator.claimNextOwnerEpoch()
+        #expect(coordinator.isCurrentOwnerEpoch(epochA) == true)
+        let epochB = coordinator.claimNextOwnerEpoch()
+        #expect(epochB > epochA)
+        #expect(coordinator.isCurrentOwnerEpoch(epochA) == false)
+        #expect(coordinator.isCurrentOwnerEpoch(epochB) == true)
+
+        // A reappears and reactivates epochA; a subsequent C must get a brand-new token != epochB.
+        coordinator.activateOwnerEpoch(epochA)
+        #expect(coordinator.isCurrentOwnerEpoch(epochA) == true)
+        #expect(coordinator.isCurrentOwnerEpoch(epochB) == false)
+        let epochC = coordinator.claimNextOwnerEpoch()
+        #expect(epochC > epochB)
+        #expect(epochC != epochB)
+        #expect(coordinator.isCurrentOwnerEpoch(epochB) == false)
+        #expect(coordinator.isCurrentOwnerEpoch(epochC) == true)
+    }
+
+    @Test("Residual draining peer ledger after eviction blocks CPU fallback while still accepting positive delta and drained retry")
+    func residualPeerLedgerAfterEvictionAndDrainResample() async {
+        let minDelta = CohereNanoModelStore.minimumNeuralEngineLedgerDelta
+        let isolatedFloor = CohereNanoModelStore.minimumIsolatedNeuralBytes
+
+        // 1. Astra counterexample: Clear Local (`2381 MiB` v4.2 ANE) was evicted, `peerResident` is now false,
+        //    but `aned` hasn't drained the 2381 MiB yet. A CPU-fallback Cohere load sees 2381 -> 2381 MiB.
+        //    With `peerRecentlyEvicted: true`, it MUST return `.inconclusive(.ambiguousLedger)` instead of `.isolatedFloor`!
+        #expect(NeuralEnginePlacementVerifier.evaluate(
+            model: .cohereNano,
+            before: Self.snapshot(neuralMiB: 2381),
+            after: Self.snapshot(neuralMiB: 2381),
+            minDelta: minDelta,
+            isolatedFloor: isolatedFloor,
+            coResidentFloor: nil,
+            peerResident: false,
+            peerIsIdle: true,
+            peerRecentlyEvicted: true,
+            hasTrustedPlan: true,
+            hasRuntimeVerification: true,
+            observedNonZeroLedgerOnOS: true,
+            allowOnDemandComputePlan: false,
+            enforceOnHardware: true
+        ) == .inconclusive(.ambiguousLedger))
+
+        // 2. If Cohere genuinely lands on ANE while Clear Local is still draining (`2381 -> 2807 MiB`),
+        //    the positive delta (`+426 MiB >= 20 MiB`) STILL accepts immediately via `.ledgerDelta`!
+        #expect(NeuralEnginePlacementVerifier.evaluate(
+            model: .cohereNano,
+            before: Self.snapshot(neuralMiB: 2381),
+            after: Self.snapshot(neuralMiB: 2807),
+            minDelta: minDelta,
+            isolatedFloor: isolatedFloor,
+            coResidentFloor: nil,
+            peerResident: false,
+            peerIsIdle: true,
+            peerRecentlyEvicted: true,
+            hasTrustedPlan: true,
+            hasRuntimeVerification: true,
+            observedNonZeroLedgerOnOS: true,
+            allowOnDemandComputePlan: false,
+            enforceOnHardware: true
+        ) == .accepted(.ledgerDelta))
+
+        // 3. Once Clear Local drains (`0 -> 426 MiB`), Attempt 2 accepts via `.ledgerDelta`.
+        #expect(NeuralEnginePlacementVerifier.evaluate(
+            model: .cohereNano,
+            before: Self.snapshot(neuralMiB: 0),
+            after: Self.snapshot(neuralMiB: 426),
+            minDelta: minDelta,
+            isolatedFloor: isolatedFloor,
+            coResidentFloor: nil,
+            peerResident: false,
+            peerIsIdle: true,
+            peerRecentlyEvicted: true,
+            hasTrustedPlan: true,
+            hasRuntimeVerification: true,
+            observedNonZeroLedgerOnOS: true,
+            allowOnDemandComputePlan: false,
+            enforceOnHardware: true
+        ) == .accepted(.ledgerDelta))
+
+        // 4. v4.2 Clear Local co-resident surface reuse (`2381 -> 2381 MiB`) and isolated reuse (`1955 -> 1955 MiB`).
+        let v42Floor = LocalCleanupModelStore.isolatedNeuralFloor(modelBytes: 1_300_000_000)
+        let v42CoFloor = LocalCleanupModelStore.coResidentNeuralFloor(isolatedFloor: v42Floor)
+        #expect(v42Floor == 600 << 20)
+        #expect(v42CoFloor == 1050 << 20)
+        #expect(NeuralEnginePlacementVerifier.evaluate(
+            model: .localCleanup,
+            before: Self.snapshot(neuralMiB: 2381),
+            after: Self.snapshot(neuralMiB: 2381),
+            minDelta: LocalCleanupModelStore.minimumNeuralEngineLedgerDelta,
+            isolatedFloor: v42Floor,
+            coResidentFloor: v42CoFloor,
+            peerResident: true,
+            peerIsIdle: true,
+            peerRecentlyEvicted: false,
+            hasTrustedPlan: true,
+            hasRuntimeVerification: true,
+            observedNonZeroLedgerOnOS: true,
+            allowOnDemandComputePlan: false,
+            enforceOnHardware: true
+        ) == .accepted(.coResidentFloor))
+
+        // 5. Bounded drain helper waits past partial multi-chunk drains (2381 -> 1372 -> 0) and
+        //    exits immediately once neural drops below `targetFloor`.
+        final class SampleBox: @unchecked Sendable {
+            var calls = 0
+            let sequence: [UInt64]
+            init(_ seq: [UInt64]) { self.sequence = seq }
+            func next() -> CohereNanoModelStore.KeyboardMemorySnapshot {
+                let idx = min(calls, sequence.count - 1)
+                calls += 1
+                return OnDeviceANEVerificationTests.snapshot(neuralMiB: sequence[idx])
+            }
+        }
+        let draining = SampleBox([2381, 1372, 0, 0])
+        await OnDeviceModelCoordinator.waitForNeuralDrain(
+            targetFloor: 200 << 20,
+            neuralBeforeEvict: 2381 << 20,
+            minDrop: 20 << 20,
+            maxAttempts: 10,
+            interval: .milliseconds(1),
+            sample: { draining.next() }
+        )
+        #expect(draining.calls == 3)
+
+        let stagnant = SampleBox([2381, 1372, 1372, 1372])
+        await OnDeviceModelCoordinator.waitForNeuralDrain(
+            targetFloor: 200 << 20,
+            neuralBeforeEvict: 2381 << 20,
+            minDrop: 20 << 20,
+            maxAttempts: 4,
+            interval: .milliseconds(1),
+            sample: { stagnant.next() }
+        )
+        #expect(stagnant.calls == 4)
+    }
+
+    @Test("Incomplete Cohere cost metadata returns inconclusive and negative unsupported markers stay scoped and recoverable")
+    func incompleteCostMetadataAndUnsupportedPersistence() throws {
+        // 1. Missing op costs for >= 25% of executable ops prevents affirmative `.unsupported` lockout.
+        let incompleteCost = NeuralEngineComputePlanInspector.evaluateCohereEncoderMetrics(
+            neuralWeight: 20,
+            missingUsageWeight: 0,
+            totalWeight: 100,
+            executableOps: 100,
+            missingCostOps: 30
+        )
+        if case .inconclusive(let msg) = incompleteCost {
+            #expect(msg.contains("incomplete cost metadata"))
+        } else {
+            Issue.record("Expected inconclusive for incomplete cost metadata, got \(incompleteCost)")
+        }
+
+        // 2. Complete cost metadata with < 50% ANE returns affirmative `.unsupported`.
+        let genuinelyUnsupported = NeuralEngineComputePlanInspector.evaluateCohereEncoderMetrics(
+            neuralWeight: 20,
+            missingUsageWeight: 0,
+            totalWeight: 100,
+            executableOps: 100,
+            missingCostOps: 0
+        )
+        if case .unsupported = genuinelyUnsupported {
+            // Expected.
+        } else {
+            Issue.record("Expected unsupported for complete low-ANE metrics, got \(genuinelyUnsupported)")
+        }
+
+        // 3. Scoped negative `.unsupported` markers isolate by artifact, OS, and policy version, and clear on recovery.
+        let suite = "test.ane.unsupported.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { UserDefaults.standard.removePersistentDomain(forName: suite) }
+
+        let os = "Version 27.3 (Build 24C69)"
+        CohereNanoModelStore.markANEPlanVerified(for: "sha-c", osVersion: os, defaults: defaults)
+        LocalCleanupModelStore.markANEPlanVerified(for: "sha-l", osVersion: os, defaults: defaults)
+
+        CohereNanoModelStore.markANEPlanUnsupported(for: "sha-c", osVersion: os, defaults: defaults)
+        LocalCleanupModelStore.markANEPlanUnsupported(for: "sha-l", osVersion: os, defaults: defaults)
+
+        #expect(CohereNanoModelStore.isANEPlanVerified(for: "sha-c", osVersion: os, defaults: defaults) == false)
+        #expect(CohereNanoModelStore.isANEPlanMarkedUnsupported(for: "sha-c", osVersion: os, defaults: defaults) == true)
+        #expect(CohereNanoModelStore.isANEPlanMarkedUnsupported(for: "sha-c-new", osVersion: os, defaults: defaults) == false)
+        #expect(CohereNanoModelStore.isANEPlanMarkedUnsupported(for: "sha-c", osVersion: "Version 27.4", defaults: defaults) == false)
+        #expect(CohereNanoModelStore.isANEPlanMarkedUnsupported(for: "sha-c", osVersion: os, policyVersion: "v2", defaults: defaults) == false)
+
+        #expect(LocalCleanupModelStore.isANEPlanVerified(for: "sha-l", osVersion: os, defaults: defaults) == false)
+        #expect(LocalCleanupModelStore.isANEPlanMarkedUnsupported(for: "sha-l", osVersion: os, defaults: defaults) == true)
+        #expect(LocalCleanupModelStore.isANEPlanMarkedUnsupported(for: "sha-l-new", osVersion: os, defaults: defaults) == false)
+        #expect(LocalCleanupModelStore.isANEPlanMarkedUnsupported(for: "sha-l", osVersion: "Version 27.4", defaults: defaults) == false)
+        #expect(LocalCleanupModelStore.isANEPlanMarkedUnsupported(for: "sha-l", osVersion: os, policyVersion: "v2", defaults: defaults) == false)
+
+        // Deliberate successful re-verification clears the negative marker immediately.
+        CohereNanoModelStore.markANEPlanVerified(for: "sha-c", osVersion: os, defaults: defaults)
+        LocalCleanupModelStore.markANEPlanVerified(for: "sha-l", osVersion: os, defaults: defaults)
+        #expect(CohereNanoModelStore.isANEPlanMarkedUnsupported(for: "sha-c", osVersion: os, defaults: defaults) == false)
+        #expect(LocalCleanupModelStore.isANEPlanMarkedUnsupported(for: "sha-l", osVersion: os, defaults: defaults) == false)
+    }
+
+    @Test("LocalCleanupRuntimeCache evictNow returns recoverable lowMemoryHeadroom without phantom residency, and waiter cancellation unwinds immediately")
+    func runtimeCacheEvictionVsCancellationAndNoPhantomResidency() async throws {
+        let coordinator = OnDeviceModelCoordinator()
+        let cache = LocalCleanupRuntimeCache(coordinator: coordinator)
+
+        // Create a minimal dummy Installed struct (never reaches MLModel because we hold the load lock).
+        let tmp = FileManager.default.temporaryDirectory
+            .appendingPathComponent("cache-evict-test-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        try FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
+        let dummyFile = tmp.appendingPathComponent("dummy")
+        try Data("x".utf8).write(to: dummyFile)
+        let installed = LocalCleanupModelStore.Installed(
+            directory: tmp,
+            model: tmp,
+            embedTokens: dummyFile,
+            embedDType: .int8,
+            embedScales: dummyFile,
+            ropeCosFull: dummyFile,
+            ropeSinFull: dummyFile,
+            ropeCosSliding: nil,
+            ropeSinSliding: nil,
+            tokenizer: dummyFile,
+            tokenizerCache: nil,
+            metadata: dummyFile,
+            licenses: nil,
+            marker: "test-marker-\(UUID().uuidString)"
+        )
+
+        // Hold the serialized load lock so `clean()` queues inside `inFlightLoad`.
+        let entered = AsyncStream<Void>.makeStream()
+        let releaseGate = AsyncStream<Void>.makeStream()
+        let lockHolder = Task {
+            try await coordinator.withSerializedLoad {
+                entered.continuation.yield()
+                for await _ in releaseGate.stream { break }
+            }
+        }
+        for await _ in entered.stream { break }
+
+        // 1. Live `clean()` waiter interrupted by `evictNow()` (e.g. memory warning) MUST receive
+        //    recoverable `.lowMemoryHeadroom` (never `CancellationError`) and leave residency false.
+        let cleanTask = Task {
+            try await cache.clean(
+                rawTranscript: "hello world",
+                config: .default,
+                installed: installed
+            )
+        }
+        try? await Task.sleep(for: .milliseconds(30))
+        await cache.evictNow()
+
+        do {
+            _ = try await cleanTask.value
+            Issue.record("Expected clean() to fail with lowMemoryHeadroom after evictNow()")
+        } catch let err as LocalCleanupRuntimeError {
+            #expect(err == .lowMemoryHeadroom)
+        } catch {
+            Issue.record("Expected LocalCleanupRuntimeError.lowMemoryHeadroom, got \(error)")
+        }
+        #expect(coordinator.isResident(.localCleanup) == false)
+
+        // 2. Cancelling a single waiter while another load holds the gate MUST unwind immediately
+        //    with CancellationError and leave residency false.
+        let prewarmTask = Task {
+            try await cache.prewarm(installed: installed)
+        }
+        try? await Task.sleep(for: .milliseconds(30))
+        prewarmTask.cancel()
+        do {
+            _ = try await prewarmTask.value
+            Issue.record("Expected cancelled prewarm() to throw CancellationError")
+        } catch is CancellationError {
+            // Expected.
+        } catch {
+            Issue.record("Expected CancellationError, got \(error)")
+        }
+        #expect(coordinator.isResident(.localCleanup) == false)
+
+        releaseGate.continuation.yield()
+        releaseGate.continuation.finish()
+        try await lockHolder.value
+        #expect(coordinator.isLoadInFlight == false)
+        #expect(coordinator.isResident(.localCleanup) == false)
+    }
+}
