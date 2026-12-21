@@ -45,6 +45,7 @@ final class AppViewModel {
 
     private let settingsStore: DictationSettingsStore
     private let keychain: SharedKeychain
+    let hardwareProfile: DeviceHardwareProfile
     private let openAIKeyValidator: @Sendable (String) async throws -> Void
     private let geminiKeyValidator: @Sendable (String) async throws -> Void
     private let localCleanupInstalledChecker: @Sendable () -> Bool
@@ -124,6 +125,7 @@ final class AppViewModel {
     init(
         settingsStore: DictationSettingsStore = .shared,
         keychain: SharedKeychain = .shared,
+        hardwareProfile: DeviceHardwareProfile = .current(),
         openAIKeyValidator: @escaping @Sendable (String) async throws -> Void = { key in
             try await OpenAIResponsesClient.validateAPIKey(key)
         },
@@ -139,6 +141,7 @@ final class AppViewModel {
     ) {
         self.settingsStore = settingsStore
         self.keychain = keychain
+        self.hardwareProfile = hardwareProfile
         self.openAIKeyValidator = openAIKeyValidator
         self.geminiKeyValidator = geminiKeyValidator
         let resolvedLocalCleanupChecker = localCleanupInstalledChecker ?? { LocalCleanupModelStore.installed() != nil }
@@ -194,13 +197,47 @@ final class AppViewModel {
         micPermission == .denied
     }
 
+    var currentLanguage: DictationLanguage {
+        DictationLanguage.resolved(from: config.language)
+    }
+
+    var recommendedSpeechEngine: TranscriptionEngine {
+        hardwareProfile.recommendedSpeechEngine
+    }
+
+    var recommendedCleanupProvider: CleanupProvider {
+        hardwareProfile.recommendedCleanupProvider(for: currentLanguage)
+    }
+
+    /// Active or remembered cleanup provider if supported on this hardware, or `nil` when cleanup
+    /// is off and no supported provider has been selected yet (e.g. `< 8 GB` fresh install).
+    var displayActiveProvider: CleanupProvider? {
+        config.displayActiveProvider(for: hardwareProfile)
+    }
+
+    func isSpeechEngineSupported(_ engine: TranscriptionEngine) -> Bool {
+        hardwareProfile.isSpeechEngineSupported(engine)
+    }
+
+    func speechEngineUnavailableReason(_ engine: TranscriptionEngine) -> String? {
+        hardwareProfile.speechEngineUnavailableReason(engine)
+    }
+
+    func isCleanupProviderSupported(_ provider: CleanupProvider) -> Bool {
+        hardwareProfile.isCleanupProviderSupported(provider)
+    }
+
+    func cleanupProviderUnavailableReason(_ provider: CleanupProvider) -> String? {
+        hardwareProfile.cleanupProviderUnavailableReason(provider)
+    }
+
     /// True when the active cleanup mode is ready to use on this device.
     var isCleanupReady: Bool {
         switch config.provider {
         case .applePrivateCloud:
             pccAvailability.isAvailable
         case .localCleanup:
-            isLocalCleanupInstalled && LocalCleanupModelStore.isKeyboardEligible()
+            isLocalCleanupInstalled && hardwareProfile.supportsClearLocal
         case .appleIntelligence:
             appleAvailability.isAvailable
         case .chatGPT:
@@ -220,17 +257,21 @@ final class AppViewModel {
     var isAppleCleanupSupported: Bool {
         switch config.provider {
         case .applePrivateCloud:
-            pccAvailability != .deviceNotEligible && pccAvailability != .requiresIOS27
+            hardwareProfile.supportsApplePrivateCloud
+                && pccAvailability != .deviceNotEligible
+                && pccAvailability != .requiresIOS27
         case .localCleanup:
-            LocalCleanupModelStore.isKeyboardEligible()
+            hardwareProfile.supportsClearLocal
         case .appleIntelligence:
-            appleAvailability != .deviceNotEligible && appleAvailability != .unsupportedPlatform
+            hardwareProfile.supportsAppleOnDevice
+                && appleAvailability != .deviceNotEligible
+                && appleAvailability != .unsupportedPlatform
         case .chatGPT, .openAIFast, .openAIAudio, .geminiAudio:
             true
         case .off:
-            (pccAvailability != .deviceNotEligible && pccAvailability != .requiresIOS27)
-                || (appleAvailability != .deviceNotEligible && appleAvailability != .unsupportedPlatform)
-                || LocalCleanupModelStore.isKeyboardEligible()
+            (hardwareProfile.supportsApplePrivateCloud && pccAvailability != .deviceNotEligible && pccAvailability != .requiresIOS27)
+                || (hardwareProfile.supportsAppleOnDevice && appleAvailability != .deviceNotEligible && appleAvailability != .unsupportedPlatform)
+                || hardwareProfile.supportsClearLocal
         }
     }
 
@@ -504,6 +545,42 @@ final class AppViewModel {
         announce("Speech: \(engine.shortName)")
     }
 
+    func selectLanguage(_ language: DictationLanguage) {
+        guard DictationLanguage.resolved(from: config.language) != language else { return }
+        config.language = language.rawValue
+        saveConfig()
+        triggerLightHaptic()
+        announce("Language: \(language.displayName)")
+    }
+
+    /// Switches immediately to built-in Apple Speech + Apple Private Cloud so users on 8 GB+
+    /// hardware can start dictating without waiting for model downloads.
+    func startWithoutDownloadsUsingAppleCloud() {
+        syncCleanupFromDiskIfUnedited()
+        config.transcriptionEngine = .appleSpeech
+        config.provider = .applePrivateCloud
+        saveConfig(explicitlyChangedCleanup: true)
+        pccAvailability = pccAvailabilityProvider()
+        triggerLightHaptic()
+        announce("Using Apple Speech and Apple Private Cloud")
+    }
+
+    /// Switches to the hardware-recommended defaults (e.g. when a restored config selected an
+    /// unsupported local model on a `< 8 GB` iPhone).
+    func switchToHardwareRecommendedModels() {
+        syncCleanupFromDiskIfUnedited()
+        let recommendedSpeech = hardwareProfile.recommendedSpeechEngine
+        let recommendedCleanup = hardwareProfile.recommendedCleanupProvider(for: currentLanguage)
+        config.transcriptionEngine = recommendedSpeech
+        config.provider = recommendedCleanup
+        saveConfig(explicitlyChangedCleanup: true)
+        if recommendedCleanup == .applePrivateCloud {
+            pccAvailability = pccAvailabilityProvider()
+        }
+        triggerLightHaptic()
+        announce("Switched to recommended models")
+    }
+
     private func syncCleanupFromDiskIfUnedited() {
         let disk = settingsStore.loadConfig()
         let appEditedCleanup = config.provider != lastPersistedConfig.provider
@@ -553,10 +630,14 @@ final class AppViewModel {
         announce("Cleanup provider: \(newProvider.displayName)")
     }
 
-    func selectStyle(_ style: DictationStyle) {
+    @discardableResult
+    func selectStyle(_ style: DictationStyle) -> Bool {
         syncCleanupFromDiskIfUnedited()
         let wasOff = !config.isCleanupEnabled
-        guard wasOff || config.style != style else { return }
+        if wasOff && displayActiveProvider == nil {
+            return false
+        }
+        guard wasOff || config.style != style else { return true }
         if wasOff {
             config.setCleanupEnabled(true)
         }
@@ -564,11 +645,16 @@ final class AppViewModel {
         saveConfig(explicitlyChangedCleanup: wasOff)
         triggerLightHaptic()
         announce(wasOff ? "Cleanup on, Style: \(style.displayName)" : "Style: \(style.displayName)")
+        return true
     }
 
-    func setCleanupEnabled(_ enabled: Bool) {
+    @discardableResult
+    func setCleanupEnabled(_ enabled: Bool) -> Bool {
         syncCleanupFromDiskIfUnedited()
-        guard config.isCleanupEnabled != enabled else { return }
+        if enabled && !config.isCleanupEnabled && displayActiveProvider == nil {
+            return false
+        }
+        guard config.isCleanupEnabled != enabled else { return true }
         config.setCleanupEnabled(enabled)
         saveConfig(explicitlyChangedCleanup: true)
         if enabled && config.provider == .applePrivateCloud {
@@ -576,6 +662,7 @@ final class AppViewModel {
         }
         triggerLightHaptic()
         announce(enabled ? "Cleanup: \(config.provider.displayName)" : "Cleanup: Off")
+        return true
     }
 
     private func triggerLightHaptic() {

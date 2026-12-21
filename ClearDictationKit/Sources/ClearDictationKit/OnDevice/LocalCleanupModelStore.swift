@@ -476,8 +476,12 @@ public enum LocalCleanupModelStore {
         ).isAccepted
     }
 
+    public static func isKeyboardEligible() -> Bool {
+        DeviceHardwareProfile.current().supportsClearLocal
+    }
+
     public static func isKeyboardEligible(
-        physicalMemory: UInt64 = ProcessInfo.processInfo.physicalMemory
+        physicalMemory: UInt64
     ) -> Bool {
         physicalMemory >= minimumKeyboardPhysicalMemory
     }

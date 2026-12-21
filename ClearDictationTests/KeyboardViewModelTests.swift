@@ -1050,6 +1050,9 @@ struct KeyboardViewModelTests {
         let suite = "test.cleardictation.hostactive.\(UUID().uuidString)"
         let store = DictationSettingsStore(suiteName: suite)
         defer { UserDefaults.standard.removePersistentDomain(forName: suite) }
+        var pccConfig = DictationConfig.default
+        pccConfig.provider = .applePrivateCloud
+        store.saveConfig(pccConfig)
 
         let capture = MockAudioCapture()
         let proxy = MockTextProxy()
@@ -1126,6 +1129,9 @@ struct KeyboardViewModelTests {
         let suite = "test.cleardictation.undo.\(UUID().uuidString)"
         let store = DictationSettingsStore(suiteName: suite)
         defer { UserDefaults.standard.removePersistentDomain(forName: suite) }
+        var pccConfig = DictationConfig.default
+        pccConfig.provider = .applePrivateCloud
+        store.saveConfig(pccConfig)
 
         let capture = MockAudioCapture()
         let proxy = MockTextProxy()
@@ -2469,8 +2475,20 @@ struct AppViewModelCompatibilityTests {
         let store = DictationSettingsStore(suiteName: suite)
         defer { UserDefaults.standard.removePersistentDomain(forName: suite) }
 
+        var pccConfig = DictationConfig.default
+        pccConfig.provider = .applePrivateCloud
+        store.saveConfig(pccConfig)
+
+        let lowHardware = DeviceHardwareProfile(
+            physicalMemory: 6_000_000_000,
+            supportsApple9NeuralEngine: false,
+            isAppleIntelligenceHardwareEligible: false,
+            freeDiskSpaceBytes: 20_000_000_000,
+            preferredLanguages: ["en-US"]
+        )
         let ineligible = AppViewModel(
             settingsStore: store,
+            hardwareProfile: lowHardware,
             micPermission: .granted,
             isKeyboardEnabled: true,
             appleAvailability: .deviceNotEligible,
@@ -2483,9 +2501,17 @@ struct AppViewModelCompatibilityTests {
         #expect(ineligible.completedSetupSteps == 2)
         #expect(ineligible.isSetupComplete)
 
+        let eligibleHardware = DeviceHardwareProfile(
+            physicalMemory: 8_000_000_000,
+            supportsApple9NeuralEngine: true,
+            isAppleIntelligenceHardwareEligible: true,
+            freeDiskSpaceBytes: 20_000_000_000,
+            preferredLanguages: ["en-US"]
+        )
         // Eligible hardware with Apple Intelligence off still surfaces Cleanup attention while remaining 3-step.
         let appleOff = AppViewModel(
             settingsStore: store,
+            hardwareProfile: eligibleHardware,
             micPermission: .granted,
             isKeyboardEnabled: true,
             appleAvailability: .appleIntelligenceNotEnabled,
@@ -2501,6 +2527,7 @@ struct AppViewModelCompatibilityTests {
         // Eligible hardware with PCC ready completes all 3 steps cleanly.
         let eligibleReady = AppViewModel(
             settingsStore: store,
+            hardwareProfile: eligibleHardware,
             micPermission: .granted,
             isKeyboardEnabled: true,
             pccAvailability: .available(approachingLimit: false)
@@ -2511,6 +2538,101 @@ struct AppViewModelCompatibilityTests {
         #expect(eligibleReady.totalSetupSteps == 3)
         #expect(eligibleReady.completedSetupSteps == 3)
         #expect(eligibleReady.isSetupComplete)
+    }
+
+    @Test("AppViewModel enforces hardware-aware defaults, guards < 8 GB cleanup toggles, and supports starting with Apple Private Cloud")
+    func hardwareAwareAppViewModelFlows() {
+        // 1. < 8 GB fresh install: Apple Speech + Off, displayActiveProvider is nil, toggle/style do not restore unsupported PCC.
+        let lowSuite = "test.cleardictation.appvm.low.\(UUID().uuidString)"
+        let lowProfile = DeviceHardwareProfile(
+            physicalMemory: 6_000_000_000,
+            supportsApple9NeuralEngine: false,
+            isAppleIntelligenceHardwareEligible: false,
+            freeDiskSpaceBytes: 20_000_000_000,
+            preferredLanguages: ["en-US"]
+        )
+        let lowStore = DictationSettingsStore(suiteName: lowSuite, hardwareProfile: lowProfile)
+        defer { UserDefaults.standard.removePersistentDomain(forName: lowSuite) }
+
+        let lowVM = AppViewModel(
+            settingsStore: lowStore,
+            hardwareProfile: lowProfile,
+            micPermission: .granted,
+            isKeyboardEnabled: true,
+            appleAvailability: .deviceNotEligible,
+            pccAvailability: .deviceNotEligible
+        )
+        #expect(lowVM.config.transcriptionEngine == .appleSpeech)
+        #expect(lowVM.config.provider == .off)
+        #expect(lowVM.displayActiveProvider == nil)
+        #expect(lowVM.isSetupComplete == true)
+        #expect(lowVM.totalSetupSteps == 2)
+        #expect(lowVM.setCleanupEnabled(true) == false)
+        #expect(lowVM.config.provider == .off)
+        #expect(lowVM.selectStyle(.conciseChat) == false)
+        #expect(lowVM.config.provider == .off)
+
+        // Picking ChatGPT while Off remembers ChatGPT and allows toggling AI Cleanup on.
+        lowVM.selectActiveProvider(.chatGPT)
+        #expect(lowVM.config.provider == .off)
+        #expect(lowVM.displayActiveProvider == .chatGPT)
+        #expect(lowVM.setCleanupEnabled(true) == true)
+        #expect(lowVM.config.provider == .chatGPT)
+
+        // 2. 8 GB+ English fresh install: Cohere Nano + Clear Local, and "Start Without Downloads" switches to Apple Speech + PCC.
+        let enSuite = "test.cleardictation.appvm.en8.\(UUID().uuidString)"
+        let enProfile = DeviceHardwareProfile(
+            physicalMemory: 8_000_000_000,
+            supportsApple9NeuralEngine: true,
+            isAppleIntelligenceHardwareEligible: true,
+            freeDiskSpaceBytes: 20_000_000_000,
+            preferredLanguages: ["en-US"]
+        )
+        let enStore = DictationSettingsStore(suiteName: enSuite, hardwareProfile: enProfile)
+        defer { UserDefaults.standard.removePersistentDomain(forName: enSuite) }
+
+        let enVM = AppViewModel(
+            settingsStore: enStore,
+            hardwareProfile: enProfile,
+            micPermission: .granted,
+            isKeyboardEnabled: true,
+            pccAvailability: .available(approachingLimit: false),
+            localCleanupInstalledChecker: { false }
+        )
+        #expect(enVM.config.transcriptionEngine == .cohereNano)
+        #expect(enVM.config.provider == .localCleanup)
+        #expect(enVM.recommendedSpeechEngine == .cohereNano)
+        #expect(enVM.recommendedCleanupProvider == .localCleanup)
+        #expect(enVM.isCleanupReady == false)
+
+        enVM.startWithoutDownloadsUsingAppleCloud()
+        #expect(enVM.config.transcriptionEngine == .appleSpeech)
+        #expect(enVM.config.provider == .applePrivateCloud)
+        #expect(enVM.isCleanupReady == true)
+
+        // 3. 8 GB+ Spanish fresh install: Cohere Nano + Apple Private Cloud + Spanish language.
+        let esSuite = "test.cleardictation.appvm.es8.\(UUID().uuidString)"
+        let esProfile = DeviceHardwareProfile(
+            physicalMemory: 8_000_000_000,
+            supportsApple9NeuralEngine: true,
+            isAppleIntelligenceHardwareEligible: true,
+            freeDiskSpaceBytes: 20_000_000_000,
+            preferredLanguages: ["es-ES"]
+        )
+        let esStore = DictationSettingsStore(suiteName: esSuite, hardwareProfile: esProfile)
+        defer { UserDefaults.standard.removePersistentDomain(forName: esSuite) }
+
+        let esVM = AppViewModel(
+            settingsStore: esStore,
+            hardwareProfile: esProfile,
+            micPermission: .granted,
+            isKeyboardEnabled: true,
+            pccAvailability: .available(approachingLimit: false)
+        )
+        #expect(esVM.config.transcriptionEngine == .cohereNano)
+        #expect(esVM.config.provider == .applePrivateCloud)
+        #expect(esVM.currentLanguage == .spanish)
+        #expect(esVM.recommendedCleanupProvider == .applePrivateCloud)
     }
 
     @Test("AppViewModel creates, updates, deduplicates, and deletes individual voice snippets")
@@ -2753,6 +2875,9 @@ struct AppViewModelCompatibilityTests {
         let suite = "test.cleardictation.undo.\(UUID().uuidString)"
         let store = DictationSettingsStore(suiteName: suite)
         defer { UserDefaults.standard.removePersistentDomain(forName: suite) }
+        var pccConfig = DictationConfig.default
+        pccConfig.provider = .applePrivateCloud
+        store.saveConfig(pccConfig)
 
         let vm = AppViewModel(
             settingsStore: store,

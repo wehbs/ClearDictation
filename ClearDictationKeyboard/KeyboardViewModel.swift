@@ -338,7 +338,9 @@ final class KeyboardViewModel {
 
     private func providerReady(_ provider: CleanupProvider) -> Bool {
         let message: String
-        if provider == .chatGPT, openAICleaner == nil, let issue = ChatGPTSessionStore.shared.status.issue {
+        if !DeviceHardwareProfile.current().isCleanupProviderSupported(provider) {
+            message = "Choose a cloud cleanup provider in Clear Dictation Settings"
+        } else if provider == .chatGPT, openAICleaner == nil, let issue = ChatGPTSessionStore.shared.status.issue {
             message = issue.message
         } else if provider.requiresOpenAIAPIKey && shouldCheckOpenAIKey && !openAIKeyChecker() {
             message = "Add an OpenAI API key in Clear Dictation Settings"

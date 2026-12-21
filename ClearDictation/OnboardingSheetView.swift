@@ -8,17 +8,142 @@ struct OnboardingSheetView: View {
 
     @Environment(\.dismiss) private var dismiss
     @Environment(\.openURL) private var openURL
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @State private var localModels = CohereNanoDownloadManager.shared
     @State private var localCleanup = LocalCleanupDownloadManager.shared
+    @State private var setupCoordinator = ModelSetupCoordinator.shared
+    @State private var showStartWithoutDownloadsAlert = false
 
-    private var showsCohereSpeechStep: Bool {
+    private var needsCohereSpeech: Bool {
         !viewModel.config.provider.usesDirectAudio
             && viewModel.config.transcriptionEngine == .cohereNano
     }
 
+    private var needsLocalCleanup: Bool {
+        viewModel.config.provider == .localCleanup
+    }
+
+    private var showsModelStep: Bool {
+        needsCohereSpeech || needsLocalCleanup
+    }
+
+    private var hasResolvedNeededStatuses: Bool {
+        (!needsCohereSpeech || localModels.hasResolvedStatus)
+            && (!needsLocalCleanup || localCleanup.hasResolvedStatus)
+    }
+
+    private var pendingCohere: Bool {
+        needsCohereSpeech && !localModels.isInstalled
+    }
+
+    private var pendingLocalCleanup: Bool {
+        needsLocalCleanup && !localCleanup.isInstalled
+    }
+
+    private var pendingModelCount: Int {
+        (pendingCohere ? 1 : 0) + (pendingLocalCleanup ? 1 : 0)
+    }
+
+    private var allRequiredModelsInstalled: Bool {
+        pendingModelCount == 0
+    }
+
+    private var isHardwareEligibleForRequiredModels: Bool {
+        (!needsCohereSpeech || localModels.isKeyboardHardwareEligible)
+            && (!needsLocalCleanup || localCleanup.isKeyboardHardwareEligible)
+    }
+
     private var needsKeyboardOptimization: Bool {
-        (showsCohereSpeechStep && localModels.needsKeyboardOptimization)
-            || (viewModel.config.provider == .localCleanup && localCleanup.needsKeyboardOptimization)
+        (needsCohereSpeech && localModels.needsKeyboardOptimization)
+            || (needsLocalCleanup && localCleanup.needsKeyboardOptimization)
+    }
+
+    private var optimizationSecondsEstimate: Int {
+        if needsCohereSpeech && needsLocalCleanup {
+            return 25
+        }
+        return needsCohereSpeech ? 20 : 15
+    }
+
+    private var showsNonLocalCleanupStep: Bool {
+        switch viewModel.config.provider {
+        case .localCleanup, .off:
+            return false
+        case .applePrivateCloud, .appleIntelligence:
+            return viewModel.isAppleCleanupSupported && !viewModel.isCleanupReady
+        case .chatGPT, .openAIFast, .openAIAudio, .geminiAudio:
+            return !viewModel.isCleanupReady
+        }
+    }
+
+    private var isReadyForScratchpad: Bool {
+        viewModel.isMicGranted
+            && viewModel.isKeyboardEnabled
+            && (!showsModelStep || allRequiredModelsInstalled)
+            && !showsNonLocalCleanupStep
+    }
+
+    private var modelStepTitle: String {
+        if allRequiredModelsInstalled {
+            let names: [String] = [
+                needsCohereSpeech ? "Cohere Nano" : nil,
+                needsLocalCleanup ? "Clear Local" : nil,
+            ].compactMap { $0 }
+            return names.joined(separator: " & ")
+        }
+        return (needsCohereSpeech && needsLocalCleanup) ? "Recommended Models" : "Recommended Model"
+    }
+
+    private var modelStepSubtitle: String {
+        if needsCohereSpeech && needsLocalCleanup {
+            return "Dictate and clean up English on this iPhone."
+        }
+        if needsCohereSpeech {
+            if viewModel.config.provider == .applePrivateCloud {
+                return "Dictate on this iPhone. Apple Private Cloud cleans up your text online."
+            }
+            return "Dictate on this iPhone."
+        }
+        return "Clean up English on this iPhone."
+    }
+
+    private var pendingDownloadSizeLabel: String {
+        setupCoordinator.formattedPendingSize(
+            needsCohere: pendingCohere,
+            needsLocalCleanup: pendingLocalCleanup
+        )
+    }
+
+    private var secondaryAlternativeTitle: String? {
+        if viewModel.config.provider == .applePrivateCloud && pendingCohere {
+            return "Use Apple Speech Instead…"
+        }
+        if viewModel.config.provider == .localCleanup && viewModel.hardwareProfile.supportsApplePrivateCloud {
+            return "Use Apple Private Cloud…"
+        }
+        if pendingCohere {
+            return "Use Apple Speech Instead…"
+        }
+        return nil
+    }
+
+    private var onboardingSummaryFooter: String? {
+        guard !showsNonLocalCleanupStep else { return nil }
+        if !viewModel.hardwareProfile.supportsAnyOnDeviceOrAppleCleanup && !viewModel.config.isCleanupEnabled {
+            return "Apple Speech with cleanup off is recommended for this iPhone."
+        }
+        if viewModel.config.provider == .applePrivateCloud && allRequiredModelsInstalled {
+            if viewModel.currentLanguage == .spanish {
+                return "Recommended for Spanish. Apple Private Cloud cleans up text online."
+            }
+            if viewModel.config.transcriptionEngine == .appleSpeech {
+                return "Apple Speech transcribes on this iPhone. Apple Private Cloud cleans up text online."
+            }
+        }
+        if !viewModel.config.isCleanupEnabled {
+            return "\(viewModel.config.transcriptionEngine.shortName) transcribes on this iPhone. Cleanup is off."
+        }
+        return nil
     }
 
     var body: some View {
@@ -31,50 +156,65 @@ struct OnboardingSheetView: View {
                 }
             }
 
-            if showsCohereSpeechStep && localModels.hasResolvedStatus {
+            if showsModelStep && hasResolvedNeededStatuses {
                 PlainDivider(leading: 36)
-                SetupStep(title: "Speech Model", complete: localModels.isInstalled) {
-                    if !localModels.isKeyboardHardwareEligible {
-                        Text("Cohere Nano requires an 8 GB+ iPhone. Use built-in Apple Speech instead.")
-                        Button("Switch to Apple Speech") {
-                            viewModel.selectTranscriptionEngine(.appleSpeech)
+                SetupStep(title: modelStepTitle, complete: allRequiredModelsInstalled) {
+                    if !isHardwareEligibleForRequiredModels {
+                        Text("On-device models require an 8 GB+ iPhone. Switch to recommended built-in settings instead.")
+                        Button("Use Recommended Settings") {
+                            viewModel.switchToHardwareRecommendedModels()
                         }
                     } else {
-                        switch localModels.state {
-                        case .notInstalled:
-                            Text("Download Cohere Nano (\(localModels.downloadSizeFormatted)) for private on-device dictation.")
-                            Button("Download") {
-                                localModels.startDownload()
-                            }
+                        Text(modelStepSubtitle)
 
-                        case .downloading(let received, let total):
-                            let got = ByteCountFormatter.string(fromByteCount: received, countStyle: .file)
-                            let exp = ByteCountFormatter.string(fromByteCount: total, countStyle: .file)
-                            Text("Downloading \(got) of \(exp)…")
-                            if total > 0 {
-                                ProgressView(value: min(1.0, Double(received) / Double(total)))
-                                    .tint(nil)
+                        VStack(alignment: .leading, spacing: 8) {
+                            if needsCohereSpeech {
+                                modelStatusRow(
+                                    name: "Cohere Nano",
+                                    status: setupCoordinator.cohereStatus()
+                                )
                             }
-                            Button("Cancel", role: .destructive) {
-                                localModels.cancelDownload()
+                            if needsLocalCleanup {
+                                modelStatusRow(
+                                    name: "Clear Local",
+                                    status: setupCoordinator.localCleanupStatus()
+                                )
                             }
+                        }
+                        .padding(.top, 4)
 
-                        case .preparing, .warmingNeuralEngine:
-                            HStack(spacing: 8) {
-                                ProgressView()
-                                    .controlSize(.small)
-                                Text("Preparing speech model…")
+                        if setupCoordinator.isDownloadingAny {
+                            Button("Cancel Download", role: .destructive) {
+                                setupCoordinator.cancelAllDownloads()
                             }
-
-                        case .failed(let message):
-                            Text(message)
-                                .foregroundStyle(AppTheme.danger)
-                            Button("Retry") {
-                                localModels.startDownload()
+                        } else if pendingModelCount > 0 {
+                            Button {
+                                setupCoordinator.startDownloads(
+                                    needsCohere: pendingCohere,
+                                    needsLocalCleanup: pendingLocalCleanup
+                                )
+                            } label: {
+                                PlainPrimaryButtonLabel(
+                                    title: LocalizedStringKey(
+                                        pendingModelCount == 2
+                                            ? "Download Both · \(pendingDownloadSizeLabel)"
+                                            : "Download · \(pendingDownloadSizeLabel)"
+                                    )
+                                )
                             }
+                            .buttonStyle(PlainActionButtonStyle())
+                            .padding(.top, 4)
 
-                        case .ready:
-                            EmptyView()
+                            if let altTitle = secondaryAlternativeTitle {
+                                Button(altTitle) {
+                                    if viewModel.config.provider == .localCleanup
+                                        && viewModel.hardwareProfile.supportsApplePrivateCloud {
+                                        showStartWithoutDownloadsAlert = true
+                                    } else {
+                                        viewModel.selectTranscriptionEngine(.appleSpeech)
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -86,22 +226,50 @@ struct OnboardingSheetView: View {
                 Button("Open iOS Settings") { openAppSettings() }
             }
 
-            if viewModel.isAppleCleanupSupported {
+            if showsNonLocalCleanupStep {
                 PlainDivider(leading: 36)
                 SetupStep(title: "Text Cleanup", complete: viewModel.isCleanupReady) {
                     Text(cleanupStepSubtitle)
-                    Button("Review Cleanup") { onOpenSettings() }
+                    Button("Review Settings") { onOpenSettings() }
                 }
+            }
+
+            if let summary = onboardingSummaryFooter {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(summary)
+                        .font(.footnote)
+                        .foregroundStyle(AppTheme.textFaint)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Button("Review Settings") { onOpenSettings() }
+                        .buttonStyle(SetupLinkStyle())
+                }
+                .padding(.leading, 36)
+                .padding(.top, 4)
             }
 
             VStack(spacing: 12) {
                 Button(action: onOpenScratchpad) {
-                    PlainPrimaryButtonLabel(title: viewModel.scratchpadActionTitle, icon: "keyboard")
+                    HStack(spacing: 8) {
+                        Image(systemName: "keyboard")
+                            .font(.subheadline.weight(.semibold))
+                        Text(viewModel.scratchpadActionTitle)
+                            .font(.subheadline.weight(.semibold))
+                            .multilineTextAlignment(.center)
+                    }
+                    .foregroundStyle(isReadyForScratchpad ? AppTheme.textContrast : AppTheme.textBase)
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 12)
+                    .frame(maxWidth: .infinity, minHeight: 46)
+                    .background(
+                        isReadyForScratchpad ? AppTheme.accent : AppTheme.layer01,
+                        in: RoundedRectangle(cornerRadius: AppTheme.controlRadius, style: .continuous)
+                    )
                 }
                 .buttonStyle(PlainActionButtonStyle())
+
                 Text(
                     needsKeyboardOptimization
-                        ? "Open Scratchpad and switch to Clear Dictation to finish one-time ~20s model setup."
+                        ? "Switch to Clear Dictation in Scratchpad for one-time setup (about \(optimizationSecondsEstimate) seconds)."
                         : "Hold Dictate while speaking or tap once for hands-free."
                 )
                     .font(.footnote)
@@ -114,6 +282,95 @@ struct OnboardingSheetView: View {
             viewModel.refreshLiveState()
             localModels.refreshStatus()
             localCleanup.refreshStatus()
+        }
+        .alert("Start Without Downloads", isPresented: $showStartWithoutDownloadsAlert) {
+            Button("Use Apple Private Cloud") {
+                setupCoordinator.cancelAllDownloads()
+                viewModel.startWithoutDownloadsUsingAppleCloud()
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("Use Apple Speech and Apple Private Cloud now. Only text goes to Apple for cleanup. You can change models in Settings.")
+        }
+    }
+
+    @ViewBuilder
+    private func modelStatusRow(name: String, status: ModelSetupCoordinator.ModelRowStatus) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            if dynamicTypeSize.isAccessibilitySize {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(name)
+                        .font(.subheadline)
+                        .foregroundStyle(AppTheme.textBase)
+                    modelStatusTrailingLabel(status)
+                }
+            } else {
+                HStack(spacing: 8) {
+                    Text(name)
+                        .font(.subheadline)
+                        .foregroundStyle(AppTheme.textBase)
+                    Spacer(minLength: 8)
+                    modelStatusTrailingLabel(status)
+                }
+            }
+
+            if case .downloading(let received, let total) = status, total > 0 {
+                ProgressView(value: min(1.0, Double(received) / Double(total)))
+                    .tint(AppTheme.accent)
+            }
+
+            if case .failed(let message) = status {
+                Text(message)
+                    .font(.footnote)
+                    .foregroundStyle(AppTheme.danger)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func modelStatusTrailingLabel(_ status: ModelSetupCoordinator.ModelRowStatus) -> some View {
+        switch status {
+        case .installed:
+            Text("Downloaded")
+                .font(.footnote)
+                .foregroundStyle(AppTheme.textMuted)
+        case .downloading(let received, let total):
+            let got = ByteCountFormatter.string(fromByteCount: received, countStyle: .file)
+            let exp = ByteCountFormatter.string(fromByteCount: total, countStyle: .file)
+            Text("\(got) of \(exp)")
+                .font(.footnote)
+                .monospacedDigit()
+                .foregroundStyle(AppTheme.textMuted)
+        case .preparing:
+            HStack(spacing: 6) {
+                ProgressView()
+                    .controlSize(.mini)
+                Text("Preparing…")
+                    .font(.footnote)
+                    .foregroundStyle(AppTheme.textMuted)
+            }
+        case .warming:
+            HStack(spacing: 6) {
+                ProgressView()
+                    .controlSize(.mini)
+                Text("Verifying…")
+                    .font(.footnote)
+                    .foregroundStyle(AppTheme.textMuted)
+            }
+        case .queued:
+            Text("Queued")
+                .font(.footnote)
+                .foregroundStyle(AppTheme.textFaint)
+        case .notInstalled(let bytes):
+            Text(ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file))
+                .font(.footnote)
+                .monospacedDigit()
+                .foregroundStyle(AppTheme.textMuted)
+        case .failed:
+            Text("Failed")
+                .font(.footnote)
+                .foregroundStyle(AppTheme.danger)
         }
     }
 
@@ -129,19 +386,19 @@ struct OnboardingSheetView: View {
     }
 
     private var cleanupStepSubtitle: String {
-        if viewModel.config.provider == .localCleanup {
-            return "Download Clear Local in Settings for offline English cleanup, or switch providers."
-        }
         if viewModel.config.provider == .chatGPT {
             return "Connect your ChatGPT plan in Settings, or choose another provider."
         }
         if viewModel.config.provider.requiresOpenAIAPIKey {
-            return "Add your OpenAI API key in Settings, or switch to Apple cleanup."
+            return "Add your OpenAI API key in Settings, or choose another provider."
         }
         if viewModel.config.provider.isGemini {
-            return "Add your Gemini API key in Settings, or switch to Apple cleanup."
+            return "Add your Gemini API key in Settings, or choose another provider."
         }
-        return "\(viewModel.config.provider.displayName) is unavailable. You can still dictate without cleanup."
+        if viewModel.appleAvailability == .appleIntelligenceNotEnabled {
+            return "Turn on Apple Intelligence in iOS Settings, or switch cleanup providers."
+        }
+        return "\(viewModel.config.provider.displayName) isn't ready yet. You can still dictate without cleanup or pick another provider in Settings."
     }
 
     private func openAppSettings() {

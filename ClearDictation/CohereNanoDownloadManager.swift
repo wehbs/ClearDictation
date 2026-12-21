@@ -58,6 +58,7 @@ final class CohereNanoDownloadManager {
     @ObservationIgnored private let backgroundTaskLock = OSAllocatedUnfairLock<UIBackgroundTaskIdentifier>(initialState: .invalid)
     @ObservationIgnored private let sharedDefaults: UserDefaults =
         UserDefaults(suiteName: ClearDictationConstants.appGroupID) ?? .standard
+    @ObservationIgnored var onDownloadCompleted: ((Bool) -> Void)?
 
     init() {
         isKeyboardRuntimeWarmed = CohereNanoModelStore.isKeyboardWarmupRecorded()
@@ -271,6 +272,7 @@ final class CohereNanoDownloadManager {
         hasResolvedStatus = true
         refreshKeyboardWarmupStatus()
         state = .ready(bytesOnDisk: bytes, aneWarmed: isVerified)
+        onDownloadCompleted?(true)
     }
 
     func startDownload() {
@@ -376,6 +378,7 @@ final class CohereNanoDownloadManager {
                     self.downloadTask = nil
                     self.endBackgroundWork()
                     self.state = .failed(message)
+                    self.onDownloadCompleted?(false)
                 }
             }
         }
@@ -393,6 +396,7 @@ final class CohereNanoDownloadManager {
         endBackgroundWork()
         hasPartialDownload = false
         state = .notInstalled
+        onDownloadCompleted?(false)
 
         pendingCleanupTask = Task.detached(priority: .utility) { [weak self] in
             await previousCleanup?.value
@@ -449,6 +453,7 @@ final class CohereNanoDownloadManager {
         keyboardLoadDiagnostic = nil
         hasPartialDownload = false
         state = .notInstalled
+        onDownloadCompleted?(false)
         CompanionPronunciationWarmup.shared.reset()
 
         pendingCleanupTask = Task.detached(priority: .utility) { [weak self] in

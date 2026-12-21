@@ -22,16 +22,28 @@ public final class DictationSettingsStore: @unchecked Sendable {
 
     public init(
         suiteName: String? = ClearDictationConstants.appGroupID,
-        isCohereNanoEligible: Bool = CohereNanoModelStore.isKeyboardEligible()
+        hardwareProfile: DeviceHardwareProfile = .current()
     ) {
         if let suiteName, let suiteDefaults = UserDefaults(suiteName: suiteName) {
             self.defaults = suiteDefaults
         } else {
             self.defaults = .standard
         }
-        self.defaultConfig = DictationConfig(
-            transcriptionEngine: isCohereNanoEligible ? .cohereNano : .appleSpeech
+        self.defaultConfig = hardwareProfile.recommendedFreshInstallConfig()
+    }
+
+    public convenience init(
+        suiteName: String? = ClearDictationConstants.appGroupID,
+        isCohereNanoEligible: Bool
+    ) {
+        let profile = DeviceHardwareProfile(
+            physicalMemory: isCohereNanoEligible ? 8_000_000_000 : 6_000_000_000,
+            supportsApple9NeuralEngine: isCohereNanoEligible,
+            isAppleIntelligenceHardwareEligible: isCohereNanoEligible,
+            freeDiskSpaceBytes: nil,
+            preferredLanguages: ["en-US"]
         )
+        self.init(suiteName: suiteName, hardwareProfile: profile)
     }
 
     public func loadConfig() -> DictationConfig {
