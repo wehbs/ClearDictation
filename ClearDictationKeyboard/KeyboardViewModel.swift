@@ -338,7 +338,7 @@ final class KeyboardViewModel {
 
     private func providerReady(_ provider: CleanupProvider) -> Bool {
         let message: String
-        if !DeviceHardwareProfile.current().isCleanupProviderSupported(provider) {
+        if !hardwareProfile.isCleanupProviderSupported(provider) {
             message = "Choose a cloud cleanup provider in Clear Dictation Settings"
         } else if provider == .chatGPT, openAICleaner == nil, let issue = ChatGPTSessionStore.shared.status.issue {
             message = issue.message
@@ -447,6 +447,7 @@ final class KeyboardViewModel {
     }
 
     private let settingsStore: DictationSettingsStore
+    let hardwareProfile: DeviceHardwareProfile
     private let pipeline: DictationPipeline
     private let webCapture: any KeyboardAudioCapturing
     private let localTranscriber: (@Sendable (URL, DictationConfig) async throws -> String)?
@@ -733,6 +734,7 @@ final class KeyboardViewModel {
 
     init(
         settingsStore: DictationSettingsStore = .shared,
+        hardwareProfile: DeviceHardwareProfile = .currentHardwareOnly(),
         pipeline: DictationPipeline = DictationPipeline(),
         webCapture: any KeyboardAudioCapturing = KeyboardWebCapture.shared,
         localTranscriber: (@Sendable (URL, DictationConfig) async throws -> String)? = nil,
@@ -761,6 +763,7 @@ final class KeyboardViewModel {
         sharedCacheOwnership: SharedCacheOwnership? = nil
     ) {
         self.settingsStore = settingsStore
+        self.hardwareProfile = hardwareProfile
         self.pipeline = pipeline
         self.webCapture = webCapture
         self.localTranscriber = localTranscriber

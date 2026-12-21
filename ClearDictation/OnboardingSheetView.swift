@@ -116,13 +116,13 @@ struct OnboardingSheetView: View {
 
     private var secondaryAlternativeTitle: String? {
         if viewModel.config.provider == .applePrivateCloud && pendingCohere {
-            return "Use Apple Speech Instead…"
+            return "Use Apple Speech Instead"
         }
         if viewModel.config.provider == .localCleanup && viewModel.hardwareProfile.supportsApplePrivateCloud {
             return "Use Apple Private Cloud…"
         }
         if pendingCohere {
-            return "Use Apple Speech Instead…"
+            return "Use Apple Speech Instead"
         }
         return nil
     }
@@ -189,6 +189,7 @@ struct OnboardingSheetView: View {
                             }
                         } else if pendingModelCount > 0 {
                             Button {
+                                viewModel.persistInitialConfigIfUnset()
                                 setupCoordinator.startDownloads(
                                     needsCohere: pendingCohere,
                                     needsLocalCleanup: pendingLocalCleanup
@@ -283,14 +284,25 @@ struct OnboardingSheetView: View {
             localModels.refreshStatus()
             localCleanup.refreshStatus()
         }
-        .alert("Start Without Downloads", isPresented: $showStartWithoutDownloadsAlert) {
+        .onChange(of: localCleanup.isInstalled) { _, _ in
+            viewModel.refreshLiveState()
+        }
+        .alert(
+            pendingCohere ? "Start Without Downloads" : "Use Apple Private Cloud",
+            isPresented: $showStartWithoutDownloadsAlert
+        ) {
             Button("Use Apple Private Cloud") {
+                let switchSpeechToApple = pendingCohere
                 setupCoordinator.cancelAllDownloads()
-                viewModel.startWithoutDownloadsUsingAppleCloud()
+                viewModel.startWithoutDownloadsUsingAppleCloud(switchSpeechToApple: switchSpeechToApple)
             }
             Button("Cancel", role: .cancel) {}
         } message: {
-            Text("Use Apple Speech and Apple Private Cloud now. Only text goes to Apple for cleanup. You can change models in Settings.")
+            Text(
+                pendingCohere
+                    ? "Use Apple Speech and Apple Private Cloud now. Only text goes to Apple for cleanup. You can change models in Settings."
+                    : "Use Apple Private Cloud for cleanup now instead of downloading Clear Local. Only text goes to Apple for cleanup. You can change models in Settings."
+            )
         }
     }
 
@@ -316,7 +328,7 @@ struct OnboardingSheetView: View {
 
             if case .downloading(let received, let total) = status, total > 0 {
                 ProgressView(value: min(1.0, Double(received) / Double(total)))
-                    .tint(AppTheme.accent)
+                    .tint(nil)
             }
 
             if case .failed(let message) = status {

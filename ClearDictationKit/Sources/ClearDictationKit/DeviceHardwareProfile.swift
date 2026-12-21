@@ -104,7 +104,7 @@ public struct DeviceHardwareProfile: Equatable, Sendable {
         )
     }
 
-    public static func detectedPhysicalMemory() -> UInt64 {
+    private static let cachedPhysicalMemory: UInt64 = {
         #if targetEnvironment(simulator)
         if let modelID = ProcessInfo.processInfo.environment["SIMULATOR_MODEL_IDENTIFIER"],
            let spec = simulatedHardwareSpec(for: modelID) {
@@ -112,9 +112,9 @@ public struct DeviceHardwareProfile: Equatable, Sendable {
         }
         #endif
         return ProcessInfo.processInfo.physicalMemory
-    }
+    }()
 
-    public static func detectedSupportsApple9NeuralEngine() -> Bool {
+    private static let cachedSupportsApple9NeuralEngine: Bool = {
         #if targetEnvironment(simulator)
         if let modelID = ProcessInfo.processInfo.environment["SIMULATOR_MODEL_IDENTIFIER"],
            let spec = simulatedHardwareSpec(for: modelID) {
@@ -127,13 +127,13 @@ public struct DeviceHardwareProfile: Equatable, Sendable {
             return device.supportsFamily(.apple9)
         }
         #endif
-        return ProcessInfo.processInfo.physicalMemory >= minimum8GBClassMemory
+        return cachedPhysicalMemory >= minimum8GBClassMemory
         #else
-        return ProcessInfo.processInfo.physicalMemory >= minimum8GBClassMemory
+        return cachedPhysicalMemory >= minimum8GBClassMemory
         #endif
-    }
+    }()
 
-    public static func detectedAppleIntelligenceHardwareEligible() -> Bool {
+    private static let cachedAppleIntelligenceHardwareEligible: Bool = {
         #if targetEnvironment(simulator)
         if let modelID = ProcessInfo.processInfo.environment["SIMULATOR_MODEL_IDENTIFIER"],
            let spec = simulatedHardwareSpec(for: modelID) {
@@ -141,17 +141,45 @@ public struct DeviceHardwareProfile: Equatable, Sendable {
         }
         return true
         #else
-        guard detectedPhysicalMemory() >= minimum8GBClassMemory,
-              detectedSupportsApple9NeuralEngine() else {
+        guard cachedPhysicalMemory >= minimum8GBClassMemory,
+              cachedSupportsApple9NeuralEngine else {
             return false
         }
-        let pccStatus = ApplePrivateCloudCleaner.availability()
-        let onDeviceStatus = AppleOnDeviceCleaner.availability()
-        if pccStatus == .deviceNotEligible || onDeviceStatus == .deviceNotEligible {
+        if ApplePrivateCloudCleaner.isHardwareIneligible()
+            || AppleOnDeviceCleaner.availability() == .deviceNotEligible {
             return false
         }
         return true
         #endif
+    }()
+
+    /// Fast, zero-I/O, zero-XPC check for on-device Neural Engine model eligibility (8 GB+ & Apple9+).
+    public static var isCurrentDeviceOnDeviceModelEligible: Bool {
+        cachedPhysicalMemory >= minimum8GBClassMemory && cachedSupportsApple9NeuralEngine
+    }
+
+    public static func detectedPhysicalMemory() -> UInt64 {
+        cachedPhysicalMemory
+    }
+
+    public static func detectedSupportsApple9NeuralEngine() -> Bool {
+        cachedSupportsApple9NeuralEngine
+    }
+
+    public static func detectedAppleIntelligenceHardwareEligible() -> Bool {
+        cachedAppleIntelligenceHardwareEligible
+    }
+
+    /// Cached hardware-only snapshot without touching disk space or locale (safe for hot paths
+    /// and keyboard UI evaluation).
+    public static func currentHardwareOnly() -> DeviceHardwareProfile {
+        DeviceHardwareProfile(
+            physicalMemory: cachedPhysicalMemory,
+            supportsApple9NeuralEngine: cachedSupportsApple9NeuralEngine,
+            isAppleIntelligenceHardwareEligible: cachedAppleIntelligenceHardwareEligible,
+            freeDiskSpaceBytes: nil,
+            preferredLanguages: []
+        )
     }
 
     public static func current(
@@ -159,9 +187,9 @@ public struct DeviceHardwareProfile: Equatable, Sendable {
         preferredLanguages: [String] = Locale.preferredLanguages
     ) -> DeviceHardwareProfile {
         DeviceHardwareProfile(
-            physicalMemory: detectedPhysicalMemory(),
-            supportsApple9NeuralEngine: detectedSupportsApple9NeuralEngine(),
-            isAppleIntelligenceHardwareEligible: detectedAppleIntelligenceHardwareEligible(),
+            physicalMemory: cachedPhysicalMemory,
+            supportsApple9NeuralEngine: cachedSupportsApple9NeuralEngine,
+            isAppleIntelligenceHardwareEligible: cachedAppleIntelligenceHardwareEligible,
             freeDiskSpaceBytes: freeDiskSpaceBytes,
             preferredLanguages: preferredLanguages
         )
@@ -291,21 +319,33 @@ public struct DeviceHardwareProfile: Equatable, Sendable {
     }
 
     /// Computes the optimal fresh-install `DictationConfig` for this device, factoring in RAM/ANE
-    /// eligibility, primary system language, Apple Intelligence eligibility, and available storage.
-    public func recommendedFreshInstallConfig() -> DictationConfig {
+    /// eligibility, primary system language, Apple Intelligence eligibility, available storage,
+    /// and whether local models are already installed on disk (so already-installed models are
+    /// never downgraded if free space drops after download).
+    public func recommendedFreshInstallConfig(
+        isCohereNanoInstalled: Bool = false,
+        isClearLocalInstalled: Bool = false
+    ) -> DictationConfig {
         let language = defaultLanguage
-        let speechEngine: TranscriptionEngine = (supportsCohereNano && hasDiskSpaceForCohereNano)
+        let speechEngine: TranscriptionEngine = (supportsCohereNano && (isCohereNanoInstalled || hasDiskSpaceForCohereNano))
             ? .cohereNano
             : .appleSpeech
+
+        func hasDiskForClearLocal() -> Bool {
+            if isClearLocalInstalled {
+                return true
+            }
+            if speechEngine == .cohereNano && !isCohereNanoInstalled {
+                return hasDiskSpaceForBothLocalModels
+            }
+            return hasDiskSpaceForClearLocal
+        }
 
         let cleanupProvider: CleanupProvider
         switch language {
         case .english:
             if supportsClearLocal {
-                let enoughDisk = (speechEngine == .cohereNano)
-                    ? hasDiskSpaceForBothLocalModels
-                    : hasDiskSpaceForClearLocal
-                if enoughDisk {
+                if hasDiskForClearLocal() {
                     cleanupProvider = .localCleanup
                 } else if isAppleIntelligenceHardwareEligible {
                     cleanupProvider = .applePrivateCloud
@@ -323,10 +363,7 @@ public struct DeviceHardwareProfile: Equatable, Sendable {
             if isAppleIntelligenceHardwareEligible {
                 cleanupProvider = .applePrivateCloud
             } else if supportsClearLocal {
-                let enoughDisk = (speechEngine == .cohereNano)
-                    ? hasDiskSpaceForBothLocalModels
-                    : hasDiskSpaceForClearLocal
-                cleanupProvider = enoughDisk ? .localCleanup : .off
+                cleanupProvider = hasDiskForClearLocal() ? .localCleanup : .off
             } else {
                 cleanupProvider = .off
             }

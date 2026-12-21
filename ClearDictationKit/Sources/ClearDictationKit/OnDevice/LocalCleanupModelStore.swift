@@ -477,7 +477,7 @@ public enum LocalCleanupModelStore {
     }
 
     public static func isKeyboardEligible() -> Bool {
-        DeviceHardwareProfile.current().supportsClearLocal
+        DeviceHardwareProfile.isCurrentDeviceOnDeviceModelEligible
     }
 
     public static func isKeyboardEligible(

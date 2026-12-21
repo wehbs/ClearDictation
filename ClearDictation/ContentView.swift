@@ -35,6 +35,7 @@ struct ContentView: View {
         .sheet(
             item: $viewModel.activeRootSheet,
             onDismiss: {
+                viewModel.refreshLiveState()
                 viewModel.presentQueuedRootSheetIfNeeded()
                 if openScratchpadAfterSetup {
                     openScratchpadAfterSetup = false

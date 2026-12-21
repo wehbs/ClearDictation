@@ -584,6 +584,20 @@ public enum ApplePrivateCloudCleaner {
         return .requiresIOS27
     }
 
+    /// Returns `true` when this device's hardware is permanently ineligible for Private Cloud Compute,
+    /// without querying `quotaUsage` or logging.
+    static func isHardwareIneligible() -> Bool {
+        #if canImport(FoundationModels)
+        if #available(iOS 27.0, macOS 27.0, *) {
+            if case .unavailable(.deviceNotEligible) = PrivateCloudComputeLanguageModel().availability {
+                return true
+            }
+            return false
+        }
+        #endif
+        return false
+    }
+
     /// Returns `true` when Apple Intelligence is explicitly turned off in iOS Settings.
     public static func isAppleIntelligenceDisabled() -> Bool {
         #if canImport(FoundationModels)

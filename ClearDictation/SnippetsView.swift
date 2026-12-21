@@ -78,7 +78,7 @@ struct SnippetsView: View {
                         .font(.footnote)
                         .foregroundStyle(AppTheme.textFaint)
                 } else if !viewModel.isAppleCleanupSupported {
-                    Text("Snippets require Apple Intelligence.")
+                    Text("Choose a supported cleanup provider in Settings to use snippets.")
                         .font(.footnote)
                         .foregroundStyle(AppTheme.textFaint)
                 }

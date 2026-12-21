@@ -292,7 +292,7 @@ public enum CohereNanoModelStore {
     }
 
     public static func isKeyboardEligible() -> Bool {
-        DeviceHardwareProfile.current().supportsCohereNano
+        DeviceHardwareProfile.isCurrentDeviceOnDeviceModelEligible
     }
 
     public static func isKeyboardEligible(

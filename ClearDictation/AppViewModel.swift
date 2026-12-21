@@ -553,16 +553,30 @@ final class AppViewModel {
         announce("Language: \(language.displayName)")
     }
 
-    /// Switches immediately to built-in Apple Speech + Apple Private Cloud so users on 8 GB+
-    /// hardware can start dictating without waiting for model downloads.
-    func startWithoutDownloadsUsingAppleCloud() {
+    /// Locks in the resolved fresh-install defaults in shared App Group storage if no config has
+    /// been saved yet (so starting a model download keeps companion app and keyboard aligned even
+    /// if free storage drops afterward).
+    func persistInitialConfigIfUnset() {
+        _ = settingsStore.persistConfigIfUnset(config)
+    }
+
+    /// Switches immediately to Apple Private Cloud (and optionally built-in Apple Speech when
+    /// Cohere Nano is not yet installed) so users on 8 GB+ hardware can start dictating without
+    /// waiting for pending model downloads.
+    func startWithoutDownloadsUsingAppleCloud(switchSpeechToApple: Bool = true) {
         syncCleanupFromDiskIfUnedited()
-        config.transcriptionEngine = .appleSpeech
+        if switchSpeechToApple {
+            config.transcriptionEngine = .appleSpeech
+        }
         config.provider = .applePrivateCloud
         saveConfig(explicitlyChangedCleanup: true)
         pccAvailability = pccAvailabilityProvider()
         triggerLightHaptic()
-        announce("Using Apple Speech and Apple Private Cloud")
+        announce(
+            switchSpeechToApple
+                ? "Using Apple Speech and Apple Private Cloud"
+                : "Using Apple Private Cloud"
+        )
     }
 
     /// Switches to the hardware-recommended defaults (e.g. when a restored config selected an

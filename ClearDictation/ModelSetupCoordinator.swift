@@ -2,6 +2,31 @@ import ClearDictationKit
 import Foundation
 import Observation
 
+@MainActor
+protocol CohereDownloadControlling: AnyObject {
+    var state: CohereNanoDownloadManager.State { get }
+    var isInstalled: Bool { get }
+    var isBusy: Bool { get }
+    var isKeyboardHardwareEligible: Bool { get }
+    var onDownloadCompleted: ((Bool) -> Void)? { get set }
+    func startDownload()
+    func cancelDownload()
+}
+
+@MainActor
+protocol LocalCleanupDownloadControlling: AnyObject {
+    var state: LocalCleanupDownloadManager.State { get }
+    var isInstalled: Bool { get }
+    var isBusy: Bool { get }
+    var isKeyboardHardwareEligible: Bool { get }
+    var isDownloadConfigured: Bool { get }
+    func startDownload()
+    func cancelDownload()
+}
+
+extension CohereNanoDownloadManager: CohereDownloadControlling {}
+extension LocalCleanupDownloadManager: LocalCleanupDownloadControlling {}
+
 /// Coordinates sequential on-device downloads (`Cohere Nano` first, then `Clear Local`) across
 /// Onboarding, Home, and Settings so one tap starts both downloads without overlapping peak RAM
 /// or storage decompression, and preserves Cohere Nano if Clear Local fails.
@@ -35,12 +60,12 @@ final class ModelSetupCoordinator {
 
     private(set) var isLocalCleanupQueuedAfterCohere = false
 
-    private let cohere: CohereNanoDownloadManager
-    private let localCleanup: LocalCleanupDownloadManager
+    private let cohere: any CohereDownloadControlling
+    private let localCleanup: any LocalCleanupDownloadControlling
 
     init(
-        cohere: CohereNanoDownloadManager = .shared,
-        localCleanup: LocalCleanupDownloadManager = .shared
+        cohere: any CohereDownloadControlling = CohereNanoDownloadManager.shared,
+        localCleanup: any LocalCleanupDownloadControlling = LocalCleanupDownloadManager.shared
     ) {
         self.cohere = cohere
         self.localCleanup = localCleanup

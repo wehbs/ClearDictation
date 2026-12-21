@@ -250,7 +250,7 @@ struct SettingsPage: View {
                     settingsToggle("Clean Up Offline on iPhone", isOn: $viewModel.config.fallbackToAppleOnDeviceCleanup)
 
                     if viewModel.config.fallbackToAppleOnDeviceCleanup && !localCleanup.isInstalled {
-                        if localCleanup.isKeyboardHardwareEligible && viewModel.currentLanguage == .english {
+                        if localCleanup.isKeyboardHardwareEligible && viewModel.currentLanguage != .spanish {
                             PlainDivider()
                             localCleanupRow
                         } else if !viewModel.appleAvailability.isAvailable {
@@ -640,6 +640,7 @@ struct SettingsPage: View {
                         .buttonStyle(PlainActionButtonStyle())
                     }
                     Button {
+                        viewModel.persistInitialConfigIfUnset()
                         localModels.startDownload()
                     } label: {
                         Text("Download")
@@ -944,6 +945,7 @@ struct SettingsPage: View {
                         .buttonStyle(PlainActionButtonStyle())
                     }
                     Button {
+                        viewModel.persistInitialConfigIfUnset()
                         localCleanup.startDownload()
                     } label: {
                         Text(localCleanup.hasInstalledFiles ? "Retry" : "Download")

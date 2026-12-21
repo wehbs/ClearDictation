@@ -61,6 +61,9 @@ struct HomeView: View {
             localModels.refreshStatus()
             localCleanup.refreshStatus()
         }
+        .onChange(of: localCleanup.isInstalled) { _, _ in
+            viewModel.refreshLiveState()
+        }
         .alert("English Cleanup Only", isPresented: $showSpanishLocalCleanupAlert) {
             Button("Review Settings") {
                 viewModel.show(.settings)
@@ -136,6 +139,7 @@ struct HomeView: View {
                 title: title,
                 subtitle: subtitle
             ) {
+                viewModel.persistInitialConfigIfUnset()
                 setupCoordinator.startDownloads(
                     needsCohere: needsCohereDownload,
                     needsLocalCleanup: needsLocalCleanupDownload
@@ -389,7 +393,7 @@ private struct HomeModelProgressCard: View {
             }
             if case .downloading(let received, let total) = status, total > 0 {
                 ProgressView(value: min(1.0, Double(received) / Double(total)))
-                    .tint(AppTheme.accent)
+                    .tint(nil)
             }
             if case .failed(let message) = status {
                 Text(message)

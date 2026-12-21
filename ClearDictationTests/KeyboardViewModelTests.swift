@@ -2464,6 +2464,34 @@ struct KeyboardViewModelTests {
         vm.undoLastDictation()
         #expect(proxy.documentContextBeforeInput == "")
     }
+
+    @Test("KeyboardViewModel uses injected hardwareProfile to block unsupported cleanup enable on < 8 GB devices")
+    func keyboardViewModelBlocksUnsupportedCleanupOnLowMemoryHardware() {
+        let lowProfile = DeviceHardwareProfile(
+            physicalMemory: 6_000_000_000,
+            supportsApple9NeuralEngine: false,
+            isAppleIntelligenceHardwareEligible: false,
+            freeDiskSpaceBytes: 20_000_000_000,
+            preferredLanguages: ["en-US"]
+        )
+        let suite = "test.cleardictation.kb.low.\(UUID().uuidString)"
+        let store = DictationSettingsStore(suiteName: suite, hardwareProfile: lowProfile)
+        defer { UserDefaults.standard.removePersistentDomain(forName: suite) }
+
+        let vm = KeyboardViewModel(
+            settingsStore: store,
+            hardwareProfile: lowProfile,
+            webCapture: MockAudioCapture()
+        )
+        vm.handleLoad(hostView: UIView(), hasFullAccess: true)
+        vm.setCleanupEnabled(true)
+        #expect(vm.config.provider == .off)
+        if case .error(let msg) = vm.state {
+            #expect(msg.contains("cloud cleanup provider"))
+        } else {
+            Issue.record("Expected unsupported-provider warning on < 8 GB hardware")
+        }
+    }
 }
 
 @Suite("AppViewModel")
@@ -2610,6 +2638,13 @@ struct AppViewModelCompatibilityTests {
         #expect(enVM.config.provider == .applePrivateCloud)
         #expect(enVM.isCleanupReady == true)
 
+        // Keeping already-installed Cohere Nano switches only cleanup to Apple Private Cloud.
+        enVM.selectTranscriptionEngine(.cohereNano)
+        enVM.selectProvider(.localCleanup)
+        enVM.startWithoutDownloadsUsingAppleCloud(switchSpeechToApple: false)
+        #expect(enVM.config.transcriptionEngine == .cohereNano)
+        #expect(enVM.config.provider == .applePrivateCloud)
+
         // 3. 8 GB+ Spanish fresh install: Cohere Nano + Apple Private Cloud + Spanish language.
         let esSuite = "test.cleardictation.appvm.es8.\(UUID().uuidString)"
         let esProfile = DeviceHardwareProfile(
@@ -2633,6 +2668,109 @@ struct AppViewModelCompatibilityTests {
         #expect(esVM.config.provider == .applePrivateCloud)
         #expect(esVM.currentLanguage == .spanish)
         #expect(esVM.recommendedCleanupProvider == .applePrivateCloud)
+    }
+
+    @Test("ModelSetupCoordinator chains Cohere Nano then Clear Local, clears queue on failure/cancel, and computes pending bytes")
+    func modelSetupCoordinatorSequentialChaining() {
+        @MainActor
+        final class FakeCohere: CohereDownloadControlling {
+            var state: CohereNanoDownloadManager.State = .notInstalled
+            var isInstalled: Bool { if case .ready = state { return true }; return false }
+            var isBusy: Bool {
+                switch state {
+                case .downloading, .preparing, .warmingNeuralEngine: true
+                default: false
+                }
+            }
+            var isKeyboardHardwareEligible = true
+            var onDownloadCompleted: ((Bool) -> Void)?
+            var startCalls = 0
+            var cancelCalls = 0
+
+            func startDownload() {
+                startCalls += 1
+                state = .downloading(received: 0, total: CohereNanoModelStore.release.bytes)
+            }
+            func cancelDownload() {
+                cancelCalls += 1
+                state = .notInstalled
+                onDownloadCompleted?(false)
+            }
+            func finish(succeeded: Bool) {
+                if succeeded {
+                    state = .ready(bytesOnDisk: CohereNanoModelStore.release.bytes, aneWarmed: true)
+                } else {
+                    state = .failed("Network lost")
+                }
+                onDownloadCompleted?(succeeded)
+            }
+        }
+
+        @MainActor
+        final class FakeLocalCleanup: LocalCleanupDownloadControlling {
+            var state: LocalCleanupDownloadManager.State = .notInstalled
+            var isInstalled: Bool { if case .ready(_, let warmed) = state { return warmed }; return false }
+            var isBusy: Bool {
+                switch state {
+                case .downloading, .preparing, .warmingNeuralEngine: true
+                default: false
+                }
+            }
+            var isKeyboardHardwareEligible = true
+            var isDownloadConfigured = true
+            var startCalls = 0
+            var cancelCalls = 0
+
+            func startDownload() {
+                startCalls += 1
+                state = .downloading(received: 0, total: LocalCleanupModelStore.release.bytes)
+            }
+            func cancelDownload() {
+                cancelCalls += 1
+                state = .notInstalled
+            }
+        }
+
+        let cohere = FakeCohere()
+        let local = FakeLocalCleanup()
+        let coordinator = ModelSetupCoordinator(cohere: cohere, localCleanup: local)
+
+        // Pending bytes include both when neither is installed.
+        #expect(
+            coordinator.pendingBytes(needsCohere: true, needsLocalCleanup: true)
+                == CohereNanoModelStore.release.bytes + LocalCleanupModelStore.release.bytes
+        )
+
+        // Starting both starts Cohere first and queues Clear Local.
+        coordinator.startDownloads(needsCohere: true, needsLocalCleanup: true)
+        #expect(cohere.startCalls == 1)
+        #expect(local.startCalls == 0)
+        #expect(coordinator.isLocalCleanupQueuedAfterCohere == true)
+        #expect(coordinator.localCleanupStatus() == .queued)
+        #expect(coordinator.isDownloadingAny == true)
+
+        // Cohere failure clears the queue and does NOT start Clear Local.
+        cohere.finish(succeeded: false)
+        #expect(coordinator.isLocalCleanupQueuedAfterCohere == false)
+        #expect(local.startCalls == 0)
+        #expect(coordinator.isDownloadingAny == false)
+
+        // Retrying both and completing Cohere chains Clear Local automatically.
+        coordinator.startDownloads(needsCohere: true, needsLocalCleanup: true)
+        #expect(cohere.startCalls == 2)
+        #expect(coordinator.isLocalCleanupQueuedAfterCohere == true)
+        cohere.finish(succeeded: true)
+        #expect(coordinator.isLocalCleanupQueuedAfterCohere == false)
+        #expect(local.startCalls == 1)
+        #expect(coordinator.cohereStatus() == .installed)
+        #expect(coordinator.isDownloadingAny == true)
+
+        // Cancelling stops active Clear Local download cleanly while preserving installed Cohere Nano.
+        coordinator.cancelAllDownloads()
+        #expect(local.cancelCalls == 1)
+        #expect(cohere.cancelCalls == 0)
+        #expect(coordinator.cohereStatus() == .installed)
+        #expect(coordinator.isDownloadingAny == false)
     }
 
     @Test("AppViewModel creates, updates, deduplicates, and deletes individual voice snippets")

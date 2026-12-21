@@ -590,7 +590,16 @@ struct DictationSettingsStoreTests {
         #expect(cfgLowDisk.transcriptionEngine == .cohereNano)
         #expect(cfgLowDisk.provider == .applePrivateCloud)
 
-        // Very low storage (< 1.5 GB) skips both local model downloads on fresh install.
+        // Already-installed local models are never downgraded when free storage drops post-install.
+        let cfgLowDiskInstalled = lowDisk8GB.recommendedFreshInstallConfig(
+            isCohereNanoInstalled: true,
+            isClearLocalInstalled: true
+        )
+        #expect(cfgLowDiskInstalled.transcriptionEngine == .cohereNano)
+        #expect(cfgLowDiskInstalled.provider == .localCleanup)
+
+        // Very low storage (< 1.5 GB) skips both local model downloads on fresh install,
+        // unless those models are already installed on disk.
         let veryLowDisk = DeviceHardwareProfile(
             physicalMemory: 8_000_000_000,
             supportsApple9NeuralEngine: true,
@@ -601,6 +610,25 @@ struct DictationSettingsStoreTests {
         let cfgVeryLowDisk = veryLowDisk.recommendedFreshInstallConfig()
         #expect(cfgVeryLowDisk.transcriptionEngine == .appleSpeech)
         #expect(cfgVeryLowDisk.provider == .applePrivateCloud)
+        let cfgVeryLowDiskInstalled = veryLowDisk.recommendedFreshInstallConfig(
+            isCohereNanoInstalled: true,
+            isClearLocalInstalled: true
+        )
+        #expect(cfgVeryLowDiskInstalled.transcriptionEngine == .cohereNano)
+        #expect(cfgVeryLowDiskInstalled.provider == .localCleanup)
+
+        // `persistConfigIfUnset` locks in fresh defaults across processes without overwriting saved configs.
+        let persistSuite = "test.cleardictation.persistIfUnset.\(UUID().uuidString)"
+        defer { cleanupSuite(persistSuite) }
+        let freshStore = DictationSettingsStore(suiteName: persistSuite, hardwareProfile: iphone17ProEN)
+        #expect(freshStore.persistConfigIfUnset(freshStore.loadConfig()) == true)
+        let lowDiskKeyboardStore = DictationSettingsStore(suiteName: persistSuite, hardwareProfile: veryLowDisk)
+        #expect(lowDiskKeyboardStore.loadConfig().transcriptionEngine == .cohereNano)
+        #expect(lowDiskKeyboardStore.loadConfig().provider == .localCleanup)
+        var modified = lowDiskKeyboardStore.loadConfig()
+        modified.provider = .chatGPT
+        #expect(lowDiskKeyboardStore.persistConfigIfUnset(modified) == false)
+        #expect(lowDiskKeyboardStore.loadConfig().provider == .localCleanup)
 
         // 8 GB+ device without Apple Intelligence eligibility (e.g. regional restriction) still defaults English to Clear Local.
         let noAI8GB = DeviceHardwareProfile(
