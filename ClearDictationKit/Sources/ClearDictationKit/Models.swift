@@ -672,6 +672,43 @@ public struct CaptureStartupMetrics: Codable, Equatable, Sendable {
     }
 }
 
+/// Per-dictation runtime telemetry for on-device `Clear Local` cleanup, separating model reload
+/// overhead (`loadMs`) from actual token prefill/decode inference (`inferMs`) and recording live
+/// keyboard Jetsam / Neural Engine headroom.
+public struct LocalCleanupMetrics: Codable, Equatable, Sendable {
+    public let loadMs: Int
+    public let inferMs: Int
+    public let cacheHit: Bool
+    public let loadAttempts: Int
+    public let evictedPeerBeforeLoad: Bool
+    public let retriedAfterPeerEviction: Bool
+    public let preLoadAvailableMB: Int?
+    public let postLoadAvailableMB: Int?
+    public let postLoadNeuralMB: Int?
+
+    public init(
+        loadMs: Int,
+        inferMs: Int,
+        cacheHit: Bool,
+        loadAttempts: Int = 0,
+        evictedPeerBeforeLoad: Bool = false,
+        retriedAfterPeerEviction: Bool = false,
+        preLoadAvailableMB: Int? = nil,
+        postLoadAvailableMB: Int? = nil,
+        postLoadNeuralMB: Int? = nil
+    ) {
+        self.loadMs = max(0, loadMs)
+        self.inferMs = max(0, inferMs)
+        self.cacheHit = cacheHit
+        self.loadAttempts = max(0, loadAttempts)
+        self.evictedPeerBeforeLoad = evictedPeerBeforeLoad
+        self.retriedAfterPeerEviction = retriedAfterPeerEviction
+        self.preLoadAvailableMB = preLoadAvailableMB
+        self.postLoadAvailableMB = postLoadAvailableMB
+        self.postLoadNeuralMB = postLoadNeuralMB
+    }
+}
+
 public struct DictationHistoryItem: Codable, Identifiable, Equatable, Sendable {
     public let id: UUID
     public let createdAt: Date
@@ -689,6 +726,7 @@ public struct DictationHistoryItem: Codable, Identifiable, Equatable, Sendable {
     public let fallbackDetail: String?
     public let attemptedCloudMs: Int?
     public let micStart: CaptureStartupMetrics?
+    public let localCleanup: LocalCleanupMetrics?
 
     public init(
         id: UUID = UUID(),
@@ -706,7 +744,8 @@ public struct DictationHistoryItem: Codable, Identifiable, Equatable, Sendable {
         fallbackReason: CleanupFallbackReason? = nil,
         fallbackDetail: String? = nil,
         attemptedCloudMs: Int? = nil,
-        micStart: CaptureStartupMetrics? = nil
+        micStart: CaptureStartupMetrics? = nil,
+        localCleanup: LocalCleanupMetrics? = nil
     ) {
         self.id = id
         self.createdAt = createdAt
@@ -725,6 +764,7 @@ public struct DictationHistoryItem: Codable, Identifiable, Equatable, Sendable {
         self.fallbackDetail = (trimmedDetail?.isEmpty == false) ? trimmedDetail : nil
         self.attemptedCloudMs = attemptedCloudMs
         self.micStart = micStart
+        self.localCleanup = localCleanup
     }
 
     public init(from decoder: Decoder) throws {
@@ -759,6 +799,7 @@ public struct DictationHistoryItem: Codable, Identifiable, Equatable, Sendable {
         self.fallbackDetail = (trimmedDetail?.isEmpty == false) ? trimmedDetail : nil
         self.attemptedCloudMs = try? container.decodeIfPresent(Int.self, forKey: .attemptedCloudMs)
         self.micStart = try? container.decodeIfPresent(CaptureStartupMetrics.self, forKey: .micStart)
+        self.localCleanup = try? container.decodeIfPresent(LocalCleanupMetrics.self, forKey: .localCleanup)
     }
 }
 
@@ -853,6 +894,7 @@ public struct DictationHistoryExport: Codable, Equatable, Sendable {
         public let fallbackDetail: String?
         public let attemptedCloudMs: Int?
         public let micStart: CaptureStartupMetrics?
+        public let localCleanup: LocalCleanupMetrics?
     }
 
     public let formatVersion: Int
@@ -899,7 +941,8 @@ public struct DictationHistoryExport: Codable, Equatable, Sendable {
                 fallbackReason: item.fallbackReason?.rawValue,
                 fallbackDetail: item.fallbackDetail,
                 attemptedCloudMs: item.attemptedCloudMs,
-                micStart: item.micStart
+                micStart: item.micStart,
+                localCleanup: item.localCleanup
             )
         }
         self.items = mapped
@@ -1165,6 +1208,7 @@ public struct DictationResult: Sendable, Equatable {
     public let fallbackReason: CleanupFallbackReason?
     public let fallbackDetail: String?
     public let attemptedCloudMs: Int?
+    public let localCleanupMetrics: LocalCleanupMetrics?
 
     public init(
         rawTranscript: String,
@@ -1178,7 +1222,8 @@ public struct DictationResult: Sendable, Equatable {
         fallbackProvider: CleanupProvider? = nil,
         fallbackReason: CleanupFallbackReason? = nil,
         fallbackDetail: String? = nil,
-        attemptedCloudMs: Int? = nil
+        attemptedCloudMs: Int? = nil,
+        localCleanupMetrics: LocalCleanupMetrics? = nil
     ) {
         self.rawTranscript = rawTranscript
         self.cleanedText = cleanedText
@@ -1199,5 +1244,6 @@ public struct DictationResult: Sendable, Equatable {
         let trimmedDetail = fallbackDetail?.trimmingCharacters(in: .whitespacesAndNewlines)
         self.fallbackDetail = (trimmedDetail?.isEmpty == false) ? trimmedDetail : nil
         self.attemptedCloudMs = attemptedCloudMs
+        self.localCleanupMetrics = localCleanupMetrics
     }
 }

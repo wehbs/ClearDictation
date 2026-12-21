@@ -2267,6 +2267,61 @@ struct KeyboardViewModelTests {
         vm.teardown()
     }
 
+    @Test("Recording start triggers non-blocking warm Clear Local prewarm on onLive only for active English Clear Local")
+    func recordingStartTriggersWarmClearLocalPrewarmOnLiveOnlyWhenNeeded() async {
+        let (store, suite) = makeIsolatedStore()
+        defer { UserDefaults.standard.removePersistentDomain(forName: suite) }
+
+        var cfg = store.loadConfig()
+        cfg.provider = .localCleanup
+        cfg.transcriptionEngine = .cohereNano
+        cfg.language = "en"
+        cfg.hapticsEnabled = false
+        store.saveConfig(cfg)
+
+        let capture = MockAudioCapture()
+        var warmPrewarmCalls = 0
+        let vm = KeyboardViewModel(
+            settingsStore: store,
+            webCapture: capture,
+            localTranscriber: { _, _ in "hello" },
+            localCleanupCleaner: { text, _ in text },
+            cohereModelInstalledChecker: { true },
+            localSTTWarmupHandler: { _ in },
+            localCleanupWarmPrewarmer: { warmPrewarmCalls += 1 }
+        )
+        vm.bind(proxyProvider: { nil }, advanceInputMode: {}, handleInputModeList: { _, _ in }, openURL: { _ in })
+        vm.handleAppear(hostView: UIView(), hasFullAccess: true, needsInputModeSwitchKey: true)
+
+        // Appear alone must not fire recording-time warm prewarm.
+        #expect(warmPrewarmCalls == 0)
+
+        // Starting recording transitions to live and triggers warm Clear Local prewarm once.
+        vm.toggleHandsFreeLock()
+        try? await Task.sleep(for: .milliseconds(40))
+        #expect(warmPrewarmCalls == 1)
+        vm.cancelActiveOperation()
+
+        // Switching to Spanish bypasses Clear Local -> recording must NOT prewarm Clear Local.
+        vm.selectLanguage(.spanish)
+        #expect(vm.config.needsLocalCleanupModel == false)
+        vm.toggleHandsFreeLock()
+        try? await Task.sleep(for: .milliseconds(40))
+        #expect(warmPrewarmCalls == 1)
+        vm.cancelActiveOperation()
+
+        // Switching to Apple Private Cloud -> recording must NOT prewarm Clear Local.
+        cfg.provider = .applePrivateCloud
+        cfg.language = "en"
+        store.saveConfig(cfg)
+        vm.refreshEnvironment()
+        vm.toggleHandsFreeLock()
+        try? await Task.sleep(for: .milliseconds(40))
+        #expect(warmPrewarmCalls == 1)
+        vm.cancelActiveOperation()
+        vm.teardown()
+    }
+
     @Test("Model warmup gates style, cleanup toggle, and hands-free lock; aborted sequence does not suppress future slow-load hint")
     func warmupBlocksControlsAndAbortedSequenceDoesNotSuppressHint() async {
         let (store, suite) = makeIsolatedStore()

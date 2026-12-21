@@ -461,9 +461,11 @@ public struct DictationPipeline: Sendable {
             do {
                 let cleanedText: String
                 let appliedClientSnippetFallback: Bool
+                let localCleanupMetrics: LocalCleanupMetrics?
                 if let localCleanupCleaner {
                     cleanedText = try await localCleanupCleaner(trimmedRaw, config)
                     appliedClientSnippetFallback = false
+                    localCleanupMetrics = nil
                 } else {
                     let partialForwarder: (@Sendable (String) -> Void)? = if let onPartialCleanup {
                         { partial in
@@ -480,7 +482,7 @@ public struct DictationPipeline: Sendable {
                         nil
                     }
                     let work = Task.detached(priority: .userInitiated) {
-                        try await LocalCleanupRuntimeCache.shared.clean(
+                        try await LocalCleanupRuntimeCache.shared.cleanWithMetrics(
                             rawTranscript: trimmedRaw,
                             config: config,
                             cursorContext: cursorContext,
@@ -492,11 +494,13 @@ public struct DictationPipeline: Sendable {
                             onModelLoadStateChanged: onLocalCleanupLoadingChanged
                         )
                     }
-                    cleanedText = try await withTaskCancellationHandler {
+                    let output = try await withTaskCancellationHandler {
                         try await work.value
                     } onCancel: {
                         work.cancel()
                     }
+                    cleanedText = output.text
+                    localCleanupMetrics = output.metrics
                     appliedClientSnippetFallback = true
                 }
                 let trimmedCleaned = cleanedText.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -527,7 +531,8 @@ public struct DictationPipeline: Sendable {
                     cleanupOutcome: isEmpty ? .rawFallback : .cleaned,
                     fallbackReason: isEmpty ? .emptyResponse : nil,
                     fallbackDetail: isEmpty ? "Clear Local returned empty text." : nil,
-                    attemptedCloudMs: nil
+                    attemptedCloudMs: nil,
+                    localCleanupMetrics: localCleanupMetrics
                 )
             } catch is CancellationError {
                 throw CancellationError()
@@ -883,10 +888,13 @@ public struct DictationPipeline: Sendable {
 
         if config.fallbackToAppleOnDeviceCleanup || allowOnDeviceForGuardrail {
             // 1. Prefer Clear Local (custom QAT contextual model) when available for English.
-            let clearLocalClosure: LocalCleaner?
+            let clearLocalClosure: (@Sendable (String, DictationConfig) async throws -> (text: String, metrics: LocalCleanupMetrics?))?
             let clearLocalAppliesSnippetFallback: Bool
             if let localCleanupCleaner {
-                clearLocalClosure = localCleanupCleaner
+                clearLocalClosure = { transcript, cfg in
+                    let cleaned = try await localCleanupCleaner(transcript, cfg)
+                    return (cleaned, nil)
+                }
                 clearLocalAppliesSnippetFallback = false
             } else if localCleaner != nil {
                 // Unit tests injecting only `localCleaner` explicitly target Apple On-Device fallback.
@@ -907,7 +915,7 @@ public struct DictationPipeline: Sendable {
                 secondaryFailureNotes.append("Clear Local fallback unavailable (\(LocalCleanupRuntimeError.keyboardLoadPaused.localizedDescription)).")
             } else if let installed = LocalCleanupModelStore.installed() {
                 clearLocalClosure = { transcript, cfg in
-                    try await LocalCleanupRuntimeCache.shared.clean(
+                    let output = try await LocalCleanupRuntimeCache.shared.cleanWithMetrics(
                         rawTranscript: transcript,
                         config: cfg,
                         cursorContext: cursorContext,
@@ -918,6 +926,7 @@ public struct DictationPipeline: Sendable {
                         },
                         onModelLoadStateChanged: onLocalCleanupLoadingChanged
                     )
+                    return (output.text, output.metrics)
                 }
                 clearLocalAppliesSnippetFallback = true
             } else {
@@ -929,8 +938,8 @@ public struct DictationPipeline: Sendable {
                 onStage?(.cleaningUp)
                 let cleanupStart = ContinuousClock.now
                 do {
-                    let cleaned = try await clearLocalClosure(rawTranscript, config)
-                    let trimmed = cleaned.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let output = try await clearLocalClosure(rawTranscript, config)
+                    let trimmed = output.text.trimmingCharacters(in: .whitespacesAndNewlines)
                     if !trimmed.isEmpty {
                         let finalCleaned = clearLocalAppliesSnippetFallback
                             ? trimmed
@@ -947,7 +956,8 @@ public struct DictationPipeline: Sendable {
                             fallbackProvider: .localCleanup,
                             fallbackReason: fallbackReason,
                             fallbackDetail: Self.normalizedFallbackDetail(fallbackDetail),
-                            attemptedCloudMs: attemptedCloudMs
+                            attemptedCloudMs: attemptedCloudMs,
+                            localCleanupMetrics: output.metrics
                         )
                     }
                     secondaryFailureNotes.append("Clear Local fallback returned empty text.")
@@ -1107,17 +1117,43 @@ public struct DictationPipeline: Sendable {
         }
     }
 
-    /// Schedules an owner-epoch-guarded eviction after a short grace window (`2.5 s`, long enough
-    /// to survive `< 500 ms` split-screen VC recreations while still firing before iOS suspends a
-    /// genuinely dismissed keyboard extension).
+    /// Default teardown grace delay when keyboard memory headroom is healthy (`15 s`), allowing
+    /// quick dismiss-and-reopen / app-switch cycles to reuse the warm runtime without a ~900 ms reload.
+    public static let healthyTeardownEvictionGraceDelay: Duration = .seconds(15)
+    /// Tight-headroom teardown grace delay (`2.5 s`) used when available RAM is below the co-residency
+    /// floor (`72 MiB`), surviving `< 500 ms` split-screen VC recreations while reclaiming promptly.
+    public static let tightTeardownEvictionGraceDelay: Duration = .milliseconds(2500)
+
+    /// Selects the teardown eviction grace delay from the live keyboard memory snapshot.
+    public static func recommendedTeardownEvictionGraceDelay(
+        snapshot: CohereNanoModelStore.KeyboardMemorySnapshot = .current(),
+        allowUnconstrainedZeroTelemetry: Bool = {
+            #if os(macOS) || targetEnvironment(simulator)
+            return true
+            #else
+            return false
+            #endif
+        }()
+    ) -> Duration {
+        if allowUnconstrainedZeroTelemetry && snapshot.footprint == 0 && snapshot.available == 0 {
+            return healthyTeardownEvictionGraceDelay
+        }
+        return snapshot.available >= LocalCleanupModelStore.minimumKeyboardCoResidentHeadroom
+            ? healthyTeardownEvictionGraceDelay
+            : tightTeardownEvictionGraceDelay
+    }
+
+    /// Schedules an owner-epoch-guarded eviction after a grace window (`15 s` when headroom is healthy,
+    /// `2.5 s` when tight), cancelled immediately if a new keyboard controller claims ownership.
     public static func scheduleOwnerGuardedBatchEviction(
         expectedOwnerEpoch: UInt64,
-        graceDelay: Duration = .milliseconds(2500),
+        graceDelay: Duration? = nil,
         coordinator: OnDeviceModelCoordinator = .shared
     ) {
+        let resolvedDelay = graceDelay ?? recommendedTeardownEvictionGraceDelay()
         let task = Task {
-            if graceDelay > .zero {
-                try? await Task.sleep(for: graceDelay)
+            if resolvedDelay > .zero {
+                try? await Task.sleep(for: resolvedDelay)
             }
             guard !Task.isCancelled, coordinator.isCurrentOwnerEpoch(expectedOwnerEpoch) else {
                 return

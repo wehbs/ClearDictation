@@ -815,6 +815,17 @@ struct LocalCleanupTests {
                     reusedWebView: true,
                     reusedAudioContext: false,
                     watchdogRecovered: false
+                ),
+                localCleanup: LocalCleanupMetrics(
+                    loadMs: 820,
+                    inferMs: 360,
+                    cacheHit: false,
+                    loadAttempts: 1,
+                    evictedPeerBeforeLoad: false,
+                    retriedAfterPeerEviction: false,
+                    preLoadAvailableMB: 68,
+                    postLoadAvailableMB: 59,
+                    postLoadNeuralMB: 2261
                 )
             ),
             DictationHistoryItem(
@@ -858,6 +869,13 @@ struct LocalCleanupTests {
         #expect(jsonStr.contains("\"localCleanupRelease\" : \"\(LocalCleanupModelStore.release.tag)\""))
         #expect(jsonStr.contains("\"averageMicStartMs\" : 210"))
         #expect(jsonStr.contains("\"getUserMediaMs\" : 165"))
+        #expect(jsonStr.contains("\"loadMs\" : 820"))
+        #expect(jsonStr.contains("\"inferMs\" : 360"))
+        #expect(jsonStr.contains("\"cacheHit\" : false"))
+        #expect(jsonStr.contains("\"preLoadAvailableMB\" : 68"))
+        #expect(jsonStr.contains("\"postLoadNeuralMB\" : 2261"))
+        #expect(export.items.first?.localCleanup?.loadAttempts == 1)
+        #expect(export.items.last?.localCleanup == nil)
         #expect(jsonStr.contains("\"cleanupMs\" : 420"))
         #expect(jsonStr.contains("\"rawTranscript\" : \"Should we bring also with us?\""))
         #expect(jsonStr.contains("\"cleanedText\" : \"should we bring Oso with us?\""))
