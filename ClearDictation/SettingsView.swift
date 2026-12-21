@@ -19,22 +19,46 @@ struct SettingsPage: View {
     @State private var showRemoveLocalCleanupConfirmation = false
     @State private var showRemoveOpenAIKeyConfirmation = false
     @State private var showRemoveGeminiKeyConfirmation = false
+    @State private var showChooseCloudProviderDialog = false
+    @State private var showSpanishLocalCleanupAlert = false
     @State private var openAIKeyDraft = ""
     @State private var geminiKeyDraft = ""
     @FocusState private var focusedKeyField: APIKeyField?
 
-    private var speechEngineBinding: Binding<TranscriptionEngine> {
+    private var languageBinding: Binding<DictationLanguage> {
         Binding(
-            get: { viewModel.config.transcriptionEngine },
-            set: { viewModel.selectTranscriptionEngine($0) }
+            get: { viewModel.currentLanguage },
+            set: { newLanguage in
+                viewModel.selectLanguage(newLanguage)
+                if newLanguage == .spanish && viewModel.config.provider == .localCleanup {
+                    showSpanishLocalCleanupAlert = true
+                }
+            }
         )
     }
 
-    private var languageBinding: Binding<DictationLanguage> {
-        Binding(
-            get: { DictationLanguage.resolved(from: viewModel.config.language) },
-            set: { viewModel.config.language = $0.rawValue }
-        )
+    private var supportedSpeechEngines: [TranscriptionEngine] {
+        TranscriptionEngine.allCases.filter { viewModel.isSpeechEngineSupported($0) }
+    }
+
+    private var unsupportedSpeechEngines: [TranscriptionEngine] {
+        TranscriptionEngine.allCases.filter { !viewModel.isSpeechEngineSupported($0) }
+    }
+
+    private var supportedLocalAndAppleProviders: [CleanupProvider] {
+        [CleanupProvider.localCleanup, .applePrivateCloud, .appleIntelligence].filter {
+            viewModel.isCleanupProviderSupported($0)
+        }
+    }
+
+    private var unsupportedLocalAndAppleProviders: [CleanupProvider] {
+        [CleanupProvider.localCleanup, .applePrivateCloud, .appleIntelligence].filter {
+            !viewModel.isCleanupProviderSupported($0)
+        }
+    }
+
+    private var cloudCleanupProviders: [CleanupProvider] {
+        [.chatGPT, .openAIFast, .openAIAudio, .geminiAudio]
     }
 
     var body: some View {
@@ -45,9 +69,31 @@ struct SettingsPage: View {
                 if !viewModel.config.provider.usesDirectAudio {
                     adaptivePickerRow(title: "Model") {
                         Menu {
-                            Picker("Speech Model", selection: speechEngineBinding) {
-                                ForEach(TranscriptionEngine.allCases) { engine in
-                                    Text(engine.shortName).tag(engine)
+                            ForEach(supportedSpeechEngines) { engine in
+                                Toggle(isOn: Binding(
+                                    get: { viewModel.config.transcriptionEngine == engine },
+                                    set: { _ in viewModel.selectTranscriptionEngine(engine) }
+                                )) {
+                                    Text(engine.shortName)
+                                    if engine == viewModel.recommendedSpeechEngine {
+                                        Text("Recommended")
+                                    }
+                                }
+                            }
+                            if !unsupportedSpeechEngines.isEmpty {
+                                Section("Unavailable on this iPhone") {
+                                    ForEach(unsupportedSpeechEngines) { engine in
+                                        Toggle(isOn: Binding(
+                                            get: { viewModel.config.transcriptionEngine == engine },
+                                            set: { _ in }
+                                        )) {
+                                            Text(engine.shortName)
+                                            if let reason = viewModel.speechEngineUnavailableReason(engine) {
+                                                Text(reason)
+                                            }
+                                        }
+                                        .disabled(true)
+                                    }
                                 }
                             }
                         } label: {
@@ -61,7 +107,7 @@ struct SettingsPage: View {
                 }
 
                 adaptivePickerRow(title: "Language") {
-                    let currentLanguage = DictationLanguage.resolved(from: viewModel.config.language)
+                    let currentLanguage = viewModel.currentLanguage
                     Menu {
                         Picker("Language", selection: languageBinding) {
                             ForEach(DictationLanguage.allCases) { language in
@@ -90,6 +136,10 @@ struct SettingsPage: View {
                 }
             }
 
+            if !viewModel.config.provider.usesDirectAudio {
+                PlainSectionFooter(text: "\(viewModel.recommendedSpeechEngine.shortName) is recommended for this iPhone.")
+            }
+
             PlainSectionHeader(title: "Cleanup")
 
             PlainCard {
@@ -97,45 +147,100 @@ struct SettingsPage: View {
                     "AI Cleanup",
                     isOn: Binding(
                         get: { viewModel.config.isCleanupEnabled },
-                        set: { viewModel.setCleanupEnabled($0) }
+                        set: { enabled in
+                            if !viewModel.setCleanupEnabled(enabled) {
+                                showChooseCloudProviderDialog = true
+                            }
+                        }
                     )
                 )
 
                 PlainDivider()
 
+                let displayedProvider = viewModel.displayActiveProvider
                 adaptivePickerRow(title: "Provider") {
                     Menu {
-                        Picker("Cleanup Provider", selection: Binding(
-                            get: { viewModel.config.resolvedActiveProvider },
-                            set: { viewModel.selectActiveProvider($0) }
-                        )) {
-                            ForEach(CleanupProvider.activeProviders) { provider in
-                                Text(provider.displayName).tag(provider)
+                        if !supportedLocalAndAppleProviders.isEmpty {
+                            ForEach(supportedLocalAndAppleProviders) { provider in
+                                let isSpanishDisabled = provider == .localCleanup
+                                    && viewModel.currentLanguage == .spanish
+                                    && displayedProvider != .localCleanup
+                                Toggle(isOn: Binding(
+                                    get: { displayedProvider == provider },
+                                    set: { _ in viewModel.selectActiveProvider(provider) }
+                                )) {
+                                    Text(provider.displayName)
+                                    if let subtitle = supportedProviderMenuSubtitle(provider) {
+                                        Text(subtitle)
+                                    }
+                                }
+                                .disabled(isSpanishDisabled)
+                            }
+
+                            Section("Other Providers") {
+                                ForEach(cloudCleanupProviders) { provider in
+                                    Toggle(isOn: Binding(
+                                        get: { displayedProvider == provider },
+                                        set: { _ in viewModel.selectActiveProvider(provider) }
+                                    )) {
+                                        Text(provider.displayName)
+                                        Text(cloudProviderMenuSubtitle(provider))
+                                    }
+                                }
+                            }
+                        } else {
+                            ForEach(cloudCleanupProviders) { provider in
+                                Toggle(isOn: Binding(
+                                    get: { displayedProvider == provider },
+                                    set: { _ in viewModel.selectActiveProvider(provider) }
+                                )) {
+                                    Text(provider.displayName)
+                                    Text(cloudProviderMenuSubtitle(provider))
+                                }
+                            }
+                        }
+
+                        if !unsupportedLocalAndAppleProviders.isEmpty {
+                            Section("Unavailable on this iPhone") {
+                                ForEach(unsupportedLocalAndAppleProviders) { provider in
+                                    Toggle(isOn: Binding(
+                                        get: { displayedProvider == provider },
+                                        set: { _ in }
+                                    )) {
+                                        Text(provider.displayName)
+                                        if let reason = viewModel.cleanupProviderUnavailableReason(provider) {
+                                            Text(reason)
+                                        }
+                                    }
+                                    .disabled(true)
+                                }
                             }
                         }
                     } label: {
-                        menuPickerLabel(viewModel.config.resolvedActiveProvider.displayName)
+                        menuPickerLabel(displayedProvider?.displayName ?? "Choose…")
                     }
                     .accessibilityLabel("Cleanup Provider")
-                    .accessibilityValue(viewModel.config.resolvedActiveProvider.displayName)
+                    .accessibilityValue(displayedProvider?.displayName ?? "Choose a provider")
                 }
 
-                if viewModel.config.resolvedActiveProvider == .localCleanup {
+                if displayedProvider == .localCleanup {
                     PlainDivider()
                     localCleanupRow
-                } else if viewModel.config.resolvedActiveProvider == .chatGPT {
+                } else if displayedProvider == .chatGPT {
                     PlainDivider()
                     ChatGPTAccountSection(viewModel: viewModel)
-                } else if viewModel.config.resolvedActiveProvider.requiresOpenAIAPIKey {
+                } else if displayedProvider?.requiresOpenAIAPIKey == true {
                     PlainDivider()
                     openAIKeySection
-                } else if viewModel.config.resolvedActiveProvider.isGemini {
+                } else if displayedProvider?.isGemini == true {
                     PlainDivider()
                     geminiKeySection
                 }
 
-                let supportsAnyOnDeviceFallback = localCleanup.isKeyboardHardwareEligible
-                    || (viewModel.appleAvailability != .deviceNotEligible && viewModel.appleAvailability != .unsupportedPlatform)
+                let supportsAnyOnDeviceFallback = viewModel.hardwareProfile.supportsClearLocal
+                    || (viewModel.hardwareProfile.supportsAppleOnDevice
+                        && viewModel.appleAvailability != .deviceNotEligible
+                        && viewModel.appleAvailability != .unsupportedPlatform)
                 if viewModel.config.isCleanupEnabled
                     && viewModel.config.provider.supportsOfflineFallback
                     && supportsAnyOnDeviceFallback
@@ -145,7 +250,7 @@ struct SettingsPage: View {
                     settingsToggle("Clean Up Offline on iPhone", isOn: $viewModel.config.fallbackToAppleOnDeviceCleanup)
 
                     if viewModel.config.fallbackToAppleOnDeviceCleanup && !localCleanup.isInstalled {
-                        if localCleanup.isKeyboardHardwareEligible {
+                        if localCleanup.isKeyboardHardwareEligible && viewModel.currentLanguage != .spanish {
                             PlainDivider()
                             localCleanupRow
                         } else if !viewModel.appleAvailability.isAvailable {
@@ -343,6 +448,36 @@ struct SettingsPage: View {
         } message: {
             Text("Deletes your saved Gemini API key from this device's Keychain.")
         }
+        .confirmationDialog(
+            "Choose a Cleanup Provider",
+            isPresented: $showChooseCloudProviderDialog,
+            titleVisibility: .visible
+        ) {
+            ForEach(cloudCleanupProviders) { provider in
+                Button(provider.displayName) {
+                    viewModel.selectProvider(provider)
+                }
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("Pick a cloud provider to turn on AI Cleanup on this iPhone.")
+        }
+        .alert("English Cleanup Only", isPresented: $showSpanishLocalCleanupAlert) {
+            if viewModel.isCleanupProviderSupported(.applePrivateCloud) {
+                Button("Switch to Apple Private Cloud") {
+                    viewModel.selectActiveProvider(.applePrivateCloud)
+                }
+                Button("Keep Clear Local", role: .cancel) {}
+            } else {
+                Button("OK", role: .cancel) {}
+            }
+        } message: {
+            Text(
+                viewModel.isCleanupProviderSupported(.applePrivateCloud)
+                    ? "Spanish passes through without cleanup. You can switch to Apple Private Cloud to clean up Spanish."
+                    : "Spanish passes through without cleanup. Switch cleanup providers to clean up Spanish."
+            )
+        }
     }
 
     // MARK: - Adaptive Row Builders
@@ -505,6 +640,7 @@ struct SettingsPage: View {
                         .buttonStyle(PlainActionButtonStyle())
                     }
                     Button {
+                        viewModel.persistInitialConfigIfUnset()
                         localModels.startDownload()
                     } label: {
                         Text("Download")
@@ -765,7 +901,7 @@ struct SettingsPage: View {
             }
 
             if !localCleanup.isKeyboardHardwareEligible {
-                Text("Clear Local requires an 8 GB+ iPhone. Switch Provider to Apple Private Cloud or Apple On-Device on this device.")
+                Text("Clear Local requires an 8 GB+ iPhone. Choose a cloud provider or turn AI Cleanup off on this device.")
                     .font(.footnote)
                     .foregroundStyle(AppTheme.warning)
             }
@@ -809,6 +945,7 @@ struct SettingsPage: View {
                         .buttonStyle(PlainActionButtonStyle())
                     }
                     Button {
+                        viewModel.persistInitialConfigIfUnset()
                         localCleanup.startDownload()
                     } label: {
                         Text(localCleanup.hasInstalledFiles ? "Retry" : "Download")
@@ -1153,38 +1290,94 @@ struct SettingsPage: View {
         }
     }
 
+    private func supportedProviderMenuSubtitle(_ provider: CleanupProvider) -> String? {
+        let recommended = viewModel.recommendedCleanupProvider
+        switch provider {
+        case .localCleanup:
+            if viewModel.currentLanguage == .spanish {
+                return "English only"
+            }
+            return recommended == .localCleanup ? "Recommended" : "English only"
+        case .applePrivateCloud:
+            if recommended == .applePrivateCloud {
+                return "Recommended"
+            }
+            if viewModel.appleAvailability == .appleIntelligenceNotEnabled {
+                return "Apple Intelligence is off"
+            }
+            return nil
+        case .appleIntelligence:
+            if viewModel.appleAvailability == .appleIntelligenceNotEnabled {
+                return "Apple Intelligence is off"
+            }
+            return nil
+        default:
+            return nil
+        }
+    }
+
+    private func cloudProviderMenuSubtitle(_ provider: CleanupProvider) -> String {
+        switch provider {
+        case .chatGPT:
+            "Sign in with ChatGPT"
+        case .openAIFast:
+            "API key · Text only"
+        case .openAIAudio, .geminiAudio:
+            "API key · Sends audio"
+        default:
+            ""
+        }
+    }
+
     private var cleanupFooterText: String {
         let contextNote = "Cleanup uses text in the current field for names and punctuation. Password, code, and payment fields aren’t read."
+        let recommended = viewModel.recommendedCleanupProvider
+        let currentLang = viewModel.currentLanguage
+        let recommendationPrefix: String
+        if viewModel.config.isCleanupEnabled && recommended != .off {
+            if viewModel.config.provider == .localCleanup && currentLang == .spanish {
+                recommendationPrefix = "Spanish passes through without cleanup. "
+            } else {
+                let langLabel = currentLang == .auto ? "Auto language detection" : currentLang.displayName
+                recommendationPrefix = "\(recommended.displayName) is recommended for \(langLabel). "
+            }
+        } else {
+            recommendationPrefix = ""
+        }
+
         switch viewModel.config.provider {
         case .applePrivateCloud:
             switch viewModel.pccAvailability {
             case .available(let approaching) where !approaching:
-                return contextNote
+                return "\(recommendationPrefix)Apple Private Cloud cleans up text online. Audio stays on your iPhone. \(contextNote)"
             default:
                 let warning = viewModel.pccAvailability.detailMessage(
                     fallbackToOnDevice: viewModel.config.fallbackToAppleOnDeviceCleanup
                 )
-                return "\(warning) \(contextNote)"
+                return "\(recommendationPrefix)\(warning) \(contextNote)"
             }
         case .localCleanup:
-            return "Runs 100% offline on the Neural Engine for English dictation and contextual dictionary corrections. Spanish passes straight through from \(viewModel.config.transcriptionEngine.shortName). \(contextNote)"
+            return "\(recommendationPrefix)Runs 100% offline on the Neural Engine for English dictation and contextual dictionary corrections. \(contextNote)"
         case .appleIntelligence:
             if viewModel.appleAvailability.isAvailable {
-                return contextNote
+                return "\(recommendationPrefix)Cleanup runs on this iPhone. \(contextNote)"
             }
-            return "\(viewModel.appleAvailability.detailMessage) \(contextNote)"
+            return "\(recommendationPrefix)\(viewModel.appleAvailability.detailMessage) \(contextNote)"
         case .chatGPT:
-            return "Audio stays on your iPhone. \(contextNote)"
+            return "\(recommendationPrefix)Audio stays on your iPhone. \(contextNote)"
         case .openAIFast:
             let offlineNote = viewModel.config.fallbackToAppleOnDeviceCleanup
                 ? "Falls back to Clear Local or Apple On-Device offline when available. "
                 : ""
-            return "Audio stays on your iPhone. Transcripts are cleaned with OpenAI (gpt-6.2-sol) using your API key, stored in this device's Keychain. \(offlineNote)\(contextNote)"
+            return "\(recommendationPrefix)Audio stays on your iPhone. Transcripts are cleaned with OpenAI (gpt-6.2-sol) using your API key, stored in this device's Keychain. \(offlineNote)\(contextNote)"
         case .openAIAudio:
-            return "Compressed 32 kbps audio is transcribed and cleaned in one pass with OpenAI (gpt-6.3-astra) using your API key, stored in this device's Keychain. \(contextNote)"
+            return "\(recommendationPrefix)Compressed 32 kbps audio is transcribed and cleaned in one pass with OpenAI (gpt-6.3-astra) using your API key, stored in this device's Keychain. \(contextNote)"
         case .geminiAudio:
-            return "Compressed 32 kbps audio is transcribed and cleaned in one pass with Google Gemini (gemini-helium) using your API key, stored in this device's Keychain. Paid Google AI Studio keys don’t train on your audio; free-tier keys may. \(contextNote)"
+            return "\(recommendationPrefix)Compressed 32 kbps audio is transcribed and cleaned in one pass with Google Gemini (gemini-helium) using your API key, stored in this device's Keychain. Paid Google AI Studio keys don’t train on your audio; free-tier keys may. \(contextNote)"
         case .off:
+            if !viewModel.hardwareProfile.supportsAnyOnDeviceOrAppleCleanup {
+                return "Off is recommended. Choose a cloud provider for AI cleanup."
+            }
             return "Styles, snippets and custom instructions are off. \(viewModel.config.transcriptionEngine.shortName) skips dictionary corrections."
         }
     }

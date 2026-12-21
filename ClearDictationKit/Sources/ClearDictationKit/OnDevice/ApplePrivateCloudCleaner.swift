@@ -88,7 +88,10 @@ public enum ApplePrivateCloudAvailability: Equatable, Sendable {
             }
             return "Daily Private Cloud limit reached. Dictations will \(fallbackToOnDevice ? "fall back to on-device cleanup" : "insert your raw local transcript") until your quota resets."
         case .deviceNotEligible:
-            return "Apple Private Cloud requires an Apple Intelligence–compatible iPhone (iPhone 15 Pro or newer). Use Clear Local or raw on-device transcription instead."
+            if LocalCleanupModelStore.isKeyboardEligible() {
+                return "Apple Private Cloud isn’t supported on this device. Use Clear Local, a cloud provider, or raw on-device transcription instead."
+            }
+            return "Apple Private Cloud requires an Apple Intelligence–compatible iPhone (iPhone 15 Pro or newer). Choose a cloud provider or use raw on-device transcription instead."
         case .systemNotReady:
             return "Apple Intelligence / Private Cloud Compute isn't ready yet. Check iOS Settings → Apple Intelligence & Siri and your internet connection. Until then, Clear Dictation \(fallbackLabel)."
         case .requiresIOS27:
@@ -579,6 +582,20 @@ public enum ApplePrivateCloudCleaner {
         }
         #endif
         return .requiresIOS27
+    }
+
+    /// Returns `true` when this device's hardware is permanently ineligible for Private Cloud Compute,
+    /// without querying `quotaUsage` or logging.
+    static func isHardwareIneligible() -> Bool {
+        #if canImport(FoundationModels)
+        if #available(iOS 27.0, macOS 27.0, *) {
+            if case .unavailable(.deviceNotEligible) = PrivateCloudComputeLanguageModel().availability {
+                return true
+            }
+            return false
+        }
+        #endif
+        return false
     }
 
     /// Returns `true` when Apple Intelligence is explicitly turned off in iOS Settings.

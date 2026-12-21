@@ -5,6 +5,8 @@ struct HomeView: View {
     @Bindable var viewModel: AppViewModel
     @State private var localModels = CohereNanoDownloadManager.shared
     @State private var localCleanup = LocalCleanupDownloadManager.shared
+    @State private var setupCoordinator = ModelSetupCoordinator.shared
+    @State private var showSpanishLocalCleanupAlert = false
 
     var body: some View {
         VStack(spacing: 0) {
@@ -20,7 +22,7 @@ struct HomeView: View {
                                     .padding(.horizontal, AppTheme.pageMargin)
                             }
 
-                            speechModelBanner
+                            modelBanner
 
                             Spacer(minLength: 0)
                             VStack(spacing: 8) {
@@ -32,7 +34,12 @@ struct HomeView: View {
                                     .padding(.horizontal, AppTheme.pageMargin)
                                     .padding(.bottom, 10)
                                 ScratchpadStart(viewModel: viewModel, compact: bounds.size.height < 700)
-                                WritingOptions(viewModel: viewModel)
+                                WritingOptions(
+                                    viewModel: viewModel,
+                                    onSelectedSpanishWithLocalCleanup: {
+                                        showSpanishLocalCleanupAlert = true
+                                    }
+                                )
                             }
                             Spacer(minLength: 0)
                             libraryLinks
@@ -54,6 +61,21 @@ struct HomeView: View {
             localModels.refreshStatus()
             localCleanup.refreshStatus()
         }
+        .onChange(of: localCleanup.isInstalled) { _, _ in
+            viewModel.refreshLiveState()
+        }
+        .alert("English Cleanup Only", isPresented: $showSpanishLocalCleanupAlert) {
+            Button("Review Settings") {
+                viewModel.show(.settings)
+            }
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text(
+                viewModel.isCleanupProviderSupported(.applePrivateCloud)
+                    ? "Spanish passes through without cleanup. You can switch to Apple Private Cloud in Settings."
+                    : "Spanish passes through without cleanup. You can choose another cleanup provider in Settings."
+            )
+        }
     }
 
     private var usesCohereNano: Bool {
@@ -65,34 +87,71 @@ struct HomeView: View {
         viewModel.config.provider == .localCleanup
     }
 
+    private var needsCohereDownload: Bool {
+        usesCohereNano
+            && localModels.hasResolvedStatus
+            && localModels.state == .notInstalled
+            && localModels.isKeyboardHardwareEligible
+    }
+
+    private var needsLocalCleanupDownload: Bool {
+        usesLocalCleanup
+            && localCleanup.hasResolvedStatus
+            && localCleanup.state == .notInstalled
+            && localCleanup.isKeyboardHardwareEligible
+            && localCleanup.isDownloadConfigured
+    }
+
+    private var hasBusyOrFailedRequiredModel: Bool {
+        (usesCohereNano && (localModels.isBusy || localModels.isFailed))
+            || (usesLocalCleanup && (localCleanup.isBusy || localCleanup.isFailed))
+    }
+
     @ViewBuilder
-    private var speechModelBanner: some View {
+    private var modelBanner: some View {
         let needsCohereOpt = usesCohereNano && localModels.needsKeyboardOptimization
         let needsLocalCleanupOpt = usesLocalCleanup && localCleanup.needsKeyboardOptimization
-        if usesCohereNano && (localModels.isBusy || localModels.isFailed) {
-            ModelProgress(models: localModels)
-                .frame(maxWidth: AppTheme.maxColumnWidth)
-                .padding(.horizontal, AppTheme.pageMargin)
-        } else if usesCohereNano,
-                  localModels.hasResolvedStatus,
-                  localModels.state == .notInstalled,
-                  localModels.isKeyboardHardwareEligible {
-            SpeechModelDownloadCard(
-                sizeLabel: localModels.downloadSizeFormatted
+
+        if hasBusyOrFailedRequiredModel {
+            HomeModelProgressCard(
+                showsCohere: usesCohereNano,
+                showsLocalCleanup: usesLocalCleanup,
+                cohereStatus: setupCoordinator.cohereStatus(),
+                localCleanupStatus: setupCoordinator.localCleanupStatus(),
+                hasFailure: (usesCohereNano && localModels.isFailed) || (usesLocalCleanup && localCleanup.isFailed)
+            )
+            .frame(maxWidth: AppTheme.maxColumnWidth)
+            .padding(.horizontal, AppTheme.pageMargin)
+        } else if needsCohereDownload || needsLocalCleanupDownload {
+            let pendingCount = (needsCohereDownload ? 1 : 0) + (needsLocalCleanupDownload ? 1 : 0)
+            let sizeLabel = setupCoordinator.formattedPendingSize(
+                needsCohere: needsCohereDownload,
+                needsLocalCleanup: needsLocalCleanupDownload
+            )
+            let title = pendingCount == 2
+                ? "On-Device Models"
+                : (needsCohereDownload ? "Cohere Nano" : "Clear Local")
+            let subtitle = pendingCount == 2
+                ? "Cohere Nano & Clear Local\n\(sizeLabel) total"
+                : "\(sizeLabel) download"
+
+            HomeModelDownloadCard(
+                title: title,
+                subtitle: subtitle
             ) {
-                localModels.startDownload()
+                viewModel.persistInitialConfigIfUnset()
+                setupCoordinator.startDownloads(
+                    needsCohere: needsCohereDownload,
+                    needsLocalCleanup: needsLocalCleanupDownload
+                )
             }
             .frame(maxWidth: AppTheme.maxColumnWidth)
             .padding(.horizontal, AppTheme.pageMargin)
         } else if (needsCohereOpt || needsLocalCleanupOpt), viewModel.isKeyboardEnabled {
-            let subtitle: String = if needsCohereOpt && needsLocalCleanupOpt {
-                "Open Scratchpad for ~25s to finish one-time speech & Clear Local setup."
-            } else if needsLocalCleanupOpt {
-                "Open Scratchpad for ~15s to finish one-time Clear Local setup."
-            } else {
-                "Open Scratchpad for ~20s to finish one-time speech model setup."
-            }
-            OptimizeKeyboardBanner(subtitle: subtitle) {
+            let seconds = (needsCohereOpt && needsLocalCleanupOpt) ? 25 : (needsCohereOpt ? 20 : 15)
+            OptimizeKeyboardBanner(
+                subtitle: "Open Scratchpad for about \(seconds) seconds to finish one-time setup."
+            ) {
                 viewModel.showScratchpad()
             }
             .frame(maxWidth: AppTheme.maxColumnWidth)
@@ -172,6 +231,7 @@ private struct ScratchpadStart: View {
 
 private struct WritingOptions: View {
     let viewModel: AppViewModel
+    let onSelectedSpanishWithLocalCleanup: () -> Void
 
     var body: some View {
         ViewThatFits(in: .horizontal) {
@@ -189,8 +249,10 @@ private struct WritingOptions: View {
             Picker("Language", selection: Binding(
                 get: { currentLanguage },
                 set: { language in
-                    viewModel.config.language = language.rawValue
-                    viewModel.saveConfig()
+                    viewModel.selectLanguage(language)
+                    if language == .spanish && viewModel.config.provider == .localCleanup {
+                        onSelectedSpanishWithLocalCleanup()
+                    }
                 }
             )) {
                 ForEach(DictationLanguage.allCases) { language in
@@ -207,7 +269,11 @@ private struct WritingOptions: View {
             ForEach(DictationStyle.allCases) { style in
                 Toggle(isOn: Binding(
                     get: { viewModel.config.isCleanupEnabled && viewModel.config.style == style },
-                    set: { _ in viewModel.selectStyle(style) }
+                    set: { _ in
+                        if !viewModel.selectStyle(style) {
+                            viewModel.show(.settings)
+                        }
+                    }
                 )) {
                     Text(style.displayName)
                     Text(style.subtitle)
@@ -273,37 +339,30 @@ private struct HeldTextView: View {
     }
 }
 
-private struct ModelProgress: View {
-    let models: CohereNanoDownloadManager
+private struct HomeModelProgressCard: View {
+    let showsCohere: Bool
+    let showsLocalCleanup: Bool
+    let cohereStatus: ModelSetupCoordinator.ModelRowStatus
+    let localCleanupStatus: ModelSetupCoordinator.ModelRowStatus
+    let hasFailure: Bool
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
     var body: some View {
         PlainCard {
             NavigationLink(value: AppRoute.settings) {
                 VStack(alignment: .leading, spacing: 8) {
-                    Label("Cohere Nano", systemImage: models.isFailed ? "exclamationmark.triangle" : "arrow.down.circle")
-                        .font(.headline)
-                        .foregroundStyle(AppTheme.textBase)
-                    switch models.state {
-                    case .downloading(let received, let total) where total > 0:
-                        let got = ByteCountFormatter.string(fromByteCount: received, countStyle: .file)
-                        let exp = ByteCountFormatter.string(fromByteCount: total, countStyle: .file)
-                        Text("Downloading \(got) of \(exp)…")
-                            .font(.subheadline)
-                            .foregroundStyle(AppTheme.textMuted)
-                        ProgressView(value: min(1.0, Double(received) / Double(total)))
-                            .tint(nil)
-                    case .failed(let message):
-                        Text(message)
-                            .font(.subheadline)
-                            .foregroundStyle(AppTheme.danger)
-                    default:
-                        HStack(spacing: 8) {
-                            ProgressView()
-                                .controlSize(.small)
-                            Text("Preparing speech model…")
-                                .font(.subheadline)
-                                .foregroundStyle(AppTheme.textMuted)
-                        }
+                    Label(
+                        hasFailure ? "Model Download Failed" : "Downloading",
+                        systemImage: hasFailure ? "exclamationmark.triangle" : "arrow.down.circle"
+                    )
+                    .font(.headline)
+                    .foregroundStyle(AppTheme.textBase)
+
+                    if showsCohere {
+                        progressRow(name: "Cohere Nano", status: cohereStatus)
+                    }
+                    if showsLocalCleanup {
+                        progressRow(name: "Clear Local", status: localCleanupStatus)
                     }
                 }
                 .padding(16)
@@ -312,20 +371,97 @@ private struct ModelProgress: View {
             .buttonStyle(PlainRowButtonStyle())
         }
     }
+
+    @ViewBuilder
+    private func progressRow(name: String, status: ModelSetupCoordinator.ModelRowStatus) -> some View {
+        VStack(alignment: .leading, spacing: 5) {
+            if dynamicTypeSize.isAccessibilitySize {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(name)
+                        .font(.subheadline)
+                        .foregroundStyle(AppTheme.textBase)
+                    statusLabel(status)
+                }
+            } else {
+                HStack(spacing: 8) {
+                    Text(name)
+                        .font(.subheadline)
+                        .foregroundStyle(AppTheme.textBase)
+                    Spacer(minLength: 8)
+                    statusLabel(status)
+                }
+            }
+            if case .downloading(let received, let total) = status, total > 0 {
+                ProgressView(value: min(1.0, Double(received) / Double(total)))
+                    .tint(nil)
+            }
+            if case .failed(let message) = status {
+                Text(message)
+                    .font(.footnote)
+                    .foregroundStyle(AppTheme.danger)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func statusLabel(_ status: ModelSetupCoordinator.ModelRowStatus) -> some View {
+        switch status {
+        case .installed:
+            Text("Downloaded")
+                .font(.footnote)
+                .foregroundStyle(AppTheme.textMuted)
+        case .downloading(let received, let total):
+            let got = ByteCountFormatter.string(fromByteCount: received, countStyle: .file)
+            let exp = ByteCountFormatter.string(fromByteCount: total, countStyle: .file)
+            Text("\(got) of \(exp)")
+                .font(.footnote)
+                .monospacedDigit()
+                .foregroundStyle(AppTheme.textMuted)
+        case .preparing:
+            HStack(spacing: 6) {
+                ProgressView().controlSize(.mini)
+                Text("Preparing…")
+                    .font(.footnote)
+                    .foregroundStyle(AppTheme.textMuted)
+            }
+        case .warming:
+            HStack(spacing: 6) {
+                ProgressView().controlSize(.mini)
+                Text("Verifying…")
+                    .font(.footnote)
+                    .foregroundStyle(AppTheme.textMuted)
+            }
+        case .queued:
+            Text("Queued")
+                .font(.footnote)
+                .foregroundStyle(AppTheme.textFaint)
+        case .notInstalled(let bytes):
+            Text(ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file))
+                .font(.footnote)
+                .monospacedDigit()
+                .foregroundStyle(AppTheme.textMuted)
+        case .failed:
+            Text("Failed")
+                .font(.footnote)
+                .foregroundStyle(AppTheme.danger)
+        }
+    }
 }
 
-private struct SpeechModelDownloadCard: View {
-    let sizeLabel: String
+private struct HomeModelDownloadCard: View {
+    let title: String
+    let subtitle: String
     let action: () -> Void
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
     var body: some View {
         PlainCard {
             let info = VStack(alignment: .leading, spacing: 4) {
-                Label("Download Speech Model", systemImage: "arrow.down.circle")
+                Label(title, systemImage: "arrow.down.circle")
                     .font(.headline)
                     .foregroundStyle(AppTheme.textBase)
-                Text("Cohere Nano (\(sizeLabel)) runs privately on your iPhone.")
+                Text(subtitle)
                     .font(.subheadline)
                     .foregroundStyle(AppTheme.textMuted)
                     .fixedSize(horizontal: false, vertical: true)

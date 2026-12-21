@@ -431,7 +431,9 @@ struct DictationKeyboardView: View {
                     .accessibilityHint(
                         cleanupOn
                             ? "Opens writing styles and cleanup off"
-                            : "Choose a style to turn on cleanup using \(viewModel.config.resolvedActiveProvider.displayName)"
+                            : (viewModel.config.displayActiveProvider(for: viewModel.hardwareProfile).map {
+                                "Choose a style to turn on cleanup using \($0.displayName)"
+                            } ?? "Choose a cleanup provider in Clear Dictation Settings")
                     )
                 }
             }

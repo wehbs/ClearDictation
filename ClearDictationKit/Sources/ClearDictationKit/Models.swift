@@ -361,6 +361,18 @@ public struct DictationConfig: Codable, Equatable, Sendable {
         return lastActiveProvider != .off ? lastActiveProvider : .applePrivateCloud
     }
 
+    /// The active or remembered cleanup provider if supported on `hardware`, or `nil` when cleanup
+    /// is off and no hardware-supported provider has been selected yet (e.g. fresh `< 8 GB` install).
+    public func displayActiveProvider(for hardware: DeviceHardwareProfile) -> CleanupProvider? {
+        if provider != .off {
+            return provider
+        }
+        guard lastActiveProvider != .off, hardware.isCleanupProviderSupported(lastActiveProvider) else {
+            return nil
+        }
+        return lastActiveProvider
+    }
+
     public mutating func setCleanupEnabled(_ enabled: Bool) {
         if enabled {
             if provider == .off {

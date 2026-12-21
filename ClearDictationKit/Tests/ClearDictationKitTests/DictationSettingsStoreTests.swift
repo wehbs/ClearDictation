@@ -18,7 +18,7 @@ struct DictationSettingsStoreTests {
         let (store, suiteName) = makeIsolatedStore()
         defer { cleanupSuite(suiteName) }
 
-        #expect(store.loadConfig() == .default)
+        #expect(store.loadConfig() == DeviceHardwareProfile.current().recommendedFreshInstallConfig())
         #expect(DictationConfig.default.transcriptionEngine == .cohereNano)
         #expect(DictationConfig.default.provider == .applePrivateCloud)
         #expect(DictationLanguage.resolved(from: "auto") == .auto)
@@ -407,10 +407,10 @@ struct DictationSettingsStoreTests {
         #expect(loadedNullSafe.snippets.count == 1)
         #expect(loadedNullSafe.snippets.first?.trigger == "sig")
 
-        // Corrupt top-level config JSON backs up original bytes before returning default.
+        // Corrupt top-level config JSON backs up original bytes before returning fresh-install default.
         let corruptConfig = Data("{not valid json".utf8)
         UserDefaults(suiteName: suiteName)?.set(corruptConfig, forKey: "clearDictation.config.v1")
-        #expect(store.loadConfig() == .default)
+        #expect(store.loadConfig() == DeviceHardwareProfile.current().recommendedFreshInstallConfig())
         #expect(UserDefaults(suiteName: suiteName)?.data(forKey: "clearDictation.config.v1.corruptBackup") == corruptConfig)
     }
 
@@ -504,17 +504,154 @@ struct DictationSettingsStoreTests {
         let eligibleStore = DictationSettingsStore(suiteName: eligibleSuite, isCohereNanoEligible: true)
 
         #expect(ineligibleStore.loadConfig().transcriptionEngine == .appleSpeech)
+        #expect(ineligibleStore.loadConfig().provider == .off)
         #expect(eligibleStore.loadConfig().transcriptionEngine == .cohereNano)
+        #expect(eligibleStore.loadConfig().provider == .localCleanup)
 
-        // Corrupt config on a < 8 GB device also falls back cleanly to Apple Speech.
+        // Corrupt config on a < 8 GB device also falls back cleanly to Apple Speech + Cleanup Off.
         UserDefaults(suiteName: ineligibleSuite)?.set(Data("{corrupt".utf8), forKey: "clearDictation.config.v1")
         #expect(ineligibleStore.loadConfig().transcriptionEngine == .appleSpeech)
+        #expect(ineligibleStore.loadConfig().provider == .off)
 
         // Explicitly saved config still preserves the user's chosen engine verbatim.
         var explicit = DictationConfig.default
         explicit.transcriptionEngine = .cohereNano
         ineligibleStore.saveConfig(explicit)
         #expect(ineligibleStore.loadConfig().transcriptionEngine == .cohereNano)
+    }
+
+    @Test("DeviceHardwareProfile selects hardware-aware defaults, recommendations, unavailable reasons, and safe storage/language fallbacks")
+    func hardwareProfileDefaultsAndRecommendations() {
+        let iphone17ProEN = DeviceHardwareProfile(
+            physicalMemory: 12_000_000_000,
+            supportsApple9NeuralEngine: true,
+            isAppleIntelligenceHardwareEligible: true,
+            freeDiskSpaceBytes: 20_000_000_000,
+            preferredLanguages: ["en-US"]
+        )
+        let cfg12EN = iphone17ProEN.recommendedFreshInstallConfig()
+        #expect(cfg12EN.transcriptionEngine == .cohereNano)
+        #expect(cfg12EN.provider == .localCleanup)
+        #expect(cfg12EN.language == "en")
+        #expect(iphone17ProEN.recommendedSpeechEngine == .cohereNano)
+        #expect(iphone17ProEN.recommendedCleanupProvider(for: .english) == .localCleanup)
+        #expect(iphone17ProEN.recommendedCleanupProvider(for: .spanish) == .applePrivateCloud)
+        #expect(iphone17ProEN.recommendedCleanupProvider(for: .auto) == .applePrivateCloud)
+        #expect(iphone17ProEN.isSpeechEngineSupported(.cohereNano))
+        #expect(iphone17ProEN.isCleanupProviderSupported(.localCleanup))
+        #expect(iphone17ProEN.isCleanupProviderSupported(.applePrivateCloud))
+
+        let iphone16ES = DeviceHardwareProfile(
+            physicalMemory: 8_000_000_000,
+            supportsApple9NeuralEngine: true,
+            isAppleIntelligenceHardwareEligible: true,
+            freeDiskSpaceBytes: 20_000_000_000,
+            preferredLanguages: ["es-US", "en-US"]
+        )
+        let cfg8ES = iphone16ES.recommendedFreshInstallConfig()
+        #expect(cfg8ES.transcriptionEngine == .cohereNano)
+        #expect(cfg8ES.provider == .applePrivateCloud)
+        #expect(cfg8ES.language == "es")
+
+        let iphone15Low = DeviceHardwareProfile(
+            physicalMemory: 6_000_000_000,
+            supportsApple9NeuralEngine: false,
+            isAppleIntelligenceHardwareEligible: false,
+            freeDiskSpaceBytes: 20_000_000_000,
+            preferredLanguages: ["en-US"]
+        )
+        let cfg6EN = iphone15Low.recommendedFreshInstallConfig()
+        #expect(cfg6EN.transcriptionEngine == .appleSpeech)
+        #expect(cfg6EN.provider == .off)
+        #expect(cfg6EN.displayActiveProvider(for: iphone15Low) == nil)
+        #expect(iphone15Low.recommendedSpeechEngine == .appleSpeech)
+        #expect(iphone15Low.recommendedCleanupProvider(for: .english) == .off)
+        #expect(iphone15Low.speechEngineUnavailableReason(.cohereNano) == "Requires 8 GB of memory")
+        #expect(iphone15Low.cleanupProviderUnavailableReason(.localCleanup) == "Requires 8 GB of memory")
+        #expect(iphone15Low.cleanupProviderUnavailableReason(.applePrivateCloud) == "Requires Apple Intelligence")
+        #expect(iphone15Low.cleanupProviderUnavailableReason(.appleIntelligence) == "Requires Apple Intelligence")
+        #expect(iphone15Low.isCleanupProviderSupported(.chatGPT))
+        #expect(iphone15Low.isCleanupProviderSupported(.openAIFast))
+
+        // Choosing ChatGPT on < 8 GB surfaces it as the displayActiveProvider even while cleanup is off.
+        var chosenCloud = cfg6EN
+        chosenCloud.lastActiveProvider = .chatGPT
+        #expect(chosenCloud.displayActiveProvider(for: iphone15Low) == .chatGPT)
+
+        // Low free storage (< 3.45 GB) falls back cleanup from Clear Local to Apple Private Cloud while keeping Cohere Nano when >= 1.5 GB.
+        let lowDisk8GB = DeviceHardwareProfile(
+            physicalMemory: 8_000_000_000,
+            supportsApple9NeuralEngine: true,
+            isAppleIntelligenceHardwareEligible: true,
+            freeDiskSpaceBytes: 2_000_000_000,
+            preferredLanguages: ["en-US"]
+        )
+        let cfgLowDisk = lowDisk8GB.recommendedFreshInstallConfig()
+        #expect(cfgLowDisk.transcriptionEngine == .cohereNano)
+        #expect(cfgLowDisk.provider == .applePrivateCloud)
+
+        // Already-installed local models are never downgraded when free storage drops post-install.
+        let cfgLowDiskInstalled = lowDisk8GB.recommendedFreshInstallConfig(
+            isCohereNanoInstalled: true,
+            isClearLocalInstalled: true
+        )
+        #expect(cfgLowDiskInstalled.transcriptionEngine == .cohereNano)
+        #expect(cfgLowDiskInstalled.provider == .localCleanup)
+
+        // Very low storage (< 1.5 GB) skips both local model downloads on fresh install,
+        // unless those models are already installed on disk.
+        let veryLowDisk = DeviceHardwareProfile(
+            physicalMemory: 8_000_000_000,
+            supportsApple9NeuralEngine: true,
+            isAppleIntelligenceHardwareEligible: true,
+            freeDiskSpaceBytes: 800_000_000,
+            preferredLanguages: ["en-US"]
+        )
+        let cfgVeryLowDisk = veryLowDisk.recommendedFreshInstallConfig()
+        #expect(cfgVeryLowDisk.transcriptionEngine == .appleSpeech)
+        #expect(cfgVeryLowDisk.provider == .applePrivateCloud)
+        let cfgVeryLowDiskInstalled = veryLowDisk.recommendedFreshInstallConfig(
+            isCohereNanoInstalled: true,
+            isClearLocalInstalled: true
+        )
+        #expect(cfgVeryLowDiskInstalled.transcriptionEngine == .cohereNano)
+        #expect(cfgVeryLowDiskInstalled.provider == .localCleanup)
+
+        // `persistConfigIfUnset` locks in fresh defaults across processes without overwriting saved configs.
+        let persistSuite = "test.cleardictation.persistIfUnset.\(UUID().uuidString)"
+        defer { cleanupSuite(persistSuite) }
+        let freshStore = DictationSettingsStore(suiteName: persistSuite, hardwareProfile: iphone17ProEN)
+        #expect(freshStore.persistConfigIfUnset(freshStore.loadConfig()) == true)
+        let lowDiskKeyboardStore = DictationSettingsStore(suiteName: persistSuite, hardwareProfile: veryLowDisk)
+        #expect(lowDiskKeyboardStore.loadConfig().transcriptionEngine == .cohereNano)
+        #expect(lowDiskKeyboardStore.loadConfig().provider == .localCleanup)
+        var modified = lowDiskKeyboardStore.loadConfig()
+        modified.provider = .chatGPT
+        #expect(lowDiskKeyboardStore.persistConfigIfUnset(modified) == false)
+        #expect(lowDiskKeyboardStore.loadConfig().provider == .localCleanup)
+
+        // 8 GB+ device without Apple Intelligence eligibility (e.g. regional restriction) still defaults English to Clear Local.
+        let noAI8GB = DeviceHardwareProfile(
+            physicalMemory: 8_000_000_000,
+            supportsApple9NeuralEngine: true,
+            isAppleIntelligenceHardwareEligible: false,
+            freeDiskSpaceBytes: 20_000_000_000,
+            preferredLanguages: ["en-US"]
+        )
+        let cfgNoAI = noAI8GB.recommendedFreshInstallConfig()
+        #expect(cfgNoAI.transcriptionEngine == .cohereNano)
+        #expect(cfgNoAI.provider == .localCleanup)
+        #expect(noAI8GB.recommendedCleanupProvider(for: .english) == .localCleanup)
+        #expect(noAI8GB.recommendedCleanupProvider(for: .spanish) == .off)
+
+        // Simulator model identifier mapping faithfully reproduces real iPhone RAM/silicon tiers.
+        #expect(DeviceHardwareProfile.simulatedHardwareSpec(for: "iPhone15,4")?.physicalMemory == 6_000_000_000)
+        #expect(DeviceHardwareProfile.simulatedHardwareSpec(for: "iPhone15,4")?.supportsApple9NeuralEngine == false)
+        #expect(DeviceHardwareProfile.simulatedHardwareSpec(for: "iPhone16,1")?.physicalMemory == 8_000_000_000)
+        #expect(DeviceHardwareProfile.simulatedHardwareSpec(for: "iPhone17,3")?.physicalMemory == 8_000_000_000)
+        #expect(DeviceHardwareProfile.simulatedHardwareSpec(for: "iPhone18,3")?.physicalMemory == 8_000_000_000)
+        #expect(DeviceHardwareProfile.simulatedHardwareSpec(for: "iPhone18,1")?.physicalMemory == 12_000_000_000)
+        #expect(DeviceHardwareProfile.simulatedHardwareSpec(for: "iPhone19,4")?.physicalMemory == 12_000_000_000)
     }
 
     @Test("Cleanup toggle remembers last active provider across persistence and legacy decode")

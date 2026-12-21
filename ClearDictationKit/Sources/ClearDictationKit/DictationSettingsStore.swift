@@ -22,16 +22,36 @@ public final class DictationSettingsStore: @unchecked Sendable {
 
     public init(
         suiteName: String? = ClearDictationConstants.appGroupID,
-        isCohereNanoEligible: Bool = CohereNanoModelStore.isKeyboardEligible()
+        hardwareProfile: DeviceHardwareProfile = .current(),
+        isCohereNanoInstalled: Bool? = nil,
+        isClearLocalInstalled: Bool? = nil
     ) {
         if let suiteName, let suiteDefaults = UserDefaults(suiteName: suiteName) {
             self.defaults = suiteDefaults
         } else {
             self.defaults = .standard
         }
-        self.defaultConfig = DictationConfig(
-            transcriptionEngine: isCohereNanoEligible ? .cohereNano : .appleSpeech
+        let isProductionSuite = suiteName == ClearDictationConstants.appGroupID
+        let cohereInstalled = isCohereNanoInstalled ?? (isProductionSuite ? (CohereNanoModelStore.installed() != nil) : false)
+        let clearLocalInstalled = isClearLocalInstalled ?? (isProductionSuite ? (LocalCleanupModelStore.installed() != nil) : false)
+        self.defaultConfig = hardwareProfile.recommendedFreshInstallConfig(
+            isCohereNanoInstalled: cohereInstalled,
+            isClearLocalInstalled: clearLocalInstalled
         )
+    }
+
+    public convenience init(
+        suiteName: String? = ClearDictationConstants.appGroupID,
+        isCohereNanoEligible: Bool
+    ) {
+        let profile = DeviceHardwareProfile(
+            physicalMemory: isCohereNanoEligible ? 8_000_000_000 : 6_000_000_000,
+            supportsApple9NeuralEngine: isCohereNanoEligible,
+            isAppleIntelligenceHardwareEligible: isCohereNanoEligible,
+            freeDiskSpaceBytes: nil,
+            preferredLanguages: ["en-US"]
+        )
+        self.init(suiteName: suiteName, hardwareProfile: profile)
     }
 
     public func loadConfig() -> DictationConfig {
@@ -55,6 +75,20 @@ public final class DictationSettingsStore: @unchecked Sendable {
             if let data = try? encoder.encode(config) {
                 defaults.set(data, forKey: StorageKey.config)
             }
+        }
+    }
+
+    /// Atomically persists `config` only if no config has been saved yet (locking in fresh-install
+    /// defaults across companion app and keyboard extension without overwriting saved user choices).
+    @discardableResult
+    public func persistConfigIfUnset(_ config: DictationConfig) -> Bool {
+        lock.withLock {
+            guard defaults.data(forKey: StorageKey.config) == nil else { return false }
+            if let data = try? encoder.encode(config) {
+                defaults.set(data, forKey: StorageKey.config)
+                return true
+            }
+            return false
         }
     }
 
