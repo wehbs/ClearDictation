@@ -3459,6 +3459,69 @@ struct LocalCleanupTests {
         )
     }
 
+    @Test("postDecodeSpellSnap preserves lowercase competing candidates and skips ambiguous near-misses")
+    func postDecodeSpellSnapPreservesCompetingCandidatesCaseInsensitively() {
+        let competingVocab: [String: String] = [
+            "Darian": "climbing partner",
+            "Darien": "freight broker",
+        ]
+        let rawTranscript = "Tell Darian to pack the belay device, and ping Darian about the container."
+        let cands = LocalCleanupSpanRetriever.retrieveCandidates(
+            vocabulary: competingVocab,
+            transcript: rawTranscript
+        )
+        #expect(cands.contains(where: { $0.term == "Darian" }))
+        #expect(cands.contains(where: { $0.term == "Darien" }))
+
+        // Very-casual lowercase output must NEVER snap valid lowercase `darien` back to `Darian`.
+        let lowerOutput = "tell darian to pack the belay device, and ping darien about the container"
+        #expect(
+            LocalCleanupSpanRetriever.postDecodeSpellSnap(
+                output: lowerOutput,
+                rawTranscript: rawTranscript,
+                candidates: cands
+            ) == lowerOutput
+        )
+
+        // Possessive lowercase competing candidate must also stay untouched.
+        let lowerPossessive = "check darien's invoice and darian's gear list"
+        #expect(
+            LocalCleanupSpanRetriever.postDecodeSpellSnap(
+                output: lowerPossessive,
+                rawTranscript: "Check Darian's invoice and Darian's gear list.",
+                candidates: cands
+            ) == lowerPossessive
+        )
+
+        // Ambiguous near-miss matching BOTH `Darian` and `Darien` (e.g. `Darin`) must not guess blindly.
+        let ambiguousOutput = "Ping Darin about the container."
+        #expect(
+            LocalCleanupSpanRetriever.postDecodeSpellSnap(
+                output: ambiguousOutput,
+                rawTranscript: rawTranscript,
+                candidates: cands
+            ) == ambiguousOutput
+        )
+
+        // Lowercase competing email candidates must also stay protected case-insensitively.
+        let emailVocab: [String: String] = [
+            "Darian@harbor.io": "climbing email",
+            "Darien@harbor.io": "freight email",
+        ]
+        let emailTr = "Email Darian at harbor dot io."
+        let emailCands = LocalCleanupSpanRetriever.retrieveCandidates(
+            vocabulary: emailVocab,
+            transcript: emailTr
+        )
+        #expect(
+            LocalCleanupSpanRetriever.postDecodeSpellSnap(
+                output: "email darien@harbor.io",
+                rawTranscript: emailTr,
+                candidates: emailCands
+            ) == "email darien@harbor.io"
+        )
+    }
+
     private func makeMinimalByteLevelTokenizer() throws -> (LocalCleanupTokenizer, URL, [URL]) {
         var bs: [Int] = []
         bs.append(contentsOf: 33...126)

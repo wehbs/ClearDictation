@@ -977,68 +977,97 @@ public enum LocalCleanupSpanRetriever {
             }
         }
 
-        // 2. Near-miss silent-letter / transposition / same-domain email snap for actively edited words.
+        // 2a. Email / URL near-miss snap (only if the model actually emitted an email/URL token).
         for c in candidates {
             let term = c.term
             if term.contains(" ") || term.count < 3 { continue }
-
-            // 2a. Email / URL near-miss snap (only if the model actually emitted an email/URL token).
-            if term.contains("@") || Self.isURLTerm(term, useG2P: true) {
-                if out.contains(term) { continue }
-                let isEmail = term.contains("@")
-                let regex = isEmail ? snapEmailRegex : snapURLRegex
-                let tLow = term.lowercased()
-                let tDomain = isEmail ? tLow.split(separator: "@", maxSplits: 1).last.map(String.init) : nil
-                let nsOut = out as NSString
-                for m in regex.matches(in: out, range: NSRange(location: 0, length: nsOut.length)) {
-                    if isEmail && !isStandaloneEmailMatch(m.range, in: out) {
+            guard term.contains("@") || Self.isURLTerm(term, useG2P: true) else { continue }
+            if out.contains(term) { continue }
+            let isEmail = term.contains("@")
+            let regex = isEmail ? snapEmailRegex : snapURLRegex
+            let tLow = term.lowercased()
+            let tDomain = isEmail ? tLow.split(separator: "@", maxSplits: 1).last.map(String.init) : nil
+            let nsOut = out as NSString
+            for m in regex.matches(in: out, range: NSRange(location: 0, length: nsOut.length)) {
+                if isEmail && !isStandaloneEmailMatch(m.range, in: out) {
+                    continue
+                }
+                let w = nsOut.substring(with: m.range)
+                let wLow = w.lowercased()
+                if candTermsLowerSet.contains(wLow)
+                    || rawWordsLower.contains(wLow)
+                    || rawTranscript.localizedCaseInsensitiveContains(w) {
+                    continue
+                }
+                if isEmail {
+                    if wLow.contains("-") && !tLow.contains("-") && (rawLower.contains("dash") || rawLower.contains("hyphen")) {
                         continue
                     }
-                    let w = nsOut.substring(with: m.range)
-                    let wLow = w.lowercased()
-                    if candTermsExact.contains(w)
-                        || rawWordsLower.contains(wLow)
-                        || rawTranscript.localizedCaseInsensitiveContains(w) {
+                    if wLow.contains("_") && !tLow.contains("_") && rawLower.contains("underscore") {
                         continue
                     }
-                    if isEmail {
-                        if wLow.contains("-") && !tLow.contains("-") && (rawLower.contains("dash") || rawLower.contains("hyphen")) {
-                            continue
-                        }
-                        if wLow.contains("_") && !tLow.contains("_") && rawLower.contains("underscore") {
-                            continue
-                        }
-                        if wLow.contains("+") && !tLow.contains("+") && rawLower.contains("plus") {
-                            continue
-                        }
-                        if let wLoc = wLow.split(separator: "@", maxSplits: 1).first.map(String.init),
-                           let tLoc = tLow.split(separator: "@", maxSplits: 1).first.map(String.init) {
-                            let wParts = splitAlnumTokens(wLoc)
-                            let tParts = splitAlnumTokens(tLoc)
-                            let conflictsExactOtherName = zip(wParts, tParts).contains { wp, tp in
-                                wp != tp && nonEmailCandTermsLower.contains(wp)
-                            }
-                            if conflictsExactOtherName { continue }
-                        }
+                    if wLow.contains("+") && !tLow.contains("+") && rawLower.contains("plus") {
+                        continue
                     }
-                    if LocalCleanupPromptBuilder.levenshtein(wLow, tLow, maxDistance: 2) <= 2 {
-                        if let tDomain {
-                            let wDomain = wLow.split(separator: "@", maxSplits: 1).last.map(String.init)
-                            if wDomain != tDomain { continue }
+                    if let wLoc = wLow.split(separator: "@", maxSplits: 1).first.map(String.init),
+                       let tLoc = tLow.split(separator: "@", maxSplits: 1).first.map(String.init) {
+                        let wParts = splitAlnumTokens(wLoc)
+                        let tParts = splitAlnumTokens(tLoc)
+                        let conflictsExactOtherName = zip(wParts, tParts).contains { wp, tp in
+                            wp != tp && nonEmailCandTermsLower.contains(wp)
                         }
-                        out = nsOut.replacingCharacters(in: m.range, with: term)
-                        break
+                        if conflictsExactOtherName { continue }
                     }
                 }
-                continue
+                if LocalCleanupPromptBuilder.levenshtein(wLow, tLow, maxDistance: 2) <= 2 {
+                    if let tDomain {
+                        let wDomain = wLow.split(separator: "@", maxSplits: 1).last.map(String.init)
+                        if wDomain != tDomain { continue }
+                    }
+                    out = nsOut.replacingCharacters(in: m.range, with: term)
+                    break
+                }
             }
+        }
 
+        // 2b. Single-word near-miss silent-letter / transposition snap for actively edited words.
+        // Evaluate all unique single-word candidates per output token so:
+        // - Lowercase/cased matches of ANY retrieved candidate (e.g. `darien` alongside `Darian` in
+        //   `very_casual` mode) are NEVER overwritten by a phonetically similar competing candidate.
+        // - Ambiguous near-misses that match multiple competing candidates are left untouched.
+        struct WordSnapSpec {
+            let term: String
+            let tClean: String
+            let tPK1: String
+            let tPK2: String
+            let tSorted: [Character]
+            let tFirstLower: String?
+        }
+        var seenWordSpecs = Set<String>()
+        var wordSpecs: [WordSnapSpec] = []
+        for c in candidates {
+            let term = c.term
+            guard !term.contains(" "),
+                  term.count >= 3,
+                  !term.contains("@"),
+                  !Self.isURLTerm(term, useG2P: true) else { continue }
+            let key = term.lowercased()
+            guard seenWordSpecs.insert(key).inserted else { continue }
             let tClean = cleanAlnum(term)
-            let tPK1 = LocalCleanupPromptBuilder.phoneticKey(term)
-            let tPK2 = secondaryPhoneticKey(term)
-            let tSorted = tClean.sorted()
-            let tFirstLower = term.first?.lowercased()
+            guard tClean.count >= 3 else { continue }
+            wordSpecs.append(
+                WordSnapSpec(
+                    term: term,
+                    tClean: tClean,
+                    tPK1: LocalCleanupPromptBuilder.phoneticKey(term),
+                    tPK2: secondaryPhoneticKey(term),
+                    tSorted: tClean.sorted(),
+                    tFirstLower: term.first?.lowercased()
+                )
+            )
+        }
 
+        if !wordSpecs.isEmpty {
             let nsOut = out as NSString
             let protected = protectedEmailAndURLRanges(in: out)
             let wordMatches = snapWordRegex.matches(in: out, range: NSRange(location: 0, length: nsOut.length))
@@ -1046,42 +1075,60 @@ public enum LocalCleanupSpanRetriever {
             for m in wordMatches {
                 guard !rangeOverlapsAny(m.range, protected) else { continue }
                 let w = nsOut.substring(with: m.range)
-                if candTermsExact.contains(w) || rawWordsLower.contains(w.lowercased()) {
+                let wLower = w.lowercased()
+                if candTermsLowerSet.contains(wLower) || rawWordsLower.contains(wLower) {
                     continue
                 }
-                let possessiveSuffix: String
-                let wBase: String
-                if !term.hasSuffix("'s") && !term.hasSuffix("\u{2019}s")
-                    && w.count >= 5 && (w.hasSuffix("'s") || w.hasSuffix("\u{2019}s")) {
-                    possessiveSuffix = String(w.suffix(2))
-                    wBase = String(w.dropLast(2))
-                } else {
-                    possessiveSuffix = ""
-                    wBase = w
-                }
-                if candTermsExact.contains(wBase) || rawWordsLower.contains(wBase.lowercased()) {
+                let hasPossessive = w.count >= 5 && (w.hasSuffix("'s") || w.hasSuffix("\u{2019}s"))
+                let strippedPossessiveBase = hasPossessive ? String(w.dropLast(2)) : w
+                let strippedBaseLower = strippedPossessiveBase.lowercased()
+                if hasPossessive,
+                   candTermsLowerSet.contains(strippedBaseLower) || rawWordsLower.contains(strippedBaseLower) {
                     continue
                 }
-                let wClean = cleanAlnum(wBase)
-                if wClean.count < 3 || abs(wClean.count - tClean.count) > 2 {
-                    continue
-                }
-                let cDist = LocalCleanupPromptBuilder.levenshtein(wClean, tClean, maxDistance: 2)
-                let sameAnagram = (wClean.count == tClean.count && wClean.sorted() == tSorted && cDist <= 2)
-                let samePhonetic = (!tPK1.isEmpty && LocalCleanupPromptBuilder.phoneticKey(wBase) == tPK1)
-                    || (!tPK2.isEmpty && secondaryPhoneticKey(wBase) == tPK2)
-                let droppedInitialDigraphH: Bool = {
-                    guard cDist == 1, tClean.count >= 4, wClean.count == tClean.count - 1 else { return false }
-                    for prefix in ["sh", "ch", "th", "wh", "kh"] {
-                        if tClean.hasPrefix(prefix) {
-                            let withoutH = String(prefix.prefix(1)) + String(tClean.dropFirst(2))
-                            if wClean == withoutH { return true }
-                        }
+
+                var matchedTarget: String?
+                var isAmbiguous = false
+                for spec in wordSpecs {
+                    let possessiveSuffix: String
+                    let wBase: String
+                    if hasPossessive && !spec.term.hasSuffix("'s") && !spec.term.hasSuffix("\u{2019}s") {
+                        possessiveSuffix = String(w.suffix(2))
+                        wBase = strippedPossessiveBase
+                    } else {
+                        possessiveSuffix = ""
+                        wBase = w
                     }
-                    return false
-                }()
-                if (cDist == 1 && samePhonetic) || (sameAnagram && wBase.first?.lowercased() == tFirstLower) || droppedInitialDigraphH {
-                    replacements.append((m.range, term + possessiveSuffix))
+                    let wClean = cleanAlnum(wBase)
+                    if wClean.count < 3 || abs(wClean.count - spec.tClean.count) > 2 {
+                        continue
+                    }
+                    let cDist = LocalCleanupPromptBuilder.levenshtein(wClean, spec.tClean, maxDistance: 2)
+                    guard cDist >= 1 else { continue }
+                    let sameAnagram = (wClean.count == spec.tClean.count && wClean.sorted() == spec.tSorted && cDist <= 2)
+                    let samePhonetic = (!spec.tPK1.isEmpty && LocalCleanupPromptBuilder.phoneticKey(wBase) == spec.tPK1)
+                        || (!spec.tPK2.isEmpty && secondaryPhoneticKey(wBase) == spec.tPK2)
+                    let droppedInitialDigraphH: Bool = {
+                        guard cDist == 1, spec.tClean.count >= 4, wClean.count == spec.tClean.count - 1 else { return false }
+                        for prefix in ["sh", "ch", "th", "wh", "kh"] {
+                            if spec.tClean.hasPrefix(prefix) {
+                                let withoutH = String(prefix.prefix(1)) + String(spec.tClean.dropFirst(2))
+                                if wClean == withoutH { return true }
+                            }
+                        }
+                        return false
+                    }()
+                    if (cDist == 1 && samePhonetic) || (sameAnagram && wBase.first?.lowercased() == spec.tFirstLower) || droppedInitialDigraphH {
+                        let candidateValue = spec.term + possessiveSuffix
+                        if let existing = matchedTarget, existing != candidateValue {
+                            isAmbiguous = true
+                            break
+                        }
+                        matchedTarget = candidateValue
+                    }
+                }
+                if !isAmbiguous, let target = matchedTarget {
+                    replacements.append((m.range, target))
                 }
             }
             if !replacements.isEmpty {
