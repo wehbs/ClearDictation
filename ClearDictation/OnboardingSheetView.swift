@@ -247,6 +247,21 @@ struct OnboardingSheetView: View {
             }
 
             VStack(spacing: 12) {
+                if isReadyForScratchpad {
+                    HStack(spacing: 8) {
+                        Image(systemName: "checkmark.circle.fill")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(AppTheme.success)
+                            .accessibilityHidden(true)
+                        Text("You’re all set")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(AppTheme.textBase)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .center)
+                    .padding(.bottom, 2)
+                    .accessibilityElement(children: .combine)
+                }
+
                 Button(action: onOpenScratchpad) {
                     HStack(spacing: 8) {
                         Image(systemName: "keyboard")
@@ -277,6 +292,8 @@ struct OnboardingSheetView: View {
             }
             .padding(.top, 16)
         }
+        .animation(.easeInOut(duration: 0.2), value: viewModel.isKeyboardEnabled)
+        .animation(.easeInOut(duration: 0.2), value: isReadyForScratchpad)
         .onAppear {
             viewModel.refreshLiveState()
             localModels.refreshStatus()
@@ -284,6 +301,11 @@ struct OnboardingSheetView: View {
         }
         .onChange(of: localCleanup.isInstalled) { _, _ in
             viewModel.refreshLiveState()
+        }
+        .onChange(of: isReadyForScratchpad) { wasReady, isReady in
+            if !wasReady && isReady {
+                viewModel.announce("You’re all set. Open Scratchpad to try it out.")
+            }
         }
         .alert(
             pendingCohere ? "Start Without Downloads" : "Use Apple Private Cloud",
@@ -402,6 +424,7 @@ struct OnboardingSheetView: View {
     }
 
     private func openAppSettings() {
+        viewModel.markPendingOnboardingReturnFromSettings()
         if let url = URL(string: UIApplication.openSettingsURLString) {
             openURL(url)
         }

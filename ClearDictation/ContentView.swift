@@ -39,6 +39,7 @@ struct ContentView: View {
         .sheet(
             item: $viewModel.activeRootSheet,
             onDismiss: {
+                viewModel.clearPendingOnboardingReturnFromSettings()
                 viewModel.refreshLiveState()
                 viewModel.presentQueuedRootSheetIfNeeded()
                 if openScratchpadAfterSetup {
@@ -85,6 +86,7 @@ struct ContentView: View {
         }
         .onAppear {
             viewModel.undoManager = undoManager
+            viewModel.presentRestoredOnboardingIfNeeded()
         }
         .onChange(of: undoManager) { _, newValue in
             viewModel.undoManager = newValue
