@@ -102,15 +102,6 @@ public enum AppleOnDeviceCleanupError: LocalizedError, Equatable, Sendable {
     }
 }
 
-#if canImport(FoundationModels)
-@available(iOS 26.0, macOS 26.0, *)
-@Generable
-private struct AppleCleanedDictation {
-    @Guide(description: "The final cleaned dictation text only, with no quotes, labels, or commentary.")
-    var cleanedText: String
-}
-#endif
-
 public enum AppleOnDeviceCleaner {
     /// Conservative character cap for the dictionary block so instructions + dictionary + snippets + transcript
     /// + response stay comfortably inside Apple's 4,096-token context window.
@@ -149,11 +140,15 @@ public enum AppleOnDeviceCleaner {
     }
     #endif
 
-    /// Builds compact instructions optimized for Apple's ~3B on-device model, injecting Style,
-    /// Custom Instructions, and a token-budgeted Dictionary sorted by relevance to `rawTranscript`.
+    /// Builds modular, token-budgeted instructions optimized for Apple's ~3B on-device model.
+    /// Dynamically injects cursor, phonetic dictionary candidate (`context_first`), and transcript-matched
+    /// voice snippet modules only when relevant to `rawTranscript`, minimizing noise inside the 4,096-token
+    /// context window.
     public static func buildInstructions(
         config: DictationConfig,
-        for rawTranscript: String = ""
+        for rawTranscript: String = "",
+        cursorContext: CursorContext? = nil,
+        candidates: [LocalCleanupSpanRetriever.Candidate]? = nil
     ) -> String {
         var sections: [String] = [ClearDictationConstants.systemPrompt(for: .appleIntelligence)]
 
@@ -176,24 +171,58 @@ public enum AppleOnDeviceCleaner {
             sections.append("STYLE:\n" + styleLines.joined(separator: "\n"))
         }
 
-        let dictionaryBlock = formatBudgetedDictionary(
-            config.effectiveVocabulary,
-            transcript: rawTranscript,
-            maxCharacters: maxDictionaryCharacters,
-            allowTruncateFirstLine: true
-        )
-        if !dictionaryBlock.isEmpty {
-            sections.append("DICTIONARY (Target Spelling -> Context/Rule):\n" + dictionaryBlock)
+        if let cursorContext,
+           !cursorContext.beforeCursor.isEmpty || !cursorContext.afterCursor.isEmpty
+        {
+            sections.append(ClearDictationConstants.appleOnDeviceCursorModule)
         }
 
-        let snippetsBlock = formatBudgetedDictionary(
+        let trimmedTranscript = rawTranscript.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedTranscript.isEmpty {
+            let resolvedCandidates = candidates ?? LocalCleanupSpanRetriever.retrieveCandidates(
+                vocabulary: config.effectiveVocabulary,
+                transcript: trimmedTranscript
+            )
+            let candidateBlock = ClearDictationConstants.formatContextFirstCandidates(
+                resolvedCandidates,
+                compact: true,
+                maxCharacters: maxDictionaryCharacters
+            )
+            if !candidateBlock.isEmpty {
+                sections.append(ClearDictationConstants.appleOnDeviceDictionaryModule)
+                sections.append(
+                    "SPELLING CANDIDATES (NEVER copy descriptions into output — only use the exact Target Spelling if context matches):\n"
+                        + candidateBlock
+                )
+            }
+        } else {
+            let dictionaryBlock = formatBudgetedDictionary(
+                config.effectiveVocabulary,
+                transcript: rawTranscript,
+                maxCharacters: maxDictionaryCharacters,
+                allowTruncateFirstLine: true
+            )
+            if !dictionaryBlock.isEmpty {
+                sections.append("DICTIONARY (Target Spelling -> Context/Rule):\n" + dictionaryBlock)
+            }
+        }
+
+        let activeSnippets = filterSnippetsMatchingTranscript(
             config.effectiveSnippets,
-            transcript: rawTranscript,
-            maxCharacters: maxSnippetsCharacters,
-            allowTruncateFirstLine: false
+            transcript: trimmedTranscript
         )
-        if !snippetsBlock.isEmpty {
-            sections.append("SNIPPETS (Spoken Trigger -> Exact Replacement):\n" + snippetsBlock)
+        if !activeSnippets.isEmpty {
+            let snippetsBlock = formatSnippetLines(
+                activeSnippets,
+                maxCharacters: maxSnippetsCharacters
+            )
+            if !snippetsBlock.isEmpty {
+                sections.append(ClearDictationConstants.appleOnDeviceSnippetModule)
+                sections.append(
+                    "VOICE SNIPPETS (replace the entire trigger phrase with the exact replacement):\n"
+                        + snippetsBlock
+                )
+            }
         }
 
         return sections.joined(separator: "\n\n")
@@ -220,13 +249,20 @@ public enum AppleOnDeviceCleaner {
                 throw AppleOnDeviceCleanupError.unavailable(currentAvailability)
             }
 
+            let candidates = LocalCleanupSpanRetriever.retrieveCandidates(
+                vocabulary: config.effectiveVocabulary,
+                transcript: trimmed
+            )
             let prompt = ClearDictationConstants.formatUserPrompt(
                 transcript: trimmed,
                 cursorContext: cursorContext
             )
             let maxResponseTokens = max(512, trimmed.count + 256)
 
-            @Sendable func execute(instructions: String) async throws -> String {
+            @Sendable func execute(
+                instructions: String,
+                activeCandidates: [LocalCleanupSpanRetriever.Candidate]
+            ) async throws -> String {
                 try await CleanupTimeoutRace.run(
                     timeout: CleanupStreamTimeoutPolicy.onDeviceSafetyCeiling,
                     timeoutError: {
@@ -247,20 +283,26 @@ public enum AppleOnDeviceCleaner {
                         )
                         let response = try await session.respond(
                             to: Prompt(prompt),
-                            generating: AppleCleanedDictation.self,
                             options: options
                         )
-                        let cleaned = ClearDictationConstants.normalizeAppleCleanupOutput(
-                            response.content.cleanedText,
+                        let normalized = ClearDictationConstants.normalizeAppleCleanupOutput(
+                            response.content,
                             rawTranscript: trimmed,
                             cursorContext: cursorContext,
                             style: config.style
                         )
-                        guard !cleaned.isEmpty else {
+                        guard !normalized.isEmpty else {
                             throw AppleOnDeviceCleanupError.recoverableFallback("On-device model returned empty text.")
                         }
+                        let snapped = activeCandidates.isEmpty
+                            ? normalized
+                            : LocalCleanupSpanRetriever.postDecodeSpellSnap(
+                                output: normalized,
+                                rawTranscript: trimmed,
+                                candidates: activeCandidates
+                            )
                         let expanded = LocalCleanupPromptBuilder.expandUnexpandedSnippets(
-                            in: cleaned,
+                            in: snapped,
                             snippets: config.effectiveSnippets,
                             rawTranscript: trimmed
                         )
@@ -269,9 +311,14 @@ public enum AppleOnDeviceCleaner {
                 )
             }
 
-            let instructions = buildInstructions(config: config, for: trimmed)
+            let instructions = buildInstructions(
+                config: config,
+                for: trimmed,
+                cursorContext: cursorContext,
+                candidates: candidates
+            )
             do {
-                return try await execute(instructions: instructions)
+                return try await execute(instructions: instructions, activeCandidates: candidates)
             } catch is CancellationError {
                 throw CancellationError()
             } catch let error as AppleOnDeviceCleanupError {
@@ -291,7 +338,15 @@ public enum AppleOnDeviceCleaner {
                     trimmedConfig.customInstructions = ""
                     trimmedConfig.customInstructionsEnabled = false
                     do {
-                        return try await execute(instructions: buildInstructions(config: trimmedConfig, for: trimmed))
+                        return try await execute(
+                            instructions: buildInstructions(
+                                config: trimmedConfig,
+                                for: trimmed,
+                                cursorContext: cursorContext,
+                                candidates: []
+                            ),
+                            activeCandidates: []
+                        )
                     } catch is CancellationError {
                         throw CancellationError()
                     } catch let retryError as AppleOnDeviceCleanupError {
@@ -349,6 +404,83 @@ public enum AppleOnDeviceCleaner {
     #endif
 
     // MARK: - Helpers
+
+    /// Returns only snippets whose spoken trigger actually appears in `transcript` (alphanumeric-folded),
+    /// preventing Apple's ~3B on-device model from hallucinating unrelated addresses/links into ordinary speech.
+    /// When `transcript` is empty, preserves all snippets for static inspection callers.
+    static func filterSnippetsMatchingTranscript(
+        _ snippets: [String: String],
+        transcript: String
+    ) -> [String: String] {
+        guard !snippets.isEmpty else { return [:] }
+        guard !transcript.isEmpty else { return snippets }
+
+        let foldedTranscript = alnumFolded(transcript)
+        guard !foldedTranscript.isEmpty else { return [:] }
+
+        return snippets.filter { trigger, _ in
+            let foldedTrigger = alnumFolded(trigger)
+            return !foldedTrigger.isEmpty && foldedTranscript.contains(foldedTrigger)
+        }
+    }
+
+    private static func alnumFolded(_ text: String) -> String {
+        LocalCleanupPromptBuilder.foldASCII(text)
+            .lowercased()
+            .unicodeScalars
+            .filter { CharacterSet.alphanumerics.contains($0) }
+            .reduce(into: "") { $0.unicodeScalars.append($1) }
+    }
+
+    private static func formatSnippetLines(
+        _ snippets: [String: String],
+        maxCharacters: Int
+    ) -> String {
+        guard !snippets.isEmpty, maxCharacters > 0 else { return "" }
+        let sorted = snippets.sorted { lhs, rhs in
+            lhs.key.localizedCaseInsensitiveCompare(rhs.key) == .orderedAscending
+        }
+        var lines: [String] = []
+        var usedChars = 0
+        for (trigger, expansion) in sorted {
+            let safeTrigger = ClearDictationConstants.escapeDelimiterTags(
+                trigger.trimmingCharacters(in: .whitespacesAndNewlines),
+                tags: ClearDictationConstants.protectedDelimiterTags
+            )
+            .replacingOccurrences(of: "\r\n", with: " ")
+            .replacingOccurrences(of: "\n", with: " ")
+            .replacingOccurrences(of: "\r", with: " ")
+            guard !safeTrigger.isEmpty else { continue }
+
+            let rawExpansion = ClearDictationConstants.escapeDelimiterTags(
+                expansion.trimmingCharacters(in: .whitespacesAndNewlines),
+                tags: ClearDictationConstants.protectedDelimiterTags
+            )
+            let safeExpansion: String
+            if rawExpansion.contains("\n") || rawExpansion.contains("\r") {
+                let encoder = JSONEncoder()
+                encoder.outputFormatting = [.withoutEscapingSlashes]
+                if let data = try? encoder.encode(rawExpansion),
+                   let encoded = String(data: data, encoding: .utf8)
+                {
+                    safeExpansion = encoded
+                } else {
+                    safeExpansion = rawExpansion
+                }
+            } else {
+                safeExpansion = rawExpansion
+            }
+            let line = "- Replace \"\(safeTrigger)\" verbatim with: \(safeExpansion)"
+            let added = line.count + (lines.isEmpty ? 0 : 1)
+            if usedChars + added > maxCharacters {
+                if line.count > maxCharacters { continue }
+                break
+            }
+            lines.append(line)
+            usedChars += added
+        }
+        return lines.joined(separator: "\n")
+    }
 
     /// Formats dictionary entries compactly within `maxCharacters`, prioritizing entries that share
     /// words or 3-character prefixes with the raw transcript so large dictionaries still hit key terms.
