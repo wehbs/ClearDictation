@@ -6,7 +6,7 @@ A voice-first iOS 27+ custom keyboard and SwiftUI companion app that transcribes
 
 - **In-keyboard microphone capture:** Records directly inside the keyboard extension without app-switching via an invisible `WKWebView` audio worklet streaming 16 kHz mono PCM into Swift.
 - **On-device speech-to-text (default):**
-  - **Cohere Transcribe 2.0 Nano** — optional 418 MB quantized Core ML bundle running on the Apple Neural Engine (8 GB+ iPhones, downloaded on demand into the shared App Group container).
+  - **Cohere Transcribe 2.0 Nano** — optional 357 MB quantized Core ML bundle running on the Apple Neural Engine (8 GB+ iPhones, downloaded on demand into the shared App Group container).
   - **Apple Speech** — built-in `SpeechAnalyzer` + `SpeechTranscriber` (0 MB download, default on `< 8 GB` iPhones) with live PCM streaming for low post-recording latency.
 - **Transcript cleanup and cloud options:**
   - **Clear Local** (100% offline English cleanup, Apple Neural Engine) — custom fine-tuned derivative of **Liquid AI `LFM3-1.7B`** (48k pruned vocabulary, 1,024-token context, mixed LUT6/INT8 Multi-Function Core ML `prefill64` + `decode`, deduplicated tied embeddings) running 100% on the iPhone Neural Engine directly inside the keyboard extension (~91 MB peak dirty RAM under iOS's 177 MB Jetsam limit) with offline G2P phonetic span retrieval for contextual dictionary entries.
@@ -50,7 +50,7 @@ A voice-first iOS 27+ custom keyboard and SwiftUI companion app that transcribes
 
 ## On-Device Model Weights
 
-- **Cohere Transcribe 2.0 Nano** — when enabled, the companion app downloads the pre-quantized Core ML bundle (`CohereTranscribe2Nano-v1-int8.zip`, SHA-256 verified) from this repository's [`cohere-nano-v1`](https://github.com/wehbs/ClearDictation/releases/tag/cohere-nano-v1) release, compiles it once in the companion app, and stores it in the shared App Group container for the keyboard extension.
+- **Cohere Transcribe 2.0 Nano** — when enabled, the companion app downloads the mixed LUT6/INT8 Core ML bundle (`CohereTranscribe2Nano-v2-lut6-3584-dedup.zip`, 357 MB, SHA-256 verified) from this repository's [`cohere-nano-v2`](https://github.com/wehbs/ClearDictation/releases/tag/cohere-nano-v2) release, extracts its deduplicated embeddings and compiles it once in the companion app, and stores it in the shared App Group container for the keyboard extension.
 - **Clear Local v4.2 (`LFM3-1.7B`)** — when enabled, the companion app downloads the 48k-vocab LUT6/INT8 Core ML bundle (`ClearDictationLocal-v4.2-lut6-1024-dedup.zip`, ~1.23 GB, SHA-256 verified) from this repository's [`clear-local-v4`](https://github.com/wehbs/ClearDictation/releases/tag/clear-local-v4) release, compiles it once into the shared App Group container alongside a memory-mapped tokenizer cache, and loads it directly on the Neural Engine inside the keyboard extension.
 
 ## License & Third-Party Notices

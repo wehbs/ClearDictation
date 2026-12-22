@@ -16,6 +16,7 @@ struct SettingsPage: View {
     }
 
     @State private var showRemoveModelConfirmation = false
+    @State private var showRemoveLegacyModelConfirmation = false
     @State private var showRemoveLocalCleanupConfirmation = false
     @State private var showRemoveOpenAIKeyConfirmation = false
     @State private var showRemoveGeminiKeyConfirmation = false
@@ -412,7 +413,18 @@ struct SettingsPage: View {
             }
             Button("Cancel", role: .cancel) {}
         } message: {
-            Text("Frees ~440 MB of storage. Switch Model to Apple Speech or download Cohere Nano again to dictate.")
+            Text("Frees ~390 MB of storage. Switch Model to Apple Speech or download Cohere Nano again to dictate.")
+        }
+        .alert(
+            "Remove Previous Cohere Nano Model?",
+            isPresented: $showRemoveLegacyModelConfirmation
+        ) {
+            Button("Remove Previous Model", role: .destructive) {
+                localModels.removeLegacyModel()
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("Frees ~440 MB of storage from the previous version. Download the update or switch Model to Apple Speech to dictate.")
         }
         .alert(
             "Remove Clear Local?",
@@ -661,9 +673,23 @@ struct SettingsPage: View {
     private var cohereNanoActionControl: some View {
         switch localModels.state {
         case .notInstalled, .failed:
-            if localModels.isKeyboardHardwareEligible {
+            if localModels.isKeyboardHardwareEligible || localModels.hasLegacyInstall {
                 HStack(spacing: 8) {
-                    if case .failed = localModels.state, localModels.hasPartialDownload {
+                    if localModels.hasLegacyInstall {
+                        Button(role: .destructive) {
+                            showRemoveLegacyModelConfirmation = true
+                        } label: {
+                            Text("Remove")
+                                .font(.footnote.weight(.medium))
+                                .foregroundStyle(AppTheme.danger)
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 7)
+                                .background(AppTheme.dangerSurface, in: Capsule())
+                                .frame(minHeight: 44)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(PlainActionButtonStyle())
+                    } else if case .failed = localModels.state, localModels.hasPartialDownload {
                         Button(role: .destructive) {
                             localModels.discardPartialDownload()
                         } label: {
@@ -678,20 +704,22 @@ struct SettingsPage: View {
                         }
                         .buttonStyle(PlainActionButtonStyle())
                     }
-                    Button {
-                        viewModel.persistInitialConfigIfUnset()
-                        localModels.startDownload()
-                    } label: {
-                        Text("Download")
-                            .font(.footnote.weight(.semibold))
-                            .foregroundStyle(AppTheme.textContrast)
-                            .padding(.horizontal, 14)
-                            .padding(.vertical, 7)
-                            .background(AppTheme.bgContrast, in: Capsule())
-                            .frame(minHeight: 44)
-                            .contentShape(Rectangle())
+                    if localModels.isKeyboardHardwareEligible {
+                        Button {
+                            viewModel.persistInitialConfigIfUnset()
+                            localModels.startDownload()
+                        } label: {
+                            Text(localModels.hasLegacyInstall ? "Update" : "Download")
+                                .font(.footnote.weight(.semibold))
+                                .foregroundStyle(AppTheme.textContrast)
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 7)
+                                .background(AppTheme.bgContrast, in: Capsule())
+                                .frame(minHeight: 44)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(PlainActionButtonStyle())
                     }
-                    .buttonStyle(PlainActionButtonStyle())
                 }
             }
 
@@ -734,7 +762,9 @@ struct SettingsPage: View {
     private var cohereNanoStatusSubtitle: String? {
         switch localModels.state {
         case .notInstalled:
-            return "\(localModels.downloadSizeFormatted) download"
+            return localModels.hasLegacyInstall
+                ? "Update available · \(localModels.downloadSizeFormatted)"
+                : "\(localModels.downloadSizeFormatted) download"
         case .downloading(let received, let total):
             let got = ByteCountFormatter.string(fromByteCount: received, countStyle: .file)
             let exp = ByteCountFormatter.string(fromByteCount: total, countStyle: .file)
@@ -1998,7 +2028,7 @@ struct ThirdPartyLicensesPage: View {
 
             PlainCard {
                 VStack(alignment: .leading, spacing: 10) {
-                    Text("Optional on-device speech recognition weights (CohereLabs/cohere-transcribe-2.0-nano, Apache License 2.0).")
+                    Text("Optional on-device speech recognition weights converted to Core ML from CohereLabs/cohere-transcribe-2.0-nano (Apache License 2.0).")
                         .font(.subheadline)
                         .foregroundStyle(AppTheme.textBase)
 

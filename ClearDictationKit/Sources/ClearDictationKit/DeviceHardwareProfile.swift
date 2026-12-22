@@ -10,7 +10,7 @@ public struct DeviceHardwareProfile: Equatable, Sendable {
     public static let minimum8GBClassMemory: UInt64 = CohereNanoModelStore.minimumKeyboardPhysicalMemory
     /// Minimum physical memory threshold for 12 GB+ iPhones (`iPhone 17 Pro`, `Air`, `18 Pro`, `Duo`).
     public static let minimum12GBClassMemory: UInt64 = 10_500_000_000
-    /// Combined storage headroom required to install Cohere Nano (~440 MB settled) followed by
+    /// Combined storage headroom required to install Cohere Nano (~390 MB settled) followed by
     /// Clear Local (~3.0 GB unpack/compile transient peak).
     public static let combinedLocalModelsFreeSpaceNeeded: Int64 =
         LocalCleanupInstaller.freeSpaceNeeded + 450_000_000

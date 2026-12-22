@@ -16,12 +16,12 @@ public enum CohereNanoFrontend {
     public static let hopLength = 160
     public static let nFreqs = 257
     public static let nMels = 128
-    public static let maxMelFrames = 3504
+    public static let maxMelFrames = 3584
     public static let preEmphasis: Float = 0.97
     public static let logGuard: Float = pow(2.0, -24.0)
     public static let normEps: Float = 1e-5
 
-    /// 30.0 s at 16 kHz: stays well below the encoder's 35 s cap so dense fast speech fits inside
+    /// 30.0 s at 16 kHz: stays well below the encoder's 35.84 s cap so dense fast speech fits inside
     /// the 256-token decoder budget without triggering midpoint retries.
     public static let maxChunkSamples = 30 * 16_000
     /// Lowest-RMS split search window: last 6 seconds (`[24.0 s, 29.9 s]`) inside each oversized chunk.

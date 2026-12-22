@@ -62,7 +62,7 @@ struct OnboardingSheetView: View {
         if needsCohereSpeech && needsLocalCleanup {
             return 25
         }
-        return needsCohereSpeech ? 20 : 15
+        return 15
     }
 
     private var showsNonLocalCleanupStep: Bool {
