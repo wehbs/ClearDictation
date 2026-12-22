@@ -195,7 +195,9 @@ struct OnboardingSheetView: View {
                                     title: LocalizedStringKey(
                                         pendingModelCount == 2
                                             ? "Download Both · \(pendingDownloadSizeLabel)"
-                                            : "Download · \(pendingDownloadSizeLabel)"
+                                            : (pendingLocalCleanup && localCleanup.hasInstalledFiles
+                                                ? "Retry Verification"
+                                                : "Download · \(pendingDownloadSizeLabel)")
                                     )
                                 )
                             }

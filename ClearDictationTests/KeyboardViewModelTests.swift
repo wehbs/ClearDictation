@@ -3699,4 +3699,72 @@ struct AppViewModelCompatibilityTests {
         // 6. Production detector matches UIInputViewController().hasFullAccess directly.
         #expect(AppViewModel.detectKeyboardFullAccess() == UIInputViewController().hasFullAccess)
     }
+
+    @Test("LocalCleanupDownloadManager preserves inconclusive verification message and diagnostic across status refresh")
+    func localCleanupDownloadManagerPreservesInconclusiveFailureKindAcrossRefresh() {
+        let suite = "cleardictation.test.localcleanup.verify.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let marker = "test-sha-clear-local-v42"
+        let manager = LocalCleanupDownloadManager(sharedDefaults: defaults, autoRefresh: false)
+
+        // 1. Inconclusive verification stores the inconclusive message + diagnostic detail.
+        let transientReason = "decode plan load failed: E5RT [NSCocoaErrorDomain:4097]"
+        manager.applyVerificationResult(
+            .inconclusive(transientReason),
+            for: marker,
+            bytesOnDisk: 1_400_000_000,
+            clearPartialFlag: true,
+            isPlanAlreadyVerified: false
+        )
+        #expect(manager.hasInstalledFiles == true)
+        #expect(manager.state == .failed(LocalCleanupDownloadManager.aneVerificationInconclusiveMessage))
+        #expect(manager.verificationDiagnostic == transientReason)
+
+        // 2. Subsequent status resolution (e.g. navigating to Settings or returning to foreground)
+        //    must preserve the inconclusive message rather than overwriting it with `.unsupported`.
+        let refreshedInconclusive = manager.resolvedStateForInstalledModel(
+            marker: marker,
+            bytesOnDisk: 1_400_000_000,
+            anePlanVerified: false
+        )
+        #expect(refreshedInconclusive == .failed(LocalCleanupDownloadManager.aneVerificationInconclusiveMessage))
+        #expect(manager.verificationDiagnostic == transientReason)
+
+        // 3. Affirmative `.unsupported` stores the unsupported message + diagnostic and preserves it.
+        let unsupportedReason = "decode planned 4/1608 ops off Neural Engine"
+        manager.applyVerificationResult(
+            .unsupported(unsupportedReason),
+            for: marker,
+            bytesOnDisk: 1_400_000_000,
+            clearPartialFlag: false,
+            isPlanAlreadyVerified: false
+        )
+        #expect(manager.state == .failed(LocalCleanupDownloadManager.aneVerificationFailedMessage))
+        #expect(manager.verificationDiagnostic == unsupportedReason)
+        let refreshedUnsupported = manager.resolvedStateForInstalledModel(
+            marker: marker,
+            bytesOnDisk: 1_400_000_000,
+            anePlanVerified: false
+        )
+        #expect(refreshedUnsupported == .failed(LocalCleanupDownloadManager.aneVerificationFailedMessage))
+
+        // 4. Succeeding on retry clears failure kind + diagnostic and resolves to ready.
+        manager.applyVerificationResult(
+            .supported,
+            for: marker,
+            bytesOnDisk: 1_400_000_000,
+            clearPartialFlag: false,
+            isPlanAlreadyVerified: true
+        )
+        #expect(manager.state == .ready(bytesOnDisk: 1_400_000_000, aneWarmed: true))
+        #expect(manager.verificationDiagnostic == nil)
+        let refreshedReady = manager.resolvedStateForInstalledModel(
+            marker: marker,
+            bytesOnDisk: 1_400_000_000,
+            anePlanVerified: true
+        )
+        #expect(refreshedReady == .ready(bytesOnDisk: 1_400_000_000, aneWarmed: true))
+    }
 }

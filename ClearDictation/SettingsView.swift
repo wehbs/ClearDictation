@@ -896,6 +896,17 @@ struct SettingsPage: View {
                 Text(message)
                     .font(.footnote)
                     .foregroundStyle(AppTheme.danger)
+                if let detail = localCleanup.verificationDiagnostic, !detail.isEmpty {
+                    DisclosureGroup("Details") {
+                        Text(detail)
+                            .font(.caption)
+                            .foregroundStyle(AppTheme.textFaint)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(.top, 4)
+                    }
+                    .font(.footnote)
+                    .foregroundStyle(AppTheme.textMuted)
+                }
             }
 
             if localCleanup.isInstalled && localCleanup.wasKeyboardLoadInterrupted {
@@ -2233,7 +2244,11 @@ struct CleanupFallbackPage: View {
                         viewModel.persistInitialConfigIfUnset()
                         localCleanup.startDownload()
                     } label: {
-                        Text("Download Clear Local · \(localCleanup.downloadSizeFormatted)")
+                        Text(
+                            localCleanup.hasInstalledFiles
+                                ? "Retry Clear Local Verification"
+                                : "Download Clear Local · \(localCleanup.downloadSizeFormatted)"
+                        )
                             .font(.footnote.weight(.medium))
                             .foregroundStyle(AppTheme.textBase)
                             .padding(.horizontal, 14)
