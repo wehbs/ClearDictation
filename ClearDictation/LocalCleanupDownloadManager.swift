@@ -17,17 +17,24 @@ final class LocalCleanupDownloadManager {
         case failed(String)
     }
 
+    enum VerificationFailureKind: Equatable {
+        case unsupported
+        case inconclusive
+    }
+
     static let shared = LocalCleanupDownloadManager()
+    private static let logger = Logger(subsystem: "wehbellc.ClearDictation", category: "LocalCleanupDownload")
     private static let aneWarmedTokenKey = "cleardictation.localCleanup.aneWarmedToken"
-    private static let aneVerificationFailedMessage =
+    static let aneVerificationFailedMessage =
         "Clear Local could not verify 100% Neural Engine execution on this device."
-    private static let aneVerificationInconclusiveMessage =
+    static let aneVerificationInconclusiveMessage =
         "Could not finish verifying Clear Local on the Neural Engine. Tap Retry to try again."
 
     private(set) var state: State = .notInstalled
     private(set) var hasResolvedStatus = false
     private(set) var wasKeyboardLoadInterrupted = false
     private(set) var keyboardLoadDiagnostic: String?
+    private(set) var verificationDiagnostic: String?
     private(set) var hasPartialDownload = false
     private(set) var hasInstalledFiles = false
     private(set) var isKeyboardRuntimeWarmed = false
@@ -37,12 +44,27 @@ final class LocalCleanupDownloadManager {
     @ObservationIgnored private var statusCheckTask: Task<Void, Never>?
     @ObservationIgnored private var generation: UInt64 = 0
     @ObservationIgnored private var aneWarmupFailedToken: String?
+    @ObservationIgnored private var aneWarmupFailureKind: VerificationFailureKind?
     @ObservationIgnored private let backgroundTaskLock = OSAllocatedUnfairLock<UIBackgroundTaskIdentifier>(initialState: .invalid)
-    @ObservationIgnored private let sharedDefaults: UserDefaults =
-        UserDefaults(suiteName: ClearDictationConstants.appGroupID) ?? .standard
+    @ObservationIgnored private let sharedDefaults: UserDefaults
 
-    init() {
-        refreshStatus()
+    init(
+        sharedDefaults: UserDefaults = UserDefaults(suiteName: ClearDictationConstants.appGroupID) ?? .standard,
+        autoRefresh: Bool = true
+    ) {
+        self.sharedDefaults = sharedDefaults
+        if autoRefresh {
+            refreshStatus()
+        }
+    }
+
+    static func failureMessage(for kind: VerificationFailureKind?) -> String {
+        switch kind {
+        case .inconclusive:
+            aneVerificationInconclusiveMessage
+        case .unsupported, nil:
+            aneVerificationFailedMessage
+        }
     }
 
     var isInstalled: Bool {
@@ -94,8 +116,6 @@ final class LocalCleanupDownloadManager {
         refreshKeyboardWarmupStatus()
         guard downloadTask == nil else { return }
         let activeGen = generation
-        let warmedToken = sharedDefaults.string(forKey: Self.aneWarmedTokenKey)
-        let failedToken = aneWarmupFailedToken
 
         statusCheckTask?.cancel()
         statusCheckTask = Task.detached(priority: .utility) { [weak self] in
@@ -113,11 +133,17 @@ final class LocalCleanupDownloadManager {
                 self.hasPartialDownload = (installed == nil) && partialSize > 0
                 self.hasInstalledFiles = installed != nil
                 if let installed {
-                    let expectedToken = LocalCleanupModelStore.aneVerificationToken(for: installed.marker)
-                    if warmedToken == expectedToken && anePlanVerified {
-                        self.state = .ready(bytesOnDisk: bytes, aneWarmed: true)
-                    } else if failedToken == expectedToken {
-                        self.state = .failed(Self.aneVerificationFailedMessage)
+                    if let resolved = self.resolvedStateForInstalledModel(
+                        marker: installed.marker,
+                        bytesOnDisk: bytes,
+                        anePlanVerified: anePlanVerified
+                    ) {
+                        if case .ready = resolved {
+                            self.aneWarmupFailedToken = nil
+                            self.aneWarmupFailureKind = nil
+                            self.verificationDiagnostic = nil
+                        }
+                        self.state = resolved
                     } else {
                         self.warmNeuralEngineInApp(installed: installed)
                     }
@@ -135,6 +161,8 @@ final class LocalCleanupDownloadManager {
         wasKeyboardLoadInterrupted = false
         keyboardLoadDiagnostic = nil
         aneWarmupFailedToken = nil
+        aneWarmupFailureKind = nil
+        verificationDiagnostic = nil
         refreshStatus()
     }
 
@@ -150,6 +178,8 @@ final class LocalCleanupDownloadManager {
         if let installed = LocalCleanupModelStore.installed(),
            installed.marker == LocalCleanupModelStore.release.sha256 {
             aneWarmupFailedToken = nil
+            aneWarmupFailureKind = nil
+            verificationDiagnostic = nil
             warmNeuralEngineInApp(installed: installed)
             return
         }
@@ -160,6 +190,9 @@ final class LocalCleanupDownloadManager {
 
         statusCheckTask?.cancel()
         statusCheckTask = nil
+        aneWarmupFailedToken = nil
+        aneWarmupFailureKind = nil
+        verificationDiagnostic = nil
         let priorCleanup = pendingCleanupTask
         generation &+= 1
         let activeGen = generation
@@ -323,6 +356,8 @@ final class LocalCleanupDownloadManager {
         LocalCleanupModelStore.clearKeyboardRuntimeWarmup()
         hasResolvedStatus = true
         aneWarmupFailedToken = nil
+        aneWarmupFailureKind = nil
+        verificationDiagnostic = nil
         LocalCleanupModelStore.makeLoadGuard().reset()
         wasKeyboardLoadInterrupted = false
         keyboardLoadDiagnostic = nil
@@ -396,32 +431,45 @@ final class LocalCleanupDownloadManager {
         }
     }
 
-    private func applyVerificationResult(
+    func applyVerificationResult(
         _ planResult: NeuralEngineComputePlanResult,
         for marker: String,
         bytesOnDisk bytes: Int64,
-        clearPartialFlag: Bool
+        clearPartialFlag: Bool,
+        isPlanAlreadyVerified: Bool? = nil
     ) {
         let expectedToken = LocalCleanupModelStore.aneVerificationToken(for: marker)
         hasInstalledFiles = true
         switch planResult {
         case .supported:
+            Self.logger.info("Clear Local ANE verification succeeded for \(marker.prefix(16), privacy: .public)")
             sharedDefaults.set(expectedToken, forKey: Self.aneWarmedTokenKey)
             aneWarmupFailedToken = nil
+            aneWarmupFailureKind = nil
+            verificationDiagnostic = nil
             LocalCleanupModelStore.makeLoadGuard().reset(clearFailureDiagnostic: false)
             wasKeyboardLoadInterrupted = false
             keyboardLoadDiagnostic = nil
             state = .ready(bytesOnDisk: bytes, aneWarmed: true)
-        case .unsupported:
+        case .unsupported(let reason):
+            Self.logger.error("Clear Local ANE verification unsupported: \(reason, privacy: .public)")
             sharedDefaults.removeObject(forKey: Self.aneWarmedTokenKey)
             aneWarmupFailedToken = expectedToken
+            aneWarmupFailureKind = .unsupported
+            verificationDiagnostic = reason
             state = .failed(Self.aneVerificationFailedMessage)
-        case .inconclusive:
-            if LocalCleanupModelStore.isANEPlanVerified(for: marker) {
+        case .inconclusive(let reason):
+            Self.logger.error("Clear Local ANE verification inconclusive: \(reason, privacy: .public)")
+            let alreadyVerified = isPlanAlreadyVerified ?? LocalCleanupModelStore.isANEPlanVerified(for: marker)
+            if alreadyVerified {
                 aneWarmupFailedToken = nil
+                aneWarmupFailureKind = nil
+                verificationDiagnostic = nil
                 state = .ready(bytesOnDisk: bytes, aneWarmed: true)
             } else {
                 aneWarmupFailedToken = expectedToken
+                aneWarmupFailureKind = .inconclusive
+                verificationDiagnostic = reason
                 state = .failed(Self.aneVerificationInconclusiveMessage)
             }
         }
@@ -432,6 +480,22 @@ final class LocalCleanupDownloadManager {
         endBackgroundWork()
         hasResolvedStatus = true
         refreshKeyboardWarmupStatus()
+    }
+
+    func resolvedStateForInstalledModel(
+        marker: String,
+        bytesOnDisk bytes: Int64,
+        anePlanVerified: Bool
+    ) -> State? {
+        let expectedToken = LocalCleanupModelStore.aneVerificationToken(for: marker)
+        let warmedToken = sharedDefaults.string(forKey: Self.aneWarmedTokenKey)
+        if warmedToken == expectedToken && anePlanVerified {
+            return .ready(bytesOnDisk: bytes, aneWarmed: true)
+        }
+        if aneWarmupFailedToken == expectedToken {
+            return .failed(Self.failureMessage(for: aneWarmupFailureKind))
+        }
+        return nil
     }
 
     private func beginBackgroundWork(name: String) {
@@ -452,13 +516,15 @@ final class LocalCleanupDownloadManager {
     }
 
     private func endBackgroundWork() {
-        UIApplication.shared.isIdleTimerDisabled = false
         let activeID = backgroundTaskLock.withLock { current -> UIBackgroundTaskIdentifier in
             let id = current
             current = .invalid
             return id
         }
         guard activeID != .invalid else { return }
+        if !CohereNanoDownloadManager.shared.isBusy {
+            UIApplication.shared.isIdleTimerDisabled = false
+        }
         UIApplication.shared.endBackgroundTask(activeID)
     }
 }

@@ -21,6 +21,69 @@ public enum NeuralEngineComputePlanInspector {
     /// updated verification rules automatically re-evaluate on upgrade.
     public static let policyVersion = "v1"
 
+    /// Default retry backoff for transient `MLComputePlan.load` failures (e.g. `aned` waking a
+    /// parked `ANECompilerService` XPC process that immediately hits its idle Jetsam limit with
+    /// `NSCocoaErrorDomain Code=4097` — `launchd` finishes reaping the dead PID within ~1 s so
+    /// the next attempt spawns a fresh `ANECompilerService`).
+    public static let defaultLoadRetryDelays: [Duration] = [
+        .milliseconds(1500),
+        .milliseconds(3000),
+    ]
+
+    private static let logger = Logger(subsystem: "wehbellc.ClearDictation", category: "ANEVerification")
+
+    /// Formats a Core ML / XPC error with its domain, code, and underlying error chain so logs
+    /// and diagnostics retain actionable details (e.g. `NSCocoaErrorDomain:4097`).
+    public static func formatLoadError(_ error: Error) -> String {
+        let nsError = error as NSError
+        var description = "\(nsError.localizedDescription) [\(nsError.domain):\(nsError.code)]"
+        if let underlying = nsError.userInfo[NSUnderlyingErrorKey] as? NSError {
+            description += " (underlying: \(underlying.domain):\(underlying.code) \(underlying.localizedDescription))"
+        }
+        return description
+    }
+
+    internal enum SingleProbeOutcome: Equatable, Sendable {
+        case inspected(result: NeuralEngineComputePlanResult, functionNames: Set<String>)
+        case loadFailed(String)
+        case cancelled
+    }
+
+    /// Runs a single-function `MLComputePlan` probe with bounded retries strictly on transient
+    /// `.loadFailed` outcomes. Affirmative `.unsupported`, `.supported`, post-load `.inconclusive`,
+    /// and cancellations return immediately without retrying.
+    internal static func probeWithLoadRetry(
+        label: String,
+        retryDelays: [Duration] = defaultLoadRetryDelays,
+        probe: () async -> SingleProbeOutcome
+    ) async -> SingleProbeOutcome {
+        let maxAttempts = 1 + retryDelays.count
+        var attempt = 0
+        while true {
+            guard !Task.isCancelled else { return .cancelled }
+            let outcome = await probe()
+            switch outcome {
+            case .inspected, .cancelled:
+                return outcome
+            case .loadFailed(let detail):
+                guard attempt < retryDelays.count else {
+                    logger.error("MLComputePlan \(label, privacy: .public) failed after \(maxAttempts) attempt(s): \(detail, privacy: .public)")
+                    return .loadFailed(detail)
+                }
+                let delay = retryDelays[attempt]
+                attempt += 1
+                logger.warning("MLComputePlan \(label, privacy: .public) transient load failure on attempt \(attempt)/\(maxAttempts); retrying after backoff: \(detail, privacy: .public)")
+                if delay > .zero {
+                    do {
+                        try await Task.sleep(for: delay)
+                    } catch {
+                        return .cancelled
+                    }
+                }
+            }
+        }
+    }
+
     /// Pure Cohere encoder placement evaluator (exposed for deterministic unit testing).
     public static func evaluateCohereEncoderMetrics(
         neuralWeight: Double,
@@ -45,165 +108,104 @@ public enum NeuralEngineComputePlanInspector {
         return .unsupported("encoder preferred non-ANE compute (\(pct)% ANE)")
     }
 
-    public static func verifyCohereEncoder(at encoderURL: URL) async -> NeuralEngineComputePlanResult {
-        guard !Task.isCancelled else { return .inconclusive("cancelled") }
-        let config = MLModelConfiguration()
-        config.computeUnits = .cpuAndNeuralEngine
-        let plan: MLComputePlan
-        do {
-            plan = try await MLComputePlan.load(contentsOf: encoderURL, configuration: config)
-        } catch is CancellationError {
-            return .inconclusive("cancelled")
-        } catch {
-            return .inconclusive("plan load failed: \(error.localizedDescription)")
-        }
-        guard !Task.isCancelled else { return .inconclusive("cancelled") }
-        guard case .program(let program) = plan.modelStructure else {
-            return .inconclusive("unexpected model structure")
-        }
-
-        var neuralWeight = 0.0
-        var missingUsageWeight = 0.0
-        var totalWeight = 0.0
-        var executableOps = 0
-        var missingCostOps = 0
-        func walk(_ block: MLModelStructure.Program.Block) {
-            for operation in block.operations {
-                let opName = operation.operatorName
-                let isExecutable = opName != "const" && !opName.contains("constexpr")
-                if isExecutable {
-                    executableOps += 1
-                }
-                let cost = plan.estimatedCost(of: operation)
-                if isExecutable && cost == nil {
-                    missingCostOps += 1
-                }
-                let weight = cost?.weight ?? 0
-                totalWeight += weight
-                if let usage = plan.deviceUsage(for: operation) {
-                    if case .neuralEngine = usage.preferred {
-                        neuralWeight += weight
-                    }
-                } else {
-                    missingUsageWeight += weight
-                }
-                for sub in operation.blocks {
-                    walk(sub)
-                }
-            }
-        }
-        for (_, function) in program.functions {
-            walk(function.block)
-        }
-
-        return evaluateCohereEncoderMetrics(
-            neuralWeight: neuralWeight,
-            missingUsageWeight: missingUsageWeight,
-            totalWeight: totalWeight,
-            executableOps: executableOps,
-            missingCostOps: missingCostOps
-        )
-    }
-
-    public static func verifyLocalCleanupModel(
-        at modelURL: URL,
-        expectsPrefill: Bool
+    public static func verifyCohereEncoder(
+        at encoderURL: URL,
+        retryDelays: [Duration] = defaultLoadRetryDelays
     ) async -> NeuralEngineComputePlanResult {
         guard !Task.isCancelled else { return .inconclusive("cancelled") }
-
-        enum FunctionProbe {
-            case inspected(result: NeuralEngineComputePlanResult, functionNames: Set<String>)
-            case loadFailed(String)
-            case cancelled
-        }
-
-        func verifyProgram(
-            plan: MLComputePlan,
-            program: MLModelStructure.Program,
-            functionName: String?
-        ) -> NeuralEngineComputePlanResult {
-            let targetFunctions: [MLModelStructure.Program.Function]
-            if let functionName {
-                guard let fn = program.functions[functionName] else {
-                    return .unsupported("missing required function \(functionName)")
-                }
-                targetFunctions = [fn]
-            } else {
-                guard !program.functions.isEmpty else {
-                    return .inconclusive("empty program functions")
-                }
-                targetFunctions = Array(program.functions.values)
-            }
-
-            var executableOps = 0
-            var missingUsageOps = 0
-            var nonNeuralOps = 0
-            func walk(_ block: MLModelStructure.Program.Block) {
-                for operation in block.operations {
-                    let opName = operation.operatorName
-                    if opName != "const" && !opName.contains("constexpr") {
-                        executableOps += 1
-                        if let usage = plan.deviceUsage(for: operation) {
-                            if case .neuralEngine = usage.preferred {
-                                // Planned strictly on Neural Engine.
-                            } else {
-                                nonNeuralOps += 1
-                            }
-                        } else {
-                            missingUsageOps += 1
-                        }
-                    }
-                    for sub in operation.blocks {
-                        walk(sub)
-                    }
-                }
-            }
-            for fn in targetFunctions {
-                walk(fn.block)
-            }
-
-            if nonNeuralOps > 0 {
-                let label = functionName ?? "default"
-                return .unsupported("\(label) planned \(nonNeuralOps)/\(executableOps) ops off Neural Engine")
-            }
-            if executableOps == 0 {
-                return .inconclusive("zero executable ops")
-            }
-            if missingUsageOps > 0 {
-                let label = functionName ?? "default"
-                return .inconclusive("\(label) missing device usage for \(missingUsageOps) ops")
-            }
-            return .supported
-        }
-
-        // Scope each `MLComputePlan` strictly inside this helper so its MIL AST deallocates before
-        // probing the next function (preventing 3 concurrent 1.7B program ASTs in RAM).
-        func inspect(functionName: String?) async -> FunctionProbe {
+        let outcome = await probeWithLoadRetry(label: "cohere-encoder", retryDelays: retryDelays) {
             guard !Task.isCancelled else { return .cancelled }
             let config = MLModelConfiguration()
             config.computeUnits = .cpuAndNeuralEngine
-            if let functionName {
-                config.functionName = functionName
-            }
-            let plan: MLComputePlan
+            var loadedPlan: MLComputePlan?
             do {
-                plan = try await MLComputePlan.load(contentsOf: modelURL, configuration: config)
+                loadedPlan = try await MLComputePlan.load(contentsOf: encoderURL, configuration: config)
             } catch is CancellationError {
                 return .cancelled
             } catch {
-                return .loadFailed(error.localizedDescription)
+                return .loadFailed(formatLoadError(error))
             }
-            guard !Task.isCancelled else { return .cancelled }
-            guard case .program(let program) = plan.modelStructure else {
-                return .inspected(result: .inconclusive("unexpected model structure"), functionNames: [])
+            guard !Task.isCancelled else {
+                autoreleasepool { loadedPlan = nil }
+                return .cancelled
             }
-            let names = Set(program.functions.keys)
-            let result = verifyProgram(plan: plan, program: program, functionName: functionName)
-            return .inspected(result: result, functionNames: names)
+            return autoreleasepool {
+                defer { loadedPlan = nil }
+                guard let plan = loadedPlan, case .program(let program) = plan.modelStructure else {
+                    return .inspected(result: .inconclusive("unexpected model structure"), functionNames: [])
+                }
+
+                var neuralWeight = 0.0
+                var missingUsageWeight = 0.0
+                var totalWeight = 0.0
+                var executableOps = 0
+                var missingCostOps = 0
+                func walk(_ block: MLModelStructure.Program.Block) {
+                    for operation in block.operations {
+                        let opName = operation.operatorName
+                        let isExecutable = opName != "const" && !opName.contains("constexpr")
+                        if isExecutable {
+                            executableOps += 1
+                        }
+                        let cost = plan.estimatedCost(of: operation)
+                        if isExecutable && cost == nil {
+                            missingCostOps += 1
+                        }
+                        let weight = cost?.weight ?? 0
+                        totalWeight += weight
+                        if let usage = plan.deviceUsage(for: operation) {
+                            if case .neuralEngine = usage.preferred {
+                                neuralWeight += weight
+                            }
+                        } else {
+                            missingUsageWeight += weight
+                        }
+                        for sub in operation.blocks {
+                            walk(sub)
+                        }
+                    }
+                }
+                for (_, function) in program.functions {
+                    walk(function.block)
+                }
+
+                let evaluated = evaluateCohereEncoderMetrics(
+                    neuralWeight: neuralWeight,
+                    missingUsageWeight: missingUsageWeight,
+                    totalWeight: totalWeight,
+                    executableOps: executableOps,
+                    missingCostOps: missingCostOps
+                )
+                return .inspected(result: evaluated, functionNames: Set(program.functions.keys))
+            }
+        }
+
+        switch outcome {
+        case .cancelled:
+            return .inconclusive("cancelled")
+        case .loadFailed(let detail):
+            return .inconclusive("plan load failed: \(detail)")
+        case .inspected(let result, _):
+            return result
+        }
+    }
+
+    internal static func verifyLocalCleanupWithProbe(
+        expectsPrefill: Bool,
+        retryDelays: [Duration] = defaultLoadRetryDelays,
+        probe: @Sendable (String?) async -> SingleProbeOutcome
+    ) async -> NeuralEngineComputePlanResult {
+        guard !Task.isCancelled else { return .inconclusive("cancelled") }
+
+        func inspectWithRetry(functionName: String?) async -> SingleProbeOutcome {
+            let label = "clear-local-\(functionName ?? "default")"
+            return await probeWithLoadRetry(label: label, retryDelays: retryDelays) {
+                await probe(functionName)
+            }
         }
 
         func inspectMultiFunction(expectsPrefill: Bool) async -> NeuralEngineComputePlanResult {
-            switch await inspect(functionName: "decode") {
+            switch await inspectWithRetry(functionName: "decode") {
             case .cancelled:
                 return .inconclusive("cancelled")
             case .loadFailed(let detail):
@@ -217,7 +219,7 @@ public enum NeuralEngineComputePlanInspector {
                     // may populate `program.functions` with only `"decode"`. Always probe `"prefill"`
                     // directly when expected or advertised rather than rejecting on `names`.
                     if expectsPrefill || names.contains("prefill") {
-                        switch await inspect(functionName: "prefill") {
+                        switch await inspectWithRetry(functionName: "prefill") {
                         case .cancelled:
                             return .inconclusive("cancelled")
                         case .loadFailed(let detail):
@@ -237,7 +239,9 @@ public enum NeuralEngineComputePlanInspector {
             return await inspectMultiFunction(expectsPrefill: true)
         }
 
-        switch await inspect(functionName: nil) {
+        // Avoid retrying base `nil` lookup on a multi-function bundle without a default function:
+        // a single probe immediately falls back to `decode` + `prefill` (each with full retry).
+        switch await probe(nil) {
         case .cancelled:
             return .inconclusive("cancelled")
         case .loadFailed:
@@ -248,6 +252,106 @@ public enum NeuralEngineComputePlanInspector {
                 return await inspectMultiFunction(expectsPrefill: names.contains("prefill"))
             }
             return baseResult
+        }
+    }
+
+    private static func verifyLocalCleanupProgram(
+        plan: MLComputePlan,
+        program: MLModelStructure.Program,
+        functionName: String?
+    ) -> NeuralEngineComputePlanResult {
+        let targetFunctions: [MLModelStructure.Program.Function]
+        if let functionName {
+            guard let fn = program.functions[functionName] else {
+                return .unsupported("missing required function \(functionName)")
+            }
+            targetFunctions = [fn]
+        } else {
+            guard !program.functions.isEmpty else {
+                return .inconclusive("empty program functions")
+            }
+            targetFunctions = Array(program.functions.values)
+        }
+
+        var executableOps = 0
+        var missingUsageOps = 0
+        var nonNeuralOps = 0
+        func walk(_ block: MLModelStructure.Program.Block) {
+            for operation in block.operations {
+                let opName = operation.operatorName
+                if opName != "const" && !opName.contains("constexpr") {
+                    executableOps += 1
+                    if let usage = plan.deviceUsage(for: operation) {
+                        if case .neuralEngine = usage.preferred {
+                            // Planned strictly on Neural Engine.
+                        } else {
+                            nonNeuralOps += 1
+                        }
+                    } else {
+                        missingUsageOps += 1
+                    }
+                }
+                for sub in operation.blocks {
+                    walk(sub)
+                }
+            }
+        }
+        for fn in targetFunctions {
+            walk(fn.block)
+        }
+
+        if nonNeuralOps > 0 {
+            let label = functionName ?? "default"
+            return .unsupported("\(label) planned \(nonNeuralOps)/\(executableOps) ops off Neural Engine")
+        }
+        if executableOps == 0 {
+            return .inconclusive("zero executable ops")
+        }
+        if missingUsageOps > 0 {
+            let label = functionName ?? "default"
+            return .inconclusive("\(label) missing device usage for \(missingUsageOps) ops")
+        }
+        return .supported
+    }
+
+    public static func verifyLocalCleanupModel(
+        at modelURL: URL,
+        expectsPrefill: Bool,
+        retryDelays: [Duration] = defaultLoadRetryDelays
+    ) async -> NeuralEngineComputePlanResult {
+        // Scope and release each `MLComputePlan` strictly inside an `autoreleasepool` so its MIL
+        // AST deallocates immediately on cooperative worker threads before probing the next function.
+        return await verifyLocalCleanupWithProbe(
+            expectsPrefill: expectsPrefill,
+            retryDelays: retryDelays
+        ) { functionName in
+            guard !Task.isCancelled else { return .cancelled }
+            let config = MLModelConfiguration()
+            config.computeUnits = .cpuAndNeuralEngine
+            if let functionName {
+                config.functionName = functionName
+            }
+            var loadedPlan: MLComputePlan?
+            do {
+                loadedPlan = try await MLComputePlan.load(contentsOf: modelURL, configuration: config)
+            } catch is CancellationError {
+                return .cancelled
+            } catch {
+                return .loadFailed(formatLoadError(error))
+            }
+            guard !Task.isCancelled else {
+                autoreleasepool { loadedPlan = nil }
+                return .cancelled
+            }
+            return autoreleasepool {
+                defer { loadedPlan = nil }
+                guard let plan = loadedPlan, case .program(let program) = plan.modelStructure else {
+                    return .inspected(result: .inconclusive("unexpected model structure"), functionNames: [])
+                }
+                let names = Set(program.functions.keys)
+                let result = verifyLocalCleanupProgram(plan: plan, program: program, functionName: functionName)
+                return .inspected(result: result, functionNames: names)
+            }
         }
     }
 }

@@ -27,6 +27,7 @@ final class CohereNanoDownloadManager {
     }
 
     static let shared = CohereNanoDownloadManager()
+    private static let logger = Logger(subsystem: "wehbellc.ClearDictation", category: "CohereNanoDownload")
     private static let aneWarmedSHAKey = "cleardictation.cohereNano.aneWarmedSHA"
 
     private(set) var state: State = .notInstalled
@@ -168,6 +169,7 @@ final class CohereNanoDownloadManager {
 
     private func beginBackgroundWork(name: String) {
         endBackgroundWork()
+        UIApplication.shared.isIdleTimerDisabled = true
         let lock = backgroundTaskLock
         let newID = UIApplication.shared.beginBackgroundTask(withName: name) {
             // End the background assertion synchronously inside the expiration handler before returning.
@@ -190,6 +192,9 @@ final class CohereNanoDownloadManager {
             return id
         }
         guard activeID != .invalid else { return }
+        if !LocalCleanupDownloadManager.shared.isBusy {
+            UIApplication.shared.isIdleTimerDisabled = false
+        }
         UIApplication.shared.endBackgroundTask(activeID)
     }
 
@@ -252,17 +257,20 @@ final class CohereNanoDownloadManager {
         let isVerified: Bool
         switch planResult {
         case .supported:
+            Self.logger.info("Cohere Nano ANE verification succeeded")
             sharedDefaults.set(expectedToken, forKey: Self.aneWarmedSHAKey)
             aneWarmupFailedToken = nil
             CohereNanoLoadGuard().reset(clearFailureDiagnostic: false)
             wasKeyboardLoadInterrupted = false
             keyboardLoadDiagnostic = nil
             isVerified = true
-        case .unsupported:
+        case .unsupported(let reason):
+            Self.logger.error("Cohere Nano ANE verification unsupported: \(reason, privacy: .public)")
             sharedDefaults.removeObject(forKey: Self.aneWarmedSHAKey)
             aneWarmupFailedToken = expectedToken
             isVerified = false
-        case .inconclusive:
+        case .inconclusive(let reason):
+            Self.logger.error("Cohere Nano ANE verification inconclusive: \(reason, privacy: .public)")
             if CohereNanoModelStore.isANEPlanVerified() {
                 isVerified = true
             } else {

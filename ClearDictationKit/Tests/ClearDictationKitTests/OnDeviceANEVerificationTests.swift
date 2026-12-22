@@ -1141,4 +1141,142 @@ struct OnDeviceANEVerificationTests {
             try await lockHolder.value
         }
     }
+
+    @Test("verifyLocalCleanupModel retries transient ANECompilerService load failures per function without rerunning decode")
+    func verifyLocalCleanupRetriesTransientLoadFailures() async {
+        actor ProbeRecorder {
+            var calls: [String] = []
+            var responsesByFunction: [String: [NeuralEngineComputePlanInspector.SingleProbeOutcome]]
+
+            init(_ responses: [String: [NeuralEngineComputePlanInspector.SingleProbeOutcome]]) {
+                self.responsesByFunction = responses
+            }
+
+            func next(for fn: String?) -> NeuralEngineComputePlanInspector.SingleProbeOutcome {
+                let key = fn ?? "nil"
+                calls.append(key)
+                guard var list = responsesByFunction[key], !list.isEmpty else {
+                    return .inspected(result: .supported, functionNames: ["decode", "prefill"])
+                }
+                let head = list.removeFirst()
+                responsesByFunction[key] = list
+                return head
+            }
+        }
+
+        // 1. Real iPhone Duo incident: `decode` hits transient XPC 4097 (`ANECompilerService` idle
+        //    Jetsam kill right after Cohere verify), retries and passes, then `prefill` passes once.
+        let decodeRecovery = ProbeRecorder([
+            "decode": [
+                .loadFailed("Could not create connection [NSCocoaErrorDomain:4097]"),
+                .inspected(result: .supported, functionNames: ["decode", "prefill"]),
+            ],
+            "prefill": [
+                .inspected(result: .supported, functionNames: ["decode", "prefill"]),
+            ],
+        ])
+        let result1 = await NeuralEngineComputePlanInspector.verifyLocalCleanupWithProbe(
+            expectsPrefill: true,
+            retryDelays: [.zero, .zero]
+        ) { fn in
+            await decodeRecovery.next(for: fn)
+        }
+        #expect(result1 == .supported)
+        #expect(await decodeRecovery.calls == ["decode", "decode", "prefill"])
+
+        // 2. `decode` succeeds once, `prefill` fails twice transiently then passes on attempt 3
+        //    without re-running `decode`.
+        let prefillRecovery = ProbeRecorder([
+            "decode": [
+                .inspected(result: .supported, functionNames: ["decode", "prefill"]),
+            ],
+            "prefill": [
+                .loadFailed("E5RT transient 1"),
+                .loadFailed("E5RT transient 2"),
+                .inspected(result: .supported, functionNames: ["decode", "prefill"]),
+            ],
+        ])
+        let result2 = await NeuralEngineComputePlanInspector.verifyLocalCleanupWithProbe(
+            expectsPrefill: true,
+            retryDelays: [.zero, .zero]
+        ) { fn in
+            await prefillRecovery.next(for: fn)
+        }
+        #expect(result2 == .supported)
+        #expect(await prefillRecovery.calls == ["decode", "prefill", "prefill", "prefill"])
+
+        // 3. Exhausting all retries returns `.inconclusive` with the final error detail.
+        let exhausted = ProbeRecorder([
+            "decode": [
+                .loadFailed("err1"),
+                .loadFailed("err2"),
+                .loadFailed("err3 [NSCocoaErrorDomain:4097]"),
+            ],
+        ])
+        let result3 = await NeuralEngineComputePlanInspector.verifyLocalCleanupWithProbe(
+            expectsPrefill: true,
+            retryDelays: [.zero, .zero]
+        ) { fn in
+            await exhausted.next(for: fn)
+        }
+        #expect(result3 == .inconclusive("decode plan load failed: err3 [NSCocoaErrorDomain:4097]"))
+        #expect(await exhausted.calls == ["decode", "decode", "decode"])
+
+        // 4. Affirmative `.unsupported` never retries.
+        let unsupported = ProbeRecorder([
+            "decode": [
+                .inspected(result: .unsupported("decode planned 4/1608 ops off Neural Engine"), functionNames: ["decode", "prefill"]),
+            ],
+        ])
+        let result4 = await NeuralEngineComputePlanInspector.verifyLocalCleanupWithProbe(
+            expectsPrefill: true,
+            retryDelays: [.zero, .zero]
+        ) { fn in
+            await unsupported.next(for: fn)
+        }
+        #expect(result4 == .unsupported("decode planned 4/1608 ops off Neural Engine"))
+        #expect(await unsupported.calls == ["decode"])
+
+        // 5. Cancellation exits immediately during retry backoff without invoking further probes.
+        let cancelRecorder = ProbeRecorder([
+            "decode": [
+                .loadFailed("transient"),
+                .inspected(result: .supported, functionNames: ["decode", "prefill"]),
+            ],
+        ])
+        let cancelTask = Task {
+            await NeuralEngineComputePlanInspector.verifyLocalCleanupWithProbe(
+                expectsPrefill: true,
+                retryDelays: [.seconds(10)]
+            ) { fn in
+                await cancelRecorder.next(for: fn)
+            }
+        }
+        try? await Task.sleep(for: .milliseconds(30))
+        cancelTask.cancel()
+        let result5 = await cancelTask.value
+        #expect(result5 == .inconclusive("cancelled"))
+        #expect(await cancelRecorder.calls == ["decode"])
+    }
+
+    @Test("formatLoadError preserves NSError domain, code, and underlying error details")
+    func formatLoadErrorIncludesDomainAndUnderlying() {
+        let inner = NSError(
+            domain: NSCocoaErrorDomain,
+            code: 4097,
+            userInfo: [NSLocalizedDescriptionKey: "connection to service named com.apple.ANECompilerService was interrupted"]
+        )
+        let outer = NSError(
+            domain: "com.apple.CoreML",
+            code: 11,
+            userInfo: [
+                NSLocalizedDescriptionKey: "E5RT compilation failed",
+                NSUnderlyingErrorKey: inner,
+            ]
+        )
+        let formatted = NeuralEngineComputePlanInspector.formatLoadError(outer)
+        #expect(formatted.contains("E5RT compilation failed"))
+        #expect(formatted.contains("com.apple.CoreML:11"))
+        #expect(formatted.contains("NSCocoaErrorDomain:4097"))
+    }
 }

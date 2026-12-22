@@ -121,12 +121,25 @@ struct HomeView: View {
         let needsLocalCleanupOpt = viewModel.config.needsLocalCleanupModel && localCleanup.needsKeyboardOptimization
 
         if hasBusyOrFailedRequiredModel {
+            let cohereFailed = usesCohereNano && localModels.isFailed
+            let localCleanupFailed = usesLocalCleanup && localCleanup.isFailed
+            let hasFailure = cohereFailed || localCleanupFailed
+            let isVerificationFailureOnly = localCleanupFailed && localCleanup.hasInstalledFiles && !cohereFailed
+
             HomeModelProgressCard(
                 showsCohere: usesCohereNano,
                 showsLocalCleanup: usesLocalCleanup,
                 cohereStatus: setupCoordinator.cohereStatus(),
                 localCleanupStatus: setupCoordinator.localCleanupStatus(),
-                hasFailure: (usesCohereNano && localModels.isFailed) || (usesLocalCleanup && localCleanup.isFailed)
+                hasFailure: hasFailure,
+                isVerificationFailureOnly: isVerificationFailureOnly,
+                onRetry: {
+                    viewModel.persistInitialConfigIfUnset()
+                    setupCoordinator.startDownloads(
+                        needsCohere: usesCohereNano && !localModels.isInstalled,
+                        needsLocalCleanup: usesLocalCleanup && !localCleanup.isInstalled
+                    )
+                }
             )
             .frame(maxWidth: AppTheme.maxColumnWidth)
             .padding(.horizontal, AppTheme.pageMargin)
@@ -388,30 +401,90 @@ private struct HomeModelProgressCard: View {
     let cohereStatus: ModelSetupCoordinator.ModelRowStatus
     let localCleanupStatus: ModelSetupCoordinator.ModelRowStatus
     let hasFailure: Bool
+    let isVerificationFailureOnly: Bool
+    let onRetry: () -> Void
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+
+    private var cardTitle: String {
+        if !hasFailure {
+            return "Downloading"
+        }
+        return isVerificationFailureOnly ? "Model Verification Failed" : "Model Download Failed"
+    }
 
     var body: some View {
         PlainCard {
-            NavigationLink(value: AppRoute.settings) {
-                VStack(alignment: .leading, spacing: 8) {
-                    Label(
-                        hasFailure ? "Model Download Failed" : "Downloading",
-                        systemImage: hasFailure ? "exclamationmark.triangle" : "arrow.down.circle"
-                    )
-                    .font(.headline)
-                    .foregroundStyle(AppTheme.textBase)
-
-                    if showsCohere {
-                        progressRow(name: "Cohere Nano", status: cohereStatus)
-                    }
-                    if showsLocalCleanup {
-                        progressRow(name: "Clear Local", status: localCleanupStatus)
-                    }
+            if hasFailure {
+                VStack(alignment: .leading, spacing: 10) {
+                    cardContent
+                    failureActions
                 }
                 .padding(16)
                 .frame(maxWidth: .infinity, alignment: .leading)
+            } else {
+                NavigationLink(value: AppRoute.settings) {
+                    cardContent
+                        .padding(16)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .buttonStyle(PlainRowButtonStyle())
             }
-            .buttonStyle(PlainRowButtonStyle())
+        }
+    }
+
+    private var cardContent: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Label(
+                cardTitle,
+                systemImage: hasFailure ? "exclamationmark.triangle" : "arrow.down.circle"
+            )
+            .font(.headline)
+            .foregroundStyle(AppTheme.textBase)
+
+            if showsCohere {
+                progressRow(name: "Cohere Nano", status: cohereStatus)
+            }
+            if showsLocalCleanup {
+                progressRow(name: "Clear Local", status: localCleanupStatus)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var failureActions: some View {
+        let retryButton = Button(action: onRetry) {
+            Text("Retry")
+                .font(.footnote.weight(.semibold))
+                .foregroundStyle(AppTheme.textContrast)
+                .padding(.horizontal, 14)
+                .padding(.vertical, 8)
+                .background(AppTheme.bgContrast, in: Capsule())
+                .frame(minHeight: 44)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(PlainActionButtonStyle())
+
+        let settingsLink = NavigationLink(value: AppRoute.settings) {
+            Text("Open Settings")
+                .font(.subheadline.weight(.medium))
+                .foregroundStyle(AppTheme.textMuted)
+                .frame(minHeight: 44)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(PlainActionButtonStyle())
+
+        if dynamicTypeSize.isAccessibilitySize {
+            VStack(alignment: .leading, spacing: 4) {
+                retryButton
+                settingsLink
+            }
+            .padding(.top, 2)
+        } else {
+            HStack(spacing: 14) {
+                retryButton
+                settingsLink
+            }
+            .padding(.top, 2)
         }
     }
 
