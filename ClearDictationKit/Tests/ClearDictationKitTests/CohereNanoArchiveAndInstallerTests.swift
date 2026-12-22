@@ -370,4 +370,394 @@ struct CohereNanoArchiveAndInstallerTests {
         let tokenB = CohereNanoModelStore.aneVerificationToken(for: "sha-1", osVersion: "Version 27.3 (Build B)")
         #expect(tokenA != tokenB)
     }
+
+    private func appendU64(_ data: inout Data, _ v: UInt64) {
+        var le = v.littleEndian
+        data.append(contentsOf: withUnsafeBytes(of: &le) { Data($0) })
+    }
+
+    private func sha256Hex(_ data: Data) -> String {
+        SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+    }
+
+    /// Builds a valid Core ML MIL `weight.bin` containing one INT8 embedding blob (`dtype=4`)
+    /// and one FP16 scale blob (`dtype=1`) with 24-byte `0xDEAD_BEEF` metadata headers.
+    private func makeSyntheticWeightBin(
+        embedPayload: Data,
+        scalePayload: Data
+    ) -> (data: Data, dataMetaOffset: UInt64, scaleMetaOffset: UInt64) {
+        var bin = Data(repeating: 0, count: 64) // 64-byte MIL weight file header placeholder
+        let dataMetaOffset = UInt64(bin.count)
+        let dataPayloadOffset = dataMetaOffset + 64
+        appendU32(&bin, 0xDEAD_BEEF)
+        appendU32(&bin, 4) // INT8
+        appendU64(&bin, UInt64(embedPayload.count))
+        appendU64(&bin, dataPayloadOffset)
+        bin.append(Data(repeating: 0, count: 40)) // pad metadata block to 64 bytes
+        bin.append(embedPayload)
+
+        let scaleMetaOffset = UInt64(bin.count)
+        let scalePayloadOffset = scaleMetaOffset + 64
+        appendU32(&bin, 0xDEAD_BEEF)
+        appendU32(&bin, 1) // FP16
+        appendU64(&bin, UInt64(scalePayload.count))
+        appendU64(&bin, scalePayloadOffset)
+        bin.append(Data(repeating: 0, count: 40))
+        bin.append(scalePayload)
+
+        return (bin, dataMetaOffset, scaleMetaOffset)
+    }
+
+    private func makeSyntheticBundleZip(
+        embedPayload: Data? = nil,
+        scalePayload: Data? = nil,
+        manifestOverride: Data? = nil
+    ) throws -> (zipData: Data, release: CohereNanoModelStore.Release) {
+        var entries: [SyntheticEntry] = [
+            SyntheticEntry(name: "\(CohereNanoModelStore.encoderPackageName)/"),
+            SyntheticEntry(name: "\(CohereNanoModelStore.encoderPackageName)/Manifest.json", payload: Data("{}".utf8)),
+            SyntheticEntry(name: "\(CohereNanoModelStore.decoderPackageName)/"),
+            SyntheticEntry(name: "\(CohereNanoModelStore.decoderPackageName)/Manifest.json", payload: Data("{}".utf8)),
+        ]
+
+        let useDedup = (embedPayload != nil && scalePayload != nil) || manifestOverride != nil
+        if let embedPayload, let scalePayload {
+            let (weightBin, dataMetaOff, scaleMetaOff) = makeSyntheticWeightBin(
+                embedPayload: embedPayload,
+                scalePayload: scalePayload
+            )
+            entries.append(
+                SyntheticEntry(
+                    name: "\(CohereNanoModelStore.decoderPackageName)/Data/com.apple.CoreML/weights/weight.bin",
+                    payload: weightBin
+                )
+            )
+            let manifestData: Data
+            if let manifestOverride {
+                manifestData = manifestOverride
+            } else {
+                let rows = scalePayload.count / 2
+                let hidden = embedPayload.count / max(1, rows)
+                let manifestJSON = """
+                {
+                  "version": 1,
+                  "source": "\(CohereNanoModelStore.decoderPackageName)/Data/com.apple.CoreML/weights/weight.bin",
+                  "embed_dtype": "int8",
+                  "blob_dtype_code": 4,
+                  "vocab_size": \(rows),
+                  "hidden_size": \(hidden),
+                  "embed_bytes": \(embedPayload.count),
+                  "scale_bytes": \(scalePayload.count),
+                  "expected_embed_sha256": "\(sha256Hex(embedPayload))",
+                  "expected_scales_sha256": "\(sha256Hex(scalePayload))",
+                  "chunks": [
+                    {
+                      "rows": \(rows),
+                      "data_meta_offset": \(dataMetaOff),
+                      "scale_meta_offset": \(scaleMetaOff)
+                    }
+                  ]
+                }
+                """
+                manifestData = Data(manifestJSON.utf8)
+            }
+            entries.append(SyntheticEntry(name: CohereNanoModelStore.embedDedupManifestName, payload: manifestData))
+        }
+
+        for file in CohereNanoModelStore.requiredFiles {
+            if useDedup && (file == CohereNanoModelStore.embedTokensName || file == CohereNanoModelStore.embedScalesName) {
+                continue
+            }
+            entries.append(SyntheticEntry(name: file, payload: Data("payload-\(file)".utf8), compressed: true))
+        }
+
+        let zipData = try buildZip(entries: entries)
+        let release = CohereNanoModelStore.Release(
+            tag: "test-v2-\(UUID().uuidString.prefix(8))",
+            asset: "CohereTranscribe2Nano-v2-test-\(UUID().uuidString.prefix(6)).zip",
+            bytes: Int64(zipData.count),
+            sha256: sha256Hex(zipData)
+        )
+        return (zipData, release)
+    }
+
+    @Test("CohereNanoInstaller extracts deduplicated embeddings from weight.bin and enforces SHA-256 and chunk bounds")
+    func dedupEmbeddingExtractionAndValidation() async throws {
+        let tmp = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        let root = tmp.appendingPathComponent("models", isDirectory: true)
+
+        // 1. Happy path: extract 16 rows x 32 hidden INT8 embeddings + 16 FP16 scales from weight.bin.
+        let embedBytes = Data((0..<(16 * 32)).map { UInt8(($0 * 7) & 0xFF) })
+        let scaleBytes = Data((0..<(16 * 2)).map { UInt8(($0 * 13 + 3) & 0xFF) })
+        let (goodZip, goodRelease) = try makeSyntheticBundleZip(embedPayload: embedBytes, scalePayload: scaleBytes)
+
+        let target = try await CohereNanoInstaller.install(
+            release: goodRelease,
+            root: root,
+            fetch: { try goodZip.write(to: $0, options: .atomic) },
+            compile: { pkg in
+                let compiled = tmp.appendingPathComponent("compiled-\(UUID().uuidString).mlmodelc", isDirectory: true)
+                try FileManager.default.createDirectory(at: compiled, withIntermediateDirectories: true)
+                try Data("compiled:\(pkg.lastPathComponent)".utf8).write(to: compiled.appendingPathComponent("model.mil"))
+                return compiled
+            }
+        )
+
+        let installed = try #require(CohereNanoModelStore.installed(in: target, release: goodRelease, requiresMarker: true))
+        #expect(try Data(contentsOf: installed.embedTokens) == embedBytes)
+        #expect(try Data(contentsOf: installed.embedScales) == scaleBytes)
+        #expect(!FileManager.default.fileExists(atPath: target.appendingPathComponent(CohereNanoModelStore.embedDedupManifestName).path))
+
+        // 2. Tampered expected_embed_sha256 fails with checksumMismatch and discards corrupt partial.
+        let (_, dataOff, scaleOff) = makeSyntheticWeightBin(embedPayload: embedBytes, scalePayload: scaleBytes)
+        let badSHAManifest = Data("""
+        {
+          "version": 1,
+          "source": "\(CohereNanoModelStore.decoderPackageName)/Data/com.apple.CoreML/weights/weight.bin",
+          "embed_dtype": "int8",
+          "blob_dtype_code": 4,
+          "vocab_size": 16,
+          "hidden_size": 32,
+          "embed_bytes": \(embedBytes.count),
+          "scale_bytes": \(scaleBytes.count),
+          "expected_embed_sha256": "\(String(repeating: "0", count: 64))",
+          "expected_scales_sha256": "\(sha256Hex(scaleBytes))",
+          "chunks": [{"rows": 16, "data_meta_offset": \(dataOff), "scale_meta_offset": \(scaleOff)}]
+        }
+        """.utf8)
+        let rootBadSHA = tmp.appendingPathComponent("models-bad-sha", isDirectory: true)
+        let (badSHAZip, badSHARelease) = try makeSyntheticBundleZip(
+            embedPayload: embedBytes,
+            scalePayload: scaleBytes,
+            manifestOverride: badSHAManifest
+        )
+        await #expect(throws: CohereNanoInstaller.InstallError.checksumMismatch) {
+            _ = try await CohereNanoInstaller.install(
+                release: badSHARelease,
+                root: rootBadSHA,
+                fetch: { try badSHAZip.write(to: $0, options: .atomic) },
+                compile: { _ in fatalError("Should not compile on SHA mismatch") }
+            )
+        }
+        #expect(!FileManager.default.fileExists(atPath: CohereNanoInstaller.partialURL(for: badSHARelease, in: rootBadSHA).path))
+
+        // 3. Non-positive chunk rows fail with invalidBundle.
+        let badRowsManifest = Data("""
+        {
+          "version": 1,
+          "source": "\(CohereNanoModelStore.decoderPackageName)/Data/com.apple.CoreML/weights/weight.bin",
+          "embed_dtype": "int8",
+          "blob_dtype_code": 4,
+          "vocab_size": 16,
+          "hidden_size": 32,
+          "chunks": [{"rows": -16, "data_meta_offset": \(dataOff), "scale_meta_offset": \(scaleOff)}]
+        }
+        """.utf8)
+        let rootBadRows = tmp.appendingPathComponent("models-bad-rows", isDirectory: true)
+        let (badRowsZip, badRowsRelease) = try makeSyntheticBundleZip(
+            embedPayload: embedBytes,
+            scalePayload: scaleBytes,
+            manifestOverride: badRowsManifest
+        )
+        await #expect(throws: CohereNanoInstaller.InstallError.invalidBundle) {
+            _ = try await CohereNanoInstaller.install(
+                release: badRowsRelease,
+                root: rootBadRows,
+                fetch: { try badRowsZip.write(to: $0, options: .atomic) },
+                compile: { _ in fatalError("Should not compile on invalid chunk rows") }
+            )
+        }
+    }
+
+    @Test("CohereNanoInstaller migrates cohere-nano-v1 cleanly, supports removeLegacyOnly, purges abandoned staging, and reclaims v1 on tight storage")
+    func legacyMigrationAndLowStorageUpgrade() async throws {
+        let tmp = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        let fm = FileManager.default
+
+        let (v2Zip, v2Release) = try makeSyntheticBundleZip()
+        let stubCompile: (URL) async throws -> URL = { pkg in
+            let compiled = tmp.appendingPathComponent("compiled-\(UUID().uuidString).mlmodelc", isDirectory: true)
+            try fm.createDirectory(at: compiled, withIntermediateDirectories: true)
+            try Data("compiled:\(pkg.lastPathComponent)".utf8).write(to: compiled.appendingPathComponent("model.mil"))
+            return compiled
+        }
+
+        // 1. removeLegacyOnly deletes cohere-nano-v1 + stale v1 partial while preserving active v2 partial.
+        let rootLegacy = tmp.appendingPathComponent("models-legacy-only", isDirectory: true)
+        let legacyDir = rootLegacy.appendingPathComponent("cohere-nano-v1", isDirectory: true)
+        try fm.createDirectory(at: legacyDir, withIntermediateDirectories: true)
+        try Data(repeating: 0xAA, count: 4096).write(to: legacyDir.appendingPathComponent("old.bin"))
+        let staleV1Partial = rootLegacy.appendingPathComponent("CohereTranscribe2Nano-v1-int8.zip.partial")
+        try Data(repeating: 0xBB, count: 1024).write(to: staleV1Partial)
+        let activeV2Partial = CohereNanoInstaller.partialURL(for: v2Release, in: rootLegacy)
+        try Data(repeating: 0xCC, count: 512).write(to: activeV2Partial)
+
+        #expect(CohereNanoModelStore.hasLegacyInstall(in: rootLegacy) == true)
+        let legacyFreed = CohereNanoInstaller.removeLegacyOnly(release: v2Release, root: rootLegacy)
+        #expect(legacyFreed == 5120)
+        #expect(CohereNanoModelStore.hasLegacyInstall(in: rootLegacy) == false)
+        #expect(!fm.fileExists(atPath: legacyDir.path))
+        #expect(!fm.fileExists(atPath: staleV1Partial.path))
+        #expect(fm.fileExists(atPath: activeV2Partial.path))
+
+        // 2. Ample space: failed install preserves cohere-nano-v1; successful install atomically reclaims it.
+        let rootSwap = tmp.appendingPathComponent("models-swap", isDirectory: true)
+        let swapLegacy = rootSwap.appendingPathComponent("cohere-nano-v1", isDirectory: true)
+        try fm.createDirectory(at: swapLegacy, withIntermediateDirectories: true)
+        try Data(repeating: 0x11, count: 2048).write(to: swapLegacy.appendingPathComponent("v1.bin"))
+        let abandonedStaging = rootSwap.appendingPathComponent(".\(CohereNanoModelStore.folderName).unpacking", isDirectory: true)
+        try fm.createDirectory(at: abandonedStaging, withIntermediateDirectories: true)
+        try Data("stale".utf8).write(to: abandonedStaging.appendingPathComponent("leftover.tmp"))
+
+        var stagingPurgedBeforeSpaceCheck = false
+        await #expect(throws: CohereNanoInstaller.InstallError.badStatus(503)) {
+            _ = try await CohereNanoInstaller.install(
+                release: v2Release,
+                root: rootSwap,
+                fetch: { _ in throw CohereNanoInstaller.InstallError.badStatus(503) },
+                compile: stubCompile,
+                freeDiskSpace: { _ in
+                    stagingPurgedBeforeSpaceCheck = !fm.fileExists(atPath: abandonedStaging.path)
+                    return CohereNanoInstaller.freeSpaceNeeded + 10_000
+                }
+            )
+        }
+        #expect(stagingPurgedBeforeSpaceCheck == true)
+        #expect(CohereNanoModelStore.hasLegacyInstall(in: rootSwap) == true)
+
+        _ = try await CohereNanoInstaller.install(
+            release: v2Release,
+            root: rootSwap,
+            fetch: { try v2Zip.write(to: $0, options: .atomic) },
+            compile: stubCompile,
+            freeDiskSpace: { _ in CohereNanoInstaller.freeSpaceNeeded + 10_000 }
+        )
+        #expect(CohereNanoModelStore.hasLegacyInstall(in: rootSwap) == false)
+        #expect(CohereNanoModelStore.installed(in: rootSwap.appendingPathComponent(CohereNanoModelStore.folderName), release: v2Release) != nil)
+
+        // 3. Tight storage: if free + legacy >= freeSpaceNeeded, installer reclaims v1 up front and succeeds;
+        //    if still insufficient, throws insufficientDiskSpace and preserves v1.
+        let rootTight = tmp.appendingPathComponent("models-tight", isDirectory: true)
+        let tightLegacy = rootTight.appendingPathComponent("cohere-nano-v1", isDirectory: true)
+        try fm.createDirectory(at: tightLegacy, withIntermediateDirectories: true)
+        try Data(repeating: 0x22, count: 8192).write(to: tightLegacy.appendingPathComponent("v1.bin"))
+
+        await #expect(throws: CohereNanoInstaller.InstallError.insufficientDiskSpace(
+            needed: CohereNanoInstaller.freeSpaceNeeded,
+            available: CohereNanoInstaller.freeSpaceNeeded - 100_000
+        )) {
+            _ = try await CohereNanoInstaller.install(
+                release: v2Release,
+                root: rootTight,
+                fetch: { try v2Zip.write(to: $0, options: .atomic) },
+                compile: stubCompile,
+                freeDiskSpace: { _ in CohereNanoInstaller.freeSpaceNeeded - 100_000 }
+            )
+        }
+        #expect(CohereNanoModelStore.hasLegacyInstall(in: rootTight) == true)
+
+        _ = try await CohereNanoInstaller.install(
+            release: v2Release,
+            root: rootTight,
+            fetch: { try v2Zip.write(to: $0, options: .atomic) },
+            compile: stubCompile,
+            freeDiskSpace: { _ in CohereNanoInstaller.freeSpaceNeeded - 4096 }
+        )
+        #expect(CohereNanoModelStore.hasLegacyInstall(in: rootTight) == false)
+        #expect(CohereNanoModelStore.installed(in: rootTight.appendingPathComponent(CohereNanoModelStore.folderName), release: v2Release) != nil)
+    }
+
+    #if os(macOS)
+    private static var liveV2FixturesDir: URL {
+        if let env = ProcessInfo.processInfo.environment["CLEARDICTATION_COHERE_V2_DIR"], !env.isEmpty {
+            return URL(fileURLWithPath: env, isDirectory: true)
+        }
+        return URL(fileURLWithPath: "/Users/shamirwehbe/Developer/ml/cleardictation-model/experiments/cohere_own", isDirectory: true)
+    }
+
+    private static var hasLiveV2Fixtures: Bool {
+        let base = liveV2FixturesDir
+        let fm = FileManager.default
+        let zip = base.appendingPathComponent("release_cohere_nano_v2/\(CohereNanoModelStore.release.asset)")
+        let enWav = base.appendingPathComponent("hf_cohere_nano/tests/audio/en_us-1671__row_000110.wav")
+        let esWav = base.appendingPathComponent("hf_cohere_nano/tests/audio/es_419-1664__row_000265.wav")
+        return fm.fileExists(atPath: zip.path)
+            && fm.fileExists(atPath: enWav.path)
+            && fm.fileExists(atPath: esWav.path)
+    }
+
+    @Test(
+        "Live cohere-nano-v2 ZIP install, dedup, ANE compute plan, Mel parity, and EN/ES transcription",
+        .enabled(if: CohereNanoArchiveAndInstallerTests.hasLiveV2Fixtures)
+    )
+    func liveV2ReleaseInstallAndTranscription() async throws {
+        let base = Self.liveV2FixturesDir
+        let zipURL = base.appendingPathComponent("release_cohere_nano_v2/\(CohereNanoModelStore.release.asset)")
+        let enWav = base.appendingPathComponent("hf_cohere_nano/tests/audio/en_us-1671__row_000110.wav")
+        let esWav = base.appendingPathComponent("hf_cohere_nano/tests/audio/es_419-1664__row_000265.wav")
+
+        let tmp = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        let root = tmp.appendingPathComponent("SpeechModels", isDirectory: true)
+
+        let target = try await CohereNanoInstaller.install(
+            release: CohereNanoModelStore.release,
+            root: root,
+            fetch: { partialURL in
+                try FileManager.default.copyItem(at: zipURL, to: partialURL)
+            }
+        )
+        let installed = try #require(CohereNanoModelStore.installed(in: target, release: CohereNanoModelStore.release, requiresMarker: true))
+
+        // Verify MLComputePlan confirms ANE placement on the compiled v2 encoder.
+        let plan = await NeuralEngineComputePlanInspector.verifyCohereEncoder(at: installed.encoder)
+        #expect(plan == .supported)
+
+        // Verify Mel DSP parity against PyTorch reference if present.
+        let refMelEN = base.appendingPathComponent("ref_mel_en.f32")
+        if FileManager.default.fileExists(atPath: refMelEN.path) {
+            let filters = try CohereNanoFrontend.loadTransposedMelFilters(from: installed.melFilters)
+            let samples = try CohereNanoFrontend.loadAudio16kMono(from: enWav)
+            let (mel, validFrames) = CohereNanoFrontend.extractMel(samples: samples[...], melFiltersTransposed: filters)
+            let refData = try Data(contentsOf: refMelEN)
+            let refCount = refData.count / MemoryLayout<Float>.size
+            #expect(refCount == validFrames * CohereNanoFrontend.nMels)
+            var maxDiff: Float = 0
+            var dot: Double = 0
+            var normA: Double = 0
+            var normB: Double = 0
+            refData.withUnsafeBytes { raw in
+                let refPtr = raw.bindMemory(to: Float.self)
+                for i in 0..<refCount {
+                    let a = mel[i]
+                    let b = refPtr[i]
+                    maxDiff = max(maxDiff, abs(a - b))
+                    dot += Double(a) * Double(b)
+                    normA += Double(a) * Double(a)
+                    normB += Double(b) * Double(b)
+                }
+            }
+            let cosine = dot / (sqrt(normA) * sqrt(normB))
+            #expect(maxDiff < 5e-4)
+            #expect(cosine > 0.999999)
+        }
+
+        // Verify live ANE transcription on real EN and ES test fixtures.
+        let runtime = try CohereNanoRuntime(installed: installed)
+        let enText = try runtime.transcribe(
+            audioURL: enWav,
+            languageTokenID: CohereNanoModelStore.tokenID(for: "en"),
+            transcriptMode: .verbatim
+        )
+        let esText = try runtime.transcribe(
+            audioURL: esWav,
+            languageTokenID: CohereNanoModelStore.tokenID(for: "es"),
+            transcriptMode: .verbatim
+        )
+        #expect(enText.contains("Congress began funding the Obscenity Initiative"))
+        #expect(esText.contains("Agite ambos polvos secos juntos"))
+    }
+    #endif
 }

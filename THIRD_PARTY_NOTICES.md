@@ -36,7 +36,7 @@ SOFTWARE.
 
 ## Cohere Transcribe 2.0 Nano (On-Device Model Weights)
 
-When enabled by the user, ClearDictation downloads the pre-quantized Core ML distribution of **Cohere Transcribe 2.0 Nano** (`CohereLabs/cohere-transcribe-2.0-nano`, packaged as `CohereTranscribe2Nano-v1-int8.zip`).
+When enabled by the user, ClearDictation downloads our Core ML conversion of **Cohere Transcribe 2.0 Nano** (`CohereLabs/cohere-transcribe-2.0-nano`, revision `d99838e261282b5198596c33d7a106ca66230ff0`, packaged as `CohereTranscribe2Nano-v2-lut6-3584-dedup.zip` with mixed LUT6/INT8 weights, 8x residual scaling, and deduplicated tied embeddings).
 
 - **License:** Apache License, Version 2.0 (<https://www.apache.org/licenses/LICENSE-2.0>)
 - **Model Card:** <https://huggingface.co/CohereLabs/cohere-transcribe-2.0-nano>
@@ -49,3 +49,11 @@ When enabled by the user, ClearDictation downloads Clear Local, a fine-tuned, 48
 
 - **License:** LFM Open License v1.0 (<https://www.liquid.ai/lfm-license>)
 - **Base Model:** <https://huggingface.co/LiquidAI/LFM3-1.7B>
+
+---
+
+## CMU Pronouncing Dictionary
+
+On-device phonetic dictionary retrieval includes pronunciation data derived from the Carnegie Mellon University Pronouncing Dictionary.
+
+- **License:** BSD 2-Clause License (<https://github.com/cmusphinx/cmudict>)

@@ -351,7 +351,7 @@ final class KeyboardLocalSTTRunner {
         }
 
         let work = Task.detached(priority: .userInitiated) { [weak self] () async throws -> LoadOutcome in
-            // Serialize Core ML loads so a cancelled prior load exits before another 418 MB load starts.
+            // Serialize Core ML loads so a cancelled prior load exits before another 357 MB load starts.
             await priorLoadWork?.value
             try Task.checkCancellation()
 

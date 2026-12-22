@@ -36,6 +36,7 @@ final class CohereNanoDownloadManager {
     private(set) var wasKeyboardLoadInterrupted = false
     private(set) var keyboardLoadDiagnostic: String?
     private(set) var hasPartialDownload = false
+    private(set) var hasLegacyInstall = false
     private(set) var appleSpeechStatuses: [String: AppleSpeechStatus] = [:]
 
     var appleSpeechStatus: AppleSpeechStatus {
@@ -117,9 +118,12 @@ final class CohereNanoDownloadManager {
         let activeGen = generation
         let warmedToken = sharedDefaults.string(forKey: Self.aneWarmedSHAKey)
         let failedToken = aneWarmupFailedToken
+        let priorCleanup = pendingCleanupTask
 
         statusCheckTask?.cancel()
         statusCheckTask = Task.detached(priority: .utility) { [weak self] in
+            await priorCleanup?.value
+            guard !Task.isCancelled else { return }
             let installed = CohereNanoModelStore.installed()
             guard !Task.isCancelled else { return }
             let bytes = installed != nil
@@ -127,12 +131,14 @@ final class CohereNanoDownloadManager {
                 : 0
             let anePlanVerified = CohereNanoModelStore.isANEPlanVerified()
             let partialSize = CohereNanoModelStore.fileSize(of: CohereNanoInstaller.partialURL()) ?? 0
+            let legacyExists = CohereNanoModelStore.hasLegacyInstall()
             await MainActor.run { [weak self] in
                 guard let self, self.generation == activeGen, self.downloadTask == nil else { return }
                 self.statusCheckTask = nil
                 self.hasResolvedStatus = true
                 self.refreshKeyboardWarmupStatus()
                 self.hasPartialDownload = (installed == nil) && partialSize > 0
+                self.hasLegacyInstall = (installed == nil) && legacyExists
                 if let installed {
                     let expectedToken = CohereNanoModelStore.aneVerificationToken()
                     if warmedToken == expectedToken && anePlanVerified {
@@ -196,7 +202,7 @@ final class CohereNanoDownloadManager {
 
         downloadTask = Task.detached(priority: .userInitiated) { [weak self] in
             // Verify Neural Engine eligibility via lightweight MLComputePlan (~1 s) without
-            // compiling a duplicate 349 MB E5RT cache inside the companion app's own sandbox
+            // compiling a duplicate ~373 MB E5RT cache inside the companion app's own sandbox
             // (which the keyboard extension's separate sandbox cannot read and which would
             // contend on `aned` if the user opens Scratchpad immediately).
             let planResult: NeuralEngineComputePlanResult
@@ -267,6 +273,7 @@ final class CohereNanoDownloadManager {
         if clearPartialFlag {
             hasPartialDownload = false
         }
+        hasLegacyInstall = false
         downloadTask = nil
         endBackgroundWork()
         hasResolvedStatus = true
@@ -372,9 +379,11 @@ final class CohereNanoDownloadManager {
                 }
                 let message = error.localizedDescription
                 let partialExists = (CohereNanoModelStore.fileSize(of: CohereNanoInstaller.partialURL()) ?? 0) > 0
+                let legacyExists = CohereNanoModelStore.hasLegacyInstall()
                 await MainActor.run { [weak self] in
                     guard let self, self.generation == activeGen else { return }
                     self.hasPartialDownload = partialExists
+                    self.hasLegacyInstall = legacyExists
                     self.downloadTask = nil
                     self.endBackgroundWork()
                     self.state = .failed(message)
@@ -452,6 +461,7 @@ final class CohereNanoDownloadManager {
         wasKeyboardLoadInterrupted = false
         keyboardLoadDiagnostic = nil
         hasPartialDownload = false
+        hasLegacyInstall = false
         state = .notInstalled
         onDownloadCompleted?(false)
         CompanionPronunciationWarmup.shared.reset()
@@ -463,6 +473,25 @@ final class CohereNanoDownloadManager {
             await MainActor.run { [weak self] in
                 guard let self, self.generation == activeGen else { return }
                 self.pendingCleanupTask = nil
+            }
+        }
+    }
+
+    func removeLegacyModel() {
+        guard downloadTask == nil else { return }
+        generation &+= 1
+        let activeGen = generation
+        statusCheckTask?.cancel()
+        statusCheckTask = nil
+        hasLegacyInstall = false
+        let previousCleanup = pendingCleanupTask
+        pendingCleanupTask = Task.detached(priority: .utility) { [weak self] in
+            await previousCleanup?.value
+            _ = CohereNanoInstaller.removeLegacyOnly()
+            await MainActor.run { [weak self] in
+                guard let self, self.generation == activeGen else { return }
+                self.pendingCleanupTask = nil
+                self.refreshStatus()
             }
         }
     }

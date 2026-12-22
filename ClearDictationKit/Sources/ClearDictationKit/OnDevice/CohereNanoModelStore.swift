@@ -11,7 +11,7 @@ import MachO
 import os
 #endif
 
-/// Shared App Group storage & hardware gates for the pre-quantized 35 s `int8_pc`
+/// Shared App Group storage & hardware gates for the pre-quantized 35.84 s mixed LUT6/INT8
 /// Cohere Transcribe 2.0 Nano Core ML bundle (100% Neural Engine, Apache 2.0, 14 languages).
 ///
 /// The companion app downloads and compiles `.mlpackage` -> `.mlmodelc` into the shared App Group;
@@ -34,20 +34,22 @@ public enum CohereNanoModelStore {
             URL(string: "https://github.com/wehbs/ClearDictation/releases/download/\(tag)/\(asset)")!
         }
 
-        public var compiledEncoderName: String { "CohereNanoEncoder.\(sha256.prefix(16)).mlmodelc" }
-        public var compiledDecoderName: String { "CohereNanoDecoder.\(sha256.prefix(16)).mlmodelc" }
+        public var compiledEncoderName: String { "ClearSpeechEncoder.\(sha256.prefix(16)).mlmodelc" }
+        public var compiledDecoderName: String { "ClearSpeechDecoder.\(sha256.prefix(16)).mlmodelc" }
     }
 
     public static let release = Release(
-        tag: "cohere-nano-v1",
-        asset: "CohereTranscribe2Nano-v1-int8.zip",
-        bytes: 417_967_250,
-        sha256: "4bfe3d3d008bb4637cd9124ebf4f4c1548b7bc7c7a83ed23cf5c557ac170ca76"
+        tag: "cohere-nano-v2",
+        asset: "CohereTranscribe2Nano-v2-lut6-3584-dedup.zip",
+        bytes: 357_301_696,
+        sha256: "a1bcbcf62c82d096a05b6fb1b9504a5b4bea778ea676de0cc658df4eb07860e0"
     )
 
-    public static let folderName = "cohere-nano-v1"
-    public static let encoderPackageName = "CohereNanoEncoder.mlpackage"
-    public static let decoderPackageName = "CohereNanoDecoder.mlpackage"
+    public static let folderName = "cohere-nano-v2"
+    public static let legacyFolderNames = ["cohere-nano-v1"]
+    public static let encoderPackageName = "ClearSpeechEncoder.mlpackage"
+    public static let decoderPackageName = "ClearSpeechDecoder.mlpackage"
+    public static let embedDedupManifestName = "embed_dedup_manifest.json"
     public static let embedTokensName = "embed_tokens_16384x1024_i8.bin"
     public static let embedScalesName = "embed_scales_16384_f16.bin"
     public static let ropeCosName = "dec_rope_cos_256x128_f16.bin"
@@ -105,6 +107,7 @@ public enum CohereNanoModelStore {
     public static let archiveEntries = [
         encoderPackageName,
         decoderPackageName,
+        embedDedupManifestName,
     ] + requiredFiles
 
     public static var modelsRoot: URL {
@@ -162,14 +165,14 @@ public enum CohereNanoModelStore {
         }
         let encoder = resolveCompiled(
             pinned: release.compiledEncoderName,
-            fallback: "CohereNanoEncoder.mlmodelc",
+            fallback: "ClearSpeechEncoder.mlmodelc",
             in: directory,
             allowFallback: !requiresMarker,
             fm: fm
         )
         let decoder = resolveCompiled(
             pinned: release.compiledDecoderName,
-            fallback: "CohereNanoDecoder.mlmodelc",
+            fallback: "ClearSpeechDecoder.mlmodelc",
             in: directory,
             allowFallback: !requiresMarker,
             fm: fm
@@ -199,6 +202,16 @@ public enum CohereNanoModelStore {
         requiresMarker: Bool = true
     ) -> Bool {
         installed(in: directory, release: release, requiresMarker: requiresMarker) != nil
+    }
+
+    /// True when an older Cohere Nano bundle (such as `cohere-nano-v1`) or stale unpack
+    /// staging folder is still on disk under `root`.
+    public static func hasLegacyInstall(in root: URL = modelsRoot) -> Bool {
+        let fm = FileManager.default
+        return legacyFolderNames.contains { legacy in
+            fm.fileExists(atPath: root.appendingPathComponent(legacy, isDirectory: true).path)
+                || fm.fileExists(atPath: root.appendingPathComponent(".\(legacy).unpacking", isDirectory: true).path)
+        }
     }
 
     // MARK: - Hardware & Memory Gates

@@ -137,16 +137,18 @@ struct HomeView: View {
                 needsCohere: needsCohereDownload,
                 needsLocalCleanup: needsLocalCleanupDownload
             )
+            let isCohereUpdate = pendingCount == 1 && needsCohereDownload && localModels.hasLegacyInstall
             let title = pendingCount == 2
                 ? "On-Device Models"
                 : (needsCohereDownload ? "Cohere Nano" : "Clear Local")
             let subtitle = pendingCount == 2
                 ? "Cohere Nano & Clear Local\n\(sizeLabel) total"
-                : "\(sizeLabel) download"
+                : (isCohereUpdate ? "Update available · \(sizeLabel)" : "\(sizeLabel) download")
 
             HomeModelDownloadCard(
                 title: title,
-                subtitle: subtitle
+                subtitle: subtitle,
+                buttonTitle: isCohereUpdate ? "Update" : "Download"
             ) {
                 viewModel.persistInitialConfigIfUnset()
                 setupCoordinator.startDownloads(
@@ -157,7 +159,7 @@ struct HomeView: View {
             .frame(maxWidth: AppTheme.maxColumnWidth)
             .padding(.horizontal, AppTheme.pageMargin)
         } else if (needsCohereOpt || needsLocalCleanupOpt), viewModel.isKeyboardEnabled {
-            let seconds = (needsCohereOpt && needsLocalCleanupOpt) ? 25 : (needsCohereOpt ? 20 : 15)
+            let seconds = (needsCohereOpt && needsLocalCleanupOpt) ? 25 : 15
             OptimizeKeyboardBanner(
                 subtitle: "Switch to Clear Dictation in Scratchpad. About \(seconds) seconds."
             ) {
@@ -494,6 +496,7 @@ private struct HomeModelProgressCard: View {
 private struct HomeModelDownloadCard: View {
     let title: String
     let subtitle: String
+    var buttonTitle: String = "Download"
     let action: () -> Void
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
@@ -509,7 +512,7 @@ private struct HomeModelDownloadCard: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
             let button = Button(action: action) {
-                Text("Download")
+                Text(buttonTitle)
                     .font(.footnote.weight(.semibold))
                     .foregroundStyle(AppTheme.textContrast)
                     .padding(.horizontal, 14)

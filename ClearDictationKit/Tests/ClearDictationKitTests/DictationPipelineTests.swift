@@ -58,7 +58,7 @@ struct DictationPipelineTests {
     func cohereNanoStoreAndLoadGuard() {
         #expect(
             CohereNanoModelStore.release.downloadURL.absoluteString
-                == "https://github.com/wehbs/ClearDictation/releases/download/cohere-nano-v1/CohereTranscribe2Nano-v1-int8.zip"
+                == "https://github.com/wehbs/ClearDictation/releases/download/cohere-nano-v2/CohereTranscribe2Nano-v2-lut6-3584-dedup.zip"
         )
         #expect(CohereNanoModelStore.tokenID(for: "en") == 62)
         #expect(CohereNanoModelStore.tokenID(for: "en-US") == 62)

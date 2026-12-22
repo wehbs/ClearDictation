@@ -139,15 +139,15 @@ public enum CohereNanoTranscriptMode: String, Equatable, Sendable {
     }
 }
 
-/// Core ML runtime for the 14-language 35 s `int8_pc` encoder + external-embedding decoder.
+/// Core ML runtime for the 14-language 35.84 s mixed LUT6/INT8 encoder + external-embedding decoder.
 /// Runs strictly on `.cpuAndNeuralEngine` (never `.all` / GPU), memory-maps the `int8` token
 /// embedding table (`.mappedIfSafe`), contains ZERO network code and ZERO Core ML package compilation
 /// calls, and releases per-chunk KV buffers after every call so idle footprint stays minimal.
 ///
 /// Callers must serialize `transcribe` calls on a single instance.
 public final class CohereNanoRuntime: @unchecked Sendable {
-    static let tMel = 3504
-    static let tEnc = 438
+    static let tMel = 3584
+    static let tEnc = 448
     static let melBins = 128
     static let vocabSize = 16_384
     static let embedDim = 1024
@@ -165,6 +165,12 @@ public final class CohereNanoRuntime: @unchecked Sendable {
     static let maxNGramRepeatCount = 6
     private static let maskNegInf = Float16(-10_000.0)
 
+    private struct BundleMetadata: Decodable {
+        let residualScale: Float?
+        let tMel: Int?
+        let tEnc: Int?
+    }
+
     private enum DecodeError: Error {
         case tokenLimit
     }
@@ -179,9 +185,29 @@ public final class CohereNanoRuntime: @unchecked Sendable {
     private let tokenizer: CohereNanoTokenizer
     private let verbatimTokenID: Int32
     private let cleanTokenID: Int32
+    private let residualScale: Float
 
     public init(installed: CohereNanoModelStore.Installed) throws {
         try Task.checkCancellation()
+        let metadataData = try Data(contentsOf: installed.metadata)
+        let metadata: BundleMetadata
+        do {
+            metadata = try JSONDecoder().decode(BundleMetadata.self, from: metadataData)
+        } catch {
+            throw CohereNanoRuntimeError.invalidModelShape
+        }
+        if let metaTMel = metadata.tMel, metaTMel != Self.tMel {
+            throw CohereNanoRuntimeError.invalidModelShape
+        }
+        if let metaTEnc = metadata.tEnc, metaTEnc != Self.tEnc {
+            throw CohereNanoRuntimeError.invalidModelShape
+        }
+        let parsedResidualScale = metadata.residualScale ?? 8.0
+        guard parsedResidualScale.isFinite, parsedResidualScale > 0 else {
+            throw CohereNanoRuntimeError.invalidModelShape
+        }
+        residualScale = parsedResidualScale
+
         embedTokensData = try Self.mapFile(
             installed.embedTokens,
             expectedBytes: Self.vocabSize * Self.embedDim
@@ -214,6 +240,9 @@ public final class CohereNanoRuntime: @unchecked Sendable {
         decoder = try MLModel(contentsOf: installed.decoder, configuration: config)
 
         guard Self.matchesShape(encoder, input: "mel", expected: [1, Self.tMel, Self.melBins]),
+              Self.matchesShape(encoder, input: "mask_s1", expected: [1, 1, Self.tMel / 2, 1]),
+              Self.matchesShape(encoder, input: "mask_s2", expected: [1, 1, Self.tMel / 4, 1]),
+              Self.matchesShape(encoder, input: "mask_s3", expected: [1, 1, Self.tMel / 8, 1]),
               Self.matchesShape(decoder, input: "token_embed", expected: [1, 1, Self.embedDim]),
               Self.matchesShape(decoder, input: "cross_k", expected: [Self.decoderLayers, Self.crossHeads, Self.tEnc, Self.headDim]) else {
             throw CohereNanoRuntimeError.invalidModelShape
@@ -308,7 +337,6 @@ public final class CohereNanoRuntime: @unchecked Sendable {
             let m1Arr = try MLMultiArray(shape: [1, 1, NSNumber(value: Self.tMel / 2), 1], dataType: .float16)
             let m2Arr = try MLMultiArray(shape: [1, 1, NSNumber(value: Self.tMel / 4), 1], dataType: .float16)
             let m3Arr = try MLMultiArray(shape: [1, 1, NSNumber(value: Self.tMel / 8), 1], dataType: .float16)
-            let emArr = try MLMultiArray(shape: [1, NSNumber(value: Self.tEnc)], dataType: .float16)
 
             let melPtr = melArr.dataPointer.bindMemory(to: Float16.self, capacity: Self.tMel * Self.melBins)
             let activeMelCount = validMel * Self.melBins
@@ -350,14 +378,12 @@ public final class CohereNanoRuntime: @unchecked Sendable {
             Self.fillBinaryMask(m1Arr, count: Self.tMel / 2, valid: l1)
             Self.fillBinaryMask(m2Arr, count: Self.tMel / 4, valid: l2)
             Self.fillBinaryMask(m3Arr, count: Self.tMel / 8, valid: l3)
-            Self.fillBinaryMask(emArr, count: Self.tEnc, valid: l3)
 
             let encProvider = try MLDictionaryFeatureProvider(dictionary: [
                 "mel": MLFeatureValue(multiArray: melArr),
-                "sub_mask1": MLFeatureValue(multiArray: m1Arr),
-                "sub_mask2": MLFeatureValue(multiArray: m2Arr),
-                "sub_mask3": MLFeatureValue(multiArray: m3Arr),
-                "enc_mask": MLFeatureValue(multiArray: emArr),
+                "mask_s1": MLFeatureValue(multiArray: m1Arr),
+                "mask_s2": MLFeatureValue(multiArray: m2Arr),
+                "mask_s3": MLFeatureValue(multiArray: m3Arr),
             ])
             let encOut = try encoder.prediction(from: encProvider)
             guard let srcCK = encOut.featureValue(for: "cross_k")?.multiArrayValue,
@@ -475,8 +501,8 @@ public final class CohereNanoRuntime: @unchecked Sendable {
                 } else {
                     decOut = try decoder.prediction(from: decProvider)
                 }
-                guard let nkArr = decOut.featureValue(for: "new_self_k")?.multiArrayValue,
-                      let nvArr = decOut.featureValue(for: "new_self_v")?.multiArrayValue,
+                guard let nkArr = decOut.featureValue(for: "new_k")?.multiArrayValue,
+                      let nvArr = decOut.featureValue(for: "new_v")?.multiArrayValue,
                       let logits = decOut.featureValue(for: "logits")?.multiArrayValue else {
                     throw CohereNanoRuntimeError.missingOutput("decoder")
                 }
@@ -564,11 +590,12 @@ public final class CohereNanoRuntime: @unchecked Sendable {
         return nil
     }
 
-    /// Reads one 1,024-byte row from the mmap'd `int8` table and dequantizes it with its `fp16` scale.
+    /// Reads one 1,024-byte row from the mmap'd `int8` table, dequantizes it with its `fp16`
+    /// scale, and applies the bundle's `residualScale` before feeding the scaled decoder graph.
     private func fillTokenEmbedding(tokenID: Int, into dest: UnsafeMutablePointer<Float16>, scratch: inout [Float]) {
         var scale: Float = embedScalesData.withUnsafeBytes { raw in
             Float(raw.bindMemory(to: Float16.self)[tokenID])
-        }
+        } * residualScale
         embedTokensData.withUnsafeBytes { raw in
             let row = raw.baseAddress!
                 .advanced(by: tokenID * Self.embedDim)
@@ -683,8 +710,8 @@ public final class CohereNanoRuntime: @unchecked Sendable {
 
     private func makeDecoderPredictionOptions() -> MLPredictionOptions? {
         let outputs = decoder.modelDescription.outputDescriptionsByName
-        guard let nkDesc = outputs["new_self_k"]?.multiArrayConstraint,
-              let nvDesc = outputs["new_self_v"]?.multiArrayConstraint,
+        guard let nkDesc = outputs["new_k"]?.multiArrayConstraint,
+              let nvDesc = outputs["new_v"]?.multiArrayConstraint,
               let logitsDesc = outputs["logits"]?.multiArrayConstraint else {
             return nil
         }
@@ -704,8 +731,8 @@ public final class CohereNanoRuntime: @unchecked Sendable {
         }
         let options = MLPredictionOptions()
         options.outputBackings = [
-            "new_self_k": nkBacking,
-            "new_self_v": nvBacking,
+            "new_k": nkBacking,
+            "new_v": nvBacking,
             "logits": logitsBacking,
         ]
         return options
