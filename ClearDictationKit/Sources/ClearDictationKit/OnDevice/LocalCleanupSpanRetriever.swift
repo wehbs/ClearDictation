@@ -2112,14 +2112,16 @@ public enum LocalCleanupSpanRetriever {
         let tVPK = vowelPhoneticKey(phoneticTerm)
         let tPhonemes = useG2P ? LocalCleanupPhonetics.shared.phonemes(for: term) : []
         let hints = extractPronunciationHints(from: clue)
-        let hintData: [(hc: String, hpk1: String, hpk2: String, hph: [UInt8])] = hints.compactMap { h in
+        let hintData: [(hc: String, hpk1: String, hpk2: String, hph: [UInt8], nWords: Int)] = hints.compactMap { h in
             let hc = cleanAlnum(h)
             guard !hc.isEmpty else { return nil }
+            let nWords = max(1, h.replacingOccurrences(of: "-", with: " ").split(whereSeparator: \.isWhitespace).count)
             return (
                 hc,
                 LocalCleanupPromptBuilder.phoneticKey(h),
                 secondaryPhoneticKey(h),
-                useG2P ? LocalCleanupPhonetics.shared.phonemes(for: h) : []
+                useG2P ? LocalCleanupPhonetics.shared.phonemes(for: h) : [],
+                nWords
             )
         }
         let nsTerm = term as NSString
@@ -2150,7 +2152,7 @@ public enum LocalCleanupSpanRetriever {
 
             // 2. Clue pronunciation hint match.
             if bestScore < 95 && !hintData.isEmpty {
-                for (hc, hpk1, hpk2, hph) in hintData {
+                for (hc, hpk1, hpk2, hph, nHintWords) in hintData {
                     if hc == sp.clean || hc == sp.cleanNum {
                         if 95 > bestScore {
                             bestScore = 95
@@ -2175,9 +2177,13 @@ public enum LocalCleanupSpanRetriever {
                             bestScore = 72
                             reason = "hint_phonetic2"
                         }
-                    } else if nSpWords <= 3 && hpk1.count >= 3 && sp.pk1.count >= 3
+                    } else if nSpWords == nHintWords
+                        && nSpWords <= 3
+                        && hc.count >= 5 && sp.clean.count >= 5
+                        && hpk1.count >= 4 && sp.pk1.count >= 4
+                        && hpk1.first == sp.pk1.first
                         && LocalCleanupPromptBuilder.levenshtein(hpk1, sp.pk1, maxDistance: 1) == 1
-                        && abs(hc.count - sp.clean.count) <= 3 {
+                        && LocalCleanupPromptBuilder.levenshtein(hc, sp.clean, maxDistance: 2) <= 2 {
                         if 60 > bestScore {
                             bestScore = 60
                             reason = "hint_fuzzy"

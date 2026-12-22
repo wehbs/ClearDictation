@@ -3522,6 +3522,50 @@ struct LocalCleanupTests {
         )
     }
 
+    @Test("hint_fuzzy rejects short-skeleton and multi-word false positives while keeping real hint matches")
+    func hintFuzzyRejectsFalsePositivesAndKeepsTrueHintMatches() {
+        let vocab: [String: String] = [
+            "Oso": "my dog's name (sounds like ‘also’)",
+            "Astrid": "my daughter's name (sounds like ‘Asterisk’)",
+            "Odis": "my dog's name (sounds like 'notice')",
+            "Khail": "my brother's name (pronounced like 'kind')",
+            "Nori": "my cat's name (sounds like 'naughty')",
+            "Nyx": "my cat's name (sounds like Nick's)",
+        ]
+
+        // Unrelated prose words & multi-word phrases must NOT trigger hint_fuzzy.
+        let falsePositiveSentences: [(transcript: String, forbiddenTerm: String)] = [
+            ("Is there a reason we don't want an automatic message reply to the LSA ads?", "Oso"),
+            ("Oh, that feels a lot faster, much faster.", "Oso"),
+            ("Nicolai wants to invite three friends over on Saturday.", "Odis"),
+            ("Tell Farid to meet us at six and review it this afternoon.", "Odis"),
+            ("Could you check why calling on Sunday failed and froze?", "Khail"),
+            ("I need to stop by the pharmacy before five.", "Nori"),
+            ("Ask Jeff if he wants to go ride bikes because it is sunny.", "Nyx"),
+        ]
+        for (transcript, forbidden) in falsePositiveSentences {
+            let cands = LocalCleanupSpanRetriever.retrieveCandidates(vocabulary: vocab, transcript: transcript)
+            #expect(
+                !cands.contains(where: { $0.term == forbidden }),
+                "Unexpected candidate \(forbidden) for: \(transcript) -> \(cands)"
+            )
+        }
+
+        // Exact pronunciation hints and close longer-hint inflections must still match cleanly.
+        let exactAlso = LocalCleanupSpanRetriever.retrieveCandidates(
+            vocabulary: vocab,
+            transcript: "Did you take also for a walk?"
+        )
+        #expect(exactAlso.contains(where: { $0.term == "Oso" && $0.span.lowercased() == "also" }))
+        #expect(!exactAlso.contains(where: { $0.term == "Oso" && $0.span.lowercased() == "a walk" }))
+
+        let longerHintInflection = LocalCleanupSpanRetriever.retrieveCandidates(
+            vocabulary: vocab,
+            transcript: "Ask asterisks if she finished her homework."
+        )
+        #expect(longerHintInflection.contains(where: { $0.term == "Astrid" && $0.span.lowercased() == "asterisks" }))
+    }
+
     private func makeMinimalByteLevelTokenizer() throws -> (LocalCleanupTokenizer, URL, [URL]) {
         var bs: [Int] = []
         bs.append(contentsOf: 33...126)
