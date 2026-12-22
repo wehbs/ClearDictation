@@ -3589,4 +3589,74 @@ struct AppViewModelCompatibilityTests {
         #expect(vm.config.rememberedAutoLanguage == false)
         #expect(store.loadConfig().rememberedAutoLanguage == false)
     }
+
+    @Test("AppViewModel reflects live iOS Full Access toggles on launch and refreshLiveState without prior keyboard open")
+    func keyboardFullAccessLiveStatusRefresh() {
+        let suiteName = "cleardictation.test.fullaccess.live.\(UUID().uuidString)"
+        let store = DictationSettingsStore(suiteName: suiteName)
+        defer { UserDefaults(suiteName: suiteName)?.removePersistentDomain(forName: suiteName) }
+
+        // 1. Fresh install: keyboard extension has never been opened (hasVerifiedKeyboardFullAccess == false).
+        let liveFullAccess = OSAllocatedUnfairLock<Bool>(initialState: false)
+        let vm = AppViewModel(
+            settingsStore: store,
+            micPermission: .granted,
+            keyboardFullAccessProvider: { liveFullAccess.withLock { $0 } },
+            pccAvailability: .available(approachingLimit: false)
+        )
+        #expect(store.hasVerifiedKeyboardFullAccess() == false)
+        #expect(vm.isKeyboardEnabled == false)
+
+        // Establish baseline after an initial refresh so simulator mic permission state is consistent.
+        vm.refreshLiveState()
+        let stepsWithoutFullAccess = vm.completedSetupSteps
+        #expect(vm.isKeyboardEnabled == false)
+
+        // 2. User enables Clear Dictation + Allow Full Access in iOS Settings and switches back
+        //    without ever opening the keyboard extension -> step marks complete immediately.
+        liveFullAccess.withLock { $0 = true }
+        vm.refreshLiveState()
+        #expect(store.hasVerifiedKeyboardFullAccess() == false)
+        #expect(vm.isKeyboardEnabled == true)
+        #expect(vm.completedSetupSteps == stepsWithoutFullAccess + 1)
+
+        // 3. Even after the keyboard extension later records App Group verification, revoking
+        //    Allow Full Access in iOS Settings clears the green checkmark on return.
+        store.recordKeyboardFullAccessVerified()
+        #expect(store.hasVerifiedKeyboardFullAccess() == true)
+        liveFullAccess.withLock { $0 = false }
+        vm.refreshLiveState()
+        #expect(vm.isKeyboardEnabled == false)
+        #expect(vm.completedSetupSteps == stepsWithoutFullAccess)
+
+        // 4. Cold launch after Full Access was enabled in iOS Settings (e.g., iOS relaunching the app
+        //    after toggling Allow Full Access) immediately reports isKeyboardEnabled == true.
+        let freshStoreSuite = "cleardictation.test.fullaccess.cold.\(UUID().uuidString)"
+        let freshStore = DictationSettingsStore(suiteName: freshStoreSuite)
+        defer { UserDefaults(suiteName: freshStoreSuite)?.removePersistentDomain(forName: freshStoreSuite) }
+
+        let coldLaunchVM = AppViewModel(
+            settingsStore: freshStore,
+            micPermission: .granted,
+            keyboardFullAccessProvider: { true },
+            pccAvailability: .available(approachingLimit: false),
+            localCleanupInstalledChecker: { true }
+        )
+        #expect(freshStore.hasVerifiedKeyboardFullAccess() == false)
+        #expect(coldLaunchVM.isKeyboardEnabled == true)
+        #expect(coldLaunchVM.isSetupComplete == true)
+
+        // 5. Explicit boolean initializer override remains stable across refreshLiveState().
+        let staticOverrideVM = AppViewModel(
+            settingsStore: freshStore,
+            micPermission: .granted,
+            isKeyboardEnabled: true,
+            pccAvailability: .available(approachingLimit: false)
+        )
+        staticOverrideVM.refreshLiveState()
+        #expect(staticOverrideVM.isKeyboardEnabled == true)
+
+        // 6. Production detector matches UIInputViewController().hasFullAccess directly.
+        #expect(AppViewModel.detectKeyboardFullAccess() == UIInputViewController().hasFullAccess)
+    }
 }

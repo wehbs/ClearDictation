@@ -46,6 +46,7 @@ final class AppViewModel {
     private let openAIKeyValidator: @Sendable (String) async throws -> Void
     private let localCleanupInstalledChecker: @Sendable () -> Bool
     private let pccAvailabilityProvider: @Sendable () -> ApplePrivateCloudAvailability
+    private let keyboardFullAccessProvider: @MainActor () -> Bool
     @ObservationIgnored weak var undoManager: UndoManager?
     @ObservationIgnored private var configSaveTask: Task<Void, Never>?
     @ObservationIgnored private var keyValidationTask: Task<Void, Never>?
@@ -124,6 +125,7 @@ final class AppViewModel {
         },
         micPermission: AVAudioApplication.recordPermission? = nil,
         isKeyboardEnabled: Bool? = nil,
+        keyboardFullAccessProvider: (@MainActor () -> Bool)? = nil,
         appleAvailability: AppleOnDeviceAvailability? = nil,
         pccAvailability: ApplePrivateCloudAvailability? = nil,
         pccAvailabilityProvider: (@Sendable () -> ApplePrivateCloudAvailability)? = nil,
@@ -144,13 +146,22 @@ final class AppViewModel {
             resolvedPCCProvider = { ApplePrivateCloudCleaner.availability() }
         }
         self.pccAvailabilityProvider = resolvedPCCProvider
+        let resolvedKeyboardProvider: @MainActor () -> Bool
+        if let keyboardFullAccessProvider {
+            resolvedKeyboardProvider = keyboardFullAccessProvider
+        } else if let isKeyboardEnabled {
+            resolvedKeyboardProvider = { isKeyboardEnabled }
+        } else {
+            resolvedKeyboardProvider = { Self.detectKeyboardFullAccess() }
+        }
+        self.keyboardFullAccessProvider = resolvedKeyboardProvider
         let loadedConfig = settingsStore.loadConfig()
         self.config = loadedConfig
         self.lastPersistedConfig = loadedConfig
         self.history = settingsStore.loadHistory()
         self.heldDictation = settingsStore.loadHeldDictation()
         self.micPermission = micPermission ?? AVAudioApplication.shared.recordPermission
-        self.isKeyboardEnabled = isKeyboardEnabled ?? settingsStore.hasVerifiedKeyboardFullAccess()
+        self.isKeyboardEnabled = resolvedKeyboardProvider()
         self.appleAvailability = appleAvailability ?? AppleOnDeviceCleaner.availability()
         self.pccAvailability = resolvedPCCProvider()
         self.hasOpenAIAPIKey = keychain.hasOpenAIAPIKey()
@@ -380,7 +391,7 @@ final class AppViewModel {
         if micPermission != latestMic {
             micPermission = latestMic
         }
-        let latestKB = settingsStore.hasVerifiedKeyboardFullAccess()
+        let latestKB = keyboardFullAccessProvider()
         if isKeyboardEnabled != latestKB {
             isKeyboardEnabled = latestKB
         }
@@ -1229,6 +1240,15 @@ final class AppViewModel {
         for key in colliding {
             dictionary.removeValue(forKey: key)
         }
+    }
+
+    /// Queries iOS directly for whether the embedded keyboard extension has Allow Full Access enabled.
+    /// Unlike `DictationSettingsStore.hasVerifiedKeyboardFullAccess()`, this reflects toggles made in
+    /// iOS Settings immediately upon returning to the companion app (before the keyboard extension has
+    /// been opened) and also updates back to `false` if Allow Full Access is later turned off, without
+    /// reading system `UserDefaults` keys such as `AppleKeyboards`.
+    static func detectKeyboardFullAccess() -> Bool {
+        UIInputViewController().hasFullAccess
     }
 
     static func isInsideAppDocumentsInbox(_ url: URL) -> Bool {
