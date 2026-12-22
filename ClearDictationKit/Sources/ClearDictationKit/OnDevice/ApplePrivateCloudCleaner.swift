@@ -944,9 +944,18 @@ public enum ApplePrivateCloudCleaner {
                 },
                 operation: { isVerificationProbe in
                     let instructions = buildInstructions(config: config)
+                    let candidates = LocalCleanupSpanRetriever.retrieveCandidates(
+                        vocabulary: config.effectiveVocabulary,
+                        transcript: trimmed
+                    )
+                    let candidatesBlock = ClearDictationConstants.formatContextFirstCandidates(
+                        candidates,
+                        compact: false
+                    )
                     let prompt = ClearDictationConstants.formatUserPrompt(
                         transcript: trimmed,
-                        cursorContext: cursorContext
+                        cursorContext: cursorContext,
+                        vocabularyCandidatesBlock: candidatesBlock.isEmpty ? nil : candidatesBlock
                     )
                     let maxResponseTokens = max(1024, trimmed.count * 2 + 256)
                     let timeoutPolicy = CleanupStreamTimeoutPolicy.privateCloud(transcriptLength: trimmed.count)
@@ -1042,8 +1051,15 @@ public enum ApplePrivateCloudCleaner {
                         guard !normalized.isEmpty else {
                             throw ApplePrivateCloudCleanupError.recoverableFallback("Private Cloud returned empty text.")
                         }
+                        let snapped = candidates.isEmpty
+                            ? normalized
+                            : LocalCleanupSpanRetriever.postDecodeSpellSnap(
+                                output: normalized,
+                                rawTranscript: trimmed,
+                                candidates: candidates
+                            )
                         let expanded = LocalCleanupPromptBuilder.expandUnexpandedSnippets(
-                            in: normalized,
+                            in: snapped,
                             snippets: config.effectiveSnippets,
                             rawTranscript: trimmed
                         )
