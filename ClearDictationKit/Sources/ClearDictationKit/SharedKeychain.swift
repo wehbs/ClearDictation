@@ -17,12 +17,11 @@ public enum SharedKeychainError: LocalizedError, Equatable, Sendable {
 }
 
 /// Shared on-device Keychain storage for credentials (ChatGPT sessions and optional BYOK
-/// OpenAI/Gemini API keys) across `ClearDictation` and `ClearDictationKeyboard`.
+/// OpenAI API keys) across `ClearDictation` and `ClearDictationKeyboard`.
 public final class SharedKeychain: Sendable {
     public static let shared = SharedKeychain()
 
     private static let openAIAccount = "openai"
-    private static let geminiAccount = "gemini"
 
     private let account: String
 
@@ -62,22 +61,6 @@ public final class SharedKeychain: Sendable {
 
     public func deleteOpenAIAPIKey() throws {
         try deleteKey(forAccount: Self.openAIAccount)
-    }
-
-    public func loadGeminiAPIKey() -> String? {
-        loadKey(forAccount: Self.geminiAccount)
-    }
-
-    public func hasGeminiAPIKey() -> Bool {
-        hasKey(forAccount: Self.geminiAccount)
-    }
-
-    public func saveGeminiAPIKey(_ rawValue: String) throws {
-        try saveKey(rawValue, forAccount: Self.geminiAccount)
-    }
-
-    public func deleteGeminiAPIKey() throws {
-        try deleteKey(forAccount: Self.geminiAccount)
     }
 
     func loadValue() -> String? {

@@ -123,7 +123,7 @@ Output ONLY the final cleaned <transcript> text — never echo <surrounding_text
 """
 
     /// English (#1) and Spanish (#2) dictation editing prompt sized comfortably above OpenAI's
-    /// 1,024-token explicit prompt-caching threshold so `gpt-6.2-sol` and `gpt-6.3-astra` hit 100%
+    /// 1,024-token explicit prompt-caching threshold so `gpt-6.2-sol` hits 100%
     /// cached prompt pricing even when `<vocabulary>` and `<snippets>` are empty.
     public static let openAISystemPrompt: String = """
 You edit spoken voice dictations into clean, ready-to-send text.
@@ -185,7 +185,7 @@ Output ONLY the final cleaned dictation text — never translate, never echo <su
             return applePrivateCloudSystemPrompt
         case .localCleanup:
             return LocalCleanupPromptBuilder.compactSystemPrompt
-        case .chatGPT, .openAIFast, .openAIAudio, .geminiAudio:
+        case .chatGPT, .openAIFast:
             return openAISystemPrompt
         case .off:
             return ""

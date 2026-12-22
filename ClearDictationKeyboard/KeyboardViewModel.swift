@@ -163,13 +163,13 @@ final class KeyboardViewModel {
         case .idle:
             return false
         case .speech:
-            return config.transcriptionEngine == .cohereNano && !config.provider.usesDirectAudio
+            return config.transcriptionEngine == .cohereNano
         case .cleanup:
             return config.needsLocalCleanupModel
         case .completed(_, let finalStage, _):
             switch finalStage {
             case .speech:
-                return config.transcriptionEngine == .cohereNano && !config.provider.usesDirectAudio
+                return config.transcriptionEngine == .cohereNano
             case .cleanup:
                 return config.needsLocalCleanupModel
             }
@@ -181,8 +181,7 @@ final class KeyboardViewModel {
     /// slow warm load while idle). Routine ~1 s warm reloads never block recording.
     var isBlockingForSpeechModelWarmup: Bool {
         guard setupIssue == nil,
-              config.transcriptionEngine == .cohereNano,
-              !config.provider.usesDirectAudio else {
+              config.transcriptionEngine == .cohereNano else {
             return false
         }
         guard !state.isActiveCapture, !state.isProcessing else {
@@ -313,10 +312,6 @@ final class KeyboardViewModel {
             return "ChatGPT (gpt-6.2-sol)"
         case .openAIFast:
             return "OpenAI Fast (gpt-6.2-sol)"
-        case .openAIAudio:
-            return "OpenAI Audio (gpt-6.3-astra)"
-        case .geminiAudio:
-            return "Gemini Audio (gemini-helium)"
         case .off:
             return "Off (Speech Only)"
         }
@@ -385,8 +380,6 @@ final class KeyboardViewModel {
             message = issue.message
         } else if provider.requiresOpenAIAPIKey && shouldCheckOpenAIKey && !openAIKeyChecker() {
             message = "Add your OpenAI key in Clear Dictation"
-        } else if provider.isGemini && shouldCheckGeminiKey && !geminiKeyChecker() {
-            message = "Add your Gemini key in Clear Dictation"
         } else {
             return true
         }
@@ -414,29 +407,16 @@ final class KeyboardViewModel {
             return
         }
         clearTransientStatusNotice()
-        let wasDirectAudio = config.provider.usesDirectAudio
         let hadPCC = config.provider == .applePrivateCloud || priorProvider == .applePrivateCloud
         settingsStore.saveConfig(updated)
         config = updated
         if hadPCC || updated.provider == .applePrivateCloud {
             privateCloudCacheClearer()
         }
-        if wasDirectAudio && !updated.provider.usesDirectAudio {
-            prewarmCaptureAndLocalSTT(hasFullAccess: hasFullAccess, requireVisible: true)
-        } else if updated.needsLocalCleanupModel {
+        if updated.needsLocalCleanupModel {
             prewarmLocalCleanupIfNeeded()
         }
         syncSharedWarmupInProgress()
-
-        if wasDirectAudio,
-           !updated.provider.usesDirectAudio,
-           updated.transcriptionEngine == .cohereNano,
-           shouldCheckLocalSpeechModelInstalled,
-           !cohereModelInstalledChecker() {
-            triggerNotification(.warning)
-            showTransientError("Set up speech in Clear Dictation", duration: 4.5)
-            return
-        }
 
         triggerImpact(.light)
         let announcement: String
@@ -465,14 +445,11 @@ final class KeyboardViewModel {
         }
 
         clearTransientStatusNotice()
-        let wasDirectAudio = config.provider.usesDirectAudio
         updated.style = style
         settingsStore.saveConfig(updated)
         config = updated
         privateCloudCacheClearer()
-        if wasDirectAudio && !updated.provider.usesDirectAudio {
-            prewarmCaptureAndLocalSTT(hasFullAccess: hasFullAccess, requireVisible: true)
-        } else if wasOff && updated.needsLocalCleanupModel {
+        if wasOff && updated.needsLocalCleanupModel {
             prewarmLocalCleanupIfNeeded()
         }
         syncSharedWarmupInProgress()
@@ -514,14 +491,11 @@ final class KeyboardViewModel {
             guard providerReady(updated.resolvedActiveProvider) else { return }
         }
         clearTransientStatusNotice()
-        let wasDirectAudio = config.provider.usesDirectAudio
         updated.switchToEnglishAndEnableStyle(style)
         settingsStore.saveConfig(updated)
         config = updated
         privateCloudCacheClearer()
-        if wasDirectAudio && !updated.provider.usesDirectAudio {
-            prewarmCaptureAndLocalSTT(hasFullAccess: hasFullAccess, requireVisible: true)
-        } else if updated.needsLocalCleanupModel {
+        if updated.needsLocalCleanupModel {
             prewarmLocalCleanupIfNeeded()
         }
         syncSharedWarmupInProgress()
@@ -582,14 +556,10 @@ final class KeyboardViewModel {
     private let localCleanupCleaner: DictationPipeline.LocalCleanupCleaner?
     private let privateCloudCleaner: (@Sendable (String, DictationConfig) async throws -> String)?
     private let openAICleaner: DictationPipeline.OpenAICleaner?
-    private let openAIAudioTranscriber: DictationPipeline.OpenAIAudioTranscriber?
-    private let geminiAudioTranscriber: DictationPipeline.GeminiAudioTranscriber?
     private let privateCloudPrewarmer: @Sendable (DictationConfig) -> Void
     private let privateCloudCacheClearer: @Sendable () -> Void
     private let openAIKeyChecker: @Sendable () -> Bool
     private let shouldCheckOpenAIKey: Bool
-    private let geminiKeyChecker: @Sendable () -> Bool
-    private let shouldCheckGeminiKey: Bool
     private let cohereModelInstalledChecker: @Sendable () -> Bool
     private let usesDefaultCohereInstalledChecker: Bool
     private let shouldCheckLocalSpeechModelInstalled: Bool
@@ -872,8 +842,6 @@ final class KeyboardViewModel {
         localCleanupCleaner: DictationPipeline.LocalCleanupCleaner? = nil,
         privateCloudCleaner: (@Sendable (String, DictationConfig) async throws -> String)? = nil,
         openAICleaner: DictationPipeline.OpenAICleaner? = nil,
-        openAIAudioTranscriber: DictationPipeline.OpenAIAudioTranscriber? = nil,
-        geminiAudioTranscriber: DictationPipeline.GeminiAudioTranscriber? = nil,
         privateCloudPrewarmer: @escaping @Sendable (DictationConfig) -> Void = { config in
             Task.detached(priority: .userInitiated) {
                 ApplePrivateCloudCleaner.prewarm(config: config)
@@ -883,7 +851,6 @@ final class KeyboardViewModel {
             ApplePrivateCloudCleaner.clearPrewarmedSession()
         },
         openAIKeyChecker: (@Sendable () -> Bool)? = nil,
-        geminiKeyChecker: (@Sendable () -> Bool)? = nil,
         cohereModelInstalledChecker: (@Sendable () -> Bool)? = nil,
         localSTTWarmupHandler: (@MainActor (TranscriptionEngine) -> Void)? = nil,
         localCleanupWarmPrewarmer: (@MainActor () -> Void)? = nil,
@@ -920,14 +887,10 @@ final class KeyboardViewModel {
         self.localCleanupCleaner = localCleanupCleaner
         self.privateCloudCleaner = privateCloudCleaner
         self.openAICleaner = openAICleaner
-        self.openAIAudioTranscriber = openAIAudioTranscriber
-        self.geminiAudioTranscriber = geminiAudioTranscriber
         self.privateCloudPrewarmer = privateCloudPrewarmer
         self.privateCloudCacheClearer = privateCloudCacheClearer
         self.openAIKeyChecker = openAIKeyChecker ?? { SharedKeychain.shared.hasOpenAIAPIKey() }
-        self.shouldCheckOpenAIKey = openAIKeyChecker != nil || (openAICleaner == nil && openAIAudioTranscriber == nil)
-        self.geminiKeyChecker = geminiKeyChecker ?? { SharedKeychain.shared.hasGeminiAPIKey() }
-        self.shouldCheckGeminiKey = geminiKeyChecker != nil || geminiAudioTranscriber == nil
+        self.shouldCheckOpenAIKey = openAIKeyChecker != nil || openAICleaner == nil
         self.cohereModelInstalledChecker = cohereModelInstalledChecker ?? { CohereNanoModelStore.installed() != nil }
         self.usesDefaultCohereInstalledChecker = cohereModelInstalledChecker == nil
         self.shouldCheckLocalSpeechModelInstalled = cohereModelInstalledChecker != nil || self.usesDefaultLocalSTTRunner
@@ -1306,7 +1269,6 @@ final class KeyboardViewModel {
     ) {
         let engine = config.transcriptionEngine
         let shouldWarmLocalSTT = (usesDefaultLocalSTTRunner || localSTTWarmupHandler != nil)
-            && !config.provider.usesDirectAudio
             && (engine != .cohereNano || !shouldCheckLocalSpeechModelInstalled || cohereModelInstalledChecker())
 
         if localSTTWarmupHandler == nil,
@@ -1362,8 +1324,7 @@ final class KeyboardViewModel {
                 guard let self,
                       !Task.isCancelled,
                       self.hasFullAccess,
-                      (!requireVisible || self.isKeyboardVisible),
-                      !self.config.provider.usesDirectAudio else { return }
+                      (!requireVisible || self.isKeyboardVisible) else { return }
                 self.invokeLocalSTTWarmup(for: engine)
             }
         }
@@ -2153,8 +2114,7 @@ final class KeyboardViewModel {
             return false
         }
         guard providerReady(config.provider) else { return false }
-        if !config.provider.usesDirectAudio,
-           config.transcriptionEngine == .cohereNano,
+        if config.transcriptionEngine == .cohereNano,
            shouldCheckLocalSpeechModelInstalled,
            !isCohereModelInstalledForDictation() {
             triggerNotification(.warning)
@@ -2196,7 +2156,7 @@ final class KeyboardViewModel {
             // extension is foregrounded & active, avoiding premature viewWillAppear misses).
             privateCloudPrewarmer(activeConfig)
         }
-        let useLiveTranscription = usesDefaultLocalSTTRunner && !activeConfig.provider.usesDirectAudio
+        let useLiveTranscription = usesDefaultLocalSTTRunner
         if useLiveTranscription {
             // Defer Core ML reload until `onLive` so disk/CPU model loading never contends with
             // `WKWebView` / `getUserMedia` mic activation during the press-to-listening window.
@@ -2224,7 +2184,6 @@ final class KeyboardViewModel {
                         self.triggerImpact(.rigid)
                         UIAccessibility.post(notification: .announcement, argument: "Recording")
                         if self.usesDefaultLocalSTTRunner,
-                           !activeConfig.provider.usesDirectAudio,
                            activeConfig.transcriptionEngine == .cohereNano {
                             KeyboardLocalSTTRunner.shared.warmUpIfNeeded(for: .cohereNano, isUserInitiated: true)
                         }
@@ -2458,9 +2417,7 @@ final class KeyboardViewModel {
                         }
                     },
                     privateCloudCleaner: self.privateCloudCleaner,
-                    openAICleaner: self.openAICleaner,
-                    openAIAudioTranscriber: self.openAIAudioTranscriber,
-                    geminiAudioTranscriber: self.geminiAudioTranscriber
+                    openAICleaner: self.openAICleaner
                 )
 
                 guard self.sessionID == currentSession, !Task.isCancelled else {
@@ -2505,9 +2462,7 @@ final class KeyboardViewModel {
                         self.showInsertedStatus(status)
                     }
                     // Now that capture & pipeline are idle, warm Cohere Nano if deferred during auto-start.
-                    if !activeConfig.provider.usesDirectAudio {
-                        KeyboardLocalSTTRunner.shared.warmUpIfNeeded(for: activeConfig.transcriptionEngine)
-                    }
+                    KeyboardLocalSTTRunner.shared.warmUpIfNeeded(for: activeConfig.transcriptionEngine)
                 } else {
                     // Keyboard dismissed mid-flight: preserve cleaned text for one-tap recovery next time.
                     let textToHold: String
@@ -2706,14 +2661,6 @@ final class KeyboardViewModel {
                 return true
             }
         }
-        if let geminiError = error as? GeminiClientError {
-            switch geminiError {
-            case .missingAPIKey, .invalidAPIKey, .quotaExceeded, .blockedResponse:
-                return false
-            case .rateLimited, .offline, .timedOut, .emptyResponse, .streamError, .httpError, .networkError:
-                return true
-            }
-        }
         if let pipelineError = error as? DictationPipelineError {
             switch pipelineError {
             case .emptyAudio, .emptyTranscript:
@@ -2755,9 +2702,6 @@ final class KeyboardViewModel {
         }
         if let openAIError = error as? OpenAIClientError {
             return openAIError.localizedDescription
-        }
-        if let geminiError = error as? GeminiClientError {
-            return geminiError.localizedDescription
         }
         if let pipelineError = error as? DictationPipelineError {
             switch pipelineError {

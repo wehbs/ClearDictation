@@ -12,20 +12,16 @@ struct SettingsPage: View {
     @Environment(\.openURL) private var openURL
     private enum APIKeyField: Hashable {
         case openAI
-        case gemini
     }
 
     @State private var showRemoveModelConfirmation = false
     @State private var showRemoveLegacyModelConfirmation = false
     @State private var showRemoveLocalCleanupConfirmation = false
     @State private var showRemoveOpenAIKeyConfirmation = false
-    @State private var showRemoveGeminiKeyConfirmation = false
     @State private var showChooseCloudProviderDialog = false
     @State private var showCleanupPrivacySheet = false
     @State private var isReplacingOpenAIKey = false
-    @State private var isReplacingGeminiKey = false
     @State private var openAIKeyDraft = ""
-    @State private var geminiKeyDraft = ""
     @FocusState private var focusedKeyField: APIKeyField?
 
     private var languageBinding: Binding<DictationLanguage> {
@@ -58,7 +54,7 @@ struct SettingsPage: View {
     }
 
     private var cloudCleanupProviders: [CleanupProvider] {
-        [.chatGPT, .openAIFast, .openAIAudio, .geminiAudio]
+        [.chatGPT, .openAIFast]
     }
 
     var body: some View {
@@ -66,45 +62,43 @@ struct SettingsPage: View {
             PlainSectionHeader(title: "Speech")
 
             PlainCard {
-                if !viewModel.config.provider.usesDirectAudio {
-                    adaptivePickerRow(title: "Model") {
-                        Menu {
-                            ForEach(supportedSpeechEngines) { engine in
-                                Toggle(isOn: Binding(
-                                    get: { viewModel.config.transcriptionEngine == engine },
-                                    set: { _ in viewModel.selectTranscriptionEngine(engine) }
-                                )) {
-                                    Text(engine.shortName)
-                                    if engine == viewModel.recommendedSpeechEngine {
-                                        Text("Recommended")
-                                    }
+                adaptivePickerRow(title: "Model") {
+                    Menu {
+                        ForEach(supportedSpeechEngines) { engine in
+                            Toggle(isOn: Binding(
+                                get: { viewModel.config.transcriptionEngine == engine },
+                                set: { _ in viewModel.selectTranscriptionEngine(engine) }
+                            )) {
+                                Text(engine.shortName)
+                                if engine == viewModel.recommendedSpeechEngine {
+                                    Text("Recommended")
                                 }
                             }
-                            if !unsupportedSpeechEngines.isEmpty {
-                                Section("Unavailable on this iPhone") {
-                                    ForEach(unsupportedSpeechEngines) { engine in
-                                        Toggle(isOn: Binding(
-                                            get: { viewModel.config.transcriptionEngine == engine },
-                                            set: { _ in }
-                                        )) {
-                                            Text(engine.shortName)
-                                            if let reason = viewModel.speechEngineUnavailableReason(engine) {
-                                                Text(reason)
-                                            }
-                                        }
-                                        .disabled(true)
-                                    }
-                                }
-                            }
-                        } label: {
-                            menuPickerLabel(viewModel.config.transcriptionEngine.shortName)
                         }
-                        .accessibilityLabel("Speech Model")
-                        .accessibilityValue(viewModel.config.transcriptionEngine.shortName)
+                        if !unsupportedSpeechEngines.isEmpty {
+                            Section("Unavailable on this iPhone") {
+                                ForEach(unsupportedSpeechEngines) { engine in
+                                    Toggle(isOn: Binding(
+                                        get: { viewModel.config.transcriptionEngine == engine },
+                                        set: { _ in }
+                                    )) {
+                                        Text(engine.shortName)
+                                        if let reason = viewModel.speechEngineUnavailableReason(engine) {
+                                            Text(reason)
+                                        }
+                                    }
+                                    .disabled(true)
+                                }
+                            }
+                        }
+                    } label: {
+                        menuPickerLabel(viewModel.config.transcriptionEngine.shortName)
                     }
-
-                    PlainDivider()
+                    .accessibilityLabel("Speech Model")
+                    .accessibilityValue(viewModel.config.transcriptionEngine.shortName)
                 }
+
+                PlainDivider()
 
                 adaptivePickerRow(title: "Language") {
                     let currentLanguage = viewModel.currentLanguage
@@ -123,13 +117,7 @@ struct SettingsPage: View {
 
                 PlainDivider()
 
-                if viewModel.config.provider.usesDirectAudio {
-                    Text(directAudioSpeechNote)
-                        .font(.footnote)
-                        .foregroundStyle(AppTheme.textMuted)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(16)
-                } else if viewModel.config.transcriptionEngine == .cohereNano {
+                if viewModel.config.transcriptionEngine == .cohereNano {
                     cohereNanoRow
                 } else {
                     appleSpeechRow
@@ -224,9 +212,6 @@ struct SettingsPage: View {
                 } else if displayedProvider?.requiresOpenAIAPIKey == true {
                     PlainDivider()
                     openAIKeySection
-                } else if displayedProvider?.isGemini == true {
-                    PlainDivider()
-                    geminiKeySection
                 }
 
                 let supportsAnyOnDeviceFallback = viewModel.hardwareProfile.supportsClearLocal
@@ -393,9 +378,7 @@ struct SettingsPage: View {
         }
         .onDisappear {
             openAIKeyDraft = ""
-            geminiKeyDraft = ""
             isReplacingOpenAIKey = false
-            isReplacingGeminiKey = false
             viewModel.flushPendingConfigSave()
         }
         .sheet(isPresented: $showCleanupPrivacySheet) {
@@ -445,19 +428,6 @@ struct SettingsPage: View {
                 openAIKeyDraft = ""
                 isReplacingOpenAIKey = false
                 viewModel.removeOpenAIAPIKey()
-            }
-            Button("Cancel", role: .cancel) {}
-        } message: {
-            Text("Removes the key from this iPhone.")
-        }
-        .alert(
-            "Remove Gemini API Key?",
-            isPresented: $showRemoveGeminiKeyConfirmation
-        ) {
-            Button("Remove Key", role: .destructive) {
-                geminiKeyDraft = ""
-                isReplacingGeminiKey = false
-                viewModel.removeGeminiAPIKey()
             }
             Button("Cancel", role: .cancel) {}
         } message: {
@@ -1105,15 +1075,6 @@ struct SettingsPage: View {
         }
     }
 
-    private var directAudioSpeechNote: String {
-        switch viewModel.config.provider {
-        case .geminiAudio:
-            "Gemini Audio handles transcription."
-        default:
-            "OpenAI Audio handles transcription."
-        }
-    }
-
     private var openAIKeySection: some View {
         apiKeySection(
             title: "OpenAI API Key",
@@ -1127,22 +1088,6 @@ struct SettingsPage: View {
             onSave: { draft in viewModel.saveOpenAIAPIKey(draft) },
             onValidate: { draft in await viewModel.validateOpenAIAPIKey(draft: draft) },
             onRequestRemove: { showRemoveOpenAIKeyConfirmation = true }
-        )
-    }
-
-    private var geminiKeySection: some View {
-        apiKeySection(
-            title: "Gemini API Key",
-            accessibilityLabel: "Gemini API key",
-            placeholderPrefix: "AIza…",
-            draft: $geminiKeyDraft,
-            isReplacing: $isReplacingGeminiKey,
-            field: .gemini,
-            hasKey: viewModel.hasGeminiAPIKey,
-            validationState: viewModel.geminiKeyValidationState,
-            onSave: { draft in viewModel.saveGeminiAPIKey(draft) },
-            onValidate: { draft in await viewModel.validateGeminiAPIKey(draft: draft) },
-            onRequestRemove: { showRemoveGeminiKeyConfirmation = true }
         )
     }
 
@@ -1452,9 +1397,7 @@ struct SettingsPage: View {
         case .chatGPT:
             "Sign in with ChatGPT"
         case .openAIFast:
-            "API key · Text only"
-        case .openAIAudio, .geminiAudio:
-            "API key · Sends audio"
+            "API key"
         default:
             ""
         }
@@ -1485,10 +1428,6 @@ struct SettingsPage: View {
             return "Audio stays on your iPhone."
         case .openAIFast:
             return "Audio stays on your iPhone. OpenAI cleans up your text."
-        case .openAIAudio:
-            return "Audio is sent to OpenAI for transcription and cleanup."
-        case .geminiAudio:
-            return "Audio is sent to Google for transcription and cleanup."
         case .off:
             return "Speech only. Writing styles, dictionary corrections and snippets are off."
         }
@@ -2420,10 +2359,6 @@ private struct CleanupPrivacySheet: View {
             "Audio stays on your iPhone. Your transcript, nearby text, writing preferences, dictionary entries and snippets are sent to OpenAI using your ChatGPT plan or credits."
         case .openAIFast:
             "Audio stays on your iPhone. Your transcript, nearby text, writing preferences, dictionary entries and snippets are sent to OpenAI using your API key, stored in this iPhone’s Keychain."
-        case .openAIAudio:
-            "Compressed audio, nearby text, writing preferences, dictionary entries and snippets are sent to OpenAI for transcription and cleanup using your API key, stored in this iPhone’s Keychain."
-        case .geminiAudio:
-            "Compressed audio, nearby text, writing preferences, dictionary entries and snippets are sent to Google Gemini for transcription and cleanup using your API key, stored in this iPhone’s Keychain. Paid Google AI Studio keys don’t train on your audio; free-tier keys may."
         case .off:
             "AI cleanup is off. Dictations are transcribed on your iPhone without sending text to a cleanup provider."
         }

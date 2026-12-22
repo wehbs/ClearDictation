@@ -130,9 +130,6 @@ public enum CohereNanoTranscriptMode: String, Equatable, Sendable {
                 && (isLocalCleanupReady() || resolvedOnDeviceAvailability().isAvailable)
             return onDeviceFallbackWillRun ? .verbatim : .clean
 
-        case .openAIAudio, .geminiAudio:
-            return .verbatim
-
         case .off:
             return .clean
         }

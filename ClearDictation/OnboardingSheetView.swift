@@ -15,8 +15,7 @@ struct OnboardingSheetView: View {
     @State private var showStartWithoutDownloadsAlert = false
 
     private var needsCohereSpeech: Bool {
-        !viewModel.config.provider.usesDirectAudio
-            && viewModel.config.transcriptionEngine == .cohereNano
+        viewModel.config.transcriptionEngine == .cohereNano
     }
 
     private var needsLocalCleanup: Bool {
@@ -71,7 +70,7 @@ struct OnboardingSheetView: View {
             return false
         case .applePrivateCloud, .appleIntelligence:
             return viewModel.isAppleCleanupSupported && !viewModel.isCleanupReady
-        case .chatGPT, .openAIFast, .openAIAudio, .geminiAudio:
+        case .chatGPT, .openAIFast:
             return !viewModel.isCleanupReady
         }
     }
@@ -384,14 +383,7 @@ struct OnboardingSheetView: View {
     }
 
     private var microphoneStepSubtitle: String {
-        switch viewModel.config.provider {
-        case .openAIAudio:
-            "Audio is transcribed and cleaned via OpenAI using your API key."
-        case .geminiAudio:
-            "Audio is transcribed and cleaned via Google Gemini using your API key."
-        default:
-            "Audio is transcribed on your iPhone."
-        }
+        "Audio is transcribed on your iPhone."
     }
 
     private var cleanupStepSubtitle: String {
@@ -400,9 +392,6 @@ struct OnboardingSheetView: View {
         }
         if viewModel.config.provider.requiresOpenAIAPIKey {
             return "Add your OpenAI API key."
-        }
-        if viewModel.config.provider.isGemini {
-            return "Add your Gemini API key."
         }
         if viewModel.appleAvailability == .appleIntelligenceNotEnabled {
             return "Turn on Apple Intelligence in iOS Settings."

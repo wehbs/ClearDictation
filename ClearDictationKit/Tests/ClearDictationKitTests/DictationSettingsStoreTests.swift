@@ -121,7 +121,7 @@ struct DictationSettingsStoreTests {
         #expect(enabledEmpty.hasActiveCustomInstructions == false)
         #expect(enabledEmpty.effectiveCustomInstructions.isEmpty)
 
-        // 5. Formatting toggles inject across PCC, Apple On-Device, OpenAI/Gemini, and Local Cleanup even when Custom Instructions is Off.
+        // 5. Formatting toggles inject across PCC, Apple On-Device, OpenAI, and Local Cleanup even when Custom Instructions is Off.
         let pcc = ApplePrivateCloudCleaner.buildInstructions(config: roundTripped)
         #expect(pcc.contains(ClearDictationConstants.numbersAsDigitsInstruction))
         #expect(pcc.contains(ClearDictationConstants.useBulletPointsInstruction))
@@ -546,12 +546,12 @@ struct DictationSettingsStoreTests {
         #expect(store.loadHistory().map(\.id) == [newest.id, middle.id, oldest.id])
     }
 
-    @Test("ChatGPT and API-key providers round-trip cleanly while legacy openAI migrates to Apple Private Cloud")
+    @Test("ChatGPT and OpenAI Fast round-trip cleanly while removed audio providers migrate safely")
     func openAIProvidersRoundTrip() throws {
         let (store, suiteName) = makeIsolatedStore()
         defer { cleanupSuite(suiteName) }
 
-        for provider in [CleanupProvider.chatGPT, .openAIFast, .openAIAudio] {
+        for provider in [CleanupProvider.chatGPT, .openAIFast] {
             var cfg = DictationConfig.default
             cfg.provider = provider
             store.saveConfig(cfg)
@@ -559,12 +559,41 @@ struct DictationSettingsStoreTests {
             #expect(loaded.provider == provider)
             #expect(loaded.provider.isOpenAI == true)
             #expect(loaded.provider.requiresOpenAIAPIKey == (provider != .chatGPT))
-            #expect(loaded.provider.usesDirectAudio == (provider == .openAIAudio))
         }
 
         let legacy = Data(#"{"provider":"openAI"}"#.utf8)
         let decoded = try JSONDecoder().decode(DictationConfig.self, from: legacy)
         #expect(decoded.provider == .applePrivateCloud)
+
+        // Removed `openAIAudio` migrates cleanly to `openAIFast` (preserving the user's OpenAI API key workflow).
+        let legacyOpenAIAudio = Data(#"{"provider":"openAIAudio","lastActiveProvider":"openAIAudio"}"#.utf8)
+        let decodedOpenAIAudio = try JSONDecoder().decode(DictationConfig.self, from: legacyOpenAIAudio)
+        #expect(decodedOpenAIAudio.provider == .openAIFast)
+        #expect(decodedOpenAIAudio.lastActiveProvider == .openAIFast)
+
+        let legacyOffWithOpenAIAudio = Data(#"{"provider":"off","lastActiveProvider":"openAIAudio"}"#.utf8)
+        let decodedOffOpenAIAudio = try JSONDecoder().decode(DictationConfig.self, from: legacyOffWithOpenAIAudio)
+        #expect(decodedOffOpenAIAudio.provider == .off)
+        #expect(decodedOffOpenAIAudio.lastActiveProvider == .openAIFast)
+
+        // Removed `geminiAudio` migrates to Apple Private Cloud on eligible devices, and safely to Off on < 8 GB iPhones.
+        let legacyGeminiAudio = Data(#"{"provider":"geminiAudio","lastActiveProvider":"geminiAudio"}"#.utf8)
+        let decodedGeminiAudio = try JSONDecoder().decode(DictationConfig.self, from: legacyGeminiAudio)
+        #expect(decodedGeminiAudio.provider == .applePrivateCloud)
+
+        let ineligibleSuite = "wehbellc.ClearDictation.tests.\(UUID().uuidString)"
+        let eligibleSuite = "wehbellc.ClearDictation.tests.\(UUID().uuidString)"
+        defer {
+            cleanupSuite(ineligibleSuite)
+            cleanupSuite(eligibleSuite)
+        }
+        UserDefaults(suiteName: ineligibleSuite)?.set(legacyGeminiAudio, forKey: "clearDictation.config.v1")
+        UserDefaults(suiteName: eligibleSuite)?.set(legacyGeminiAudio, forKey: "clearDictation.config.v1")
+
+        let ineligibleStore = DictationSettingsStore(suiteName: ineligibleSuite, isCohereNanoEligible: false)
+        let eligibleStore = DictationSettingsStore(suiteName: eligibleSuite, isCohereNanoEligible: true)
+        #expect(ineligibleStore.loadConfig().provider == .off)
+        #expect(eligibleStore.loadConfig().provider == .applePrivateCloud)
     }
 
     @Test("Fresh installs default to Apple Speech on < 8 GB iPhones and Cohere Nano on 8 GB+ devices while preserving saved Apple choices")
@@ -748,7 +777,6 @@ struct DictationSettingsStoreTests {
             .appleIntelligence,
             .chatGPT,
             .openAIFast,
-            .openAIAudio,
         ] {
             var cfg = DictationConfig.default
             cfg.provider = activeProvider

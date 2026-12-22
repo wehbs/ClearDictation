@@ -221,8 +221,7 @@ struct DictationKeyboardView: View {
 
         case .transcribing:
             if let warmupStart = viewModel.speechModelWarmupStartedAt,
-               viewModel.config.transcriptionEngine == .cohereNano,
-               !viewModel.config.provider.usesDirectAudio {
+               viewModel.config.transcriptionEngine == .cohereNano {
                 TimelineView(.periodic(from: warmupStart, by: 1.0)) { context in
                     let elapsed = context.date.timeIntervalSince(warmupStart)
                     Text(elapsed >= 4.0 ? "Preparing speech…" : "Loading speech model…")
@@ -290,13 +289,7 @@ struct DictationKeyboardView: View {
             return "\(language) · Cleanup Off"
         case .bypassedForLanguage:
             return "\(language) · Speech only"
-        case .active(let provider):
-            if provider == .openAIAudio {
-                return "\(language) · OpenAI Audio"
-            }
-            if provider == .geminiAudio {
-                return "\(language) · Gemini Audio"
-            }
+        case .active:
             return language
         }
     }

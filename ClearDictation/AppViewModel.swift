@@ -41,19 +41,16 @@ final class AppViewModel {
     }
 
     typealias OpenAIKeyValidationState = APIKeyValidationState
-    typealias GeminiKeyValidationState = APIKeyValidationState
 
     private let settingsStore: DictationSettingsStore
     private let keychain: SharedKeychain
     let hardwareProfile: DeviceHardwareProfile
     private let openAIKeyValidator: @Sendable (String) async throws -> Void
-    private let geminiKeyValidator: @Sendable (String) async throws -> Void
     private let localCleanupInstalledChecker: @Sendable () -> Bool
     private let pccAvailabilityProvider: @Sendable () -> ApplePrivateCloudAvailability
     @ObservationIgnored weak var undoManager: UndoManager?
     @ObservationIgnored private var configSaveTask: Task<Void, Never>?
     @ObservationIgnored private var keyValidationTask: Task<Void, Never>?
-    @ObservationIgnored private var geminiKeyValidationTask: Task<Void, Never>?
     @ObservationIgnored private var lastPersistedConfig: DictationConfig
     @ObservationIgnored private var queuedRootSheet: RootSheet?
 
@@ -73,8 +70,6 @@ final class AppViewModel {
     private(set) var hasOpenAIAPIKey: Bool
     private(set) var isLocalCleanupInstalled: Bool
     private(set) var openAIKeyValidationState: OpenAIKeyValidationState = .idle
-    private(set) var hasGeminiAPIKey: Bool
-    private(set) var geminiKeyValidationState: GeminiKeyValidationState = .idle
     @ObservationIgnored private var registeredUndos: [WeakUndoAction] = []
     @ObservationIgnored private var historyGeneration = UUID()
 
@@ -129,9 +124,6 @@ final class AppViewModel {
         openAIKeyValidator: @escaping @Sendable (String) async throws -> Void = { key in
             try await OpenAIResponsesClient.validateAPIKey(key)
         },
-        geminiKeyValidator: @escaping @Sendable (String) async throws -> Void = { key in
-            try await GeminiAudioClient.validateAPIKey(key)
-        },
         micPermission: AVAudioApplication.recordPermission? = nil,
         isKeyboardEnabled: Bool? = nil,
         appleAvailability: AppleOnDeviceAvailability? = nil,
@@ -143,7 +135,6 @@ final class AppViewModel {
         self.keychain = keychain
         self.hardwareProfile = hardwareProfile
         self.openAIKeyValidator = openAIKeyValidator
-        self.geminiKeyValidator = geminiKeyValidator
         let resolvedLocalCleanupChecker = localCleanupInstalledChecker ?? { LocalCleanupModelStore.installed() != nil }
         self.localCleanupInstalledChecker = resolvedLocalCleanupChecker
         let resolvedPCCProvider: @Sendable () -> ApplePrivateCloudAvailability
@@ -165,7 +156,6 @@ final class AppViewModel {
         self.appleAvailability = appleAvailability ?? AppleOnDeviceCleaner.availability()
         self.pccAvailability = resolvedPCCProvider()
         self.hasOpenAIAPIKey = keychain.hasOpenAIAPIKey()
-        self.hasGeminiAPIKey = keychain.hasGeminiAPIKey()
         self.isLocalCleanupInstalled = resolvedLocalCleanupChecker()
     }
 
@@ -250,18 +240,16 @@ final class AppViewModel {
             appleAvailability.isAvailable
         case .chatGPT:
             chatGPTStatus.issue == nil
-        case .openAIFast, .openAIAudio:
+        case .openAIFast:
             hasOpenAIAPIKey
-        case .geminiAudio:
-            hasGeminiAPIKey
         case .off:
             true
         }
     }
 
     /// False when this device's hardware does not support Apple Intelligence / Private Cloud Compute
-    /// and an Apple cleanup mode is selected. ChatGPT and BYOK modes (OpenAI and Gemini) are
-    /// supported on any device, and Clear Local requires an 8 GB+ iPhone.
+    /// and an Apple cleanup mode is selected. ChatGPT and OpenAI Fast are supported on any device,
+    /// and Clear Local requires an 8 GB+ iPhone.
     var isAppleCleanupSupported: Bool {
         switch config.provider {
         case .applePrivateCloud:
@@ -274,7 +262,7 @@ final class AppViewModel {
             hardwareProfile.supportsAppleOnDevice
                 && appleAvailability != .deviceNotEligible
                 && appleAvailability != .unsupportedPlatform
-        case .chatGPT, .openAIFast, .openAIAudio, .geminiAudio:
+        case .chatGPT, .openAIFast:
             true
         case .off:
             (hardwareProfile.supportsApplePrivateCloud && pccAvailability != .deviceNotEligible && pccAvailability != .requiresIOS27)
@@ -411,13 +399,6 @@ final class AppViewModel {
             hasOpenAIAPIKey = latestHasOpenAIKey
             if !latestHasOpenAIKey {
                 openAIKeyValidationState = .idle
-            }
-        }
-        let latestHasGeminiKey = keychain.hasGeminiAPIKey()
-        if hasGeminiAPIKey != latestHasGeminiKey {
-            hasGeminiAPIKey = latestHasGeminiKey
-            if !latestHasGeminiKey {
-                geminiKeyValidationState = .idle
             }
         }
         let latestLocalCleanupInstalled = localCleanupInstalledChecker()
@@ -835,97 +816,6 @@ final class AppViewModel {
                 return false
             }
             openAIKeyValidationState = .failed(error.localizedDescription)
-            announce(error.localizedDescription)
-            return false
-        }
-    }
-
-    // MARK: - Optional BYOK Gemini API Key
-
-    @discardableResult
-    func saveGeminiAPIKey(_ rawKey: String) -> Bool {
-        let cleaned = trimmed(rawKey)
-        guard !cleaned.isEmpty else { return false }
-        geminiKeyValidationTask?.cancel()
-        geminiKeyValidationTask = nil
-        do {
-            try keychain.saveGeminiAPIKey(cleaned)
-            hasGeminiAPIKey = true
-            geminiKeyValidationState = .idle
-            triggerLightHaptic()
-            announce("Gemini API key saved")
-            return true
-        } catch {
-            geminiKeyValidationState = .failed(error.localizedDescription)
-            announce(error.localizedDescription)
-            return false
-        }
-    }
-
-    func removeGeminiAPIKey() {
-        geminiKeyValidationTask?.cancel()
-        geminiKeyValidationTask = nil
-        do {
-            try keychain.deleteGeminiAPIKey()
-            hasGeminiAPIKey = false
-            geminiKeyValidationState = .idle
-            triggerLightHaptic()
-            announce("Gemini API key removed")
-        } catch {
-            geminiKeyValidationState = .failed(error.localizedDescription)
-            announce(error.localizedDescription)
-        }
-    }
-
-    @discardableResult
-    func validateGeminiAPIKey(draft: String = "") async -> Bool {
-        geminiKeyValidationTask?.cancel()
-        let cleanedDraft = trimmed(draft)
-        let candidate = cleanedDraft.isEmpty ? (keychain.loadGeminiAPIKey() ?? "") : cleanedDraft
-        let resolved = trimmed(candidate)
-        guard !resolved.isEmpty else {
-            geminiKeyValidationState = .failed(GeminiClientError.missingAPIKey.localizedDescription)
-            return false
-        }
-
-        geminiKeyValidationState = .validating
-        let validator = geminiKeyValidator
-        let task = Task<Result<Void, Error>, Never> {
-            do {
-                try await validator(resolved)
-                return .success(())
-            } catch {
-                return .failure(error)
-            }
-        }
-        geminiKeyValidationTask = Task { _ = await task.value }
-        let outcome = await task.value
-        geminiKeyValidationTask = nil
-
-        switch outcome {
-        case .success:
-            if !cleanedDraft.isEmpty {
-                do {
-                    try keychain.saveGeminiAPIKey(cleanedDraft)
-                } catch {
-                    geminiKeyValidationState = .failed(error.localizedDescription)
-                    announce(error.localizedDescription)
-                    return false
-                }
-            }
-            hasGeminiAPIKey = keychain.hasGeminiAPIKey()
-            geminiKeyValidationState = .valid
-            triggerLightHaptic()
-            announce("Gemini API key verified")
-            return true
-        case .failure(let error):
-            if error is CancellationError {
-                if geminiKeyValidationState == .validating {
-                    geminiKeyValidationState = .idle
-                }
-                return false
-            }
-            geminiKeyValidationState = .failed(error.localizedDescription)
             announce(error.localizedDescription)
             return false
         }

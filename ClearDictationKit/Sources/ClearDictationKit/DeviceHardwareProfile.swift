@@ -276,7 +276,7 @@ public struct DeviceHardwareProfile: Equatable, Sendable {
             supportsClearLocal
         case .applePrivateCloud, .appleIntelligence:
             isAppleIntelligenceHardwareEligible
-        case .chatGPT, .openAIFast, .openAIAudio, .geminiAudio, .off:
+        case .chatGPT, .openAIFast, .off:
             true
         }
     }
@@ -287,7 +287,7 @@ public struct DeviceHardwareProfile: Equatable, Sendable {
             supportsClearLocal ? nil : "Requires 8 GB of memory"
         case .applePrivateCloud, .appleIntelligence:
             isAppleIntelligenceHardwareEligible ? nil : "Requires Apple Intelligence"
-        case .chatGPT, .openAIFast, .openAIAudio, .geminiAudio, .off:
+        case .chatGPT, .openAIFast, .off:
             nil
         }
     }
