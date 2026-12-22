@@ -190,4 +190,95 @@ struct OutputExtractorTests {
         #expect(onDeviceInstructions.contains("https://cal.com/shamir/30min"))
         #expect(!onDeviceInstructions.contains("https:\\/\\/cal.com"))
     }
+
+    @Test("normalizeUnjoinedSpokenEmails joins unjoined spoken emails while protecting ordinary prose")
+    func spokenEmailNormalizerHandlesEmailsAndProtectsProse() {
+        // Real-world Apple On-Device outputs where local-part spelling was fixed but `at`/`dot` stayed unjoined.
+        #expect(
+            ClearDictationConstants.normalizeUnjoinedSpokenEmails(
+                "send the email to astridwehbe at icloud dot com",
+                rawTranscript: "Send the email to astridwebby at iCloud dot com."
+            ) == "send the email to astridwehbe@icloud.com"
+        )
+        #expect(
+            ClearDictationConstants.normalizeUnjoinedSpokenEmails(
+                "send the email to conorwehbe at icloud.com",
+                rawTranscript: "Send the email to connorwebby at iCloud.com."
+            ) == "send the email to conorwehbe@icloud.com"
+        )
+        #expect(
+            ClearDictationConstants.normalizeUnjoinedSpokenEmails(
+                "Email dan dot chen at harbor studio dot io before 4pm.",
+                rawTranscript: "email dan dot chen at harbor studio dot io before four pm"
+            ) == "Email dan.chen@harborstudio.io before 4pm."
+        )
+        #expect(
+            ClearDictationConstants.normalizeUnjoinedSpokenEmails(
+                "Email support at silver creek health dot org about the lab results.",
+                rawTranscript: "Email support at silver creek health dot org about the lab results."
+            ) == "Email support@silvercreekhealth.org about the lab results."
+        )
+        #expect(
+            ClearDictationConstants.normalizeUnjoinedSpokenEmails(
+                "Send it to ops at mail dot red pine dot dev.",
+                rawTranscript: "Send it to ops at mail dot red pine dot dev."
+            ) == "Send it to ops@mail.redpine.dev."
+        )
+        #expect(
+            ClearDictationConstants.normalizeUnjoinedSpokenEmails(
+                "Forward to maya plus work at company dot co dot uk.",
+                rawTranscript: "Forward to maya plus work at company dot co dot uk."
+            ) == "Forward to maya+work@company.co.uk."
+        )
+        #expect(
+            ClearDictationConstants.normalizeUnjoinedSpokenEmails(
+                "Ping alex at gmail dot com.",
+                rawTranscript: "Ping alex at gmail dot com."
+            ) == "Ping alex@gmail.com."
+        )
+
+        // Prose false-positive guards: must NEVER turn ordinary sentences into emails.
+        #expect(
+            ClearDictationConstants.normalizeUnjoinedSpokenEmails(
+                "Look at github.com right now.",
+                rawTranscript: "Look at github.com right now."
+            ) == "Look at github.com right now."
+        )
+        #expect(
+            ClearDictationConstants.normalizeUnjoinedSpokenEmails(
+                "Meet me at apple.com tomorrow.",
+                rawTranscript: "Meet me at apple.com tomorrow."
+            ) == "Meet me at apple.com tomorrow."
+        )
+        #expect(
+            ClearDictationConstants.normalizeUnjoinedSpokenEmails(
+                "Check the docs at swift.org.",
+                rawTranscript: "Check the docs at swift.org."
+            ) == "Check the docs at swift.org."
+        )
+        #expect(
+            ClearDictationConstants.normalizeUnjoinedSpokenEmails(
+                "Send the link at example.com.",
+                rawTranscript: "Send the link at example.com."
+            ) == "Send the link at example.com."
+        )
+        #expect(
+            ClearDictationConstants.normalizeUnjoinedSpokenEmails(
+                "We're staying at hotel.com tonight.",
+                rawTranscript: "We're staying at hotel.com tonight."
+            ) == "We're staying at hotel.com tonight."
+        )
+        #expect(
+            ClearDictationConstants.normalizeUnjoinedSpokenEmails(
+                "I work at apple.com.",
+                rawTranscript: "I work at apple.com."
+            ) == "I work at apple.com."
+        )
+        #expect(
+            ClearDictationConstants.normalizeUnjoinedSpokenEmails(
+                "Send to already@icloud.com.",
+                rawTranscript: "Send to already@icloud.com."
+            ) == "Send to already@icloud.com."
+        )
+    }
 }

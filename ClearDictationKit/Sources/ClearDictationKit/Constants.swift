@@ -696,4 +696,303 @@ Output ONLY the final cleaned dictation text — never translate, never echo <su
         }
         return String(text.dropLast()).trimmingCharacters(in: .whitespacesAndNewlines)
     }
+
+    private static let spokenEmailTokenRegex = try! NSRegularExpression(pattern: #"\S+"#)
+    private static let spokenEmailIntentRegex = try! NSRegularExpression(
+        pattern: #"(?i)(?<![\p{L}\p{N}_])(?:e-?mail|mail|cc|bcc|inbox|address|correo|reply|forward|send|sent|m[aá]ndame|env[ií]ame|enviar|mandar|escr[ií]beme)(?![\p{L}\p{N}_])"#
+    )
+    private static let spokenEmailValidTLDs: Set<String> = [
+        "com", "net", "org", "edu", "gov", "io", "ai", "co", "me", "app", "dev", "law", "tech",
+        "xyz", "health", "design", "studio", "uk", "ca", "es", "mx", "de", "fr", "au", "jp", "us",
+        "br", "info", "biz", "cloud", "pro", "tv", "gg", "sh", "so", "ly", "fm", "cc",
+    ]
+    private static let spokenEmailTwoPartSecondLevel: Set<String> = ["co", "com", "org", "gov", "edu"]
+    private static let spokenEmailCountryTLDs: Set<String> = ["uk", "au", "jp", "mx", "br", "nz", "za", "in", "il", "kr", "sg", "hk"]
+    private static let spokenEmailConsumerHosts: Set<String> = [
+        "gmail", "icloud", "me", "outlook", "hotmail", "live", "yahoo", "fastmail",
+        "proton", "protonmail", "hey", "aol", "msn", "ymail", "zoho", "mac",
+    ]
+    private static let spokenEmailDeterminers: Set<String> = [
+        "the", "a", "an", "this", "that", "these", "those", "el", "la", "los", "las", "un", "una",
+    ]
+    private static let spokenEmailDomainBreakWords: Set<String> = [
+        "and", "or", "but", "about", "before", "after", "with", "from", "for", "that", "this",
+        "the", "when", "if", "because", "to", "on", "in", "is", "was", "are", "were", "so", "then",
+    ]
+    private static let spokenEmailNonMailboxWords: Set<String> = [
+        "a", "an", "the", "to", "for", "of", "by", "from", "with", "in", "on", "at", "and", "or",
+        "but", "that", "this", "these", "those", "it", "he", "she", "they", "we", "you", "i", "me",
+        "him", "her", "us", "them", "my", "your", "his", "our", "their", "is", "was", "are", "were",
+        "be", "been", "being", "am", "i'm", "we're", "you're", "they're", "it's", "that's", "there's",
+        "here's", "here", "there", "out", "up", "down", "over", "back", "into", "onto", "as", "like",
+        "also", "just", "only", "still", "now", "then", "please", "email", "e-mail", "mail", "cc",
+        "bcc", "send", "sent", "forward", "copy", "reply", "contact", "message", "text", "call",
+        "ask", "tell", "ping", "look", "looking", "see", "check", "checking", "meet", "meeting",
+        "work", "works", "working", "live", "living", "stay", "staying", "stayed", "available",
+        "find", "found", "read", "reading", "open", "visit", "visiting", "go", "going", "went",
+        "posted", "listed", "hosted", "sold", "built", "used", "created", "sign", "log", "login",
+        "register", "buy", "shop", "order", "click", "tap", "browse", "search", "start", "starting",
+        "ends", "ending", "arrived", "stopped", "staring", "pointing", "aiming", "laughing",
+        "smiling", "yelling", "mad", "good", "bad", "best", "better", "great", "try", "use", "using",
+        "el", "la", "los", "las", "un", "una", "de", "del", "al", "para", "por", "con", "en", "y",
+        "o", "que", "mi", "tu", "su", "correo", "mandar", "enviar", "envia", "envía", "manda",
+    ]
+
+    /// Conservatively joins unjoined spoken email addresses left by smaller models (e.g.
+    /// `"astridwehbe at icloud dot com"` -> `"astridwehbe@icloud.com"`, `"conorwehbe at icloud.com"`
+    /// -> `"conorwehbe@icloud.com"`, `"dan dot chen at harbor studio dot io"` -> `"dan.chen@harborstudio.io"`).
+    ///
+    /// Guards strictly against prose false positives (`"Look at github.com"`, `"Check the docs at swift.org"`,
+    /// `"Send the link at example.com"`) by requiring spoken `" at "` in `rawTranscript`, non-stopword mailbox
+    /// tokens, a valid TLD, and either a consumer email host, explicit spoken local-part separator, or email
+    /// intent without a preceding determiner.
+    static func normalizeUnjoinedSpokenEmails(_ text: String, rawTranscript: String) -> String {
+        guard text.range(of: " at ", options: [.caseInsensitive]) != nil,
+              rawTranscript.range(of: " at ", options: [.caseInsensitive]) != nil
+        else {
+            return text
+        }
+
+        let nsText = text as NSString
+        let matches = spokenEmailTokenRegex.matches(
+            in: text,
+            range: NSRange(location: 0, length: nsText.length)
+        )
+        guard matches.count >= 3 else { return text }
+
+        struct Tok {
+            let text: String
+            let range: NSRange
+        }
+        let tokens = matches.map { Tok(text: nsText.substring(with: $0.range), range: $0.range) }
+
+        func isASCIIAlphaNum(_ s: String, allowing extra: Set<Character> = []) -> Bool {
+            !s.isEmpty && s.allSatisfy { ch in
+                (ch.isASCII && (ch.isLetter || ch.isNumber)) || extra.contains(ch)
+            }
+        }
+
+        func stripLeadingPunct(_ s: String) -> (leading: String, body: String) {
+            let openSet: Set<Character> = ["(", "[", "{", "\"", "'", "\u{201C}", "\u{2018}"]
+            var idx = s.startIndex
+            while idx < s.endIndex && openSet.contains(s[idx]) {
+                idx = s.index(after: idx)
+            }
+            return (String(s[..<idx]), String(s[idx...]))
+        }
+
+        func stripTrailingPunct(_ s: String) -> (body: String, trailing: String) {
+            let closeSet: Set<Character> = [".", ",", "?", "!", ";", ":", ")", "]", "}", "\"", "'", "\u{201D}", "\u{2019}"]
+            var idx = s.endIndex
+            while idx > s.startIndex {
+                let prev = s.index(before: idx)
+                if closeSet.contains(s[prev]) {
+                    idx = prev
+                } else {
+                    break
+                }
+            }
+            return (String(s[..<idx]), String(s[idx...]))
+        }
+
+        func parseDomain(from startIdx: Int) -> (domain: String, endIdx: Int, trailingPunct: String)? {
+            guard startIdx < tokens.count else { return nil }
+            let first = tokens[startIdx].text
+            if first.contains("@") || first.contains("://") || first.contains("/") {
+                return nil
+            }
+            // Form A: already-dotted domain token (e.g. `icloud.com`, `mail.company.co.uk.`).
+            let (firstBody, firstTrail) = stripTrailingPunct(first)
+            if firstBody.contains(".") {
+                let labels = firstBody.lowercased().split(separator: ".", omittingEmptySubsequences: false).map(String.init)
+                if labels.count >= 2,
+                   let tld = labels.last,
+                   spokenEmailValidTLDs.contains(tld),
+                   labels.allSatisfy({ isASCIIAlphaNum($0, allowing: ["-"]) && !$0.hasPrefix("-") && !$0.hasSuffix("-") })
+                {
+                    return (firstBody.lowercased(), startIdx, firstTrail)
+                }
+                return nil
+            }
+
+            // Form B: spoken `"dot"` domain (e.g. `icloud dot com`, `harbor studio dot io`, `company dot co dot uk`).
+            var parts: [String] = []
+            var currentLabel = ""
+            var sawDot = false
+            var idx = startIdx
+            let maxEnd = min(tokens.count, startIdx + 8)
+
+            while idx < maxEnd {
+                let raw = tokens[idx].text
+                if raw.contains("@") || raw.contains("://") || raw.contains("/") {
+                    return nil
+                }
+                let (body, trail) = stripTrailingPunct(raw)
+                let lower = body.lowercased()
+                if lower == "dot" {
+                    guard trail.isEmpty, !currentLabel.isEmpty else { return nil }
+                    parts.append(currentLabel)
+                    currentLabel = ""
+                    sawDot = true
+                    idx += 1
+                    continue
+                }
+                if lower == "dash" || lower == "hyphen" {
+                    guard trail.isEmpty, !currentLabel.isEmpty else { return nil }
+                    currentLabel += "-"
+                    idx += 1
+                    continue
+                }
+                if sawDot {
+                    // Expect TLD or next domain segment immediately after `dot`.
+                    guard isASCIIAlphaNum(lower, allowing: ["-"]), !lower.hasPrefix("-"), !lower.hasSuffix("-") else {
+                        return nil
+                    }
+                    if spokenEmailValidTLDs.contains(lower) {
+                        parts.append(lower)
+                        // Support two-part country TLDs like `dot co dot uk` when followed by `dot <ccTLD>`.
+                        if trail.isEmpty,
+                           spokenEmailTwoPartSecondLevel.contains(lower),
+                           idx + 2 < maxEnd,
+                           tokens[idx + 1].text.lowercased() == "dot"
+                        {
+                            let (ccBody, ccTrail) = stripTrailingPunct(tokens[idx + 2].text)
+                            let ccLower = ccBody.lowercased()
+                            if spokenEmailCountryTLDs.contains(ccLower) {
+                                parts.append(ccLower)
+                                return (parts.joined(separator: "."), idx + 2, ccTrail)
+                            }
+                        }
+                        return (parts.joined(separator: "."), idx, trail)
+                    }
+                    // Multi-label subdomain (e.g. `mail dot red pine dot dev`).
+                    guard trail.isEmpty, !spokenEmailDomainBreakWords.contains(lower) else { return nil }
+                    currentLabel = lower
+                    sawDot = false
+                    idx += 1
+                    continue
+                } else {
+                    guard trail.isEmpty,
+                          !spokenEmailDomainBreakWords.contains(lower),
+                          isASCIIAlphaNum(lower, allowing: ["-"]),
+                          !lower.hasPrefix("-"),
+                          !lower.hasSuffix("-")
+                    else {
+                        return nil
+                    }
+                    // Allow up to 3 words glued into one domain label (e.g. `silver creek health`).
+                    guard currentLabel.count + lower.count <= 40 else { return nil }
+                    currentLabel += lower
+                    idx += 1
+                }
+            }
+            return nil
+        }
+
+        let hasEmailIntent =
+            spokenEmailIntentRegex.firstMatch(in: rawTranscript, range: NSRange(location: 0, length: (rawTranscript as NSString).length)) != nil
+            || spokenEmailIntentRegex.firstMatch(in: text, range: NSRange(location: 0, length: nsText.length)) != nil
+
+        let localSepMap: [String: String] = [
+            "dot": ".",
+            "dash": "-",
+            "hyphen": "-",
+            "underscore": "_",
+            "plus": "+",
+        ]
+
+        var replacements: [(range: NSRange, value: String)] = []
+        var lastConsumedEnd = -1
+
+        for atIdx in 1..<(tokens.count - 1) {
+            guard atIdx > lastConsumedEnd else { continue }
+            guard tokens[atIdx].text.lowercased() == "at" else { continue }
+            guard let domainResult = parseDomain(from: atIdx + 1) else { continue }
+
+            // Parse immediately preceding local-part token.
+            let rawHead = tokens[atIdx - 1].text
+            if rawHead.contains("@") || rawHead.contains("://") || rawHead.contains("/") { continue }
+            let (_, headTrail) = stripTrailingPunct(rawHead)
+            guard headTrail.isEmpty else { continue }
+            let (headLead, headBody) = stripLeadingPunct(rawHead)
+            let headLower = headBody.lowercased()
+            guard !headBody.isEmpty,
+                  isASCIIAlphaNum(headLower, allowing: [".", "_", "%", "+", "-"]),
+                  headLower.first?.isLetter == true || headLower.first?.isNumber == true
+            else {
+                continue
+            }
+
+            var localStartIdx = atIdx - 1
+            var leadingPunct = headLead
+            var localPieces: [String] = [headLower]
+            var usedLocalSeparator = false
+
+            // Walk backward across up to 3 explicit spoken separators (`dot`, `dash`, `underscore`, `plus`).
+            // Note: words like `work` or `mail` are valid sub-tags after `+`/`dot`/`dash` (`maya+work`),
+            // so we apply `spokenEmailNonMailboxWords` to the leading anchor / standalone token below.
+            if headLead.isEmpty {
+                var hops = 0
+                while hops < 3 && localStartIdx >= 2 {
+                    let sepWord = tokens[localStartIdx - 1].text.lowercased()
+                    guard let sepChar = localSepMap[sepWord] else { break }
+                    let prevRaw = tokens[localStartIdx - 2].text
+                    if prevRaw.contains("@") || prevRaw.contains("://") || prevRaw.contains("/") { break }
+                    let (_, prevTrail) = stripTrailingPunct(prevRaw)
+                    guard prevTrail.isEmpty else { break }
+                    let (prevLead, prevBody) = stripLeadingPunct(prevRaw)
+                    let prevLower = prevBody.lowercased()
+                    guard !prevBody.isEmpty,
+                          !spokenEmailNonMailboxWords.contains(prevLower),
+                          isASCIIAlphaNum(prevLower, allowing: [".", "_", "%", "+", "-"])
+                    else {
+                        break
+                    }
+                    localPieces.append(sepChar)
+                    localPieces.append(prevLower)
+                    localStartIdx -= 2
+                    leadingPunct = prevLead
+                    usedLocalSeparator = true
+                    hops += 1
+                    if !prevLead.isEmpty { break }
+                }
+            }
+
+            if !usedLocalSeparator && spokenEmailNonMailboxWords.contains(headLower) {
+                continue
+            }
+            if usedLocalSeparator && spokenEmailDeterminers.contains(headLower) {
+                continue
+            }
+
+            let domainLabels = domainResult.domain.split(separator: ".").map(String.init)
+            let domainHost = domainLabels.count >= 2 ? domainLabels[domainLabels.count - 2] : ""
+            let isConsumerHost = spokenEmailConsumerHosts.contains(domainHost)
+
+            if !usedLocalSeparator && !isConsumerHost {
+                guard hasEmailIntent else { continue }
+                if localStartIdx > 0 {
+                    let prevWord = stripTrailingPunct(tokens[localStartIdx - 1].text).body.lowercased()
+                    if spokenEmailDeterminers.contains(prevWord) {
+                        continue
+                    }
+                }
+            }
+
+            let localPart = localPieces.reversed().joined()
+            let startLoc = tokens[localStartIdx].range.location
+            let endLoc = tokens[domainResult.endIdx].range.location + tokens[domainResult.endIdx].range.length
+            let combinedRange = NSRange(location: startLoc, length: endLoc - startLoc)
+            let formatted = "\(leadingPunct)\(localPart)@\(domainResult.domain)\(domainResult.trailingPunct)"
+            replacements.append((combinedRange, formatted))
+            lastConsumedEnd = domainResult.endIdx
+        }
+
+        guard !replacements.isEmpty else { return text }
+        let mutable = NSMutableString(string: text)
+        for rep in replacements.reversed() {
+            mutable.replaceCharacters(in: rep.range, with: rep.value)
+        }
+        return mutable as String
+    }
 }
