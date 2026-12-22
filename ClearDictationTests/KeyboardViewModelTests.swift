@@ -2634,6 +2634,46 @@ struct KeyboardViewModelTests {
             Issue.record("Expected unsupported-provider warning on < 8 GB hardware")
         }
     }
+
+    @Test("Memory warning during Twin Dials Stage 2 preserves Clear Local cold warmup presentation")
+    func memoryWarningPreservesTwinDialsClearLocalWarmupPresentation() {
+        let (store, suite) = makeIsolatedStore()
+        defer { UserDefaults.standard.removePersistentDomain(forName: suite) }
+
+        var cfg = store.loadConfig()
+        cfg.provider = .localCleanup
+        cfg.transcriptionEngine = .cohereNano
+        cfg.language = "en"
+        cfg.hapticsEnabled = false
+        store.saveConfig(cfg)
+
+        let vm = KeyboardViewModel(
+            settingsStore: store,
+            webCapture: MockAudioCapture(),
+            localTranscriber: { _, _ in "" }
+        )
+        vm.bind(proxyProvider: { nil }, advanceInputMode: {}, handleInputModeList: { _, _ in }, openURL: { _ in })
+        vm.handleAppear(hostView: UIView(), hasFullAccess: true, needsInputModeSwitchKey: true)
+
+        let stage2Start = Date()
+        vm.updateWarmupSequencePhase(.speech(startedAt: stage2Start.addingTimeInterval(-12), includesCleanup: true))
+        vm.updateWarmupSequencePhase(.cleanup(startedAt: stage2Start, followedSpeech: true))
+        vm.updateLocalCleanupWarmupState(.init(isLoading: true, startedAt: stage2Start, followedSpeechWarmup: true))
+
+        vm.handleMemoryWarning()
+
+        #expect(vm.isBlockingForModelWarmup == true)
+        #expect(vm.isLocalCleanupColdCompiling == true)
+        #expect(vm.localCleanupWarmupStartedAt == stage2Start)
+        #expect(vm.activeModelWarmupPresentation?.activeStage == .cleanup)
+        #expect(vm.activeModelWarmupPresentation?.includesBothStages == true)
+        #expect(vm.activeModelWarmupPresentation?.speechDialStatus == .done)
+        #expect(vm.activeModelWarmupPresentation?.cleanupDialStatus == .active)
+
+        vm.updateLocalCleanupWarmupState(.idle)
+        vm.updateWarmupSequencePhase(.idle)
+        vm.teardown()
+    }
 }
 
 @Suite("AppViewModel")

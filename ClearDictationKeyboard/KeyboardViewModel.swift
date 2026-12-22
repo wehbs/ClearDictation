@@ -1196,6 +1196,8 @@ final class KeyboardViewModel {
         warmLocalCleanupDismissed.withLock { $0 = false }
         if usesDefaultLocalSTTRunner {
             LocalCleanupRuntimeCache.shared.noteLaunchIfNeeded()
+            KeyboardLocalSTTRunner.shared.handleAppear()
+            KeyboardWarmupSequenceCoordinator.shared.handleAppear()
         }
         hasAutoStartedThisAppearance = false
         autoStartTask?.cancel()
@@ -1234,6 +1236,8 @@ final class KeyboardViewModel {
         warmLocalCleanupDismissed.withLock { $0 = false }
         if usesDefaultLocalSTTRunner {
             LocalCleanupRuntimeCache.shared.noteLaunchIfNeeded()
+            KeyboardLocalSTTRunner.shared.handleAppear()
+            KeyboardWarmupSequenceCoordinator.shared.handleAppear()
         }
         if self.hasFullAccess != hasFullAccess {
             self.hasFullAccess = hasFullAccess
@@ -1551,7 +1555,7 @@ final class KeyboardViewModel {
         KeyboardLocalCleanupWarmupRunner.shared.handleMemoryWarning()
         KeyboardLocalSTTRunner.shared.handleMemoryWarning()
         syncSharedWarmupInProgress()
-        DictationPipeline.releaseCachedBatchRuntime()
+        DictationPipeline.handleMemoryWarning()
         privateCloudCacheClearer()
         if !state.isActiveCapture && !webCapture.isBusy {
             webCapture.teardown()

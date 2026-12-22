@@ -438,17 +438,17 @@ public final class LocalCleanupRuntime: @unchecked Sendable {
         let decodeConfig = MLModelConfiguration()
         // Never `.all`: GPU weight copies spike dirty memory inside the keyboard extension.
         decodeConfig.computeUnits = .cpuAndNeuralEngine
-        let loadedDecode: MLModel
-        if declaredPrefillChunk > 1 {
-            decodeConfig.functionName = "decode"
-            if let multiFuncDecode = try? MLModel(contentsOf: installed.model, configuration: decodeConfig) {
-                loadedDecode = multiFuncDecode
-            } else {
+        let loadedDecode: MLModel = try autoreleasepool {
+            if declaredPrefillChunk > 1 {
+                decodeConfig.functionName = "decode"
+                if let multiFuncDecode = try? MLModel(contentsOf: installed.model, configuration: decodeConfig) {
+                    return multiFuncDecode
+                }
                 decodeConfig.functionName = nil
-                loadedDecode = try MLModel(contentsOf: installed.model, configuration: decodeConfig)
+                return try MLModel(contentsOf: installed.model, configuration: decodeConfig)
+            } else {
+                return try MLModel(contentsOf: installed.model, configuration: decodeConfig)
             }
-        } else {
-            loadedDecode = try MLModel(contentsOf: installed.model, configuration: decodeConfig)
         }
         decodeModel = loadedDecode
 
@@ -479,7 +479,10 @@ public final class LocalCleanupRuntime: @unchecked Sendable {
             let prefillConfig = MLModelConfiguration()
             prefillConfig.computeUnits = .cpuAndNeuralEngine
             prefillConfig.functionName = "prefill"
-            if let candidate = try? MLModel(contentsOf: installed.model, configuration: prefillConfig),
+            let candidate: MLModel? = autoreleasepool {
+                try? MLModel(contentsOf: installed.model, configuration: prefillConfig)
+            }
+            if let candidate,
                Self.matchesShape(candidate, input: "hidden_states", expected: [1, declaredPrefillChunk, parsedArchitecture.hiddenSize]),
                Self.matchesShape(candidate, input: "k_cache", expected: [parsedArchitecture.numAttnLayers, parsedArchitecture.numKVHeads, parsedArchitecture.maxSeqLen, parsedArchitecture.headDim]),
                Self.matchesShape(candidate, input: "conv_states", expected: [parsedArchitecture.numConvLayers, parsedArchitecture.hiddenSize, parsedArchitecture.convStateWidth]),
@@ -2242,8 +2245,14 @@ public actor LocalCleanupRuntimeCache {
     }
 
     private struct LoadResultValue: Sendable {
-        let runtime: LocalCleanupRuntime
+        let runtime: LocalCleanupRuntime?
         let telemetry: LoadTelemetry
+    }
+
+    private enum CommitOutcome: Sendable {
+        case committed
+        case warmedOnDiskReleased
+        case evicted
     }
 
     private struct LoadCoordinationState {
@@ -2255,9 +2264,12 @@ public actor LocalCleanupRuntimeCache {
         let id: UUID
         let installed: LocalCleanupModelStore.Installed
         let epoch: UInt64
+        let isColdPrewarm: Bool
         let startedAsWarmSpeculativePrewarm: Bool
+        let hasLiveCleanupRequest: OSAllocatedUnfairLock<Bool>
         let allowPrewarmAbort: OSAllocatedUnfairLock<Bool>
         let allowPeerEviction: OSAllocatedUnfairLock<Bool>
+        var receivedMemoryWarning = false
         var task: Task<Void, Never>?
         var waiters: [UUID: CheckedContinuation<LoadResultValue, Error>] = [:]
         var terminalResult: Result<LoadResultValue, Error>?
@@ -2266,14 +2278,18 @@ public actor LocalCleanupRuntimeCache {
             id: UUID,
             installed: LocalCleanupModelStore.Installed,
             epoch: UInt64,
+            isColdPrewarm: Bool = false,
             startedAsWarmSpeculativePrewarm: Bool = false,
+            hasLiveCleanupRequest: Bool = false,
             allowPrewarmAbort: Bool,
             allowPeerEviction: Bool = true
         ) {
             self.id = id
             self.installed = installed
             self.epoch = epoch
+            self.isColdPrewarm = isColdPrewarm
             self.startedAsWarmSpeculativePrewarm = startedAsWarmSpeculativePrewarm
+            self.hasLiveCleanupRequest = OSAllocatedUnfairLock(initialState: hasLiveCleanupRequest)
             self.allowPrewarmAbort = OSAllocatedUnfairLock(initialState: allowPrewarmAbort)
             self.allowPeerEviction = OSAllocatedUnfairLock(initialState: allowPeerEviction)
         }
@@ -2290,6 +2306,7 @@ public actor LocalCleanupRuntimeCache {
 
     nonisolated private let coordinator: OnDeviceModelCoordinator
     nonisolated private let idleTTL: Duration
+    nonisolated private let isRuntimeWarmed: @Sendable (String) -> Bool
     nonisolated private let loadCoordination = OSAllocatedUnfairLock(initialState: LoadCoordinationState())
 
     /// Creates a cache bound explicitly to `coordinator` so tests with isolated coordinators never
@@ -2298,11 +2315,63 @@ public actor LocalCleanupRuntimeCache {
         coordinator: OnDeviceModelCoordinator,
         idleTTL: Duration = defaultIdleTTL
     ) {
+        self.init(
+            coordinator: coordinator,
+            idleTTL: idleTTL,
+            isRuntimeWarmed: { LocalCleanupModelStore.isKeyboardRuntimeWarmed(for: $0) }
+        )
+    }
+
+    internal init(
+        coordinator: OnDeviceModelCoordinator,
+        idleTTL: Duration = defaultIdleTTL,
+        isRuntimeWarmed: @escaping @Sendable (String) -> Bool
+    ) {
         self.coordinator = coordinator
         self.idleTTL = idleTTL
+        self.isRuntimeWarmed = isRuntimeWarmed
         coordinator.registerEvictor(for: .localCleanup) { [weak self] in
             await self?.evictIfIdleForPeer() ?? false
         }
+    }
+
+    internal var hasInFlightLoadForTesting: Bool {
+        inFlightLoad != nil
+    }
+
+    internal var hasInFlightMemoryWarningForTesting: Bool {
+        inFlightLoad?.receivedMemoryWarning ?? false
+    }
+
+    /// True when every Core ML function declared by `meta.json` (`decode` and, for multi-function
+    /// bundles, `prefill`) loaded successfully and can safely be marked warmed on disk.
+    nonisolated internal static func shouldMarkRuntimeWarmed(
+        declaredPrefillChunkLen: Int,
+        supportsChunkedPrefill: Bool
+    ) -> Bool {
+        declaredPrefillChunkLen <= 1 || supportsChunkedPrefill
+    }
+
+    /// True when a finished cold prewarm should retain the loaded runtime in RAM; if a memory
+    /// warning fired mid-compile without a live cleanup waiter, release the in-RAM handle unless
+    /// post-compile headroom recovered to `>= 56 MB` free within a `>= 131 MB` process limit.
+    nonisolated internal static func shouldRetainColdPrewarmResult(
+        receivedMemoryWarning: Bool,
+        hasLiveCleanupRequest: Bool,
+        postLoadSnapshot: CohereNanoModelStore.KeyboardMemorySnapshot,
+        allowUnconstrainedZeroTelemetry: Bool = {
+            #if os(macOS) || targetEnvironment(simulator)
+            return true
+            #else
+            return false
+            #endif
+        }()
+    ) -> Bool {
+        guard receivedMemoryWarning, !hasLiveCleanupRequest else { return true }
+        return LocalCleanupModelStore.canRetainRuntimeAfterMemoryWarning(
+            snapshot: postLoadSnapshot,
+            allowUnconstrainedZeroTelemetry: allowUnconstrainedZeroTelemetry
+        )
     }
 
     /// Eagerly evaluates any lingering `loading` flag from a prior process so `lastLoadWasInterrupted`
@@ -2326,6 +2395,15 @@ public actor LocalCleanupRuntimeCache {
             }
             guard state.isLoading else { return }
             LocalCleanupModelStore.makeLoadGuard().markCleanDismissal()
+        }
+    }
+
+    /// Re-arms the active load guard when the keyboard returns visible/active while a Core ML
+    /// load is still running after a transient `markCleanDismissal()`.
+    nonisolated public func rearmLoadGuardIfLoading() {
+        loadCoordination.withLock { state in
+            guard state.isLoading else { return }
+            LocalCleanupModelStore.makeLoadGuard().beginLoad()
         }
     }
 
@@ -2382,7 +2460,7 @@ public actor LocalCleanupRuntimeCache {
         if cachedRuntime != nil, cachedInstalled == resolvedInstalled {
             return true
         }
-        guard LocalCleanupModelStore.isKeyboardRuntimeWarmed(for: resolvedInstalled.marker) else {
+        guard isRuntimeWarmed(resolvedInstalled.marker) else {
             return false
         }
         guard LocalCleanupModelStore.allowsKeyboardWarmCoResidentLoad() else {
@@ -2479,7 +2557,10 @@ public actor LocalCleanupRuntimeCache {
                 isLiveCleanupRequest: true,
                 allowPeerEviction: true
             )
-            runtime = loaded.runtime
+            guard let loadedRuntime = loaded.runtime else {
+                throw LocalCleanupRuntimeError.lowMemoryHeadroom
+            }
+            runtime = loadedRuntime
             cacheHit = false
             loadMs = Self.elapsedMilliseconds(since: loadStart)
             loadTelemetry = loaded.telemetry
@@ -2588,6 +2669,7 @@ public actor LocalCleanupRuntimeCache {
                 if isLiveCleanupRequest {
                     // A live dictation joined an in-flight prewarm: never let keyboard-dismissal
                     // prewarm abort cancel a live dictation's cleanup load, and allow peer eviction.
+                    active.hasLiveCleanupRequest.withLock { $0 = true }
                     active.allowPrewarmAbort.withLock { $0 = false }
                     active.allowPeerEviction.withLock { $0 = true }
                 }
@@ -2621,7 +2703,7 @@ public actor LocalCleanupRuntimeCache {
             throw LocalCleanupRuntimeError.keyboardLoadPaused
         }
 
-        let isColdCompile = !LocalCleanupModelStore.isKeyboardRuntimeWarmed(for: resolvedInstalled.marker)
+        let isColdCompile = !isRuntimeWarmed(resolvedInstalled.marker)
         if !allowPeerEviction && isColdCompile {
             throw CancellationError()
         }
@@ -2644,6 +2726,7 @@ public actor LocalCleanupRuntimeCache {
             }
             if let active = inFlightLoad, active.installed == resolvedInstalled, active.epoch == evictionEpoch {
                 if isLiveCleanupRequest {
+                    active.hasLiveCleanupRequest.withLock { $0 = true }
                     active.allowPrewarmAbort.withLock { $0 = false }
                     active.allowPeerEviction.withLock { $0 = true }
                 }
@@ -2661,14 +2744,18 @@ public actor LocalCleanupRuntimeCache {
         let loadID = UUID()
         let coordinatorRef = coordinator
         let loadLock = loadCoordination
+        let isColdPrewarm = !isLiveCleanupRequest && isColdCompile
         let flight = InFlightLoad(
             id: loadID,
             installed: resolvedInstalled,
             epoch: startEpoch,
+            isColdPrewarm: isColdPrewarm,
             startedAsWarmSpeculativePrewarm: !isLiveCleanupRequest && !allowPeerEviction,
+            hasLiveCleanupRequest: isLiveCleanupRequest,
             allowPrewarmAbort: !isLiveCleanupRequest && shouldAbortBeforeLoad != nil,
             allowPeerEviction: allowPeerEviction
         )
+        let liveCleanupGate = flight.hasLiveCleanupRequest
         let abortGate = flight.allowPrewarmAbort
         let evictionGate = flight.allowPeerEviction
         let initialPreLoadAvailMB = Self.telemetryMiB(
@@ -2804,16 +2891,29 @@ public actor LocalCleanupRuntimeCache {
                                 if source == .ledgerDelta {
                                     LocalCleanupModelStore.markANERuntimeVerified(for: resolvedInstalled.marker)
                                 }
+                                guard let loadedRuntime = loaded else {
+                                    throw LocalCleanupRuntimeError.verificationInconclusive
+                                }
+                                let allDeclaredFunctionsLoaded = Self.shouldMarkRuntimeWarmed(
+                                    declaredPrefillChunkLen: loadedRuntime.architecture.prefillChunkLen,
+                                    supportsChunkedPrefill: loadedRuntime.supportsChunkedPrefill
+                                )
+                                if isColdPrewarm && !liveCleanupGate.withLock({ $0 }) && !allDeclaredFunctionsLoaded {
+                                    loaded = nil
+                                    loadGuard.recordFailureDiagnostic(
+                                        "Prefill function unavailable during cold warmup (footprint=\(postMem.footprint >> 20) MB, avail=\(postMem.available >> 20) MB)"
+                                    )
+                                    throw LocalCleanupRuntimeError.lowMemoryHeadroom
+                                }
                                 succeeded = true
-                                LocalCleanupModelStore.markKeyboardRuntimeWarmed(for: resolvedInstalled.marker)
+                                if allDeclaredFunctionsLoaded {
+                                    LocalCleanupModelStore.markKeyboardRuntimeWarmed(for: resolvedInstalled.marker)
+                                }
                                 loadGuard.recordDiagnostic(
                                     "Ready (\(postMem.footprint >> 20) MB used, \(postMem.available >> 20) MB free, \(postMem.neural >> 20) MB ANE)"
                                 )
                                 try Task.checkCancellation()
-                                guard let readyRuntime = loaded else {
-                                    throw LocalCleanupRuntimeError.verificationInconclusive
-                                }
-                                return .ready(readyRuntime, postMem)
+                                return .ready(loadedRuntime, postMem)
 
                             case .needsPeerEvictionRetry where attempt == 1 && evictionGate.withLock({ $0 }):
                                 loaded = nil
@@ -2855,15 +2955,13 @@ public actor LocalCleanupRuntimeCache {
                             guard let self else {
                                 throw CancellationError()
                             }
-                            let committed = await self.commitLoadedRuntimeIfCurrent(
+                            let commitOutcome = await self.commitLoadedRuntimeIfCurrent(
                                 readyRuntime,
                                 installed: resolvedInstalled,
                                 loadID: loadID,
-                                startEpoch: startEpoch
+                                startEpoch: startEpoch,
+                                postLoadSnapshot: postMem
                             )
-                            guard committed else {
-                                throw LocalCleanupRuntimeError.lowMemoryHeadroom
-                            }
                             telemetry.postLoadAvailableMB = Self.telemetryMiB(
                                 postMem.available,
                                 valid: postMem.hasTaskVMInfo || postMem.available > 0
@@ -2872,7 +2970,17 @@ public actor LocalCleanupRuntimeCache {
                                 postMem.neural,
                                 valid: postMem.hasTaskVMInfo
                             )
-                            return LoadResultValue(runtime: readyRuntime, telemetry: telemetry)
+                            switch commitOutcome {
+                            case .committed:
+                                return LoadResultValue(runtime: readyRuntime, telemetry: telemetry)
+                            case .warmedOnDiskReleased:
+                                // On-disk E5RT cache + warmup marker succeeded, but a memory warning
+                                // fired mid-compile and headroom stayed tight: let `readyRuntime`
+                                // deallocate here off-actor before `withSerializedLoad` unlocks.
+                                return LoadResultValue(runtime: nil, telemetry: telemetry)
+                            case .evicted:
+                                throw LocalCleanupRuntimeError.lowMemoryHeadroom
+                            }
 
                         case .retryAfterPeerEviction(let neuralBeforeEvict):
                             evictedPeer = true
@@ -2942,18 +3050,30 @@ public actor LocalCleanupRuntimeCache {
         _ loaded: LocalCleanupRuntime,
         installed: LocalCleanupModelStore.Installed,
         loadID: UUID,
-        startEpoch: UInt64
-    ) -> Bool {
+        startEpoch: UInt64,
+        postLoadSnapshot: CohereNanoModelStore.KeyboardMemorySnapshot
+    ) -> CommitOutcome {
         guard let active = inFlightLoad,
               active.id == loadID,
               evictionEpoch == startEpoch,
               !active.waiters.isEmpty else {
-            return false
+            return .evicted
+        }
+        let hasLiveWaiter = active.hasLiveCleanupRequest.withLock { $0 }
+        if !Self.shouldRetainColdPrewarmResult(
+            receivedMemoryWarning: active.receivedMemoryWarning,
+            hasLiveCleanupRequest: hasLiveWaiter,
+            postLoadSnapshot: postLoadSnapshot
+        ) {
+            cachedInstalled = nil
+            cachedRuntime = nil
+            coordinator.setResident(false, for: .localCleanup)
+            return .warmedOnDiskReleased
         }
         cachedInstalled = installed
         cachedRuntime = loaded
         coordinator.setResident(true, for: .localCleanup)
-        return true
+        return .committed
     }
 
     private func completeInFlightLoad(
@@ -2987,6 +3107,34 @@ public actor LocalCleanupRuntimeCache {
         active.waiters.removeAll()
         for continuation in waiters {
             continuation.resume(throwing: error)
+        }
+    }
+
+    /// Drops any idle cached runtime immediately on a memory warning, while keeping an active
+    /// cold E5RT prewarm (`isColdPrewarm && !hasLiveCleanupRequest`) alive so Core ML finishes
+    /// compiling both `decode` and `prefill` onto disk rather than aborting Stage 2 mid-compile.
+    /// Live cleanup requests and warm/speculative prewarms still fail immediately with
+    /// recoverable `.lowMemoryHeadroom` to stay clear of the keyboard Jetsam ceiling.
+    public func handleMemoryWarning() {
+        generation &+= 1
+        evictionTask?.cancel()
+        evictionTask = nil
+        if let active = inFlightLoad {
+            let preserveColdPrewarm = active.isColdPrewarm && !active.hasLiveCleanupRequest.withLock { $0 }
+            if preserveColdPrewarm {
+                active.receivedMemoryWarning = true
+            } else {
+                evictionEpoch &+= 1
+                inFlightLoad = nil
+                active.task?.cancel()
+                failWaiters(of: active, with: LocalCleanupRuntimeError.lowMemoryHeadroom)
+            }
+        }
+        if let dropped = cachedRuntime {
+            cachedRuntime = nil
+            cachedInstalled = nil
+            coordinator.setResident(false, for: .localCleanup)
+            Task.detached(priority: .utility) { _ = dropped }
         }
     }
 

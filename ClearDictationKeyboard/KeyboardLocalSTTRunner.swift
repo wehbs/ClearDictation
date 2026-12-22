@@ -149,8 +149,13 @@ final class KeyboardLocalSTTRunner {
     private var lastLoadError: CohereNanoRuntimeError?
     private var loadTask: Task<Void, Never>?
     private var loadWaiters: [UUID: CheckedContinuation<Void, Never>] = [:]
+    private struct LoadDismissalState {
+        var dismissedGeneration: UInt64 = 0
+        var isCoreMLLoadActive = false
+    }
+
     private var lastLoadWorkTask: Task<Void, Never>?
-    private let dismissedLoadGeneration = OSAllocatedUnfairLock<UInt64>(initialState: 0)
+    private let loadDismissalState = OSAllocatedUnfairLock(initialState: LoadDismissalState())
     private var liveSession: LiveChunkSession?
     private var liveAppleSpeechSession: AppleSpeechLiveSession?
     private var liveAppleSpeechLanguage: String?
@@ -338,7 +343,7 @@ final class KeyboardLocalSTTRunner {
         let guardCopy = loadGuard
 
         let priorLoadWork = lastLoadWorkTask
-        let dismissedGenBox = dismissedLoadGeneration
+        let dismissalStateBox = loadDismissalState
 
         enum LoadOutcome: Sendable {
             case notInstalled
@@ -380,7 +385,7 @@ final class KeyboardLocalSTTRunner {
                 ) {
                     _ = await coordinator.evictIdlePeers(excluding: .cohereKeyboard)
                     try Task.checkCancellation()
-                    let dismissedAfterEvict = dismissedGenBox.withLock { $0 >= activeGen }
+                    let dismissedAfterEvict = dismissalStateBox.withLock { $0.dismissedGeneration >= activeGen }
                     guard !dismissedAfterEvict else { throw CancellationError() }
                     preMem = CohereNanoModelStore.KeyboardMemorySnapshot.current()
                 }
@@ -401,7 +406,7 @@ final class KeyboardLocalSTTRunner {
                 var evictedPeer = false
 
                 for attempt in 1...3 {
-                    let step: AttemptStep = try {
+                    let step: AttemptStep = try autoreleasepool {
                         let attemptPre = CohereNanoModelStore.KeyboardMemorySnapshot.current()
                         coordinator.recordNeuralLedgerObservation(
                             attemptPre.neural,
@@ -410,17 +415,24 @@ final class KeyboardLocalSTTRunner {
 
                         // Atomically verify the keyboard has not dismissed before arming LoadGuard so
                         // `handleDisappear()` cannot interleave `markCleanDismissal()` ahead of `beginLoad()`.
-                        let armedLoad = dismissedGenBox.withLock { dismissedGen -> Bool in
-                            guard dismissedGen < activeGen, !Task.isCancelled else { return false }
+                        let armedLoad = dismissalStateBox.withLock { state -> Bool in
+                            guard state.dismissedGeneration < activeGen, !Task.isCancelled else { return false }
                             guardCopy.recordDiagnostic("Loading (\(attemptPre.footprint >> 20) MB used, \(attemptPre.available >> 20) MB free / \(attemptPre.limit >> 20) MB limit)")
                             guardCopy.beginLoad()
+                            state.isCoreMLLoadActive = true
                             return true
                         }
                         guard armedLoad else {
                             throw CancellationError()
                         }
                         var finishedOK = false
-                        defer { guardCopy.finishLoad(succeeded: finishedOK) }
+                        defer {
+                            let didSucceed = finishedOK
+                            dismissalStateBox.withLock { state in
+                                state.isCoreMLLoadActive = false
+                                guardCopy.finishLoad(succeeded: didSucceed)
+                            }
+                        }
 
                         var runtime: CohereNanoRuntime? = try CohereNanoRuntime(installed: installed)
                         try Task.checkCancellation()
@@ -502,7 +514,7 @@ final class KeyboardLocalSTTRunner {
                             )
                             return .finished(.verificationInconclusive)
                         }
-                    }()
+                    }
 
                     switch step {
                     case .finished(let outcome):
@@ -548,7 +560,7 @@ final class KeyboardLocalSTTRunner {
                     case .runComputePlan:
                         ranComputePlan = true
                         try Task.checkCancellation()
-                        guard dismissedGenBox.withLock({ $0 < activeGen }) else {
+                        guard dismissalStateBox.withLock({ $0.dismissedGeneration < activeGen }) else {
                             throw CancellationError()
                         }
                         switch await NeuralEngineComputePlanInspector.verifyCohereEncoder(at: installed.encoder) {
@@ -563,7 +575,7 @@ final class KeyboardLocalSTTRunner {
                             return .verificationInconclusive
                         }
                         try Task.checkCancellation()
-                        guard dismissedGenBox.withLock({ $0 < activeGen }) else {
+                        guard dismissalStateBox.withLock({ $0.dismissedGeneration < activeGen }) else {
                             throw CancellationError()
                         }
                         let retryMem = CohereNanoModelStore.KeyboardMemorySnapshot.current()
@@ -581,7 +593,7 @@ final class KeyboardLocalSTTRunner {
                             minDrop: CohereNanoModelStore.minimumNeuralEngineLedgerDelta
                         )
                         try Task.checkCancellation()
-                        guard dismissedGenBox.withLock({ $0 < activeGen }) else {
+                        guard dismissalStateBox.withLock({ $0.dismissedGeneration < activeGen }) else {
                             throw CancellationError()
                         }
                         let retryMem = CohereNanoModelStore.KeyboardMemorySnapshot.current()
@@ -671,7 +683,7 @@ final class KeyboardLocalSTTRunner {
         if releaseAfterColdWarmup {
             releaseCachedRuntimeForLocalCleanupIfNeeded()
         }
-        let wasDismissed = dismissedLoadGeneration.withLock { $0 >= targetGen }
+        let wasDismissed = loadDismissalState.withLock { $0.dismissedGeneration >= targetGen }
         guard !wasDismissed, lastLoadError == nil else {
             return false
         }
@@ -684,9 +696,23 @@ final class KeyboardLocalSTTRunner {
         if loadTask != nil {
             let gen = loadGeneration
             let guardCopy = loadGuard
-            dismissedLoadGeneration.withLock { dismissedGen in
-                dismissedGen = max(dismissedGen, gen)
-                guardCopy.markCleanDismissal()
+            loadDismissalState.withLock { state in
+                state.dismissedGeneration = max(state.dismissedGeneration, gen)
+                if state.isCoreMLLoadActive {
+                    guardCopy.markCleanDismissal()
+                }
+            }
+        }
+    }
+
+    /// Clears clean-dismissal suppression when the keyboard returns visible/active so a
+    /// transient disappear/reappear cycle while Stage 1 is compiling does not skip Stage 2.
+    func handleAppear() {
+        let guardCopy = loadGuard
+        loadDismissalState.withLock { state in
+            state.dismissedGeneration = 0
+            if state.isCoreMLLoadActive {
+                guardCopy.beginLoad()
             }
         }
     }
@@ -1240,6 +1266,13 @@ final class KeyboardLocalCleanupWarmupRunner {
         LocalCleanupRuntimeCache.shared.markCleanDismissal()
     }
 
+    /// Clears clean-dismissal suppression when the keyboard returns visible/active while
+    /// Clear Local's cold warmup is still in flight so retries and completion proceed normally.
+    func handleAppear() {
+        dismissedWarmupGeneration.withLock { $0 = 0 }
+        LocalCleanupRuntimeCache.shared.rearmLoadGuardIfLoading()
+    }
+
     func startIfNeeded(
         followedSpeechWarmup: Bool = false,
         settleDelay: Duration = defaultPostSpeechSettleDelay,
@@ -1422,6 +1455,13 @@ final class KeyboardWarmupSequenceCoordinator {
             }
         }
         KeyboardLocalCleanupWarmupRunner.shared.handleDisappear()
+    }
+
+    /// Clears clean-dismissal suppression when the keyboard returns visible/active while a
+    /// warmup sequence is still in flight so Stage 1 -> Stage 2 handoff is never skipped.
+    func handleAppear() {
+        dismissedSequenceGeneration.withLock { $0 = 0 }
+        KeyboardLocalCleanupWarmupRunner.shared.handleAppear()
     }
 
     /// Starts a 1-stage or 2-stage one-time Neural Engine warmup sequence if none is active.

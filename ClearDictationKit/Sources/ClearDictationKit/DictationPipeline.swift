@@ -1020,7 +1020,7 @@ public struct DictationPipeline: Sendable {
     private static let pendingTeardownEviction = OSAllocatedUnfairLock<Task<Void, Never>?>(initialState: nil)
 
     /// Immediately and unconditionally releases any cached batch `CohereNanoRuntime` and
-    /// `LocalCleanupRuntime` instances (e.g. on memory warnings).
+    /// `LocalCleanupRuntime` instances.
     public static func releaseCachedBatchRuntime() {
         pendingTeardownEviction.withLock { task in
             task?.cancel()
@@ -1029,6 +1029,20 @@ public struct DictationPipeline: Sendable {
         Task {
             await CohereNanoBatchRuntimeCache.shared.evictNow()
             await LocalCleanupRuntimeCache.shared.evictNow()
+        }
+    }
+
+    /// Releases idle cached batch runtimes on a memory warning while allowing an in-flight
+    /// Clear Local cold E5RT warmup to finish compiling its on-disk shader cache (re-evaluating
+    /// RAM retention once compilation completes).
+    public static func handleMemoryWarning() {
+        pendingTeardownEviction.withLock { task in
+            task?.cancel()
+            task = nil
+        }
+        Task {
+            await CohereNanoBatchRuntimeCache.shared.evictNow()
+            await LocalCleanupRuntimeCache.shared.handleMemoryWarning()
         }
     }
 
