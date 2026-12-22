@@ -3875,4 +3875,107 @@ struct AppViewModelCompatibilityTests {
         )
         #expect(refreshedReady == .ready(bytesOnDisk: 1_400_000_000, aneWarmed: true))
     }
+
+    @Test("AppViewModel restores onboarding sheet once after iOS Settings permission relaunch within TTL")
+    func onboardingSheetRestoresAfterSettingsRelaunchWithinTTL() {
+        let storeSuite = "cleardictation.test.onboarding.restore.store.\(UUID().uuidString)"
+        let appSuite = "cleardictation.test.onboarding.restore.app.\(UUID().uuidString)"
+        let store = DictationSettingsStore(suiteName: storeSuite)
+        let appDefaults = UserDefaults(suiteName: appSuite)!
+        defer {
+            UserDefaults(suiteName: storeSuite)?.removePersistentDomain(forName: storeSuite)
+            appDefaults.removePersistentDomain(forName: appSuite)
+        }
+
+        let t0 = Date(timeIntervalSinceReferenceDate: 100_000)
+
+        // 1. User taps "Open iOS Settings" from OnboardingSheetView before iOS kills the app.
+        let initialVM = AppViewModel(
+            settingsStore: store,
+            appDefaults: appDefaults,
+            micPermission: .granted,
+            keyboardFullAccessProvider: { false },
+            pccAvailability: .available(approachingLimit: false),
+            localCleanupInstalledChecker: { true },
+            now: t0
+        )
+        initialVM.presentRestoredOnboardingIfNeeded()
+        #expect(initialVM.activeRootSheet == nil)
+        initialVM.markPendingOnboardingReturnFromSettings(now: t0)
+
+        // 2. User enables Allow Full Access in iOS Settings -> iOS terminates & cold-relaunches app 12s later.
+        let relaunchedVM = AppViewModel(
+            settingsStore: store,
+            appDefaults: appDefaults,
+            micPermission: .granted,
+            keyboardFullAccessProvider: { true },
+            pccAvailability: .available(approachingLimit: false),
+            localCleanupInstalledChecker: { true },
+            now: t0.addingTimeInterval(12)
+        )
+        // Clearing on scenePhase == .active after init must NOT cancel the already-consumed cold restore.
+        relaunchedVM.clearPendingOnboardingReturnFromSettings()
+        relaunchedVM.presentRestoredOnboardingIfNeeded()
+        #expect(relaunchedVM.isOnboardingPresented == true)
+        #expect(relaunchedVM.isKeyboardEnabled == true)
+        #expect(relaunchedVM.isSetupComplete == true)
+
+        // 3. Consumption is strictly one-shot: subsequent cold launch does NOT reopen onboarding.
+        let nextLaunchVM = AppViewModel(
+            settingsStore: store,
+            appDefaults: appDefaults,
+            micPermission: .granted,
+            keyboardFullAccessProvider: { true },
+            pccAvailability: .available(approachingLimit: false),
+            localCleanupInstalledChecker: { true },
+            now: t0.addingTimeInterval(20)
+        )
+        nextLaunchVM.presentRestoredOnboardingIfNeeded()
+        #expect(nextLaunchVM.activeRootSheet == nil)
+
+        // 4. Stale markers older than the 5-minute TTL are ignored and cleared.
+        nextLaunchVM.markPendingOnboardingReturnFromSettings(now: t0)
+        let expiredVM = AppViewModel(
+            settingsStore: store,
+            appDefaults: appDefaults,
+            micPermission: .granted,
+            keyboardFullAccessProvider: { true },
+            pccAvailability: .available(approachingLimit: false),
+            localCleanupInstalledChecker: { true },
+            now: t0.addingTimeInterval(AppViewModel.onboardingSettingsReturnTTL + 1)
+        )
+        expiredVM.presentRestoredOnboardingIfNeeded()
+        #expect(expiredVM.activeRootSheet == nil)
+
+        // 5. If the app was NOT terminated (returned live to foreground), clearing prevents a later relaunch restore.
+        expiredVM.markPendingOnboardingReturnFromSettings(now: t0)
+        expiredVM.clearPendingOnboardingReturnFromSettings()
+        let afterLiveResumeVM = AppViewModel(
+            settingsStore: store,
+            appDefaults: appDefaults,
+            micPermission: .granted,
+            keyboardFullAccessProvider: { true },
+            pccAvailability: .available(approachingLimit: false),
+            localCleanupInstalledChecker: { true },
+            now: t0.addingTimeInterval(5)
+        )
+        afterLiveResumeVM.presentRestoredOnboardingIfNeeded()
+        #expect(afterLiveResumeVM.activeRootSheet == nil)
+
+        // 6. Incoming deep links cancel a pending cold-launch onboarding restore.
+        afterLiveResumeVM.markPendingOnboardingReturnFromSettings(now: t0)
+        let deepLinkVM = AppViewModel(
+            settingsStore: store,
+            appDefaults: appDefaults,
+            micPermission: .granted,
+            keyboardFullAccessProvider: { true },
+            pccAvailability: .available(approachingLimit: false),
+            localCleanupInstalledChecker: { true },
+            now: t0.addingTimeInterval(5)
+        )
+        deepLinkVM.handleDeepLink(URL(string: "cleardictation://settings")!)
+        deepLinkVM.presentRestoredOnboardingIfNeeded()
+        #expect(deepLinkVM.activeRootSheet == nil)
+        #expect(deepLinkVM.navigationPath == [.settings])
+    }
 }

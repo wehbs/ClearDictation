@@ -40,7 +40,11 @@ final class AppViewModel {
         case failed(String)
     }
 
+    private static let pendingOnboardingSettingsReturnKey = "cleardictation.onboarding.pendingSettingsReturnAt"
+    static let onboardingSettingsReturnTTL: TimeInterval = 5 * 60
+
     private let settingsStore: DictationSettingsStore
+    private let appDefaults: UserDefaults
     private let keychain: SharedKeychain
     let hardwareProfile: DeviceHardwareProfile
     private let openAIKeyValidator: @Sendable (String) async throws -> Void
@@ -52,6 +56,7 @@ final class AppViewModel {
     @ObservationIgnored private var keyValidationTask: Task<Void, Never>?
     @ObservationIgnored private var lastPersistedConfig: DictationConfig
     @ObservationIgnored private var queuedRootSheet: RootSheet?
+    @ObservationIgnored private var hasPendingRestoredOnboarding = false
 
     var navigationPath: [AppRoute] = []
     var isEditingScratchpad = false
@@ -118,6 +123,7 @@ final class AppViewModel {
 
     init(
         settingsStore: DictationSettingsStore = .shared,
+        appDefaults: UserDefaults = .standard,
         keychain: SharedKeychain = .shared,
         hardwareProfile: DeviceHardwareProfile = .current(),
         openAIKeyValidator: @escaping @Sendable (String) async throws -> Void = { key in
@@ -129,9 +135,11 @@ final class AppViewModel {
         appleAvailability: AppleOnDeviceAvailability? = nil,
         pccAvailability: ApplePrivateCloudAvailability? = nil,
         pccAvailabilityProvider: (@Sendable () -> ApplePrivateCloudAvailability)? = nil,
-        localCleanupInstalledChecker: (@Sendable () -> Bool)? = nil
+        localCleanupInstalledChecker: (@Sendable () -> Bool)? = nil,
+        now: Date = Date()
     ) {
         self.settingsStore = settingsStore
+        self.appDefaults = appDefaults
         self.keychain = keychain
         self.hardwareProfile = hardwareProfile
         self.openAIKeyValidator = openAIKeyValidator
@@ -166,7 +174,35 @@ final class AppViewModel {
         self.pccAvailability = resolvedPCCProvider()
         self.hasOpenAIAPIKey = keychain.hasOpenAIAPIKey()
         self.isLocalCleanupInstalled = resolvedLocalCleanupChecker()
+        self.hasPendingRestoredOnboarding = Self.consumePendingOnboardingReturn(from: appDefaults, now: now)
         settingsStore.cleanupLegacyGeminiKeychainIfNeeded(keychain: keychain)
+    }
+
+    private static func consumePendingOnboardingReturn(from defaults: UserDefaults, now: Date) -> Bool {
+        guard let rawTimestamp = defaults.object(forKey: pendingOnboardingSettingsReturnKey) as? Double else {
+            return false
+        }
+        defaults.removeObject(forKey: pendingOnboardingSettingsReturnKey)
+        let elapsed = now.timeIntervalSinceReferenceDate - rawTimestamp
+        return elapsed >= -60 && elapsed <= onboardingSettingsReturnTTL
+    }
+
+    /// Records that the user jumped to iOS Settings from the Set Up Keyboard sheet so if iOS
+    /// terminates and cold-relaunches the app when permissions (e.g. Allow Full Access) change,
+    /// the setup sheet is restored with its updated green checkmarks.
+    func markPendingOnboardingReturnFromSettings(now: Date = Date()) {
+        appDefaults.set(now.timeIntervalSinceReferenceDate, forKey: Self.pendingOnboardingSettingsReturnKey)
+    }
+
+    func clearPendingOnboardingReturnFromSettings() {
+        appDefaults.removeObject(forKey: Self.pendingOnboardingSettingsReturnKey)
+    }
+
+    func presentRestoredOnboardingIfNeeded() {
+        guard hasPendingRestoredOnboarding else { return }
+        hasPendingRestoredOnboarding = false
+        guard activeRootSheet == nil else { return }
+        presentRootSheet(.onboarding)
     }
 
     func presentRootSheet(_ sheet: RootSheet) {
@@ -446,6 +482,8 @@ final class AppViewModel {
     }
 
     func handleDeepLink(_ url: URL) {
+        hasPendingRestoredOnboarding = false
+        clearPendingOnboardingReturnFromSettings()
         if url.isFileURL {
             importTemplate(fromFileURL: url, cleanInboxCopy: true)
             return

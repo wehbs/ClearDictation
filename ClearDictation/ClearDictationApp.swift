@@ -16,6 +16,7 @@ struct ClearDictationApp: App {
                 .onChange(of: scenePhase) { _, newPhase in
                     switch newPhase {
                     case .active:
+                        viewModel.clearPendingOnboardingReturnFromSettings()
                         viewModel.refreshLiveState()
                         CohereNanoDownloadManager.shared.refreshStatus()
                         LocalCleanupDownloadManager.shared.refreshStatus()
