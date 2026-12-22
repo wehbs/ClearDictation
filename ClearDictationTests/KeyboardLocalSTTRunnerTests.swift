@@ -786,4 +786,87 @@ struct KeyboardLocalSTTRunnerTests {
         #expect(dismissed == false)
         #expect(c3.attempts == 1)
     }
+
+    @Test("Transient handleDisappear followed by handleAppear during Stage 1 or Stage 2 still runs Clear Local setup to completion")
+    @MainActor
+    func transientDisappearThenAppearCompletesBothStagesAndRetries() async {
+        func label(_ phase: KeyboardWarmupSequenceCoordinator.Phase) -> String {
+            switch phase {
+            case .idle: "idle"
+            case .speech(_, let both): "speech(both:\(both))"
+            case .cleanup(_, let followed): "cleanup(followed:\(followed))"
+            case .completed(let both, let final, _):
+                "completed(both:\(both),final:\(final == .cleanup ? "cleanup" : "speech"))"
+            }
+        }
+
+        // 1. Transient disappear -> reappear during Stage 1 MUST NOT skip Stage 2 (Clear Local).
+        do {
+            let coordinator = KeyboardWarmupSequenceCoordinator()
+            var phases: [String] = []
+            var cleanupCalls = 0
+            let obs = coordinator.addObserver { phases.append(label($0)) }
+            defer { coordinator.removeObserver(obs) }
+
+            coordinator.startIfNeeded(
+                needsSpeech: true,
+                needsCleanup: true,
+                twoStageCompletionBeat: .milliseconds(10),
+                singleStageCompletionBeat: .milliseconds(10),
+                onWarmupInProgressChanged: { _ in },
+                speechWork: { _ in
+                    coordinator.handleDisappear()
+                    await Task.yield()
+                    coordinator.handleAppear()
+                    await Task.yield()
+                    return true
+                },
+                cleanupWork: { followedSpeech in
+                    #expect(followedSpeech == true)
+                    cleanupCalls += 1
+                    coordinator.handleDisappear()
+                    await Task.yield()
+                    coordinator.handleAppear()
+                    await Task.yield()
+                    return true
+                }
+            )
+            await waitUntilIdle(coordinator)
+            #expect(cleanupCalls == 1)
+            #expect(coordinator.didCompleteSequenceInProcess == true)
+            #expect(phases == [
+                "speech(both:true)",
+                "cleanup(followed:true)",
+                "completed(both:true,final:cleanup)",
+                "idle",
+            ])
+        }
+
+        // 2. Transient disappear -> reappear during a Stage 2 headroom retry MUST continue retrying and succeed.
+        do {
+            let runner = KeyboardLocalCleanupWarmupRunner()
+            final class Counter: @unchecked Sendable {
+                var attempts = 0
+            }
+            let counter = Counter()
+            let succeeded = await runner.runAndAwait(
+                followedSpeechWarmup: true,
+                settleDelay: .zero,
+                retryDelay: .milliseconds(10),
+                maxHeadroomRetries: 4
+            ) {
+                counter.attempts += 1
+                if counter.attempts == 1 {
+                    await MainActor.run {
+                        runner.handleDisappear()
+                        runner.handleAppear()
+                    }
+                    throw LocalCleanupRuntimeError.lowMemoryHeadroom
+                }
+            }
+            #expect(succeeded == true)
+            #expect(counter.attempts == 2)
+            #expect(runner.isWarmingUp == false)
+        }
+    }
 }

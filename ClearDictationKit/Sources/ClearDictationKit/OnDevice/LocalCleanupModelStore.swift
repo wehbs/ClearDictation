@@ -398,6 +398,13 @@ public enum LocalCleanupModelStore {
     /// Free headroom required to execute a cleanup call (22 MB 1024-ctx KV/conv buffers + 10 MB margin).
     public static let minimumKeyboardCleanupHeadroom: UInt64 = 32 << 20
 
+    /// Minimum free headroom (`56 MB`: `24 MB` for deferred `WKWebView` boot + `32 MB` cleanup
+    /// floor) required to retain a freshly compiled Clear Local runtime in RAM if a memory warning
+    /// fired during cold E5RT warmup.
+    public static let minimumRetainAfterWarningHeadroom: UInt64 =
+        CohereNanoModelStore.minimumKeyboardAvailableMemory
+        + minimumKeyboardCleanupHeadroom
+
     /// Minimum Neural Engine ledger delta confirming Core ML loaded onto ANE rather than CPU.
     public static let minimumNeuralEngineLedgerDelta: UInt64 = 100 << 20
 
@@ -598,6 +605,36 @@ public enum LocalCleanupModelStore {
             return true
         }
         guard mem.available >= minimumKeyboardCleanupHeadroom else { return false }
+        return !mem.hasTaskVMInfo || mem.limit >= minimumKeyboardProcessLimit
+    }
+
+    /// True when post-compile keyboard headroom (`>= 56 MB` free, `>= 131 MB` process limit) is
+    /// sufficient to keep Clear Local resident in RAM after a memory warning fired mid-compile.
+    /// When `false`, the on-disk E5RT cache still succeeds warmup and the in-RAM handle releases.
+    public static func canRetainRuntimeAfterMemoryWarning(
+        snapshot: CohereNanoModelStore.KeyboardMemorySnapshot? = nil,
+        allowUnconstrainedZeroTelemetry: Bool = {
+            #if os(macOS) || targetEnvironment(simulator)
+            return true
+            #else
+            return false
+            #endif
+        }()
+    ) -> Bool {
+        let mem: CohereNanoModelStore.KeyboardMemorySnapshot
+        if let snapshot {
+            mem = snapshot
+        } else {
+            #if os(macOS) || targetEnvironment(simulator)
+            return true
+            #else
+            mem = .current()
+            #endif
+        }
+        if allowUnconstrainedZeroTelemetry && mem.footprint == 0 && mem.available == 0 {
+            return true
+        }
+        guard mem.available >= minimumRetainAfterWarningHeadroom else { return false }
         return !mem.hasTaskVMInfo || mem.limit >= minimumKeyboardProcessLimit
     }
 

@@ -890,4 +890,255 @@ struct OnDeviceANEVerificationTests {
         #expect(coordinator.isResident(.localCleanup) == false)
         _ = mb
     }
+
+    @Test("LocalCleanupRuntimeCache handleMemoryWarning preserves active cold E5RT prewarm while evicting warm prewarms and live clean requests")
+    func runtimeCacheMemoryWarningPreservesColdPrewarmOnly() async throws {
+        // 1. Post-warning retention and warmup-marker gates.
+        let recovered = Self.snapshot(footprintMiB: 90, availableMiB: 64, neuralMiB: 1835)
+        let boundary = Self.snapshot(footprintMiB: 100, availableMiB: 56, neuralMiB: 1835)
+        let tight = Self.snapshot(footprintMiB: 115, availableMiB: 48, neuralMiB: 1835)
+        let lowLimit = Self.snapshot(footprintMiB: 50, availableMiB: 60, neuralMiB: 0)
+
+        #expect(LocalCleanupModelStore.canRetainRuntimeAfterMemoryWarning(snapshot: recovered, allowUnconstrainedZeroTelemetry: false) == true)
+        #expect(LocalCleanupModelStore.canRetainRuntimeAfterMemoryWarning(snapshot: boundary, allowUnconstrainedZeroTelemetry: false) == true)
+        #expect(LocalCleanupModelStore.canRetainRuntimeAfterMemoryWarning(snapshot: tight, allowUnconstrainedZeroTelemetry: false) == false)
+        #expect(LocalCleanupModelStore.canRetainRuntimeAfterMemoryWarning(snapshot: lowLimit, allowUnconstrainedZeroTelemetry: false) == false)
+
+        #expect(LocalCleanupRuntimeCache.shouldRetainColdPrewarmResult(
+            receivedMemoryWarning: false,
+            hasLiveCleanupRequest: false,
+            postLoadSnapshot: tight,
+            allowUnconstrainedZeroTelemetry: false
+        ) == true)
+        #expect(LocalCleanupRuntimeCache.shouldRetainColdPrewarmResult(
+            receivedMemoryWarning: true,
+            hasLiveCleanupRequest: false,
+            postLoadSnapshot: recovered,
+            allowUnconstrainedZeroTelemetry: false
+        ) == true)
+        #expect(LocalCleanupRuntimeCache.shouldRetainColdPrewarmResult(
+            receivedMemoryWarning: true,
+            hasLiveCleanupRequest: false,
+            postLoadSnapshot: tight,
+            allowUnconstrainedZeroTelemetry: false
+        ) == false)
+        #expect(LocalCleanupRuntimeCache.shouldRetainColdPrewarmResult(
+            receivedMemoryWarning: true,
+            hasLiveCleanupRequest: true,
+            postLoadSnapshot: tight,
+            allowUnconstrainedZeroTelemetry: false
+        ) == true)
+
+        #expect(LocalCleanupRuntimeCache.shouldMarkRuntimeWarmed(declaredPrefillChunkLen: 0, supportsChunkedPrefill: false) == true)
+        #expect(LocalCleanupRuntimeCache.shouldMarkRuntimeWarmed(declaredPrefillChunkLen: 64, supportsChunkedPrefill: true) == true)
+        #expect(LocalCleanupRuntimeCache.shouldMarkRuntimeWarmed(declaredPrefillChunkLen: 64, supportsChunkedPrefill: false) == false)
+
+        // Create a dummy Installed bundle; serialized load lock prevents MLModel invocation.
+        let tmp = FileManager.default.temporaryDirectory
+            .appendingPathComponent("cache-memwarn-test-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        try FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
+        let dummyFile = tmp.appendingPathComponent("dummy")
+        try Data("x".utf8).write(to: dummyFile)
+        let installed = LocalCleanupModelStore.Installed(
+            directory: tmp,
+            model: tmp,
+            embedTokens: dummyFile,
+            embedDType: .int8,
+            embedScales: dummyFile,
+            ropeCosFull: dummyFile,
+            ropeSinFull: dummyFile,
+            ropeCosSliding: nil,
+            ropeSinSliding: nil,
+            tokenizer: dummyFile,
+            tokenizerCache: nil,
+            metadata: dummyFile,
+            licenses: nil,
+            marker: "memwarn-marker-\(UUID().uuidString)"
+        )
+
+        // 2. Cold prewarm (Twin Dials Stage 2) MUST survive handleMemoryWarning() instead of
+        //    failing immediately with `.lowMemoryHeadroom`, while recording the warning flag.
+        do {
+            let coordinator = OnDeviceModelCoordinator()
+            let cache = LocalCleanupRuntimeCache(
+                coordinator: coordinator,
+                isRuntimeWarmed: { _ in false }
+            )
+            let entered = AsyncStream<Void>.makeStream()
+            let releaseGate = AsyncStream<Void>.makeStream()
+            let lockHolder = Task {
+                try await coordinator.withSerializedLoad {
+                    entered.continuation.yield()
+                    for await _ in releaseGate.stream { break }
+                }
+            }
+            for await _ in entered.stream { break }
+
+            let coldPrewarm = Task {
+                try await cache.prewarm(installed: installed)
+            }
+            let waitDeadline = ContinuousClock.now + .seconds(2)
+            while await !cache.hasInFlightLoadForTesting && ContinuousClock.now < waitDeadline {
+                try? await Task.sleep(for: .milliseconds(5))
+            }
+            #expect(await cache.hasInFlightLoadForTesting == true)
+
+            await cache.handleMemoryWarning()
+            #expect(await cache.hasInFlightLoadForTesting == true)
+            #expect(await cache.hasInFlightMemoryWarningForTesting == true)
+
+            // Unconditional evictNow() (e.g. model removal) still fails the waiter immediately.
+            await cache.evictNow()
+            do {
+                try await coldPrewarm.value
+                Issue.record("Expected evictNow() to terminate cold prewarm")
+            } catch let err as LocalCleanupRuntimeError {
+                #expect(err == .lowMemoryHeadroom)
+            }
+
+            releaseGate.continuation.yield()
+            releaseGate.continuation.finish()
+            try await lockHolder.value
+        }
+
+        // 3. Warm prewarm (already compiled on disk) MUST still abort on handleMemoryWarning().
+        do {
+            let coordinator = OnDeviceModelCoordinator()
+            let cache = LocalCleanupRuntimeCache(
+                coordinator: coordinator,
+                isRuntimeWarmed: { _ in true }
+            )
+            let entered = AsyncStream<Void>.makeStream()
+            let releaseGate = AsyncStream<Void>.makeStream()
+            let lockHolder = Task {
+                try await coordinator.withSerializedLoad {
+                    entered.continuation.yield()
+                    for await _ in releaseGate.stream { break }
+                }
+            }
+            for await _ in entered.stream { break }
+
+            let warmPrewarm = Task {
+                try await cache.prewarm(installed: installed)
+            }
+            let waitDeadline = ContinuousClock.now + .seconds(2)
+            while await !cache.hasInFlightLoadForTesting && ContinuousClock.now < waitDeadline {
+                try? await Task.sleep(for: .milliseconds(5))
+            }
+            #expect(await cache.hasInFlightLoadForTesting == true)
+
+            await cache.handleMemoryWarning()
+            #expect(await cache.hasInFlightLoadForTesting == false)
+            do {
+                try await warmPrewarm.value
+                Issue.record("Expected handleMemoryWarning() to evict warm prewarm")
+            } catch let err as LocalCleanupRuntimeError {
+                #expect(err == .lowMemoryHeadroom)
+            }
+
+            releaseGate.continuation.yield()
+            releaseGate.continuation.finish()
+            try await lockHolder.value
+        }
+
+        // 4. Live clean() request (even on an unwarmed model) MUST still fail fast with
+        //    `.lowMemoryHeadroom` on handleMemoryWarning() so dictation falls back to raw transcript.
+        do {
+            let coordinator = OnDeviceModelCoordinator()
+            let cache = LocalCleanupRuntimeCache(
+                coordinator: coordinator,
+                isRuntimeWarmed: { _ in false }
+            )
+            let entered = AsyncStream<Void>.makeStream()
+            let releaseGate = AsyncStream<Void>.makeStream()
+            let lockHolder = Task {
+                try await coordinator.withSerializedLoad {
+                    entered.continuation.yield()
+                    for await _ in releaseGate.stream { break }
+                }
+            }
+            for await _ in entered.stream { break }
+
+            let cleanTask = Task {
+                try await cache.clean(
+                    rawTranscript: "hello world",
+                    config: .default,
+                    installed: installed
+                )
+            }
+            let waitDeadline = ContinuousClock.now + .seconds(2)
+            while await !cache.hasInFlightLoadForTesting && ContinuousClock.now < waitDeadline {
+                try? await Task.sleep(for: .milliseconds(5))
+            }
+            #expect(await cache.hasInFlightLoadForTesting == true)
+
+            await cache.handleMemoryWarning()
+            #expect(await cache.hasInFlightLoadForTesting == false)
+            do {
+                _ = try await cleanTask.value
+                Issue.record("Expected handleMemoryWarning() to fail live clean() with lowMemoryHeadroom")
+            } catch let err as LocalCleanupRuntimeError {
+                #expect(err == .lowMemoryHeadroom)
+            }
+            #expect(coordinator.isResident(.localCleanup) == false)
+
+            releaseGate.continuation.yield()
+            releaseGate.continuation.finish()
+            try await lockHolder.value
+        }
+
+        // 5. Cold prewarm upgraded by a joining live clean() MUST evict cleanly on handleMemoryWarning().
+        do {
+            let coordinator = OnDeviceModelCoordinator()
+            let cache = LocalCleanupRuntimeCache(
+                coordinator: coordinator,
+                isRuntimeWarmed: { _ in false }
+            )
+            let entered = AsyncStream<Void>.makeStream()
+            let releaseGate = AsyncStream<Void>.makeStream()
+            let lockHolder = Task {
+                try await coordinator.withSerializedLoad {
+                    entered.continuation.yield()
+                    for await _ in releaseGate.stream { break }
+                }
+            }
+            for await _ in entered.stream { break }
+
+            let coldPrewarm = Task {
+                try await cache.prewarm(installed: installed)
+            }
+            let waitDeadline = ContinuousClock.now + .seconds(2)
+            while await !cache.hasInFlightLoadForTesting && ContinuousClock.now < waitDeadline {
+                try? await Task.sleep(for: .milliseconds(5))
+            }
+            let joiningClean = Task {
+                try await cache.clean(
+                    rawTranscript: "hello world",
+                    config: .default,
+                    installed: installed
+                )
+            }
+            try? await Task.sleep(for: .milliseconds(25))
+
+            await cache.handleMemoryWarning()
+            #expect(await cache.hasInFlightLoadForTesting == false)
+            do {
+                try await coldPrewarm.value
+                Issue.record("Expected joined cold prewarm to fail with lowMemoryHeadroom")
+            } catch let err as LocalCleanupRuntimeError {
+                #expect(err == .lowMemoryHeadroom)
+            }
+            do {
+                _ = try await joiningClean.value
+                Issue.record("Expected joining live clean() to fail with lowMemoryHeadroom")
+            } catch let err as LocalCleanupRuntimeError {
+                #expect(err == .lowMemoryHeadroom)
+            }
+
+            releaseGate.continuation.yield()
+            releaseGate.continuation.finish()
+            try await lockHolder.value
+        }
+    }
 }

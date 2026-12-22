@@ -231,10 +231,14 @@ public final class CohereNanoRuntime: @unchecked Sendable {
         let config = MLModelConfiguration()
         // Never `.all`: GPU copies spike memory inside the app and keyboard extension.
         config.computeUnits = .cpuAndNeuralEngine
-        encoder = try MLModel(contentsOf: installed.encoder, configuration: config)
+        encoder = try autoreleasepool {
+            try MLModel(contentsOf: installed.encoder, configuration: config)
+        }
 
         try Task.checkCancellation()
-        decoder = try MLModel(contentsOf: installed.decoder, configuration: config)
+        decoder = try autoreleasepool {
+            try MLModel(contentsOf: installed.decoder, configuration: config)
+        }
 
         guard Self.matchesShape(encoder, input: "mel", expected: [1, Self.tMel, Self.melBins]),
               Self.matchesShape(encoder, input: "mask_s1", expected: [1, 1, Self.tMel / 2, 1]),
