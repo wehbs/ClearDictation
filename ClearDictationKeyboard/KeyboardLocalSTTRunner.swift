@@ -750,7 +750,7 @@ final class KeyboardLocalSTTRunner {
     /// - When Apple Speech is explicitly selected in Settings, streams PCM directly into `SpeechAnalyzer`.
     func beginLiveTranscription(config: DictationConfig, deferWarmupUntilLive: Bool = false) {
         cancelLiveTranscription()
-        let languageCode = DictationLanguage.resolved(from: config.language).rawValue
+        let languageCode = config.resolvedLanguage.rawValue
 
         switch config.transcriptionEngine {
         case .cohereNano:
@@ -879,7 +879,7 @@ final class KeyboardLocalSTTRunner {
 
     func transcribeWithEngine(wavURL: URL, config: DictationConfig) async throws -> LocalTranscriptionOutput {
         noteLaunchOnce()
-        let languageCode = DictationLanguage.resolved(from: config.language).rawValue
+        let languageCode = config.resolvedLanguage.rawValue
         let activeLiveSession = liveSession
         liveSession = nil
         let activeAppleSession = liveAppleSpeechSession

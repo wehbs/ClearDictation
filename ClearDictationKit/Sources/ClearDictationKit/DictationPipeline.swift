@@ -1331,7 +1331,7 @@ public struct DictationPipeline: Sendable {
     }
 
     private static func defaultLocalTranscribe(wavURL: URL, config: DictationConfig) async throws -> LocalTranscriptionOutput {
-        let languageCode = DictationLanguage.resolved(from: config.language).rawValue
+        let languageCode = config.resolvedLanguage.rawValue
         switch config.transcriptionEngine {
         case .cohereNano:
             guard let installed = CohereNanoModelStore.installed() else {

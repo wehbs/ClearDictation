@@ -517,6 +517,10 @@ final class AppViewModel {
             merged.provider = diskConfig.provider
             merged.lastActiveProvider = diskConfig.lastActiveProvider
         }
+        if !merged.supportsAutoLanguage && DictationLanguage.resolved(from: merged.language) == .auto {
+            merged.language = DictationLanguage.english.rawValue
+            merged.rememberedAutoLanguage = true
+        }
         lastPersistedConfig = merged
         if config != merged {
             config = merged
@@ -541,8 +545,10 @@ final class AppViewModel {
     }
 
     func selectTranscriptionEngine(_ engine: TranscriptionEngine) {
+        syncCleanupFromDiskIfUnedited()
+        syncLanguageFromDiskIfUnedited()
         guard config.transcriptionEngine != engine else { return }
-        config.transcriptionEngine = engine
+        config.applyTranscriptionEngineChange(engine)
         saveConfig()
         triggerLightHaptic()
         announce("Speech: \(engine.shortName)")
@@ -605,8 +611,9 @@ final class AppViewModel {
     /// waiting for pending model downloads.
     func startWithoutDownloadsUsingAppleCloud(switchSpeechToApple: Bool = true) {
         syncCleanupFromDiskIfUnedited()
+        syncLanguageFromDiskIfUnedited()
         if switchSpeechToApple {
-            config.transcriptionEngine = .appleSpeech
+            config.applyTranscriptionEngineChange(.appleSpeech)
         }
         config.applyProviderChange(.applePrivateCloud)
         saveConfig(explicitlyChangedCleanup: true)
@@ -623,9 +630,10 @@ final class AppViewModel {
     /// unsupported local model on a `< 8 GB` iPhone).
     func switchToHardwareRecommendedModels() {
         syncCleanupFromDiskIfUnedited()
+        syncLanguageFromDiskIfUnedited()
         let recommendedSpeech = hardwareProfile.recommendedSpeechEngine
         let recommendedCleanup = hardwareProfile.recommendedCleanupProvider(for: currentLanguage)
-        config.transcriptionEngine = recommendedSpeech
+        config.applyTranscriptionEngineChange(recommendedSpeech)
         config.applyProviderChange(recommendedCleanup)
         saveConfig(explicitlyChangedCleanup: true)
         if recommendedCleanup == .applePrivateCloud {
@@ -649,8 +657,23 @@ final class AppViewModel {
         }
     }
 
+    private func syncLanguageFromDiskIfUnedited() {
+        let disk = settingsStore.loadConfig()
+        let appEditedLanguage = config.language != lastPersistedConfig.language
+            || config.rememberedAutoLanguage != lastPersistedConfig.rememberedAutoLanguage
+        if !appEditedLanguage {
+            if disk.language != config.language || disk.rememberedAutoLanguage != config.rememberedAutoLanguage {
+                config.language = disk.language
+                config.rememberedAutoLanguage = disk.rememberedAutoLanguage
+                lastPersistedConfig.language = disk.language
+                lastPersistedConfig.rememberedAutoLanguage = disk.rememberedAutoLanguage
+            }
+        }
+    }
+
     func selectProvider(_ newProvider: CleanupProvider) {
         syncCleanupFromDiskIfUnedited()
+        syncLanguageFromDiskIfUnedited()
         guard config.provider != newProvider else { return }
         config.applyProviderChange(newProvider)
         saveConfig(explicitlyChangedCleanup: true)
@@ -669,6 +692,7 @@ final class AppViewModel {
             return
         }
         syncCleanupFromDiskIfUnedited()
+        syncLanguageFromDiskIfUnedited()
         if config.isCleanupEnabled {
             guard config.provider != newProvider else { return }
             config.applyProviderChange(newProvider)
@@ -705,6 +729,7 @@ final class AppViewModel {
     @discardableResult
     func setCleanupEnabled(_ enabled: Bool) -> Bool {
         syncCleanupFromDiskIfUnedited()
+        syncLanguageFromDiskIfUnedited()
         if enabled && !config.isCleanupEnabled && displayActiveProvider == nil {
             return false
         }
