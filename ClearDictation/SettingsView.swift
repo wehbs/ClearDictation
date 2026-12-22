@@ -345,8 +345,7 @@ struct SettingsPage: View {
             localModels.refreshStatus()
             localCleanup.refreshStatus()
             if viewModel.config.transcriptionEngine == .appleSpeech {
-                let code = DictationLanguage.resolved(from: viewModel.config.language).rawValue
-                localModels.refreshAppleSpeechStatus(languageCode: code)
+                localModels.refreshAppleSpeechStatus(languageCode: viewModel.currentLanguage.rawValue)
             }
         }
         .onChange(of: viewModel.config.resolvedActiveProvider) { _, newProvider in
@@ -359,14 +358,12 @@ struct SettingsPage: View {
         }
         .onChange(of: viewModel.config.transcriptionEngine) { _, newEngine in
             if newEngine == .appleSpeech {
-                let code = DictationLanguage.resolved(from: viewModel.config.language).rawValue
-                localModels.refreshAppleSpeechStatus(languageCode: code)
+                localModels.refreshAppleSpeechStatus(languageCode: viewModel.currentLanguage.rawValue)
             }
         }
-        .onChange(of: viewModel.config.language) { _, newLanguage in
+        .onChange(of: viewModel.currentLanguage) { _, newLanguage in
             if viewModel.config.transcriptionEngine == .appleSpeech {
-                let code = DictationLanguage.resolved(from: newLanguage).rawValue
-                localModels.refreshAppleSpeechStatus(languageCode: code)
+                localModels.refreshAppleSpeechStatus(languageCode: newLanguage.rawValue)
             }
         }
         .onChange(of: viewModel.config) { _, _ in
@@ -756,11 +753,11 @@ struct SettingsPage: View {
     }
 
     private var appleSpeechRow: some View {
-        let selectedLanguage = DictationLanguage.resolved(from: viewModel.config.language)
+        let selectedLanguage = viewModel.currentLanguage
         let activeLanguageCode = selectedLanguage.rawValue
         let speechStatus = localModels.appleSpeechStatus(for: activeLanguageCode)
-        let voicePackTitle = selectedLanguage == .auto ? "Default" : selectedLanguage.displayName
-        let voicePackInline = selectedLanguage == .auto ? "default" : selectedLanguage.displayName
+        let voicePackTitle = selectedLanguage.displayName
+        let voicePackInline = selectedLanguage.displayName
 
         let info = VStack(alignment: .leading, spacing: 3) {
             switch speechStatus {

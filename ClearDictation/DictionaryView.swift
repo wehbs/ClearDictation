@@ -288,7 +288,7 @@ struct DictionaryView: View {
                         initialTerm: "",
                         initialRule: "",
                         transcriptionEngine: viewModel.config.transcriptionEngine,
-                        languageCode: viewModel.config.language,
+                        languageCode: viewModel.currentLanguage.rawValue,
                         onSave: { term, rule in
                             viewModel.upsertVocabularyTerm(
                                 in: effectiveSelection,
@@ -307,7 +307,7 @@ struct DictionaryView: View {
                         initialTerm: item.term,
                         initialRule: item.rule,
                         transcriptionEngine: viewModel.config.transcriptionEngine,
-                        languageCode: viewModel.config.language,
+                        languageCode: viewModel.currentLanguage.rawValue,
                         onSave: { term, rule in
                             viewModel.upsertVocabularyTerm(
                                 in: effectiveSelection,

@@ -1023,4 +1023,107 @@ struct DictationSettingsStoreTests {
         #expect(roundTripped.rememberedAutoLanguage == true)
         #expect(roundTripped.language == "en")
     }
+
+    @Test("Apple Speech hides Auto, preserves remembered Auto across engine and Clear Local transitions, and resolves legacy Auto to English")
+    func appleSpeechAutoLanguageGatingAndTransitions() throws {
+        #expect(TranscriptionEngine.cohereNano.supportsAutoLanguage == true)
+        #expect(TranscriptionEngine.appleSpeech.supportsAutoLanguage == false)
+
+        // 1. Cohere Nano + Auto -> Apple Speech hides Auto, resolves to EN, and remembers Auto.
+        var cfg = DictationConfig.default
+        cfg.transcriptionEngine = .cohereNano
+        cfg.provider = .applePrivateCloud
+        cfg.language = DictationLanguage.auto.rawValue
+        #expect(cfg.supportsAutoLanguage == true)
+        #expect(cfg.availableLanguages == [.auto, .english, .spanish])
+        #expect(cfg.resolvedLanguage == .auto)
+
+        cfg.applyTranscriptionEngineChange(.appleSpeech)
+        #expect(cfg.transcriptionEngine == .appleSpeech)
+        #expect(cfg.supportsAutoLanguage == false)
+        #expect(cfg.language == "en")
+        #expect(cfg.resolvedLanguage == .english)
+        #expect(cfg.rememberedAutoLanguage == true)
+        #expect(cfg.availableLanguages == [.english, .spanish])
+
+        // Returning to Cohere Nano restores Auto when no explicit language was selected in between.
+        cfg.applyTranscriptionEngineChange(.cohereNano)
+        #expect(cfg.supportsAutoLanguage == true)
+        #expect(cfg.language == "auto")
+        #expect(cfg.resolvedLanguage == .auto)
+        #expect(cfg.rememberedAutoLanguage == false)
+        #expect(cfg.availableLanguages == [.auto, .english, .spanish])
+
+        // 2. Crossing both Apple Speech and Clear Local preserves rememberedAutoLanguage until both gates clear.
+        cfg.applyTranscriptionEngineChange(.appleSpeech)
+        cfg.applyProviderChange(.localCleanup)
+        #expect(cfg.rememberedAutoLanguage == true)
+        #expect(cfg.availableLanguages == [.english, .spanish])
+
+        cfg.applyTranscriptionEngineChange(.cohereNano)
+        #expect(cfg.resolvedLanguage == .english)
+        #expect(cfg.rememberedAutoLanguage == true)
+        #expect(cfg.availableLanguages == [.english, .spanish])
+
+        cfg.applyProviderChange(.applePrivateCloud)
+        #expect(cfg.resolvedLanguage == .auto)
+        #expect(cfg.rememberedAutoLanguage == false)
+        #expect(cfg.availableLanguages == [.auto, .english, .spanish])
+
+        // Reverse order: Clear Local -> Apple Speech -> Apple Private Cloud (still gated) -> Cohere Nano (restores Auto).
+        cfg.applyProviderChange(.localCleanup)
+        cfg.applyTranscriptionEngineChange(.appleSpeech)
+        cfg.applyProviderChange(.applePrivateCloud)
+        #expect(cfg.resolvedLanguage == .english)
+        #expect(cfg.rememberedAutoLanguage == true)
+        #expect(cfg.availableLanguages == [.english, .spanish])
+
+        cfg.applyTranscriptionEngineChange(.cohereNano)
+        #expect(cfg.resolvedLanguage == .auto)
+        #expect(cfg.rememberedAutoLanguage == false)
+
+        // 3. Explicit language selection while on Apple Speech clears rememberedAutoLanguage.
+        cfg.applyTranscriptionEngineChange(.appleSpeech)
+        #expect(cfg.rememberedAutoLanguage == true)
+        cfg.applyLanguageSelection(.english)
+        #expect(cfg.rememberedAutoLanguage == false)
+        cfg.applyTranscriptionEngineChange(.cohereNano)
+        #expect(cfg.resolvedLanguage == .english)
+
+        // Explicit Spanish is preserved when switching to Apple Speech, and Cleanup Off keeps Auto hidden on Apple Speech.
+        cfg.applyLanguageSelection(.spanish)
+        cfg.applyTranscriptionEngineChange(.appleSpeech)
+        #expect(cfg.resolvedLanguage == .spanish)
+        #expect(cfg.availableLanguages == [.english, .spanish])
+        cfg.setCleanupEnabled(false)
+        #expect(cfg.provider == .off)
+        #expect(cfg.resolvedLanguage == .spanish)
+        #expect(cfg.availableLanguages == [.english, .spanish])
+
+        // Attempting to select Auto on Apple Speech clamps to English.
+        cfg.applyLanguageSelection(.auto)
+        #expect(cfg.language == "en")
+        #expect(cfg.resolvedLanguage == .english)
+        #expect(cfg.rememberedAutoLanguage == false)
+
+        // 4. Legacy saved JSON with appleSpeech + language="auto" resolves cleanly to English.
+        let legacyAppleAuto = Data(#"{"transcriptionEngine":"appleSpeech","provider":"applePrivateCloud","language":"auto"}"#.utf8)
+        let decodedLegacy = try JSONDecoder().decode(DictationConfig.self, from: legacyAppleAuto)
+        #expect(decodedLegacy.supportsAutoLanguage == false)
+        #expect(decodedLegacy.resolvedLanguage == .english)
+        #expect(decodedLegacy.availableLanguages == [.english, .spanish])
+
+        // 5. Migrating a < 8 GB removed-direct-audio config with Auto onto Apple Speech resolves to English and remembers Auto.
+        let suite = "wehbellc.ClearDictation.tests.appleAutoMigration.\(UUID().uuidString)"
+        defer { cleanupSuite(suite) }
+        let lowRAMStore = DictationSettingsStore(suiteName: suite, isCohereNanoEligible: false)
+        let legacyOpenAIAuto = Data(#"{"provider":"openAIAudio","language":"auto"}"#.utf8)
+        UserDefaults(suiteName: suite)?.set(legacyOpenAIAuto, forKey: "clearDictation.config.v1")
+        let migrated = lowRAMStore.loadConfig()
+        #expect(migrated.transcriptionEngine == .appleSpeech)
+        #expect(migrated.language == "en")
+        #expect(migrated.resolvedLanguage == .english)
+        #expect(migrated.rememberedAutoLanguage == true)
+        #expect(migrated.availableLanguages == [.english, .spanish])
+    }
 }

@@ -106,6 +106,13 @@ public enum TranscriptionEngine: String, Codable, CaseIterable, Sendable, Identi
         }
     }
 
+    /// True when this speech engine natively supports automatic multi-language (`Auto`) mode.
+    /// Apple Speech (`SpeechTranscriber`) binds to a single locale per session and does not support
+    /// automatic language detection or Spanglish code-switching.
+    public var supportsAutoLanguage: Bool {
+        self == .cohereNano
+    }
+
     public init(from decoder: Decoder) throws {
         let container = try decoder.singleValueContainer()
         let raw = (try? container.decode(String.self)) ?? ""
@@ -317,8 +324,9 @@ public struct DictationConfig: Codable, Equatable, Sendable {
         }
     }
     public var language: String
-    /// Remembers that the user had selected `Auto` before entering an English-only provider
-    /// (Clear Local) so leaving that provider restores `Auto` unless they explicitly chose a language.
+    /// Remembers that the user had selected `Auto` before entering a speech engine or cleanup
+    /// provider that doesn't support `Auto` (Apple Speech or Clear Local), so leaving both
+    /// restores `Auto` unless they explicitly chose a language.
     public var rememberedAutoLanguage: Bool
     public var vocabulary: [String: String]
     public var customDictionaries: [CustomDictionary]
@@ -384,18 +392,25 @@ public struct DictationConfig: Codable, Equatable, Sendable {
         provider != .off
     }
 
-    /// Language visibly active for UI controls. While Clear Local is active, `Auto` resolves to `English`.
+    /// True when both the active speech engine and cleanup provider support `Auto` mode.
+    public var supportsAutoLanguage: Bool {
+        transcriptionEngine.supportsAutoLanguage && provider.supportsAutoLanguage
+    }
+
+    /// Language visibly active for UI controls and transcription. While Apple Speech or Clear Local
+    /// is active, `Auto` resolves to `English`.
     public var resolvedLanguage: DictationLanguage {
         let raw = DictationLanguage.resolved(from: language)
-        if raw == .auto && !provider.supportsAutoLanguage {
+        if raw == .auto && !supportsAutoLanguage {
             return .english
         }
         return raw
     }
 
-    /// Language choices exposed in the keyboard, Home, and Settings for the active provider.
+    /// Language choices exposed in the keyboard, Home, and Settings for the active speech engine
+    /// and cleanup provider.
     public var availableLanguages: [DictationLanguage] {
-        provider.supportsAutoLanguage ? DictationLanguage.allCases : [.english, .spanish]
+        supportsAutoLanguage ? DictationLanguage.allCases : [.english, .spanish]
     }
 
     /// Effective cleanup state combining the provider toggle with language support.
@@ -447,19 +462,31 @@ public struct DictationConfig: Codable, Equatable, Sendable {
     }
 
     public mutating func applyLanguageSelection(_ newLanguage: DictationLanguage) {
-        let effective = (!provider.supportsAutoLanguage && newLanguage == .auto) ? .english : newLanguage
+        let effective = (!supportsAutoLanguage && newLanguage == .auto) ? .english : newLanguage
         language = effective.rawValue
         rememberedAutoLanguage = false
     }
 
+    public mutating func applyTranscriptionEngineChange(_ newEngine: TranscriptionEngine) {
+        let wasAutoSupported = supportsAutoLanguage
+        transcriptionEngine = newEngine
+        reconcileLanguageForAutoSupportChange(
+            wasAutoSupported: wasAutoSupported,
+            isAutoSupported: supportsAutoLanguage
+        )
+    }
+
     public mutating func applyProviderChange(_ newProvider: CleanupProvider) {
-        let previousProvider = provider
+        let wasAutoSupported = supportsAutoLanguage
         provider = newProvider
-        reconcileLanguageForProviderChange(from: previousProvider, to: newProvider)
+        reconcileLanguageForAutoSupportChange(
+            wasAutoSupported: wasAutoSupported,
+            isAutoSupported: supportsAutoLanguage
+        )
     }
 
     public mutating func setCleanupEnabled(_ enabled: Bool) {
-        let previousProvider = provider
+        let wasAutoSupported = supportsAutoLanguage
         if enabled {
             if provider == .off {
                 provider = resolvedActiveProvider
@@ -467,31 +494,37 @@ public struct DictationConfig: Codable, Equatable, Sendable {
         } else if provider != .off {
             provider = .off
         }
-        reconcileLanguageForProviderChange(from: previousProvider, to: provider)
+        reconcileLanguageForAutoSupportChange(
+            wasAutoSupported: wasAutoSupported,
+            isAutoSupported: supportsAutoLanguage
+        )
     }
 
     public mutating func switchToEnglishAndEnableStyle(_ targetStyle: DictationStyle) {
-        let previousProvider = provider
+        let wasAutoSupported = supportsAutoLanguage
         language = DictationLanguage.english.rawValue
         rememberedAutoLanguage = false
         if provider == .off {
             provider = resolvedActiveProvider
         }
         style = targetStyle
-        reconcileLanguageForProviderChange(from: previousProvider, to: provider)
+        reconcileLanguageForAutoSupportChange(
+            wasAutoSupported: wasAutoSupported,
+            isAutoSupported: supportsAutoLanguage
+        )
     }
 
-    private mutating func reconcileLanguageForProviderChange(
-        from previousProvider: CleanupProvider,
-        to newProvider: CleanupProvider
+    private mutating func reconcileLanguageForAutoSupportChange(
+        wasAutoSupported: Bool,
+        isAutoSupported: Bool
     ) {
         let rawLang = DictationLanguage.resolved(from: language)
-        if !newProvider.supportsAutoLanguage {
+        if !isAutoSupported {
             if rawLang == .auto {
                 language = DictationLanguage.english.rawValue
                 rememberedAutoLanguage = true
             }
-        } else if !previousProvider.supportsAutoLanguage && rememberedAutoLanguage {
+        } else if !wasAutoSupported && rememberedAutoLanguage {
             if rawLang == .english {
                 language = DictationLanguage.auto.rawValue
             }
@@ -963,7 +996,7 @@ public struct DictationHistoryExport: Codable, Equatable, Sendable {
                 provider: config.provider.rawValue,
                 transcriptionEngine: config.transcriptionEngine.shortName,
                 style: config.style.displayName,
-                language: config.language,
+                language: config.resolvedLanguage.rawValue,
                 numbersAsDigits: config.numbersAsDigits,
                 useBulletPoints: config.useBulletPoints,
                 customInstructions: config.effectiveCustomInstructions,

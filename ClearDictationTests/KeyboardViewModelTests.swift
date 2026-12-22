@@ -975,6 +975,7 @@ struct KeyboardViewModelTests {
         defer { UserDefaults.standard.removePersistentDomain(forName: suite) }
 
         var cfg = store.loadConfig()
+        cfg.transcriptionEngine = .cohereNano
         cfg.provider = .applePrivateCloud
         cfg.language = "en"
         cfg.autoStartOnOpen = true
@@ -1156,6 +1157,37 @@ struct KeyboardViewModelTests {
         } else {
             Issue.record("Expected missing Cohere Nano warning on dictation attempt, got \(missingCohereVM.state)")
         }
+    }
+
+    @Test("Apple Speech hides Auto in KeyboardViewModel and clamps legacy Auto to English")
+    func appleSpeechHidesAutoInKeyboardViewModel() {
+        let (store, suite) = makeIsolatedStore()
+        defer { UserDefaults.standard.removePersistentDomain(forName: suite) }
+
+        var legacyApple = DictationConfig.default
+        legacyApple.transcriptionEngine = .appleSpeech
+        legacyApple.provider = .applePrivateCloud
+        legacyApple.language = "auto"
+        store.saveConfig(legacyApple)
+
+        let kb = KeyboardViewModel(
+            settingsStore: store,
+            webCapture: MockAudioCapture(),
+            localTranscriber: { _, _ in "" }
+        )
+        kb.bind(proxyProvider: { nil }, advanceInputMode: {}, handleInputModeList: { _, _ in }, openURL: { _ in })
+        kb.handleAppear(hostView: UIView(), hasFullAccess: true, needsInputModeSwitchKey: false)
+
+        #expect(kb.availableLanguages == [.english, .spanish])
+        #expect(kb.activeLanguage == .english)
+
+        kb.selectLanguage(.spanish)
+        #expect(kb.activeLanguage == .spanish)
+        #expect(kb.availableLanguages == [.english, .spanish])
+
+        kb.selectLanguage(.auto)
+        #expect(kb.activeLanguage == .english)
+        #expect(store.loadConfig().language == "en")
     }
 
     @Test("Cursor context captures surrounding text for normal fields and skips password/OTP/card fields")
@@ -3585,10 +3617,16 @@ struct AppViewModelCompatibilityTests {
         #expect(vm.effectiveCleanupState == .bypassedForLanguage(.localCleanup, .spanish))
         #expect(vm.config.needsLocalCleanupModel == false)
 
-        // Same UI rules hold for Apple Speech + Clear Local.
+        // Same UI rules hold for Apple Speech + Clear Local (and turning cleanup off on Apple Speech keeps Auto hidden).
         vm.selectTranscriptionEngine(.appleSpeech)
         #expect(vm.availableLanguages == [.english, .spanish])
         #expect(vm.effectiveCleanupState == .bypassedForLanguage(.localCleanup, .spanish))
+        vm.setCleanupEnabled(false)
+        #expect(vm.availableLanguages == [.english, .spanish])
+        vm.setCleanupEnabled(true)
+
+        // Return to Cohere Nano to verify Clear Local's 3-language transitions on a multilingual speech engine.
+        vm.selectTranscriptionEngine(.cohereNano)
 
         // 4. Switch to English from Speech only resumes Clear Local cleanup with saved style.
         vm.switchToEnglishAndResumeCleanup()
@@ -3596,7 +3634,7 @@ struct AppViewModelCompatibilityTests {
         #expect(vm.config.style == .polishedEmail)
         #expect(vm.effectiveCleanupState == .active(.localCleanup))
 
-        // 5. Clear Local + Spanish -> Off restores 3 languages and flags English switch before applying a style.
+        // 5. Clear Local + Spanish -> Off restores 3 languages on Cohere Nano and flags English switch before applying a style.
         vm.selectLanguage(.spanish)
         vm.setCleanupEnabled(false)
         #expect(vm.config.provider == .off)
@@ -3628,6 +3666,76 @@ struct AppViewModelCompatibilityTests {
         vm.saveConfig()
         #expect(vm.config.rememberedAutoLanguage == false)
         #expect(store.loadConfig().rememberedAutoLanguage == false)
+    }
+
+    @Test("Apple Speech hides Auto in AppViewModel and restores remembered Auto on Cohere Nano")
+    func appleSpeechHidesAutoInAppViewModel() {
+        let suiteName = "cleardictation.test.applespeech.auto.\(UUID().uuidString)"
+        let store = DictationSettingsStore(suiteName: suiteName)
+        defer { UserDefaults(suiteName: suiteName)?.removePersistentDomain(forName: suiteName) }
+
+        // 1. AppViewModel hides Auto when switching Cohere Nano (Auto) -> Apple Speech and restores Auto when switching back.
+        var cohereAuto = DictationConfig.default
+        cohereAuto.transcriptionEngine = .cohereNano
+        cohereAuto.provider = .applePrivateCloud
+        cohereAuto.language = "auto"
+        cohereAuto.hapticsEnabled = false
+        store.saveConfig(cohereAuto)
+
+        let appVM = AppViewModel(
+            settingsStore: store,
+            micPermission: .granted,
+            isKeyboardEnabled: true,
+            pccAvailability: .available(approachingLimit: false),
+            localCleanupInstalledChecker: { true }
+        )
+        #expect(appVM.currentLanguage == .auto)
+        #expect(appVM.availableLanguages == [.auto, .english, .spanish])
+
+        appVM.selectTranscriptionEngine(.appleSpeech)
+        #expect(appVM.currentLanguage == .english)
+        #expect(appVM.availableLanguages == [.english, .spanish])
+        #expect(appVM.config.rememberedAutoLanguage == true)
+        #expect(store.loadConfig().language == "en")
+        #expect(store.loadConfig().rememberedAutoLanguage == true)
+
+        appVM.selectTranscriptionEngine(.cohereNano)
+        #expect(appVM.currentLanguage == .auto)
+        #expect(appVM.availableLanguages == [.auto, .english, .spanish])
+        #expect(appVM.config.rememberedAutoLanguage == false)
+
+        // 2. Explicit keyboard language selection while on Apple Speech prevents AppViewModel from restoring Auto on switch back.
+        appVM.selectTranscriptionEngine(.appleSpeech)
+        #expect(appVM.config.rememberedAutoLanguage == true)
+
+        var keyboardChoseEnglish = store.loadConfig()
+        keyboardChoseEnglish.applyLanguageSelection(.english)
+        store.saveConfig(keyboardChoseEnglish)
+
+        appVM.selectTranscriptionEngine(.cohereNano)
+        #expect(appVM.currentLanguage == .english)
+        #expect(appVM.config.rememberedAutoLanguage == false)
+        #expect(store.loadConfig().language == "en")
+
+        // 3. If keyboard switched to Auto on disk while app was on English, switching app to Apple Speech never persists Auto.
+        var keyboardChoseAuto = store.loadConfig()
+        keyboardChoseAuto.applyLanguageSelection(.auto)
+        store.saveConfig(keyboardChoseAuto)
+
+        appVM.selectTranscriptionEngine(.appleSpeech)
+        #expect(appVM.currentLanguage == .english)
+        #expect(appVM.config.rememberedAutoLanguage == true)
+        #expect(store.loadConfig().language == "en")
+        #expect(store.loadConfig().rememberedAutoLanguage == true)
+
+        // 4. Onboarding "Start Without Downloads" switching to Apple Speech from Auto reconciles language cleanly.
+        appVM.selectTranscriptionEngine(.cohereNano)
+        #expect(appVM.currentLanguage == .auto)
+        appVM.startWithoutDownloadsUsingAppleCloud(switchSpeechToApple: true)
+        #expect(appVM.config.transcriptionEngine == .appleSpeech)
+        #expect(appVM.currentLanguage == .english)
+        #expect(appVM.availableLanguages == [.english, .spanish])
+        #expect(appVM.config.rememberedAutoLanguage == true)
     }
 
     @Test("AppViewModel reflects live iOS Full Access toggles on launch and refreshLiveState without prior keyboard open")

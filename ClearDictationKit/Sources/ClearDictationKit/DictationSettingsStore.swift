@@ -78,7 +78,7 @@ public final class DictationSettingsStore: @unchecked Sendable {
                         || rawLastActive == "geminiAudio"
 
                     if fromRemovedDirectAudio && !hardwareProfile.isSpeechEngineSupported(decoded.transcriptionEngine) {
-                        decoded.transcriptionEngine = defaultConfig.transcriptionEngine
+                        decoded.applyTranscriptionEngineChange(defaultConfig.transcriptionEngine)
                     }
                     if rawProvider == "geminiAudio" && !hardwareProfile.isCleanupProviderSupported(decoded.provider) {
                         decoded.applyProviderChange(migratedGeminiProvider(for: decoded.resolvedLanguage))
