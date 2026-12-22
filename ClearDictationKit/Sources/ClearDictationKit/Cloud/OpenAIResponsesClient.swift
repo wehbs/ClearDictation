@@ -182,7 +182,9 @@ public enum OpenAIResponsesClient {
         return sections.joined(separator: "\n\n")
     }
 
-    /// Builds the request for ChatGPT Standard or OpenAI Fast (`gpt-6.2-sol`, Fast tier).
+    /// Builds the request for ChatGPT Standard or OpenAI Fast (`gpt-6.2-sol`, Fast tier), keeping
+    /// the developer prompt static for 30m explicit prompt caching while appending per-occurrence
+    /// `<vocabulary_candidates>` (including cursor proper-noun fallback) after `</transcript>`.
     static func buildTextCleanupBody(
         transcript: String,
         config: DictationConfig,
@@ -190,9 +192,19 @@ public enum OpenAIResponsesClient {
         stream: Bool = true
     ) throws -> Data {
         let developerPrompt = buildDeveloperPrompt(config: config)
-        let userPrompt = ClearDictationConstants.formatUserPrompt(
+        let candidates = LocalCleanupSpanRetriever.retrieveCandidatesWithCursorContext(
+            vocabulary: config.effectiveVocabulary,
             transcript: transcript,
             cursorContext: cursorContext
+        )
+        let candidatesBlock = ClearDictationConstants.formatOccurrenceIndexedCandidates(
+            candidates,
+            in: transcript
+        )
+        let userPrompt = ClearDictationConstants.formatUserPrompt(
+            transcript: transcript,
+            cursorContext: cursorContext,
+            vocabularyCandidatesBlock: candidatesBlock
         )
         if config.provider == .chatGPT {
             return try JSONSerialization.data(withJSONObject: [

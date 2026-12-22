@@ -742,6 +742,163 @@ public enum LocalCleanupSpanRetriever {
         }
     }
 
+    private static let cursorProperNounStopwords: Set<String> = [
+        "I", "We", "You", "He", "She", "They", "It", "The", "This", "That", "These", "Those",
+        "Please", "Check", "Thanks", "Thank", "Hello", "Hey", "Hi", "Let's", "Just", "Also",
+        "After", "Before", "Because", "When", "Where", "What", "Which", "While", "Monday",
+        "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday", "January",
+        "February", "March", "April", "May", "June", "July", "August", "September", "October",
+        "November", "December", "Ya", "Hola", "Oye", "Pero", "Para", "Con", "Por", "Dr", "Mr", "Ms", "Mrs",
+    ]
+
+    private static let cursorProperNounRegex = try! NSRegularExpression(
+        pattern: #"\b[A-Z][A-Za-z0-9'\-]{2,}\b"#
+    )
+    private static let cursorTranscriptWordRegex = try! NSRegularExpression(
+        pattern: #"[A-Za-z][A-Za-z'\-]*"#
+    )
+
+    private static func extractCursorTerms(from cursorContext: CursorContext?) -> [String: String] {
+        guard let cursorContext else { return [:] }
+        var terms: [String: String] = [:]
+        let clue = "name/term already written in surrounding text — inherit exact spelling"
+        for source in [cursorContext.beforeCursor, cursorContext.afterCursor] where !source.isEmpty {
+            let ns = source as NSString
+            let matches = cursorProperNounRegex.matches(
+                in: source,
+                range: NSRange(location: 0, length: ns.length)
+            )
+            for (idx, match) in matches.enumerated() {
+                let raw = ns.substring(with: match.range)
+                let clean = raw.trimmingCharacters(in: CharacterSet(charactersIn: "'-"))
+                guard clean.count >= 3, !cursorProperNounStopwords.contains(clean) else { continue }
+                let isCamel = clean.dropFirst().contains(where: \.isUppercase)
+                if isCamel || idx > 0 || clean.count >= 4 {
+                    terms[clean] = clue
+                }
+            }
+        }
+        return terms
+    }
+
+    private static func foldCursorPhonetic(_ text: String) -> String {
+        var folded = String(text.lowercased().filter { $0.isASCII && $0.isLetter })
+        let replacements: [(String, String)] = [
+            ("ph", "f"), ("bh", "v"), ("mh", "v"), ("gh", ""),
+            ("kh", "k"), ("sh", "s"), ("ch", "k"), ("ck", "k"),
+            ("x", "h"), ("j", "h"), ("z", "s"), ("q", "k"), ("c", "k"), ("y", "i"),
+        ]
+        for (src, dst) in replacements {
+            folded = folded.replacingOccurrences(of: src, with: dst)
+        }
+        var collapsed = ""
+        collapsed.reserveCapacity(folded.count)
+        var last: Character?
+        for ch in folded where ch != last {
+            collapsed.append(ch)
+            last = ch
+        }
+        return collapsed
+    }
+
+    /// Retrieves dictionary phonetic candidates AND extracts likely proper nouns / CamelCase terms
+    /// from `cursorContext`, adding a lightweight cross-language phonetic fallback (e.g. Spanish J/X,
+    /// Irish bh/mh, split CamelCase compounds) for cursor terms that English Metaphone misses.
+    public static func retrieveCandidatesWithCursorContext(
+        vocabulary: [String: String],
+        transcript: String,
+        cursorContext: CursorContext?,
+        maxTotal: Int = 12
+    ) -> [Candidate] {
+        let cursorTerms = extractCursorTerms(from: cursorContext)
+        guard !vocabulary.isEmpty || !cursorTerms.isEmpty else { return [] }
+
+        var mergedVocab = vocabulary
+        for (term, clue) in cursorTerms where mergedVocab[term] == nil {
+            mergedVocab[term] = clue
+        }
+
+        var results = retrieveCandidates(
+            vocabulary: mergedVocab,
+            transcript: transcript,
+            maxTotal: maxTotal
+        )
+        guard !cursorTerms.isEmpty, results.count < maxTotal else { return results }
+
+        let existingTermsLower = Set(results.map { $0.term.lowercased() })
+        let nsTr = transcript as NSString
+        let wordMatches = cursorTranscriptWordRegex.matches(
+            in: transcript,
+            range: NSRange(location: 0, length: nsTr.length)
+        )
+        struct TrSpan {
+            let text: String
+            let start: Int
+            let end: Int
+        }
+        var spans: [TrSpan] = wordMatches.map { m in
+            TrSpan(text: nsTr.substring(with: m.range), start: m.range.location, end: m.range.location + m.range.length)
+        }
+        if wordMatches.count >= 2 {
+            for i in 0..<(wordMatches.count - 1) {
+                let a = wordMatches[i]
+                let b = wordMatches[i + 1]
+                let gap = nsTr.substring(with: NSRange(location: a.range.location + a.range.length, length: b.range.location - (a.range.location + a.range.length)))
+                if gap.trimmingCharacters(in: .whitespaces).isEmpty {
+                    let combined = "\(nsTr.substring(with: a.range)) \(nsTr.substring(with: b.range))"
+                    spans.append(TrSpan(text: combined, start: a.range.location, end: b.range.location + b.range.length))
+                }
+            }
+        }
+
+        let sortedCursorTerms = cursorTerms.keys.sorted()
+        for term in sortedCursorTerms {
+            guard results.count < maxTotal else { break }
+            guard !existingTermsLower.contains(term.lowercased()) else { continue }
+            let tl = String(term.lowercased().filter { $0.isASCII && $0.isLetter })
+            guard tl.count >= 3 else { continue }
+            let tp = foldCursorPhonetic(term)
+            let maxLenDiff = max(3, tl.count / 2)
+
+            var bestSpan: TrSpan?
+            var bestScore = 99.0
+            for sp in spans {
+                let sl = String(sp.text.lowercased().filter { $0.isASCII && $0.isLetter })
+                guard sl.count >= 3, abs(sl.count - tl.count) <= maxLenDiff else { continue }
+                let maxRawLen = max(sl.count, tl.count)
+                let rawMaxDist = Int(ceil(0.38 * Double(maxRawLen)))
+                let dRaw = Double(LocalCleanupPromptBuilder.levenshtein(sl, tl, maxDistance: rawMaxDist + 1)) / Double(maxRawLen)
+
+                let spP = foldCursorPhonetic(sp.text)
+                let maxPhLen = max(1, max(spP.count, tp.count))
+                let phMaxDist = Int(ceil(0.38 * Double(maxPhLen)))
+                let dPh = Double(LocalCleanupPromptBuilder.levenshtein(spP, tp, maxDistance: phMaxDist + 1)) / Double(maxPhLen)
+
+                let score = min(dRaw, dPh)
+                if score <= 0.38 && score < bestScore {
+                    bestScore = score
+                    bestSpan = sp
+                }
+            }
+
+            if let bestSpan, let clue = mergedVocab[term] ?? cursorTerms[term] {
+                results.append(
+                    Candidate(
+                        id: results.count + 1,
+                        span: bestSpan.text,
+                        spanStart: bestSpan.start,
+                        spanEnd: bestSpan.end,
+                        term: term,
+                        clue: clue,
+                        score: 100 - Int(bestScore * 100),
+                        reason: "cursor_phonetic_fallback"
+                    )
+                )
+            }
+        }
+        return results
+    }
+
     /// Formats Contract A (`span_direct`) grounded dictionary block (`"spoken" => Target | clue`).
     public static func formatGroundedDictDirect(_ candidates: [Candidate]) -> String {
         var lines: [String] = []

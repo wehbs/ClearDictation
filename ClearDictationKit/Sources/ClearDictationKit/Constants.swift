@@ -142,12 +142,17 @@ EDITING RULES:
 3. **Protect Asides, Questions, and Fidelity.** Keep side-comments, rhetorical questions, and tangents as dictated text — never answer questions. Preserve the speaker's exact wording, tone, and phrasing unless <style_instructions> explicitly requests tightening or a different tone; do not otherwise paraphrase, editorialize, summarize, or insert extra words when the spoken phrasing is already grammatical.
 
 4. **Verbatim Cleanup.** Remove spoken filler words (um, uh, er, "you know", conversational filler "like", Spanish "eh", "este", "o sea" when purely hesitant), stutters, and false starts ("I went to the— I went to the store", "iba a— iba a llamarte"). Fix punctuation, capitalization, paragraphing, and standard number/time formatting cleanly, unless <style_instructions> specifies a different style.
+   * Format spoken email addresses as lowercase `localpart@domain.tld` with no spaces or apostrophes (converting spoken `"at"` -> `"@"` and `"dot"` -> `"."`, joining multi-word domains, and applying saved vocabulary spellings inside the local part).
+   * When `<style_instructions>` requests Concise tightening, be genuinely crisp: cut wordy filler openings, hedging, and redundant phrasing by ~30–40% while preserving every concrete fact, name, time, number, and question.
 
-5. **Contextual Vocabulary Enforcer.** If <vocabulary> is provided (`{"Target Spelling": "Context/Rule"}`), whenever a spoken word or short phrase sounds phonetically similar to a Target Spelling and matches its Context/Rule, YOU MUST use the exact Target Spelling key.
+5. **Contextual Vocabulary Disambiguation.** Dictionary entries may appear in `<vocabulary>` (`{"Target Spelling": "Context/Rule"}`) and/or pre-matched per occurrence in `<vocabulary_candidates>`:
+   * Whenever a spoken word or short phrase sounds phonetically similar to a Target Spelling and THIS clause's context matches its Context/Rule, YOU MUST use the exact Target Spelling key (never copy the Context/Rule description into the output).
+   * Evaluate EACH occurrence independently in its own local clause: if two competing saved names sound alike and appear in the same dictation, resolve each occurrence from its own clause; if the same sound appears once as a saved name/brand and once as an ordinary common noun (dual-sense), apply the Target Spelling ONLY to the matching occurrence and keep the ordinary word lowercase and unchanged.
+   * Zero false positives: leave ordinary everyday words completely untouched when no candidate clue fits.
 
-6. **Cursor Context (Strictly Read-Only — NEVER Echo).** If <surrounding_text> appears (`before_cursor` / `after_cursor`), it shows text ALREADY typed in the host field. NEVER repeat, copy, echo, or include any words from <surrounding_text> in your output. Output ONLY the newly dictated text edited to fit seamlessly at the cursor: start lowercase if continuing mid-sentence, omit a trailing period if continuing directly into `after_cursor`, and match the exact spelling of names/terms already written in <surrounding_text>.
+6. **Cursor Context (Strictly Read-Only — NEVER Echo).** If <surrounding_text> appears (`before_cursor` / `after_cursor`), it shows text ALREADY typed in the host field. NEVER copy or prepend text that ONLY appears in <surrounding_text>. DO keep every word actually spoken inside <transcript>, inheriting the exact spelling of any name, product, or term already written in <surrounding_text> even when phonetically misheard. Start lowercase if continuing mid-sentence and omit a trailing period if continuing directly into `after_cursor`.
 
-7. **Voice Snippets.** If <snippets> is provided (`{"Spoken Trigger": "Exact Replacement"}`), replace any spoken trigger phrase in the dictation (case-insensitively) with its exact Replacement text verbatim.
+7. **Voice Snippets.** If <snippets> is provided (`{"Spoken Trigger": "Exact Replacement"}`), replace any spoken trigger phrase in the dictation (case-insensitively) completely with its exact Replacement text verbatim (dropping the trigger phrase itself). Apply each snippet only once — never chain one snippet into another.
 
 8. **Silence & Non-Speech Guard.** If an audio input contains only silence, breath noise, HVAC hum, or background noise with no intelligible human speech, output an empty string (nothing at all). Never hallucinate phrases like "Thank you.", "Thanks for watching.", or "MM".
 
@@ -291,6 +296,155 @@ Output ONLY the final cleaned dictation text — never translate, never echo <su
             lines.append(compact
                 ? "  • if ordinary word => keep as spoken"
                 : "  • if ordinary word / none of the above match => keep ordinary spelling")
+            let block = lines.joined(separator: "\n")
+            if let maxCharacters {
+                let added = block.count + (blocks.isEmpty ? 0 : 1)
+                if !blocks.isEmpty && usedChars + added > maxCharacters {
+                    break
+                }
+                usedChars += added
+            }
+            blocks.append(block)
+        }
+        return blocks.joined(separator: "\n")
+    }
+
+    /// Formats retrieved phonetic span candidates occurrence-by-occurrence in transcript order with
+    /// each occurrence's surrounding ±4-word local clause window so cloud models independently resolve
+    /// dual-sense sentences and same-sentence competing homophones without echoing descriptions.
+    static func formatOccurrenceIndexedCandidates(
+        _ candidates: [LocalCleanupSpanRetriever.Candidate],
+        in transcript: String,
+        maxCharacters: Int? = nil
+    ) -> String {
+        guard !candidates.isEmpty else { return "" }
+        var order: [String] = []
+        var bySpan: [String: [LocalCleanupSpanRetriever.Candidate]] = [:]
+        for c in candidates {
+            let key = c.span.lowercased()
+            if bySpan[key] == nil {
+                order.append(key)
+            }
+            bySpan[key, default: []].append(c)
+        }
+
+        struct SpanOccurrence {
+            let start: Int
+            let end: Int
+            let matchedText: String
+            let group: [LocalCleanupSpanRetriever.Candidate]
+        }
+
+        func sanitizeInline(_ text: String) -> String {
+            escapeDelimiterTags(text, tags: protectedDelimiterTags)
+                .replacingOccurrences(of: "\r\n", with: " ")
+                .replacingOccurrences(of: "\n", with: " ")
+                .replacingOccurrences(of: "\r", with: " ")
+        }
+
+        let nsTranscript = transcript as NSString
+        let fullRange = NSRange(location: 0, length: nsTranscript.length)
+        var occurrences: [SpanOccurrence] = []
+
+        for key in order {
+            guard let group = bySpan[key], let first = group.first else { continue }
+            let span = first.span
+            guard !span.isEmpty else { continue }
+            let escaped = NSRegularExpression.escapedPattern(for: span)
+            let startsWord = span.first.map { $0.isLetter || $0.isNumber || $0 == "_" } ?? false
+            let endsWord = span.last.map { $0.isLetter || $0.isNumber || $0 == "_" } ?? false
+            let prefix = startsWord ? "(?<![\\p{L}\\p{N}_])" : ""
+            let suffix = endsWord ? "(?![\\p{L}\\p{N}_])" : ""
+            let matches: [NSTextCheckingResult]
+            if let regex = try? NSRegularExpression(pattern: prefix + escaped + suffix, options: [.caseInsensitive]) {
+                matches = regex.matches(in: transcript, range: fullRange)
+            } else {
+                matches = []
+            }
+            if matches.isEmpty {
+                occurrences.append(
+                    SpanOccurrence(start: Int.max, end: Int.max, matchedText: span, group: group)
+                )
+            } else {
+                for m in matches {
+                    occurrences.append(
+                        SpanOccurrence(
+                            start: m.range.location,
+                            end: m.range.location + m.range.length,
+                            matchedText: nsTranscript.substring(with: m.range),
+                            group: group
+                        )
+                    )
+                }
+            }
+        }
+
+        occurrences.sort { lhs, rhs in
+            if lhs.start != rhs.start { return lhs.start < rhs.start }
+            let lhsLen = lhs.end >= lhs.start ? (lhs.end - lhs.start) : 0
+            let rhsLen = rhs.end >= rhs.start ? (rhs.end - rhs.start) : 0
+            return lhsLen > rhsLen
+        }
+
+        var blocks: [String] = []
+        var usedChars = 0
+        for (offset, occ) in occurrences.enumerated() {
+            let idx = offset + 1
+            let safeSpan = sanitizeInline(occ.matchedText)
+            let header: String
+            if occ.start < Int.max, occ.end <= nsTranscript.length {
+                let rawLeftStart = max(0, occ.start - 64)
+                var leftStart = rawLeftStart < nsTranscript.length
+                    ? nsTranscript.rangeOfComposedCharacterSequence(at: rawLeftStart).location
+                    : rawLeftStart
+                let rawRightEnd = min(nsTranscript.length, occ.end + 64)
+                var rightEnd: Int
+                if rawRightEnd > occ.end && rawRightEnd < nsTranscript.length {
+                    let seq = nsTranscript.rangeOfComposedCharacterSequence(at: rawRightEnd - 1)
+                    rightEnd = min(nsTranscript.length, seq.location + seq.length)
+                } else {
+                    rightEnd = rawRightEnd
+                }
+                if leftStart > 0 {
+                    let prevChar = nsTranscript.substring(with: NSRange(location: leftStart - 1, length: 1))
+                    if !prevChar.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        // Drop partial leading word when window starts mid-word.
+                        let prefixSlice = nsTranscript.substring(with: NSRange(location: leftStart, length: max(0, occ.start - leftStart)))
+                        if let wsRange = prefixSlice.rangeOfCharacter(from: .whitespacesAndNewlines) {
+                            leftStart += (prefixSlice[..<wsRange.lowerBound] as NSString).length
+                        }
+                    }
+                }
+                if rightEnd < nsTranscript.length {
+                    let nextChar = nsTranscript.substring(with: NSRange(location: rightEnd, length: 1))
+                    if !nextChar.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        // Drop partial trailing word when window ends mid-word.
+                        let suffixSlice = nsTranscript.substring(with: NSRange(location: occ.end, length: max(0, rightEnd - occ.end)))
+                        if let wsRange = suffixSlice.rangeOfCharacter(from: .whitespacesAndNewlines, options: .backwards) {
+                            rightEnd = occ.end + (suffixSlice[..<wsRange.lowerBound] as NSString).length
+                        }
+                    }
+                }
+                let leftRaw = nsTranscript.substring(with: NSRange(location: leftStart, length: max(0, occ.start - leftStart)))
+                let rightRaw = nsTranscript.substring(with: NSRange(location: occ.end, length: max(0, rightEnd - occ.end)))
+                let leftWords = leftRaw.split(whereSeparator: \.isWhitespace).suffix(4).map(String.init)
+                let rightWords = rightRaw.split(whereSeparator: \.isWhitespace).prefix(4).map(String.init)
+                let snippet = sanitizeInline((leftWords + ["[\(occ.matchedText)]"] + rightWords).joined(separator: " "))
+                header = "#\(idx) \"\(safeSpan)\" in `...\(snippet)...` — evaluate THIS occurrence independently:"
+            } else {
+                header = "#\(idx) \"\(safeSpan)\" — evaluate against sentence topic:"
+            }
+            var lines = [header]
+            for candidate in occ.group {
+                let safeTerm = sanitizeInline(candidate.term)
+                let safeClue = sanitizeInline(candidate.clue.trimmingCharacters(in: .whitespacesAndNewlines))
+                if safeClue.isEmpty {
+                    lines.append("  • if saved term => \"\(safeTerm)\"")
+                } else {
+                    lines.append("  • if THIS clause is about [\(safeClue)] => \"\(safeTerm)\"")
+                }
+            }
+            lines.append("  • if THIS occurrence is an ordinary common word / no clue fits => keep ordinary spelling")
             let block = lines.joined(separator: "\n")
             if let maxCharacters {
                 let added = block.count + (blocks.isEmpty ? 0 : 1)
