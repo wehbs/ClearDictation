@@ -294,10 +294,14 @@ public enum AppleOnDeviceCleaner {
                         guard !normalized.isEmpty else {
                             throw AppleOnDeviceCleanupError.recoverableFallback("On-device model returned empty text.")
                         }
+                        let emailsJoined = ClearDictationConstants.normalizeUnjoinedSpokenEmails(
+                            normalized,
+                            rawTranscript: trimmed
+                        )
                         let snapped = activeCandidates.isEmpty
-                            ? normalized
+                            ? emailsJoined
                             : LocalCleanupSpanRetriever.postDecodeSpellSnap(
-                                output: normalized,
+                                output: emailsJoined,
                                 rawTranscript: trimmed,
                                 candidates: activeCandidates
                             )
