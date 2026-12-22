@@ -1493,6 +1493,23 @@ struct KeyboardViewModelTests {
         #expect(history.first?.transcriptionEngine == .cohereNano)
         #expect(history.first?.cachedInputTokens == 1152)
 
+        // Missing OpenAI key blocks manual dictation start with a clear Settings prompt.
+        let blockedVM = KeyboardViewModel(
+            settingsStore: store,
+            webCapture: MockAudioCapture(),
+            localTranscriber: { _, _ in "dinner at seven pm" },
+            openAIKeyChecker: { false }
+        )
+        blockedVM.bind(proxyProvider: { proxy }, advanceInputMode: {}, handleInputModeList: { _, _ in })
+        blockedVM.handleAppear(hostView: host, hasFullAccess: true, needsInputModeSwitchKey: true)
+        blockedVM.toggleHandsFreeLock()
+        if case .error(let msg) = blockedVM.state {
+            #expect(msg.contains("OpenAI key"))
+        } else {
+            Issue.record("Expected missing OpenAI key error, got \(blockedVM.state)")
+        }
+        blockedVM.teardown()
+
         // Configuration error (missing API key) is non-retryable and clears retryable audio.
         let missingKeyCapture = MockAudioCapture()
         let missingKeyVM = KeyboardViewModel(
@@ -1510,8 +1527,34 @@ struct KeyboardViewModelTests {
             if case .error = missingKeyVM.state { break }
             try await Task.sleep(for: .milliseconds(25))
         }
+        if case .error(let msg) = missingKeyVM.state {
+            #expect(msg.contains("OpenAI API key"))
+        } else {
+            Issue.record("Expected missing OpenAI API key error, got \(missingKeyVM.state)")
+        }
         #expect(missingKeyVM.canRetryLastCapture == false)
         missingKeyVM.teardown()
+
+        // Transient timeout on OpenAI Fast falls back cleanly to raw local transcript insertion.
+        let fallbackProxy = MockTextProxy()
+        let timeoutVM = KeyboardViewModel(
+            settingsStore: store,
+            webCapture: MockAudioCapture(),
+            localTranscriber: { _, _ in "dinner at seven pm" },
+            openAICleaner: { _, _ in throw OpenAIClientError.timedOut }
+        )
+        timeoutVM.bind(proxyProvider: { fallbackProxy }, advanceInputMode: {}, handleInputModeList: { _, _ in })
+        timeoutVM.handleAppear(hostView: host, hasFullAccess: true, needsInputModeSwitchKey: true)
+        timeoutVM.toggleHandsFreeLock()
+        try await Task.sleep(for: .milliseconds(40))
+        timeoutVM.finishRecording()
+        for _ in 0..<40 {
+            if case .inserted = timeoutVM.state { break }
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        #expect(timeoutVM.state == .inserted(.rawFallback))
+        #expect(fallbackProxy.documentContextBeforeInput == "dinner at seven pm")
+        timeoutVM.teardown()
     }
 
     @Test("KeyboardViewModel delays warm-load hint to avoid flicker, promotes slow loads, and clears immediately when ready")
@@ -1908,6 +1951,38 @@ struct KeyboardViewModelTests {
             let vm = KeyboardViewModel(
                 settingsStore: store,
                 webCapture: capture,
+                cohereModelInstalledChecker: { false },
+                autoStartDelay: .milliseconds(20)
+            )
+            vm.bind(proxyProvider: { nil }, advanceInputMode: {}, handleInputModeList: { _, _ in })
+            vm.handleAppear(hostView: UIView(), hasFullAccess: true, needsInputModeSwitchKey: true)
+            vm.handleDidAppear()
+
+            #expect(await waitUntil {
+                if case .error(let msg) = vm.state { return msg.contains("Set up speech") }
+                return false
+            })
+            #expect(vm.state.isRecording == false)
+            #expect(capture.startCalls == 0)
+            vm.teardown()
+        }
+
+        // 3. Uninstalled Cohere Nano also blocks auto-start when OpenAI Fast has a valid key.
+        do {
+            let (store, suite) = makeIsolatedStore()
+            defer { UserDefaults.standard.removePersistentDomain(forName: suite) }
+
+            var cfg = store.loadConfig()
+            cfg.provider = .openAIFast
+            cfg.transcriptionEngine = .cohereNano
+            cfg.autoStartOnOpen = true
+            store.saveConfig(cfg)
+
+            let capture = MockAudioCapture()
+            let vm = KeyboardViewModel(
+                settingsStore: store,
+                webCapture: capture,
+                openAIKeyChecker: { true },
                 cohereModelInstalledChecker: { false },
                 autoStartDelay: .milliseconds(20)
             )

@@ -973,7 +973,7 @@ public struct DictationPipeline: Sendable {
     private static func applySnippetFallback(
         to cleanedText: String,
         config: DictationConfig,
-        rawTranscript: String?
+        rawTranscript: String
     ) -> String {
         let snippets = config.effectiveSnippets
         guard !snippets.isEmpty, !cleanedText.isEmpty else {

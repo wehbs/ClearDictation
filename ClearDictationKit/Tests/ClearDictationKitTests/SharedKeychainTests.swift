@@ -44,5 +44,38 @@ struct SharedKeychainTests {
         try keychain.deleteOpenAIAPIKey()
         #expect(keychain.hasOpenAIAPIKey() == false)
     }
+
+    @Test("One-shot legacy Gemini Keychain cleanup removes orphaned gemini item without affecting OpenAI key")
+    func legacyGeminiKeyCleanupPreservesOpenAIKey() throws {
+        let service = "wehbellc.ClearDictation.tests.\(UUID().uuidString)"
+        let suite = "wehbellc.ClearDictation.tests.cleanup.\(UUID().uuidString)"
+        let keychain = SharedKeychain(service: service)
+        let legacyGeminiSlot = SharedKeychain(service: service, account: "gemini")
+        let store = DictationSettingsStore(suiteName: suite)
+        defer {
+            try? keychain.deleteOpenAIAPIKey()
+            _ = keychain.deleteLegacyGeminiAPIKeyIfPresent()
+            UserDefaults.standard.removePersistentDomain(forName: suite)
+        }
+
+        try keychain.saveOpenAIAPIKey("sk-keep-me")
+        try legacyGeminiSlot.saveValue("AIza-legacy-key")
+        #expect(legacyGeminiSlot.loadValue() == "AIza-legacy-key")
+
+        store.cleanupLegacyGeminiKeychainIfNeeded(keychain: keychain)
+        #expect(legacyGeminiSlot.loadValue() == nil)
+        #expect(keychain.loadOpenAIAPIKey() == "sk-keep-me")
+
+        // Second call is a no-op once the one-shot migration flag is persisted.
+        try legacyGeminiSlot.saveValue("AIza-sentinel")
+        store.cleanupLegacyGeminiKeychainIfNeeded(keychain: keychain)
+        #expect(legacyGeminiSlot.loadValue() == "AIza-sentinel")
+
+        // Direct helper remains idempotent and preserves OpenAI key.
+        #expect(keychain.deleteLegacyGeminiAPIKeyIfPresent() == true)
+        #expect(legacyGeminiSlot.loadValue() == nil)
+        #expect(keychain.deleteLegacyGeminiAPIKeyIfPresent() == true)
+        #expect(keychain.loadOpenAIAPIKey() == "sk-keep-me")
+    }
     #endif
 }

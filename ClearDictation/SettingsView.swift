@@ -10,10 +10,6 @@ struct SettingsPage: View {
     @State private var localModels = CohereNanoDownloadManager.shared
     @State private var localCleanup = LocalCleanupDownloadManager.shared
     @Environment(\.openURL) private var openURL
-    private enum APIKeyField: Hashable {
-        case openAI
-    }
-
     @State private var showRemoveModelConfirmation = false
     @State private var showRemoveLegacyModelConfirmation = false
     @State private var showRemoveLocalCleanupConfirmation = false
@@ -22,7 +18,7 @@ struct SettingsPage: View {
     @State private var showCleanupPrivacySheet = false
     @State private var isReplacingOpenAIKey = false
     @State private var openAIKeyDraft = ""
-    @FocusState private var focusedKeyField: APIKeyField?
+    @FocusState private var isOpenAIKeyFocused: Bool
 
     private var languageBinding: Binding<DictationLanguage> {
         Binding(
@@ -1076,52 +1072,27 @@ struct SettingsPage: View {
     }
 
     private var openAIKeySection: some View {
-        apiKeySection(
-            title: "OpenAI API Key",
-            accessibilityLabel: "OpenAI API key",
-            placeholderPrefix: "sk-…",
-            draft: $openAIKeyDraft,
-            isReplacing: $isReplacingOpenAIKey,
-            field: .openAI,
-            hasKey: viewModel.hasOpenAIAPIKey,
-            validationState: viewModel.openAIKeyValidationState,
-            onSave: { draft in viewModel.saveOpenAIAPIKey(draft) },
-            onValidate: { draft in await viewModel.validateOpenAIAPIKey(draft: draft) },
-            onRequestRemove: { showRemoveOpenAIKeyConfirmation = true }
-        )
-    }
-
-    private func apiKeySection(
-        title: String,
-        accessibilityLabel: String,
-        placeholderPrefix: String,
-        draft: Binding<String>,
-        isReplacing: Binding<Bool>,
-        field: APIKeyField,
-        hasKey: Bool,
-        validationState: AppViewModel.APIKeyValidationState,
-        onSave: @escaping (String) -> Bool,
-        onValidate: @escaping (String) async -> Bool,
-        onRequestRemove: @escaping () -> Void
-    ) -> some View {
-        let trimmedDraft = draft.wrappedValue.trimmingCharacters(in: .whitespacesAndNewlines)
-        let isValidating = validationState == .validating
-        let showEditor = !hasKey || isReplacing.wrappedValue || !trimmedDraft.isEmpty
+        let trimmedDraft = openAIKeyDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        let isValidating = viewModel.openAIKeyValidationState == .validating
+        let showEditor = !viewModel.hasOpenAIAPIKey || isReplacingOpenAIKey || !trimmedDraft.isEmpty
 
         return VStack(alignment: .leading, spacing: 12) {
             HStack(spacing: 8) {
-                Text(title)
+                Text("OpenAI API Key")
                     .font(.subheadline.weight(.medium))
                     .foregroundStyle(AppTheme.textBase)
                 Spacer(minLength: 8)
-                apiKeyStatusBadge(hasKey: hasKey, validationState: validationState)
+                apiKeyStatusBadge(
+                    hasKey: viewModel.hasOpenAIAPIKey,
+                    validationState: viewModel.openAIKeyValidationState
+                )
             }
 
             if showEditor {
                 SecureField(
                     "",
-                    text: draft,
-                    prompt: Text(hasKey ? "New API key" : placeholderPrefix)
+                    text: $openAIKeyDraft,
+                    prompt: Text(viewModel.hasOpenAIAPIKey ? "New API key" : "sk-…")
                         .foregroundStyle(AppTheme.textFaint)
                 )
                 .font(.system(.subheadline, design: .monospaced))
@@ -1129,11 +1100,11 @@ struct SettingsPage: View {
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled()
                 .submitLabel(.done)
-                .focused($focusedKeyField, equals: field)
+                .focused($isOpenAIKeyFocused)
                 .onSubmit {
-                    if !trimmedDraft.isEmpty, onSave(trimmedDraft) {
-                        draft.wrappedValue = ""
-                        isReplacing.wrappedValue = false
+                    if !trimmedDraft.isEmpty, viewModel.saveOpenAIAPIKey(trimmedDraft) {
+                        openAIKeyDraft = ""
+                        isReplacingOpenAIKey = false
                     }
                 }
                 .padding(.horizontal, 12)
@@ -1146,7 +1117,7 @@ struct SettingsPage: View {
                     RoundedRectangle(cornerRadius: 10, style: .continuous)
                         .strokeBorder(AppTheme.borderWeak, lineWidth: 1)
                 )
-                .accessibilityLabel(accessibilityLabel)
+                .accessibilityLabel("OpenAI API key")
 
                 Text("Saved in Keychain on this iPhone.")
                     .font(.footnote)
@@ -1156,23 +1127,23 @@ struct SettingsPage: View {
 
             apiKeyActions(
                 trimmedDraft: trimmedDraft,
-                hasKey: hasKey,
-                isReplacing: isReplacing.wrappedValue,
+                hasKey: viewModel.hasOpenAIAPIKey,
+                isReplacing: isReplacingOpenAIKey,
                 isValidating: isValidating,
                 clearDraft: {
-                    draft.wrappedValue = ""
-                    isReplacing.wrappedValue = false
+                    openAIKeyDraft = ""
+                    isReplacingOpenAIKey = false
                 },
                 beginReplace: {
-                    isReplacing.wrappedValue = true
-                    focusedKeyField = field
+                    isReplacingOpenAIKey = true
+                    isOpenAIKeyFocused = true
                 },
-                onSave: onSave,
-                onValidate: onValidate,
-                onRequestRemove: onRequestRemove
+                onSave: { draft in viewModel.saveOpenAIAPIKey(draft) },
+                onValidate: { draft in await viewModel.validateOpenAIAPIKey(draft: draft) },
+                onRequestRemove: { showRemoveOpenAIKeyConfirmation = true }
             )
 
-            if case .failed(let message) = validationState {
+            if case .failed(let message) = viewModel.openAIKeyValidationState {
                 HStack(alignment: .top, spacing: 6) {
                     Image(systemName: "exclamationmark.triangle")
                         .font(.footnote)
@@ -1233,7 +1204,7 @@ struct SettingsPage: View {
         let buttons = Group {
             if !trimmedDraft.isEmpty {
                 Button {
-                    focusedKeyField = nil
+                    isOpenAIKeyFocused = false
                     if onSave(trimmedDraft) {
                         clearDraft()
                     }
@@ -1251,7 +1222,7 @@ struct SettingsPage: View {
                 .disabled(isValidating)
 
                 Button {
-                    focusedKeyField = nil
+                    isOpenAIKeyFocused = false
                     Task {
                         if await onValidate(trimmedDraft) {
                             clearDraft()
@@ -1272,7 +1243,7 @@ struct SettingsPage: View {
 
                 if hasKey {
                     Button {
-                        focusedKeyField = nil
+                        isOpenAIKeyFocused = false
                         clearDraft()
                     } label: {
                         Text("Cancel")
@@ -1288,7 +1259,7 @@ struct SettingsPage: View {
                 }
             } else if isReplacing && hasKey {
                 Button {
-                    focusedKeyField = nil
+                    isOpenAIKeyFocused = false
                     clearDraft()
                 } label: {
                     Text("Cancel")
@@ -1304,7 +1275,7 @@ struct SettingsPage: View {
                 .disabled(isValidating)
             } else if hasKey {
                 Button {
-                    focusedKeyField = nil
+                    isOpenAIKeyFocused = false
                     Task {
                         _ = await onValidate("")
                     }
@@ -1337,7 +1308,7 @@ struct SettingsPage: View {
                 .disabled(isValidating)
 
                 Button(role: .destructive) {
-                    focusedKeyField = nil
+                    isOpenAIKeyFocused = false
                     onRequestRemove()
                 } label: {
                     Text("Remove")

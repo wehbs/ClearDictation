@@ -278,8 +278,7 @@ public enum OpenAIResponsesClient {
             try await streamResponses(
                 body: body,
                 bearer: bearer, plan: plan,
-                rawTranscriptForNormalization: rawTranscript,
-                rawTranscriptForSnippets: rawTranscript,
+                rawTranscript: rawTranscript,
                 snippets: snippets,
                 cursorContext: cursorContext,
                 style: config.style,
@@ -412,8 +411,7 @@ public enum OpenAIResponsesClient {
         body: Data,
         bearer: String,
         plan: Bool,
-        rawTranscriptForNormalization: String,
-        rawTranscriptForSnippets: String?,
+        rawTranscript: String,
         snippets: [String: String],
         cursorContext: CursorContext?,
         style: DictationStyle,
@@ -492,7 +490,7 @@ public enum OpenAIResponsesClient {
                        !progress.isFinished,
                        let safePrefix = ApplePrivateCloudCleaner.streamingStablePrefix(
                            from: accumulated,
-                           rawTranscript: rawTranscriptForNormalization,
+                           rawTranscript: rawTranscript,
                            cursorContext: cursorContext
                        ) {
                         let styledPrefix = style == .veryCasual ? safePrefix.lowercased() : safePrefix
@@ -518,14 +516,14 @@ public enum OpenAIResponsesClient {
                 : accumulated
             let normalized = ClearDictationConstants.normalizeAppleCleanupOutput(
                 rawFinal,
-                rawTranscript: rawTranscriptForNormalization,
+                rawTranscript: rawTranscript,
                 cursorContext: cursorContext,
                 style: style
             )
             let expanded = LocalCleanupPromptBuilder.expandUnexpandedSnippets(
                 in: normalized,
                 snippets: snippets,
-                rawTranscript: rawTranscriptForSnippets
+                rawTranscript: rawTranscript
             )
             let finalText = style == .veryCasual ? expanded.lowercased() : expanded
             return ResponseResult(text: finalText, cachedTokens: cachedTokens)

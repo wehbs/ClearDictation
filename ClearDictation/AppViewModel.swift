@@ -40,8 +40,6 @@ final class AppViewModel {
         case failed(String)
     }
 
-    typealias OpenAIKeyValidationState = APIKeyValidationState
-
     private let settingsStore: DictationSettingsStore
     private let keychain: SharedKeychain
     let hardwareProfile: DeviceHardwareProfile
@@ -69,7 +67,7 @@ final class AppViewModel {
     private(set) var chatGPTStatus = ChatGPTSessionStore.shared.status
     private(set) var hasOpenAIAPIKey: Bool
     private(set) var isLocalCleanupInstalled: Bool
-    private(set) var openAIKeyValidationState: OpenAIKeyValidationState = .idle
+    private(set) var openAIKeyValidationState: APIKeyValidationState = .idle
     @ObservationIgnored private var registeredUndos: [WeakUndoAction] = []
     @ObservationIgnored private var historyGeneration = UUID()
 
@@ -157,6 +155,7 @@ final class AppViewModel {
         self.pccAvailability = resolvedPCCProvider()
         self.hasOpenAIAPIKey = keychain.hasOpenAIAPIKey()
         self.isLocalCleanupInstalled = resolvedLocalCleanupChecker()
+        settingsStore.cleanupLegacyGeminiKeychainIfNeeded(keychain: keychain)
     }
 
     func presentRootSheet(_ sheet: RootSheet) {

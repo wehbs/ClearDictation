@@ -654,7 +654,7 @@ public enum LocalCleanupPromptBuilder {
                     let pStart = protected.location
                     let pEnd = protected.location + protected.length
                     guard start < pEnd && end > pStart else { return false }
-                    // In direct-audio mode (`rawTranscript == nil`), a shorter incidental word match
+                    // When no raw transcript is available (`rawTranscript == nil`), a shorter incidental word match
                     // (e.g. "hello" from `"hi": "hello"`) must not block a strictly encompassing longer
                     // trigger ("hello world"). Straddling or contained overlaps are always blocked.
                     if rawTranscript == nil && start <= pStart && end >= pEnd && (end - start) > (pEnd - pStart) {
