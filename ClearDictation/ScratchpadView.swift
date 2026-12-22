@@ -8,8 +8,7 @@ struct ScratchpadView: View {
     @State private var localCleanup = LocalCleanupDownloadManager.shared
 
     private var needsCohereOptimization: Bool {
-        !viewModel.config.provider.usesDirectAudio
-            && viewModel.config.transcriptionEngine == .cohereNano
+        viewModel.config.transcriptionEngine == .cohereNano
             && localModels.needsKeyboardOptimization
     }
 

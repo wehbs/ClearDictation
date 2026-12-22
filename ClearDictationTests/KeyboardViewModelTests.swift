@@ -1441,14 +1441,14 @@ struct KeyboardViewModelTests {
         #expect(vm2.state == .idle)
     }
 
-    @Test("KeyboardViewModel runs OpenAI Audio single-pass without local STT and classifies OpenAI errors cleanly")
+    @Test("KeyboardViewModel runs OpenAI Fast with local STT and classifies OpenAI errors cleanly")
     func keyboardOpenAIModeExecutionAndRetryClassification() async throws {
         let suite = "test.cleardictation.kb.openai.\(UUID().uuidString)"
         let store = DictationSettingsStore(suiteName: suite)
         defer { UserDefaults.standard.removePersistentDomain(forName: suite) }
 
         var cfg = DictationConfig.default
-        cfg.provider = .openAIAudio
+        cfg.provider = .openAIFast
         cfg.saveHistory = true
         store.saveConfig(cfg)
 
@@ -1461,9 +1461,9 @@ struct KeyboardViewModelTests {
             webCapture: capture,
             localTranscriber: { _, _ in
                 localCounter.withLock { $0 += 1 }
-                return "Should never be invoked"
+                return "dinner at seven pm"
             },
-            openAIAudioTranscriber: { _, _ in
+            openAICleaner: { _, _ in
                 (text: "Dinner at 7 PM.", cachedTokens: 1152)
             }
         )
@@ -1484,22 +1484,39 @@ struct KeyboardViewModelTests {
             try await Task.sleep(for: .milliseconds(25))
         }
 
-        #expect(localCounter.withLock { $0 } == 0)
+        #expect(localCounter.withLock { $0 } == 1)
         #expect(proxy.documentContextBeforeInput == "Dinner at 7 PM.")
         let history = store.loadHistory()
         #expect(history.count == 1)
-        #expect(history.first?.provider == .openAIAudio)
-        #expect(history.first?.model == "OpenAI Audio (gpt-6.3-astra)")
-        #expect(history.first?.transcriptionEngine == nil)
-        #expect(history.first?.transcriptionMs == 0)
+        #expect(history.first?.provider == .openAIFast)
+        #expect(history.first?.model == "OpenAI Fast (gpt-6.2-sol)")
+        #expect(history.first?.transcriptionEngine == .cohereNano)
         #expect(history.first?.cachedInputTokens == 1152)
+
+        // Missing OpenAI key blocks manual dictation start with a clear Settings prompt.
+        let blockedVM = KeyboardViewModel(
+            settingsStore: store,
+            webCapture: MockAudioCapture(),
+            localTranscriber: { _, _ in "dinner at seven pm" },
+            openAIKeyChecker: { false }
+        )
+        blockedVM.bind(proxyProvider: { proxy }, advanceInputMode: {}, handleInputModeList: { _, _ in })
+        blockedVM.handleAppear(hostView: host, hasFullAccess: true, needsInputModeSwitchKey: true)
+        blockedVM.toggleHandsFreeLock()
+        if case .error(let msg) = blockedVM.state {
+            #expect(msg.contains("OpenAI key"))
+        } else {
+            Issue.record("Expected missing OpenAI key error, got \(blockedVM.state)")
+        }
+        blockedVM.teardown()
 
         // Configuration error (missing API key) is non-retryable and clears retryable audio.
         let missingKeyCapture = MockAudioCapture()
         let missingKeyVM = KeyboardViewModel(
             settingsStore: store,
             webCapture: missingKeyCapture,
-            openAIAudioTranscriber: { _, _ in throw OpenAIClientError.missingAPIKey }
+            localTranscriber: { _, _ in "dinner at seven pm" },
+            openAICleaner: { _, _ in throw OpenAIClientError.missingAPIKey }
         )
         missingKeyVM.bind(proxyProvider: { proxy }, advanceInputMode: {}, handleInputModeList: { _, _ in })
         missingKeyVM.handleAppear(hostView: host, hasFullAccess: true, needsInputModeSwitchKey: true)
@@ -1510,128 +1527,33 @@ struct KeyboardViewModelTests {
             if case .error = missingKeyVM.state { break }
             try await Task.sleep(for: .milliseconds(25))
         }
-        #expect(missingKeyVM.canRetryLastCapture == false)
-
-        // Transient timeout on OpenAI Audio remains retryable.
-        let timeoutCapture = MockAudioCapture()
-        let timeoutVM = KeyboardViewModel(
-            settingsStore: store,
-            webCapture: timeoutCapture,
-            openAIAudioTranscriber: { _, _ in throw OpenAIClientError.timedOut }
-        )
-        timeoutVM.bind(proxyProvider: { proxy }, advanceInputMode: {}, handleInputModeList: { _, _ in })
-        timeoutVM.handleAppear(hostView: host, hasFullAccess: true, needsInputModeSwitchKey: true)
-        timeoutVM.toggleHandsFreeLock()
-        try await Task.sleep(for: .milliseconds(40))
-        timeoutVM.finishRecording()
-        for _ in 0..<40 {
-            if case .error = timeoutVM.state { break }
-            try await Task.sleep(for: .milliseconds(25))
-        }
-        #expect(timeoutVM.canRetryLastCapture == true)
-        timeoutVM.teardown()
-    }
-
-    @Test("KeyboardViewModel runs Gemini Audio single-pass without local STT, checks Gemini key, and classifies Gemini errors")
-    func keyboardGeminiAudioModeExecutionAndRetryClassification() async throws {
-        let suite = "test.cleardictation.kb.gemini.\(UUID().uuidString)"
-        let store = DictationSettingsStore(suiteName: suite)
-        defer { UserDefaults.standard.removePersistentDomain(forName: suite) }
-
-        var cfg = DictationConfig.default
-        cfg.provider = .geminiAudio
-        cfg.saveHistory = true
-        store.saveConfig(cfg)
-
-        let capture = MockAudioCapture()
-        let proxy = MockTextProxy()
-        let localCounter = OSAllocatedUnfairLock<Int>(initialState: 0)
-
-        let vm = KeyboardViewModel(
-            settingsStore: store,
-            webCapture: capture,
-            localTranscriber: { _, _ in
-                localCounter.withLock { $0 += 1 }
-                return "Should never be invoked"
-            },
-            geminiAudioTranscriber: { _, _ in
-                (text: "Dinner at 7 PM with Tai.", cachedTokens: nil)
-            }
-        )
-        vm.bind(
-            proxyProvider: { proxy },
-            advanceInputMode: {},
-            handleInputModeList: { _, _ in }
-        )
-        let host = UIView()
-        vm.handleAppear(hostView: host, hasFullAccess: true, needsInputModeSwitchKey: true)
-
-        vm.toggleHandsFreeLock()
-        try await Task.sleep(for: .milliseconds(40))
-        vm.finishRecording()
-
-        for _ in 0..<40 {
-            if case .inserted = vm.state { break }
-            try await Task.sleep(for: .milliseconds(25))
-        }
-
-        #expect(localCounter.withLock { $0 } == 0)
-        #expect(proxy.documentContextBeforeInput == "Dinner at 7 PM with Tai.")
-        let history = store.loadHistory()
-        #expect(history.count == 1)
-        #expect(history.first?.provider == .geminiAudio)
-        #expect(history.first?.model == "Gemini Audio (gemini-helium)")
-        #expect(history.first?.transcriptionEngine == nil)
-        #expect(history.first?.transcriptionMs == 0)
-
-        // Missing Gemini key blocks dictation start with a clear Gemini Settings prompt.
-        let blockedVM = KeyboardViewModel(
-            settingsStore: store,
-            webCapture: MockAudioCapture(),
-            geminiKeyChecker: { false }
-        )
-        blockedVM.bind(proxyProvider: { proxy }, advanceInputMode: {}, handleInputModeList: { _, _ in })
-        blockedVM.handleAppear(hostView: host, hasFullAccess: true, needsInputModeSwitchKey: true)
-        blockedVM.toggleHandsFreeLock()
-        if case .error(let msg) = blockedVM.state {
-            #expect(msg.contains("Gemini key"))
+        if case .error(let msg) = missingKeyVM.state {
+            #expect(msg.contains("OpenAI API key"))
         } else {
-            Issue.record("Expected missing Gemini key error")
-        }
-
-        // Configuration error (missing API key) is non-retryable and clears retryable audio.
-        let missingKeyVM = KeyboardViewModel(
-            settingsStore: store,
-            webCapture: MockAudioCapture(),
-            geminiAudioTranscriber: { _, _ in throw GeminiClientError.missingAPIKey }
-        )
-        missingKeyVM.bind(proxyProvider: { proxy }, advanceInputMode: {}, handleInputModeList: { _, _ in })
-        missingKeyVM.handleAppear(hostView: host, hasFullAccess: true, needsInputModeSwitchKey: true)
-        missingKeyVM.toggleHandsFreeLock()
-        try await Task.sleep(for: .milliseconds(40))
-        missingKeyVM.finishRecording()
-        for _ in 0..<40 {
-            if case .error = missingKeyVM.state { break }
-            try await Task.sleep(for: .milliseconds(25))
+            Issue.record("Expected missing OpenAI API key error, got \(missingKeyVM.state)")
         }
         #expect(missingKeyVM.canRetryLastCapture == false)
+        missingKeyVM.teardown()
 
-        // Transient timeout on Gemini Audio remains retryable.
+        // Transient timeout on OpenAI Fast falls back cleanly to raw local transcript insertion.
+        let fallbackProxy = MockTextProxy()
         let timeoutVM = KeyboardViewModel(
             settingsStore: store,
             webCapture: MockAudioCapture(),
-            geminiAudioTranscriber: { _, _ in throw GeminiClientError.timedOut }
+            localTranscriber: { _, _ in "dinner at seven pm" },
+            openAICleaner: { _, _ in throw OpenAIClientError.timedOut }
         )
-        timeoutVM.bind(proxyProvider: { proxy }, advanceInputMode: {}, handleInputModeList: { _, _ in })
+        timeoutVM.bind(proxyProvider: { fallbackProxy }, advanceInputMode: {}, handleInputModeList: { _, _ in })
         timeoutVM.handleAppear(hostView: host, hasFullAccess: true, needsInputModeSwitchKey: true)
         timeoutVM.toggleHandsFreeLock()
         try await Task.sleep(for: .milliseconds(40))
         timeoutVM.finishRecording()
         for _ in 0..<40 {
-            if case .error = timeoutVM.state { break }
+            if case .inserted = timeoutVM.state { break }
             try await Task.sleep(for: .milliseconds(25))
         }
-        #expect(timeoutVM.canRetryLastCapture == true)
+        #expect(timeoutVM.state == .inserted(.rawFallback))
+        #expect(fallbackProxy.documentContextBeforeInput == "dinner at seven pm")
         timeoutVM.teardown()
     }
 
@@ -1743,12 +1665,11 @@ struct KeyboardViewModelTests {
         vm.teardown()
     }
 
-    @Test("Direct audio and Apple Speech modes never gate on Cohere Nano warm-up")
+    @Test("Apple Speech mode never gates on Cohere Nano warm-up")
     func nonCohereModesNeverGateOnWarmup() {
         let cases: [(TranscriptionEngine, CleanupProvider)] = [
-            (.cohereNano, .openAIAudio),
-            (.cohereNano, .geminiAudio),
             (.appleSpeech, .applePrivateCloud),
+            (.appleSpeech, .openAIFast),
         ]
 
         for (engine, provider) in cases {
@@ -1902,13 +1823,13 @@ struct KeyboardViewModelTests {
         #expect(clearCounter.clears == clearsBefore + 1)
     }
 
-    @Test("Keyboard cleanup guards Full Access, recording, missing OpenAI key on restore/style, uninstalled Cohere Nano, and warms local STT")
-    func keyboardCleanupToggleGuardsAndOpenAIAudioEdgeCases() async {
+    @Test("Keyboard cleanup guards Full Access, recording, missing OpenAI key on restore/style, and uninstalled Cohere Nano")
+    func keyboardCleanupToggleGuardsAndEdgeCases() async {
         let (store, suite) = makeIsolatedStore()
         defer { UserDefaults.standard.removePersistentDomain(forName: suite) }
 
         var cfg = store.loadConfig()
-        cfg.provider = .openAIAudio
+        cfg.provider = .openAIFast
         cfg.style = .polishedEmail
         cfg.transcriptionEngine = .cohereNano
         store.saveConfig(cfg)
@@ -1935,17 +1856,16 @@ struct KeyboardViewModelTests {
         // Blocked without Full Access.
         vm.handleAppear(hostView: UIView(), hasFullAccess: false, needsInputModeSwitchKey: true)
         vm.setCleanupEnabled(false)
-        #expect(vm.config.provider == .openAIAudio)
+        #expect(vm.config.provider == .openAIFast)
 
-        // While OpenAI Audio is active, local STT is NOT warmed on appear.
+        // Appearing with Full Access warms local STT (.cohereNano).
         vm.handleAppear(hostView: UIView(), hasFullAccess: true, needsInputModeSwitchKey: true)
-        #expect(warmedEngines.isEmpty)
+        #expect(warmedEngines == [.cohereNano])
 
-        // Switching Off from OpenAI Audio warms the real local STT engine (.cohereNano).
+        // Turning cleanup Off preserves lastActiveProvider.
         vm.setCleanupEnabled(false)
         #expect(vm.config.provider == .off)
-        #expect(vm.config.lastActiveProvider == .openAIAudio)
-        #expect(warmedEngines == [.cohereNano])
+        #expect(vm.config.lastActiveProvider == .openAIFast)
 
         // Blocked during active recording.
         vm.toggleHandsFreeLock()
@@ -1969,20 +1889,11 @@ struct KeyboardViewModelTests {
         // Restoring via selectStyle once key exists succeeds cleanly and updates style.
         flags.hasOpenAIKey = true
         vm.selectStyle(.naturalClean)
-        #expect(vm.config.provider == .openAIAudio)
+        #expect(vm.config.provider == .openAIFast)
         #expect(vm.config.style == .naturalClean)
 
-        // Switching from OpenAI Audio to Off when Cohere Nano is uninstalled surfaces setup error immediately
-        // and blocks starting a doomed recording.
+        // Uninstalled Cohere Nano blocks starting a doomed recording.
         flags.isCohereInstalled = false
-        vm.setCleanupEnabled(false)
-        #expect(vm.config.provider == .off)
-        if case .error(let msg) = vm.state {
-            #expect(msg.contains("Set up speech"))
-        } else {
-            Issue.record("Expected missing Cohere Nano error, got \(vm.state)")
-        }
-        vm.dismissError()
         vm.toggleHandsFreeLock()
         #expect(vm.state.isRecording == false)
         if case .error(let msg) = vm.state {
@@ -2000,7 +1911,7 @@ struct KeyboardViewModelTests {
             defer { UserDefaults.standard.removePersistentDomain(forName: suite) }
 
             var cfg = store.loadConfig()
-            cfg.provider = .openAIAudio
+            cfg.provider = .openAIFast
             cfg.autoStartOnOpen = true
             store.saveConfig(cfg)
 
@@ -2008,6 +1919,7 @@ struct KeyboardViewModelTests {
             let vm = KeyboardViewModel(
                 settingsStore: store,
                 webCapture: capture,
+                localTranscriber: { _, _ in "ok" },
                 openAIKeyChecker: { false },
                 autoStartDelay: .milliseconds(20)
             )
@@ -2039,6 +1951,38 @@ struct KeyboardViewModelTests {
             let vm = KeyboardViewModel(
                 settingsStore: store,
                 webCapture: capture,
+                cohereModelInstalledChecker: { false },
+                autoStartDelay: .milliseconds(20)
+            )
+            vm.bind(proxyProvider: { nil }, advanceInputMode: {}, handleInputModeList: { _, _ in })
+            vm.handleAppear(hostView: UIView(), hasFullAccess: true, needsInputModeSwitchKey: true)
+            vm.handleDidAppear()
+
+            #expect(await waitUntil {
+                if case .error(let msg) = vm.state { return msg.contains("Set up speech") }
+                return false
+            })
+            #expect(vm.state.isRecording == false)
+            #expect(capture.startCalls == 0)
+            vm.teardown()
+        }
+
+        // 3. Uninstalled Cohere Nano also blocks auto-start when OpenAI Fast has a valid key.
+        do {
+            let (store, suite) = makeIsolatedStore()
+            defer { UserDefaults.standard.removePersistentDomain(forName: suite) }
+
+            var cfg = store.loadConfig()
+            cfg.provider = .openAIFast
+            cfg.transcriptionEngine = .cohereNano
+            cfg.autoStartOnOpen = true
+            store.saveConfig(cfg)
+
+            let capture = MockAudioCapture()
+            let vm = KeyboardViewModel(
+                settingsStore: store,
+                webCapture: capture,
+                openAIKeyChecker: { true },
                 cohereModelInstalledChecker: { false },
                 autoStartDelay: .milliseconds(20)
             )
@@ -3321,71 +3265,6 @@ struct AppViewModelCompatibilityTests {
         #expect(vm.hasOpenAIAPIKey == false)
         #expect(vm.openAIKeyValidationState == .idle)
         #expect(vm.isCleanupReady == false)
-    }
-
-    @Test("AppViewModel tracks Gemini BYOK readiness, key save/validate/remove, and Keychain isolation from OpenAI")
-    func appViewModelGeminiKeyLifecycle() async throws {
-        let suite = "test.cleardictation.appvm.gemini.\(UUID().uuidString)"
-        let store = DictationSettingsStore(suiteName: suite)
-        defer { UserDefaults.standard.removePersistentDomain(forName: suite) }
-
-        let service = "wehbellc.ClearDictation.appvm.gemini.tests.\(UUID().uuidString)"
-        let keychain = SharedKeychain(service: service)
-        defer {
-            try? keychain.deleteOpenAIAPIKey()
-            try? keychain.deleteGeminiAPIKey()
-        }
-
-        try keychain.saveOpenAIAPIKey("sk-separate-openai")
-
-        var cfg = DictationConfig.default
-        cfg.provider = .geminiAudio
-        store.saveConfig(cfg)
-
-        let vm = AppViewModel(
-            settingsStore: store,
-            keychain: keychain,
-            geminiKeyValidator: { key in
-                if key == "AIza-valid-key" { return }
-                throw GeminiClientError.invalidAPIKey
-            },
-            micPermission: .granted,
-            isKeyboardEnabled: true,
-            appleAvailability: .deviceNotEligible,
-            pccAvailability: .deviceNotEligible
-        )
-
-        #expect(vm.isAppleCleanupSupported == true)
-        #expect(vm.hasOpenAIAPIKey == true)
-        #expect(vm.hasGeminiAPIKey == false)
-        #expect(vm.isCleanupReady == false)
-        #expect(vm.needsCleanupAttention == true)
-        #expect(vm.isSetupComplete == false)
-
-        let invalidResult = await vm.validateGeminiAPIKey(draft: "AIza-bad-key")
-        #expect(invalidResult == false)
-        #expect(vm.hasGeminiAPIKey == false)
-        if case .failed(let message) = vm.geminiKeyValidationState {
-            #expect(message.contains("Gemini API key"))
-        } else {
-            Issue.record("Expected failed Gemini validation state")
-        }
-
-        let validResult = await vm.validateGeminiAPIKey(draft: "AIza-valid-key")
-        #expect(validResult == true)
-        #expect(vm.hasGeminiAPIKey == true)
-        #expect(vm.geminiKeyValidationState == .valid)
-        #expect(vm.isCleanupReady == true)
-        #expect(vm.needsCleanupAttention == false)
-        #expect(vm.isSetupComplete == true)
-        #expect(keychain.loadGeminiAPIKey() == "AIza-valid-key")
-        #expect(keychain.loadOpenAIAPIKey() == "sk-separate-openai")
-
-        vm.removeGeminiAPIKey()
-        #expect(vm.hasGeminiAPIKey == false)
-        #expect(vm.geminiKeyValidationState == .idle)
-        #expect(vm.isCleanupReady == false)
-        #expect(keychain.loadOpenAIAPIKey() == "sk-separate-openai")
     }
 
     @Test("SharedKeychain saves, trims, overwrites, clears on blank, and deletes OpenAI API keys in iOS app host")

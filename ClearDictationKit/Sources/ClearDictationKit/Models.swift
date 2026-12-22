@@ -6,8 +6,6 @@ public enum CleanupProvider: String, Codable, CaseIterable, Sendable, Identifiab
     case appleIntelligence
     case chatGPT
     case openAIFast
-    case openAIAudio
-    case geminiAudio
     case off
 
     public var id: String { rawValue }
@@ -19,8 +17,6 @@ public enum CleanupProvider: String, Codable, CaseIterable, Sendable, Identifiab
         .appleIntelligence,
         .chatGPT,
         .openAIFast,
-        .openAIAudio,
-        .geminiAudio,
     ]
 
     public var isOpenAI: Bool { self == .chatGPT || requiresOpenAIAPIKey }
@@ -30,21 +26,7 @@ public enum CleanupProvider: String, Codable, CaseIterable, Sendable, Identifiab
     }
 
     public var requiresOpenAIAPIKey: Bool {
-        self == .openAIFast || self == .openAIAudio
-    }
-
-    public var isGemini: Bool {
-        self == .geminiAudio
-    }
-
-    public var requiresBYOKAPIKey: Bool {
-        requiresOpenAIAPIKey || isGemini
-    }
-
-    /// True when the cloud model handles speech-to-text and cleanup directly from compressed audio
-    /// in a single pass, bypassing local speech recognition.
-    public var usesDirectAudio: Bool {
-        self == .openAIAudio || self == .geminiAudio
+        self == .openAIFast
     }
 
     /// True when this provider (or speech-only `.off`) supports automatic multi-language (`Auto`) mode.
@@ -60,7 +42,7 @@ public enum CleanupProvider: String, Codable, CaseIterable, Sendable, Identifiab
             false
         case .localCleanup:
             language == .english
-        case .applePrivateCloud, .appleIntelligence, .chatGPT, .openAIFast, .openAIAudio, .geminiAudio:
+        case .applePrivateCloud, .appleIntelligence, .chatGPT, .openAIFast:
             true
         }
     }
@@ -72,8 +54,6 @@ public enum CleanupProvider: String, Codable, CaseIterable, Sendable, Identifiab
         case .appleIntelligence: "Apple On-Device"
         case .chatGPT: "ChatGPT"
         case .openAIFast: "OpenAI Fast"
-        case .openAIAudio: "OpenAI Audio"
-        case .geminiAudio: "Gemini Audio"
         case .off: "Off"
         }
     }
@@ -89,11 +69,7 @@ public enum CleanupProvider: String, Codable, CaseIterable, Sendable, Identifiab
         case .chatGPT:
             "Uses your ChatGPT plan"
         case .openAIFast:
-            "Text only · API key"
-        case .openAIAudio:
-            "Sends audio · API key"
-        case .geminiAudio:
-            "Sends audio · API key"
+            "Uses your OpenAI API key"
         case .off:
             "Speech only"
         }
@@ -102,7 +78,11 @@ public enum CleanupProvider: String, Codable, CaseIterable, Sendable, Identifiab
     public init(from decoder: Decoder) throws {
         let container = try decoder.singleValueContainer()
         let raw = (try? container.decode(String.self)) ?? ""
-        self = CleanupProvider(rawValue: raw) ?? .applePrivateCloud
+        if raw == "openAIAudio" {
+            self = .openAIFast
+        } else {
+            self = CleanupProvider(rawValue: raw) ?? .applePrivateCloud
+        }
     }
 }
 

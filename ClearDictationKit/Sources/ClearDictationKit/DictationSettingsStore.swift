@@ -10,11 +10,14 @@ public final class DictationSettingsStore: @unchecked Sendable {
         static let history = "clearDictation.history.v1"
         static let heldDictation = "clearDictation.heldDictation.v1"
         static let keyboardVerifiedFullAccessAt = "clearDictation.keyboardVerifiedFullAccessAt.v1"
+        static let cleanedLegacyGeminiKeychain = "clearDictation.cleanedLegacyGeminiKeychain.v1"
     }
 
     private static let maxHistoryItems = 100
 
     private let defaults: UserDefaults
+    private let hardwareProfile: DeviceHardwareProfile
+    private let isClearLocalInstalled: Bool
     private let defaultConfig: DictationConfig
     private let encoder = JSONEncoder()
     private let decoder = JSONDecoder()
@@ -31,9 +34,11 @@ public final class DictationSettingsStore: @unchecked Sendable {
         } else {
             self.defaults = .standard
         }
+        self.hardwareProfile = hardwareProfile
         let isProductionSuite = suiteName == ClearDictationConstants.appGroupID
         let cohereInstalled = isCohereNanoInstalled ?? (isProductionSuite ? (CohereNanoModelStore.installed() != nil) : false)
         let clearLocalInstalled = isClearLocalInstalled ?? (isProductionSuite ? (LocalCleanupModelStore.installed() != nil) : false)
+        self.isClearLocalInstalled = clearLocalInstalled
         self.defaultConfig = hardwareProfile.recommendedFreshInstallConfig(
             isCohereNanoInstalled: cohereInstalled,
             isClearLocalInstalled: clearLocalInstalled
@@ -59,7 +64,32 @@ public final class DictationSettingsStore: @unchecked Sendable {
             guard let data = defaults.data(forKey: StorageKey.config) else {
                 return defaultConfig
             }
-            if let decoded = try? decoder.decode(DictationConfig.self, from: data) {
+            if var decoded = try? decoder.decode(DictationConfig.self, from: data) {
+                let needsHardwareCheck = !hardwareProfile.isCleanupProviderSupported(decoded.provider)
+                    || !hardwareProfile.isCleanupProviderSupported(decoded.lastActiveProvider)
+                    || !hardwareProfile.isSpeechEngineSupported(decoded.transcriptionEngine)
+                if needsHardwareCheck,
+                   let rawJSON = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                    let rawProvider = rawJSON["provider"] as? String
+                    let rawLastActive = rawJSON["lastActiveProvider"] as? String
+                    let fromRemovedDirectAudio = rawProvider == "openAIAudio"
+                        || rawProvider == "geminiAudio"
+                        || rawLastActive == "openAIAudio"
+                        || rawLastActive == "geminiAudio"
+
+                    if fromRemovedDirectAudio && !hardwareProfile.isSpeechEngineSupported(decoded.transcriptionEngine) {
+                        decoded.transcriptionEngine = defaultConfig.transcriptionEngine
+                    }
+                    if rawProvider == "geminiAudio" && !hardwareProfile.isCleanupProviderSupported(decoded.provider) {
+                        decoded.applyProviderChange(migratedGeminiProvider(for: decoded.resolvedLanguage))
+                    }
+                    if rawLastActive == "geminiAudio" && !hardwareProfile.isCleanupProviderSupported(decoded.lastActiveProvider) {
+                        let fallback = migratedGeminiProvider(for: decoded.resolvedLanguage)
+                        if fallback != .off {
+                            decoded.lastActiveProvider = fallback
+                        }
+                    }
+                }
                 return decoded
             }
             // Preserve the unreadable raw blob before falling back so unexpected corruption isn't silently lost.
@@ -187,7 +217,28 @@ public final class DictationSettingsStore: @unchecked Sendable {
         }
     }
 
+    /// One-shot upgrade cleanup that deletes any orphaned legacy Gemini API key from Keychain.
+    public func cleanupLegacyGeminiKeychainIfNeeded(keychain: SharedKeychain = .shared) {
+        let shouldClean = lock.withLock {
+            !defaults.bool(forKey: StorageKey.cleanedLegacyGeminiKeychain)
+        }
+        guard shouldClean else { return }
+        if keychain.deleteLegacyGeminiAPIKeyIfPresent() {
+            lock.withLock {
+                defaults.set(true, forKey: StorageKey.cleanedLegacyGeminiKeychain)
+            }
+        }
+    }
+
     // MARK: - Private
+
+    private func migratedGeminiProvider(for language: DictationLanguage) -> CleanupProvider {
+        let recommended = hardwareProfile.recommendedCleanupProvider(for: language)
+        if recommended == .localCleanup && !isClearLocalInstalled && !hardwareProfile.hasDiskSpaceForClearLocal {
+            return hardwareProfile.isAppleIntelligenceHardwareEligible ? .applePrivateCloud : .off
+        }
+        return recommended
+    }
 
     private func loadHistoryUnlocked() -> [DictationHistoryItem] {
         guard let data = defaults.data(forKey: StorageKey.history) else {

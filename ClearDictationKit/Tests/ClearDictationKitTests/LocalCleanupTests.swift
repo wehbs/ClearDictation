@@ -1811,22 +1811,22 @@ struct LocalCleanupTests {
         )
         #expect(postLLM == "Please share contact work email with the vendor.")
 
-        // Direct-audio mode (`rawTranscript == nil`): when the model already expanded "my info" to
+        // Without a raw transcript (`rawTranscript == nil`): when the model already expanded "my info" to
         // "contact work email", the protected already-present expansion span must STILL block
         // cascading "work email" inside it, while still expanding a separate standalone trigger.
-        let postLLMDirectAudio = LocalCleanupPromptBuilder.expandUnexpandedSnippets(
+        let postLLMWithoutRaw = LocalCleanupPromptBuilder.expandUnexpandedSnippets(
             in: "Please share contact work email with the vendor.",
             snippets: snippets,
             rawTranscript: nil
         )
-        #expect(postLLMDirectAudio == "Please share contact work email with the vendor.")
+        #expect(postLLMWithoutRaw == "Please share contact work email with the vendor.")
 
-        let postLLMMixedDirectAudio = LocalCleanupPromptBuilder.expandUnexpandedSnippets(
+        let postLLMMixedWithoutRaw = LocalCleanupPromptBuilder.expandUnexpandedSnippets(
             in: "Please share contact work email and CC work email.",
             snippets: snippets,
             rawTranscript: nil
         )
-        #expect(postLLMMixedDirectAudio == "Please share contact work email and CC boss@example.com.")
+        #expect(postLLMMixedWithoutRaw == "Please share contact work email and CC boss@example.com.")
 
         // URL/token inside an already-expanded snippet must not be corrupted by a shorter trigger,
         // both with and without `rawTranscript`, while a standalone occurrence outside still expands.

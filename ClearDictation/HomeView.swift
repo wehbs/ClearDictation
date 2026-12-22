@@ -88,8 +88,7 @@ struct HomeView: View {
     }
 
     private var usesCohereNano: Bool {
-        !viewModel.config.provider.usesDirectAudio
-            && viewModel.config.transcriptionEngine == .cohereNano
+        viewModel.config.transcriptionEngine == .cohereNano
     }
 
     private var usesLocalCleanup: Bool {

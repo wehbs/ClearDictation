@@ -10,23 +10,15 @@ struct SettingsPage: View {
     @State private var localModels = CohereNanoDownloadManager.shared
     @State private var localCleanup = LocalCleanupDownloadManager.shared
     @Environment(\.openURL) private var openURL
-    private enum APIKeyField: Hashable {
-        case openAI
-        case gemini
-    }
-
     @State private var showRemoveModelConfirmation = false
     @State private var showRemoveLegacyModelConfirmation = false
     @State private var showRemoveLocalCleanupConfirmation = false
     @State private var showRemoveOpenAIKeyConfirmation = false
-    @State private var showRemoveGeminiKeyConfirmation = false
     @State private var showChooseCloudProviderDialog = false
     @State private var showCleanupPrivacySheet = false
     @State private var isReplacingOpenAIKey = false
-    @State private var isReplacingGeminiKey = false
     @State private var openAIKeyDraft = ""
-    @State private var geminiKeyDraft = ""
-    @FocusState private var focusedKeyField: APIKeyField?
+    @FocusState private var isOpenAIKeyFocused: Bool
 
     private var languageBinding: Binding<DictationLanguage> {
         Binding(
@@ -58,7 +50,7 @@ struct SettingsPage: View {
     }
 
     private var cloudCleanupProviders: [CleanupProvider] {
-        [.chatGPT, .openAIFast, .openAIAudio, .geminiAudio]
+        [.chatGPT, .openAIFast]
     }
 
     var body: some View {
@@ -66,45 +58,43 @@ struct SettingsPage: View {
             PlainSectionHeader(title: "Speech")
 
             PlainCard {
-                if !viewModel.config.provider.usesDirectAudio {
-                    adaptivePickerRow(title: "Model") {
-                        Menu {
-                            ForEach(supportedSpeechEngines) { engine in
-                                Toggle(isOn: Binding(
-                                    get: { viewModel.config.transcriptionEngine == engine },
-                                    set: { _ in viewModel.selectTranscriptionEngine(engine) }
-                                )) {
-                                    Text(engine.shortName)
-                                    if engine == viewModel.recommendedSpeechEngine {
-                                        Text("Recommended")
-                                    }
+                adaptivePickerRow(title: "Model") {
+                    Menu {
+                        ForEach(supportedSpeechEngines) { engine in
+                            Toggle(isOn: Binding(
+                                get: { viewModel.config.transcriptionEngine == engine },
+                                set: { _ in viewModel.selectTranscriptionEngine(engine) }
+                            )) {
+                                Text(engine.shortName)
+                                if engine == viewModel.recommendedSpeechEngine {
+                                    Text("Recommended")
                                 }
                             }
-                            if !unsupportedSpeechEngines.isEmpty {
-                                Section("Unavailable on this iPhone") {
-                                    ForEach(unsupportedSpeechEngines) { engine in
-                                        Toggle(isOn: Binding(
-                                            get: { viewModel.config.transcriptionEngine == engine },
-                                            set: { _ in }
-                                        )) {
-                                            Text(engine.shortName)
-                                            if let reason = viewModel.speechEngineUnavailableReason(engine) {
-                                                Text(reason)
-                                            }
-                                        }
-                                        .disabled(true)
-                                    }
-                                }
-                            }
-                        } label: {
-                            menuPickerLabel(viewModel.config.transcriptionEngine.shortName)
                         }
-                        .accessibilityLabel("Speech Model")
-                        .accessibilityValue(viewModel.config.transcriptionEngine.shortName)
+                        if !unsupportedSpeechEngines.isEmpty {
+                            Section("Unavailable on this iPhone") {
+                                ForEach(unsupportedSpeechEngines) { engine in
+                                    Toggle(isOn: Binding(
+                                        get: { viewModel.config.transcriptionEngine == engine },
+                                        set: { _ in }
+                                    )) {
+                                        Text(engine.shortName)
+                                        if let reason = viewModel.speechEngineUnavailableReason(engine) {
+                                            Text(reason)
+                                        }
+                                    }
+                                    .disabled(true)
+                                }
+                            }
+                        }
+                    } label: {
+                        menuPickerLabel(viewModel.config.transcriptionEngine.shortName)
                     }
-
-                    PlainDivider()
+                    .accessibilityLabel("Speech Model")
+                    .accessibilityValue(viewModel.config.transcriptionEngine.shortName)
                 }
+
+                PlainDivider()
 
                 adaptivePickerRow(title: "Language") {
                     let currentLanguage = viewModel.currentLanguage
@@ -123,13 +113,7 @@ struct SettingsPage: View {
 
                 PlainDivider()
 
-                if viewModel.config.provider.usesDirectAudio {
-                    Text(directAudioSpeechNote)
-                        .font(.footnote)
-                        .foregroundStyle(AppTheme.textMuted)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(16)
-                } else if viewModel.config.transcriptionEngine == .cohereNano {
+                if viewModel.config.transcriptionEngine == .cohereNano {
                     cohereNanoRow
                 } else {
                     appleSpeechRow
@@ -224,9 +208,6 @@ struct SettingsPage: View {
                 } else if displayedProvider?.requiresOpenAIAPIKey == true {
                     PlainDivider()
                     openAIKeySection
-                } else if displayedProvider?.isGemini == true {
-                    PlainDivider()
-                    geminiKeySection
                 }
 
                 let supportsAnyOnDeviceFallback = viewModel.hardwareProfile.supportsClearLocal
@@ -393,9 +374,7 @@ struct SettingsPage: View {
         }
         .onDisappear {
             openAIKeyDraft = ""
-            geminiKeyDraft = ""
             isReplacingOpenAIKey = false
-            isReplacingGeminiKey = false
             viewModel.flushPendingConfigSave()
         }
         .sheet(isPresented: $showCleanupPrivacySheet) {
@@ -445,19 +424,6 @@ struct SettingsPage: View {
                 openAIKeyDraft = ""
                 isReplacingOpenAIKey = false
                 viewModel.removeOpenAIAPIKey()
-            }
-            Button("Cancel", role: .cancel) {}
-        } message: {
-            Text("Removes the key from this iPhone.")
-        }
-        .alert(
-            "Remove Gemini API Key?",
-            isPresented: $showRemoveGeminiKeyConfirmation
-        ) {
-            Button("Remove Key", role: .destructive) {
-                geminiKeyDraft = ""
-                isReplacingGeminiKey = false
-                viewModel.removeGeminiAPIKey()
             }
             Button("Cancel", role: .cancel) {}
         } message: {
@@ -1105,78 +1071,28 @@ struct SettingsPage: View {
         }
     }
 
-    private var directAudioSpeechNote: String {
-        switch viewModel.config.provider {
-        case .geminiAudio:
-            "Gemini Audio handles transcription."
-        default:
-            "OpenAI Audio handles transcription."
-        }
-    }
-
     private var openAIKeySection: some View {
-        apiKeySection(
-            title: "OpenAI API Key",
-            accessibilityLabel: "OpenAI API key",
-            placeholderPrefix: "sk-…",
-            draft: $openAIKeyDraft,
-            isReplacing: $isReplacingOpenAIKey,
-            field: .openAI,
-            hasKey: viewModel.hasOpenAIAPIKey,
-            validationState: viewModel.openAIKeyValidationState,
-            onSave: { draft in viewModel.saveOpenAIAPIKey(draft) },
-            onValidate: { draft in await viewModel.validateOpenAIAPIKey(draft: draft) },
-            onRequestRemove: { showRemoveOpenAIKeyConfirmation = true }
-        )
-    }
-
-    private var geminiKeySection: some View {
-        apiKeySection(
-            title: "Gemini API Key",
-            accessibilityLabel: "Gemini API key",
-            placeholderPrefix: "AIza…",
-            draft: $geminiKeyDraft,
-            isReplacing: $isReplacingGeminiKey,
-            field: .gemini,
-            hasKey: viewModel.hasGeminiAPIKey,
-            validationState: viewModel.geminiKeyValidationState,
-            onSave: { draft in viewModel.saveGeminiAPIKey(draft) },
-            onValidate: { draft in await viewModel.validateGeminiAPIKey(draft: draft) },
-            onRequestRemove: { showRemoveGeminiKeyConfirmation = true }
-        )
-    }
-
-    private func apiKeySection(
-        title: String,
-        accessibilityLabel: String,
-        placeholderPrefix: String,
-        draft: Binding<String>,
-        isReplacing: Binding<Bool>,
-        field: APIKeyField,
-        hasKey: Bool,
-        validationState: AppViewModel.APIKeyValidationState,
-        onSave: @escaping (String) -> Bool,
-        onValidate: @escaping (String) async -> Bool,
-        onRequestRemove: @escaping () -> Void
-    ) -> some View {
-        let trimmedDraft = draft.wrappedValue.trimmingCharacters(in: .whitespacesAndNewlines)
-        let isValidating = validationState == .validating
-        let showEditor = !hasKey || isReplacing.wrappedValue || !trimmedDraft.isEmpty
+        let trimmedDraft = openAIKeyDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        let isValidating = viewModel.openAIKeyValidationState == .validating
+        let showEditor = !viewModel.hasOpenAIAPIKey || isReplacingOpenAIKey || !trimmedDraft.isEmpty
 
         return VStack(alignment: .leading, spacing: 12) {
             HStack(spacing: 8) {
-                Text(title)
+                Text("OpenAI API Key")
                     .font(.subheadline.weight(.medium))
                     .foregroundStyle(AppTheme.textBase)
                 Spacer(minLength: 8)
-                apiKeyStatusBadge(hasKey: hasKey, validationState: validationState)
+                apiKeyStatusBadge(
+                    hasKey: viewModel.hasOpenAIAPIKey,
+                    validationState: viewModel.openAIKeyValidationState
+                )
             }
 
             if showEditor {
                 SecureField(
                     "",
-                    text: draft,
-                    prompt: Text(hasKey ? "New API key" : placeholderPrefix)
+                    text: $openAIKeyDraft,
+                    prompt: Text(viewModel.hasOpenAIAPIKey ? "New API key" : "sk-…")
                         .foregroundStyle(AppTheme.textFaint)
                 )
                 .font(.system(.subheadline, design: .monospaced))
@@ -1184,11 +1100,11 @@ struct SettingsPage: View {
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled()
                 .submitLabel(.done)
-                .focused($focusedKeyField, equals: field)
+                .focused($isOpenAIKeyFocused)
                 .onSubmit {
-                    if !trimmedDraft.isEmpty, onSave(trimmedDraft) {
-                        draft.wrappedValue = ""
-                        isReplacing.wrappedValue = false
+                    if !trimmedDraft.isEmpty, viewModel.saveOpenAIAPIKey(trimmedDraft) {
+                        openAIKeyDraft = ""
+                        isReplacingOpenAIKey = false
                     }
                 }
                 .padding(.horizontal, 12)
@@ -1201,7 +1117,7 @@ struct SettingsPage: View {
                     RoundedRectangle(cornerRadius: 10, style: .continuous)
                         .strokeBorder(AppTheme.borderWeak, lineWidth: 1)
                 )
-                .accessibilityLabel(accessibilityLabel)
+                .accessibilityLabel("OpenAI API key")
 
                 Text("Saved in Keychain on this iPhone.")
                     .font(.footnote)
@@ -1211,23 +1127,23 @@ struct SettingsPage: View {
 
             apiKeyActions(
                 trimmedDraft: trimmedDraft,
-                hasKey: hasKey,
-                isReplacing: isReplacing.wrappedValue,
+                hasKey: viewModel.hasOpenAIAPIKey,
+                isReplacing: isReplacingOpenAIKey,
                 isValidating: isValidating,
                 clearDraft: {
-                    draft.wrappedValue = ""
-                    isReplacing.wrappedValue = false
+                    openAIKeyDraft = ""
+                    isReplacingOpenAIKey = false
                 },
                 beginReplace: {
-                    isReplacing.wrappedValue = true
-                    focusedKeyField = field
+                    isReplacingOpenAIKey = true
+                    isOpenAIKeyFocused = true
                 },
-                onSave: onSave,
-                onValidate: onValidate,
-                onRequestRemove: onRequestRemove
+                onSave: { draft in viewModel.saveOpenAIAPIKey(draft) },
+                onValidate: { draft in await viewModel.validateOpenAIAPIKey(draft: draft) },
+                onRequestRemove: { showRemoveOpenAIKeyConfirmation = true }
             )
 
-            if case .failed(let message) = validationState {
+            if case .failed(let message) = viewModel.openAIKeyValidationState {
                 HStack(alignment: .top, spacing: 6) {
                     Image(systemName: "exclamationmark.triangle")
                         .font(.footnote)
@@ -1288,7 +1204,7 @@ struct SettingsPage: View {
         let buttons = Group {
             if !trimmedDraft.isEmpty {
                 Button {
-                    focusedKeyField = nil
+                    isOpenAIKeyFocused = false
                     if onSave(trimmedDraft) {
                         clearDraft()
                     }
@@ -1306,7 +1222,7 @@ struct SettingsPage: View {
                 .disabled(isValidating)
 
                 Button {
-                    focusedKeyField = nil
+                    isOpenAIKeyFocused = false
                     Task {
                         if await onValidate(trimmedDraft) {
                             clearDraft()
@@ -1327,7 +1243,7 @@ struct SettingsPage: View {
 
                 if hasKey {
                     Button {
-                        focusedKeyField = nil
+                        isOpenAIKeyFocused = false
                         clearDraft()
                     } label: {
                         Text("Cancel")
@@ -1343,7 +1259,7 @@ struct SettingsPage: View {
                 }
             } else if isReplacing && hasKey {
                 Button {
-                    focusedKeyField = nil
+                    isOpenAIKeyFocused = false
                     clearDraft()
                 } label: {
                     Text("Cancel")
@@ -1359,7 +1275,7 @@ struct SettingsPage: View {
                 .disabled(isValidating)
             } else if hasKey {
                 Button {
-                    focusedKeyField = nil
+                    isOpenAIKeyFocused = false
                     Task {
                         _ = await onValidate("")
                     }
@@ -1392,7 +1308,7 @@ struct SettingsPage: View {
                 .disabled(isValidating)
 
                 Button(role: .destructive) {
-                    focusedKeyField = nil
+                    isOpenAIKeyFocused = false
                     onRequestRemove()
                 } label: {
                     Text("Remove")
@@ -1452,9 +1368,7 @@ struct SettingsPage: View {
         case .chatGPT:
             "Sign in with ChatGPT"
         case .openAIFast:
-            "API key · Text only"
-        case .openAIAudio, .geminiAudio:
-            "API key · Sends audio"
+            "API key"
         default:
             ""
         }
@@ -1485,10 +1399,6 @@ struct SettingsPage: View {
             return "Audio stays on your iPhone."
         case .openAIFast:
             return "Audio stays on your iPhone. OpenAI cleans up your text."
-        case .openAIAudio:
-            return "Audio is sent to OpenAI for transcription and cleanup."
-        case .geminiAudio:
-            return "Audio is sent to Google for transcription and cleanup."
         case .off:
             return "Speech only. Writing styles, dictionary corrections and snippets are off."
         }
@@ -2420,10 +2330,6 @@ private struct CleanupPrivacySheet: View {
             "Audio stays on your iPhone. Your transcript, nearby text, writing preferences, dictionary entries and snippets are sent to OpenAI using your ChatGPT plan or credits."
         case .openAIFast:
             "Audio stays on your iPhone. Your transcript, nearby text, writing preferences, dictionary entries and snippets are sent to OpenAI using your API key, stored in this iPhone’s Keychain."
-        case .openAIAudio:
-            "Compressed audio, nearby text, writing preferences, dictionary entries and snippets are sent to OpenAI for transcription and cleanup using your API key, stored in this iPhone’s Keychain."
-        case .geminiAudio:
-            "Compressed audio, nearby text, writing preferences, dictionary entries and snippets are sent to Google Gemini for transcription and cleanup using your API key, stored in this iPhone’s Keychain. Paid Google AI Studio keys don’t train on your audio; free-tier keys may."
         case .off:
             "AI cleanup is off. Dictations are transcribed on your iPhone without sending text to a cleanup provider."
         }

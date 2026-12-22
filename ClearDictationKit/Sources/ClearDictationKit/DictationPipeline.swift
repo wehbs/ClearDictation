@@ -22,8 +22,6 @@ public struct DictationPipeline: Sendable {
     public typealias LocalCleanupCleaner = @Sendable (String, DictationConfig) async throws -> String
     public typealias PrivateCloudCleaner = @Sendable (String, DictationConfig) async throws -> String
     public typealias OpenAICleaner = @Sendable (String, DictationConfig) async throws -> (text: String, cachedTokens: Int?)
-    public typealias OpenAIAudioTranscriber = @Sendable (URL, DictationConfig) async throws -> (text: String, cachedTokens: Int?)
-    public typealias GeminiAudioTranscriber = @Sendable (URL, DictationConfig) async throws -> (text: String, cachedTokens: Int?)
 
     private static let logger = Logger(subsystem: "wehbellc.ClearDictation", category: "Pipeline")
 
@@ -66,15 +64,8 @@ public struct DictationPipeline: Sendable {
                 cursorContext: cursorContext
             )
             return (text: cleaned, cachedTokens: nil)
-        case .chatGPT, .openAIFast, .openAIAudio:
+        case .chatGPT, .openAIFast:
             let result = try await OpenAIResponsesClient.cleanTextStreaming(
-                trimmedTranscript,
-                config: config,
-                cursorContext: cursorContext
-            )
-            return (text: result.text, cachedTokens: result.cachedTokens)
-        case .geminiAudio:
-            let result = try await GeminiAudioClient.cleanTextStreaming(
                 trimmedTranscript,
                 config: config,
                 cursorContext: cursorContext
@@ -99,74 +90,10 @@ public struct DictationPipeline: Sendable {
         beforeLocalCleanupLoad: (@Sendable () async -> Void)? = nil,
         onLocalCleanupLoadingChanged: (@Sendable (Bool) -> Void)? = nil,
         privateCloudCleaner: PrivateCloudCleaner? = nil,
-        openAICleaner: OpenAICleaner? = nil,
-        openAIAudioTranscriber: OpenAIAudioTranscriber? = nil,
-        geminiAudioTranscriber: GeminiAudioTranscriber? = nil
+        openAICleaner: OpenAICleaner? = nil
     ) async throws -> DictationResult {
-        // Local PCM16 energy gate before invoking on-device STT or uploading audio.
+        // Local PCM16 energy gate before invoking on-device STT.
         try validateAudibleWAV(at: wavURL)
-
-        // Direct single-pass native audio modes (OpenAI Audio `gpt-6.3-astra`, Gemini Audio `gemini-helium`)
-        // skip local STT completely.
-        if config.provider.usesDirectAudio {
-            onStage?(.transcribing)
-            let start = ContinuousClock.now
-            let response: (text: String, cachedTokens: Int?)
-            let appliedClientSnippetFallback: Bool
-            switch config.provider {
-            case .openAIAudio:
-                if let openAIAudioTranscriber {
-                    response = try await openAIAudioTranscriber(wavURL, config)
-                    appliedClientSnippetFallback = false
-                } else {
-                    let res = try await OpenAIResponsesClient.transcribeAndCleanAudioStreaming(
-                        wavURL: wavURL,
-                        config: config,
-                        cursorContext: cursorContext,
-                        onPartialText: onPartialCleanup
-                    )
-                    response = (text: res.text, cachedTokens: res.cachedTokens)
-                    appliedClientSnippetFallback = true
-                }
-            case .geminiAudio:
-                if let geminiAudioTranscriber {
-                    response = try await geminiAudioTranscriber(wavURL, config)
-                    appliedClientSnippetFallback = false
-                } else {
-                    let res = try await GeminiAudioClient.transcribeAndCleanAudioStreaming(
-                        wavURL: wavURL,
-                        config: config,
-                        cursorContext: cursorContext,
-                        onPartialText: onPartialCleanup
-                    )
-                    response = (text: res.text, cachedTokens: res.cachedTokens)
-                    appliedClientSnippetFallback = true
-                }
-            default:
-                throw DictationPipelineError.emptyTranscript
-            }
-            let trimmedOutput = response.text.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !trimmedOutput.isEmpty else {
-                onStreamingReset?()
-                throw DictationPipelineError.emptyTranscript
-            }
-            let finalCleaned = appliedClientSnippetFallback
-                ? trimmedOutput
-                : Self.applySnippetFallback(to: trimmedOutput, config: config, rawTranscript: nil)
-            let elapsedMs = millisecondsElapsed(since: start)
-            return DictationResult(
-                rawTranscript: finalCleaned,
-                cleanedText: finalCleaned,
-                transcriptionEngine: nil,
-                transcriptionMs: 0,
-                cleanupMs: elapsedMs,
-                cachedInputTokens: response.cachedTokens,
-                usedOfflineFallback: false,
-                cleanupOutcome: .cleaned,
-                fallbackReason: nil,
-                attemptedCloudMs: elapsedMs
-            )
-        }
 
         onStage?(.transcribing)
         let transcriptionStart = ContinuousClock.now
@@ -846,10 +773,6 @@ public struct DictationPipeline: Sendable {
                 )
             }
 
-        case .openAIAudio, .geminiAudio:
-            // Handled above before local STT.
-            throw DictationPipelineError.emptyTranscript
-
         case .off:
             return DictationResult(
                 rawTranscript: trimmedRaw,
@@ -1050,7 +973,7 @@ public struct DictationPipeline: Sendable {
     private static func applySnippetFallback(
         to cleanedText: String,
         config: DictationConfig,
-        rawTranscript: String?
+        rawTranscript: String
     ) -> String {
         let snippets = config.effectiveSnippets
         guard !snippets.isEmpty, !cleanedText.isEmpty else {

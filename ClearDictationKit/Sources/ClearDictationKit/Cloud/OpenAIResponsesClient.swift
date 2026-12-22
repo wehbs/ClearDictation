@@ -91,12 +91,10 @@ public enum OpenAIClientError: LocalizedError, Equatable, Sendable {
 /// Direct Responses API client. ChatGPT plan credentials never use the BYOK resolver.
 /// - **ChatGPT**: GPT-6.2 Sol Standard with on-device speech recognition.
 /// - **OpenAI Fast (`gpt-6.2-sol`, `fast` tier, `effort: low`)**: streaming text cleanup after on-device STT.
-/// - **OpenAI Audio (`gpt-6.3-astra`, Standard tier, `effort: low`)**: single-pass 32 kbps M4A native audio.
 ///
-/// API-key modes use explicit developer-block prompt caching (`>= 1,024` tokens, `ttl: 30m`) and `store: false`.
+/// API-key mode uses explicit developer-block prompt caching (`>= 1,024` tokens, `ttl: 30m`) and `store: false`.
 public enum OpenAIResponsesClient {
     public static let fastCleanupModel = "gpt-6.2-sol"
-    public static let nativeAudioModel = "gpt-6.3-astra"
     static let responsesEndpoint = URL(string: "https://api.openai.com/v1/responses")!
     static let validateModelEndpoint = URL(string: "https://api.openai.com/v1/models/\(fastCleanupModel)")!
 
@@ -247,82 +245,6 @@ public enum OpenAIResponsesClient {
         return try JSONSerialization.data(withJSONObject: payload, options: [])
     }
 
-    /// Builds the exact Responses API JSON body for OpenAI Audio (`gpt-6.3-astra`, Standard tier, M4A/WAV).
-    static func buildNativeAudioBody(
-        encodedAudio: AudioM4AEncoder.EncodedAudio,
-        config: DictationConfig,
-        cursorContext: CursorContext? = nil,
-        stream: Bool = true
-    ) throws -> Data {
-        let developerPrompt = buildDeveloperPrompt(config: config)
-        let base64Audio = encodedAudio.data.base64EncodedString()
-
-        var instructionLines: [String] = []
-        switch DictationLanguage.resolved(from: config.language) {
-        case .english:
-            instructionLines.append("Transcribe and clean this English dictation.")
-        case .spanish:
-            instructionLines.append("Transcribe and clean this Spanish dictation.")
-        case .auto:
-            instructionLines.append("Transcribe and clean this dictation, keeping every word and phrase in the exact language(s) spoken (including mixed-language code-switching) without translating.")
-        }
-        if let cursorContext {
-            var contextLines: [String] = []
-            if !cursorContext.beforeCursor.isEmpty {
-                let escapedBefore = ClearDictationConstants.escapeDelimiterTags(
-                    cursorContext.beforeCursor,
-                    tags: ClearDictationConstants.protectedDelimiterTags
-                )
-                contextLines.append("before_cursor: \(escapedBefore)")
-            }
-            if !cursorContext.afterCursor.isEmpty {
-                let escapedAfter = ClearDictationConstants.escapeDelimiterTags(
-                    cursorContext.afterCursor,
-                    tags: ClearDictationConstants.protectedDelimiterTags
-                )
-                contextLines.append("after_cursor: \(escapedAfter)")
-            }
-            if !contextLines.isEmpty {
-                instructionLines.append("<surrounding_text>\n\(contextLines.joined(separator: "\n"))\n</surrounding_text>")
-            }
-        }
-
-        let payload: [String: Any] = [
-            "model": nativeAudioModel,
-            "reasoning": ["effort": "low"],
-            "store": false,
-            "stream": stream,
-            "prompt_cache_key": cacheKey(prefix: "cd-audio-astra", developerPrompt: developerPrompt),
-            "prompt_cache_options": ["mode": "explicit", "ttl": "30m"],
-            "input": [
-                [
-                    "role": "developer",
-                    "content": [
-                        [
-                            "type": "input_text",
-                            "text": developerPrompt,
-                            "prompt_cache_breakpoint": ["mode": "explicit"],
-                        ]
-                    ],
-                ],
-                [
-                    "role": "user",
-                    "content": [
-                        [
-                            "type": "input_audio",
-                            "audio_url": "data:\(encodedAudio.mimeType);base64,\(base64Audio)",
-                        ],
-                        [
-                            "type": "input_text",
-                            "text": instructionLines.joined(separator: "\n\n"),
-                        ],
-                    ],
-                ],
-            ],
-        ]
-        return try JSONSerialization.data(withJSONObject: payload, options: [])
-    }
-
     /// Streams Standard or Fast text cleanup through `gpt-6.2-sol`.
     public static func cleanTextStreaming(
         _ rawTranscript: String,
@@ -356,8 +278,7 @@ public enum OpenAIResponsesClient {
             try await streamResponses(
                 body: body,
                 bearer: bearer, plan: plan,
-                rawTranscriptForNormalization: rawTranscript,
-                rawTranscriptForSnippets: rawTranscript,
+                rawTranscript: rawTranscript,
                 snippets: snippets,
                 cursorContext: cursorContext,
                 style: config.style,
@@ -383,43 +304,6 @@ public enum OpenAIResponsesClient {
             try? chatGPTStore.pause(issue, for: resolvedKey)
             throw OpenAIClientError.chatGPT(issue)
         }
-    }
-
-    /// Compresses `wavURL` to 32 kbps AAC `.m4a` and streams single-pass native audio through `gpt-6.3-astra`.
-    public static func transcribeAndCleanAudioStreaming(
-        wavURL: URL,
-        config: DictationConfig,
-        cursorContext: CursorContext? = nil,
-        apiKey: String? = nil,
-        session: URLSession = .shared,
-        onPartialText: (@Sendable (String) -> Void)? = nil
-    ) async throws -> ResponseResult {
-        let resolvedKey = try resolveAPIKey(apiKey)
-        guard !ApplePrivateCloudCleaner.isDefinitelyOffline else {
-            throw OpenAIClientError.offline
-        }
-        let encoded = try AudioM4AEncoder.encodeForUpload(wavURL: wavURL)
-        let body = try buildNativeAudioBody(
-            encodedAudio: encoded,
-            config: config,
-            cursorContext: cursorContext,
-            stream: true
-        )
-        let extraSeconds = min(15.0, Double(encoded.data.count) / 24_000.0)
-        return try await streamResponses(
-            body: body,
-            bearer: resolvedKey, plan: false,
-            rawTranscriptForNormalization: "",
-            rawTranscriptForSnippets: nil,
-            snippets: config.effectiveSnippets,
-            cursorContext: cursorContext,
-            style: config.style,
-            firstTokenTimeout: .seconds(12.0 + min(6.0, extraSeconds / 2.0)),
-            stallTimeout: .seconds(5.0),
-            totalTimeout: .seconds(25.0 + extraSeconds),
-            session: session,
-            onPartialText: onPartialText
-        )
     }
 
     // MARK: - SSE Streaming Engine
@@ -527,8 +411,7 @@ public enum OpenAIResponsesClient {
         body: Data,
         bearer: String,
         plan: Bool,
-        rawTranscriptForNormalization: String,
-        rawTranscriptForSnippets: String?,
+        rawTranscript: String,
         snippets: [String: String],
         cursorContext: CursorContext?,
         style: DictationStyle,
@@ -607,7 +490,7 @@ public enum OpenAIResponsesClient {
                        !progress.isFinished,
                        let safePrefix = ApplePrivateCloudCleaner.streamingStablePrefix(
                            from: accumulated,
-                           rawTranscript: rawTranscriptForNormalization,
+                           rawTranscript: rawTranscript,
                            cursorContext: cursorContext
                        ) {
                         let styledPrefix = style == .veryCasual ? safePrefix.lowercased() : safePrefix
@@ -633,14 +516,14 @@ public enum OpenAIResponsesClient {
                 : accumulated
             let normalized = ClearDictationConstants.normalizeAppleCleanupOutput(
                 rawFinal,
-                rawTranscript: rawTranscriptForNormalization,
+                rawTranscript: rawTranscript,
                 cursorContext: cursorContext,
                 style: style
             )
             let expanded = LocalCleanupPromptBuilder.expandUnexpandedSnippets(
                 in: normalized,
                 snippets: snippets,
-                rawTranscript: rawTranscriptForSnippets
+                rawTranscript: rawTranscript
             )
             let finalText = style == .veryCasual ? expanded.lowercased() : expanded
             return ResponseResult(text: finalText, cachedTokens: cachedTokens)
