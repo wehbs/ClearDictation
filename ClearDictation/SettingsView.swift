@@ -1089,7 +1089,6 @@ struct SettingsPage: View {
             title: "OpenAI API Key",
             accessibilityLabel: "OpenAI API key",
             placeholderPrefix: "sk-…",
-            disclosureNote: nil,
             draft: $openAIKeyDraft,
             isReplacing: $isReplacingOpenAIKey,
             field: .openAI,
@@ -1106,7 +1105,6 @@ struct SettingsPage: View {
             title: "Gemini API Key",
             accessibilityLabel: "Gemini API key",
             placeholderPrefix: "AIza…",
-            disclosureNote: "Paid Google AI Studio keys don’t train on your audio; free-tier keys may.",
             draft: $geminiKeyDraft,
             isReplacing: $isReplacingGeminiKey,
             field: .gemini,
@@ -1122,7 +1120,6 @@ struct SettingsPage: View {
         title: String,
         accessibilityLabel: String,
         placeholderPrefix: String,
-        disclosureNote: String?,
         draft: Binding<String>,
         isReplacing: Binding<Bool>,
         field: APIKeyField,
@@ -1176,15 +1173,7 @@ struct SettingsPage: View {
                 )
                 .accessibilityLabel(accessibilityLabel)
 
-                Text(
-                    disclosureNote.map { "Saved in Keychain on this iPhone. \($0)" }
-                        ?? "Saved in Keychain on this iPhone."
-                )
-                .font(.footnote)
-                .foregroundStyle(AppTheme.textFaint)
-                .fixedSize(horizontal: false, vertical: true)
-            } else if let disclosureNote {
-                Text(disclosureNote)
+                Text("Saved in Keychain on this iPhone.")
                     .font(.footnote)
                     .foregroundStyle(AppTheme.textFaint)
                     .fixedSize(horizontal: false, vertical: true)
