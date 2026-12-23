@@ -41,13 +41,16 @@ struct ClearDictationApp: App {
                     switch newPhase {
                     case .active:
                         BackgroundModelDownloadService.shared.setAppInBackground(false)
-                        CompanionPronunciationWarmup.shared.handleAppBecameActive()
                         viewModel.clearPendingOnboardingReturnFromSettings()
                         viewModel.refreshLiveState()
                         CohereNanoDownloadManager.shared.refreshStatus()
                         LocalCleanupDownloadManager.shared.refreshStatus()
                         BackgroundModelDownloadService.shared.reconnectIfNeeded()
                         ModelSetupCoordinator.shared.resumeBackgroundInterruptedDownloadsIfNeeded()
+                        let usesCohere = viewModel.config.transcriptionEngine == .cohereNano
+                        CompanionPronunciationWarmup.shared.handleAppBecameActive(
+                            resumePendingPrewarm: usesCohere
+                        )
                         if viewModel.config.transcriptionEngine == .appleSpeech {
                             let code = DictationLanguage.resolved(from: viewModel.config.language).rawValue
                             CohereNanoDownloadManager.shared.refreshAppleSpeechStatus(languageCode: code)

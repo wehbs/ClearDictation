@@ -1,3 +1,4 @@
+@testable import ClearDictationKit
 import Foundation
 import os
 import Testing
@@ -13,6 +14,7 @@ final class CompanionPronunciationWarmupTests {
         var isLocalCleanupDownloadBusy = false
         var isKeyboardWarmupInProgress = false
         var isKeyboardPrefillWarmupInProgress = false
+        var activeCompileLeaseOwner: OnDeviceANECompileLease.Owner?
         var isKeyboardSpeechWarmupRecorded = true
         var needsKeyboardLocalCleanupWarmup = false
         var now = Date(timeIntervalSince1970: 1_700_000_000)
@@ -36,6 +38,7 @@ final class CompanionPronunciationWarmupTests {
                 isLocalCleanupDownloadBusy: { [self] in self.isLocalCleanupDownloadBusy },
                 isKeyboardWarmupInProgress: { [self] in self.isKeyboardWarmupInProgress },
                 isKeyboardPrefillWarmupInProgress: { [self] in self.isKeyboardPrefillWarmupInProgress },
+                activeCompileLeaseOwner: { [self] in self.activeCompileLeaseOwner },
                 isKeyboardSpeechWarmupRecorded: { [self] in self.isKeyboardSpeechWarmupRecorded },
                 needsKeyboardLocalCleanupWarmup: { [self] in self.needsKeyboardLocalCleanupWarmup },
                 prewarmAction: { [self] priority in
@@ -213,5 +216,307 @@ final class CompanionPronunciationWarmupTests {
         #expect(harness.endedBackgroundTaskIDs == [harness.beganBackgroundTasks[0].id])
         let evicted = await waitUntil { harness.evictCount == 1 }
         #expect(evicted == true)
+    }
+
+    @Test("Deferred Dictionary prewarm survives active Cohere download and background/foreground round-trip")
+    func deferredDictionaryPrewarmSurvivesDownloadAndBackgrounding() async {
+        let harness = Harness()
+        harness.isCohereInstalled = false
+        harness.isCohereDownloadBusy = true
+        harness.isKeyboardSpeechWarmupRecorded = false
+        let warmup = CompanionPronunciationWarmup(dependencies: harness.makeDependencies())
+
+        // Opening Dictionary while Clear Speech is still downloading preserves a pending Dictionary request.
+        warmup.prewarmForDictionary()
+        #expect(warmup.isDeferringPrewarmForTesting == true)
+        #expect(warmup.hasPendingDeferredTriggerForTesting == true)
+
+        // Backgrounding pauses polling without discarding the pending Dictionary trigger.
+        warmup.handleAppBackgrounded()
+        #expect(warmup.isDeferringPrewarmForTesting == false)
+        #expect(warmup.hasPendingDeferredTriggerForTesting == true)
+
+        // Clear Speech finishes downloading while backgrounded; returning to active resumes and prewarms.
+        harness.isCohereDownloadBusy = false
+        harness.isCohereInstalled = true
+        warmup.handleAppBecameActive(resumePendingPrewarm: true)
+
+        let started = await waitUntil { harness.prewarmPriorities.count == 1 }
+        #expect(started == true)
+        #expect(harness.prewarmPriorities == [.userInitiated])
+        #expect(warmup.hasPendingDeferredTriggerForTesting == false)
+    }
+
+    @Test("App-launch prewarm waits through active Twin Dials setup and starts once keyboard markers record")
+    func appLaunchDefersThroughActiveKeyboardSetupThenStarts() async {
+        let harness = Harness()
+        harness.isKeyboardSpeechWarmupRecorded = false
+        harness.isKeyboardWarmupInProgress = true
+        let warmup = CompanionPronunciationWarmup(dependencies: harness.makeDependencies())
+
+        warmup.prewarmOnAppLaunchIfNeeded()
+        #expect(warmup.isDeferringPrewarmForTesting == true)
+        try? await Task.sleep(for: .milliseconds(30))
+        #expect(harness.prewarmPriorities.isEmpty)
+
+        harness.isKeyboardSpeechWarmupRecorded = true
+        harness.isKeyboardWarmupInProgress = false
+        let started = await waitUntil { harness.prewarmPriorities.count == 1 }
+        #expect(started == true)
+        #expect(harness.prewarmPriorities == [.utility])
+    }
+
+    // MARK: - CompanionPronunciationRuntimeCache Concurrency & Lease Regression Tests
+
+    private struct FakeRuntime: Sendable, Equatable {
+        let id: Int
+    }
+
+    private func makeDummyInstalled() -> CohereNanoModelStore.Installed {
+        let base = URL(fileURLWithPath: "/tmp/cleardictation-fake-cohere")
+        return CohereNanoModelStore.Installed(
+            directory: base,
+            encoder: base.appendingPathComponent("enc.mlmodelc"),
+            decoder: base.appendingPathComponent("dec.mlmodelc"),
+            embedTokens: base.appendingPathComponent("emb.bin"),
+            embedScales: base.appendingPathComponent("scales.bin"),
+            ropeCos: base.appendingPathComponent("cos.bin"),
+            ropeSin: base.appendingPathComponent("sin.bin"),
+            melFilters: base.appendingPathComponent("mel.bin"),
+            tokenizer: base.appendingPathComponent("tok.json"),
+            metadata: base.appendingPathComponent("meta.json"),
+            licenses: base.appendingPathComponent("LICENSES.md")
+        )
+    }
+
+    @Test("Concurrent prewarm and transcription never wedge the loader across 100 trials")
+    func concurrentPrewarmAndTranscriptionNeverWedge() async throws {
+        let installed = makeDummyInstalled()
+        for trial in 0..<100 {
+            let loadCount = OSAllocatedUnfairLock<Int>(initialState: 0)
+            let isLoadingBox = OSAllocatedUnfairLock<Bool>(initialState: false)
+            let isLoadedBox = OSAllocatedUnfairLock<Bool>(initialState: false)
+            let warmedBox = OSAllocatedUnfairLock<Bool>(initialState: false)
+            let gate = AsyncStream<Void>.makeStream()
+            let started = AsyncStream<Void>.makeStream()
+
+            let cache = CompanionPronunciationRuntimeCache<FakeRuntime>(
+                idleTTL: .seconds(60),
+                resolveInstalled: { installed },
+                isAppWarmed: { warmedBox.withLock { $0 } },
+                markAppWarmed: { warmedBox.withLock { $0 = true } },
+                acquireColdLease: { nil },
+                releaseColdLease: { _ in },
+                setCompanionWarmupActive: { _ in },
+                onLoadingStateChanged: { isLoading, _ in
+                    isLoadingBox.withLock { $0 = isLoading }
+                },
+                onLoadedStateChanged: { loaded in
+                    isLoadedBox.withLock { $0 = loaded }
+                },
+                loadRuntime: { _, _ in
+                    let n = loadCount.withLock { count -> Int in
+                        count += 1
+                        return count
+                    }
+                    started.continuation.yield()
+                    for await _ in gate.stream { break }
+                    return FakeRuntime(id: trial * 10 + n)
+                }
+            )
+
+            let prewarmTask = Task.detached {
+                try await cache.prewarm()
+            }
+            for await _ in started.stream { break }
+
+            // Second caller joins the in-flight load and transcribes (calling scheduleEviction()).
+            let transcribeTask = Task.detached {
+                try await cache.withLoadedRuntime { runtime in runtime.id }
+            }
+            var attached = false
+            for _ in 0..<200 {
+                if await cache.inFlightWaiterCountForTesting >= 2 {
+                    attached = true
+                    break
+                }
+                try? await Task.sleep(for: .milliseconds(1))
+            }
+            #expect(attached == true)
+
+            // Release the shared load so both initiator and joined waiter race to resume.
+            gate.continuation.yield()
+            gate.continuation.finish()
+
+            try await prewarmTask.value
+            let heardID = try await transcribeTask.value
+
+            #expect(heardID == trial * 10 + 1)
+            #expect(loadCount.withLock { $0 } == 1)
+            #expect(await cache.hasInFlightLoadForTesting == false)
+            #expect(await cache.hasCachedRuntimeForTesting == true)
+            #expect(isLoadingBox.withLock { $0 } == false)
+            #expect(isLoadedBox.withLock { $0 } == true)
+        }
+    }
+
+    @Test("Eviction invalidates both initiator and joined callers even if GCD finishes after cancellation across 40 trials")
+    func evictionInvalidatesInitiatorAndJoinedWaitersAfterLateCompletion() async throws {
+        let installed = makeDummyInstalled()
+        let loadQueue = DispatchQueue(label: "test.cleardictation.lateGCD", attributes: .concurrent)
+
+        for trial in 0..<40 {
+            let loadCount = OSAllocatedUnfairLock<Int>(initialState: 0)
+            let gate = DispatchSemaphore(value: 0)
+            let enteredGCD = AsyncStream<Void>.makeStream()
+
+            let cache = CompanionPronunciationRuntimeCache<FakeRuntime>(
+                idleTTL: .seconds(60),
+                resolveInstalled: { installed },
+                isAppWarmed: { false },
+                markAppWarmed: {},
+                acquireColdLease: { nil },
+                releaseColdLease: { _ in },
+                setCompanionWarmupActive: { _ in },
+                onLoadingStateChanged: { _, _ in },
+                onLoadedStateChanged: { _ in },
+                loadRuntime: { _, _ in
+                    let n = loadCount.withLock { count -> Int in
+                        count += 1
+                        return count
+                    }
+                    // First load simulates synchronous non-interruptible GCD compilation that finishes
+                    // AFTER `evict()` has already cancelled the task.
+                    if n == 1 {
+                        return await withCheckedContinuation { continuation in
+                            loadQueue.async {
+                                enteredGCD.continuation.yield()
+                                gate.wait()
+                                continuation.resume(returning: FakeRuntime(id: trial * 100 + 1))
+                            }
+                        }
+                    }
+                    return FakeRuntime(id: trial * 100 + n)
+                }
+            )
+
+            let initiator = Task.detached {
+                try await cache.ensureLoaded()
+            }
+            for await _ in enteredGCD.stream { break }
+
+            let joiner = Task.detached {
+                try await cache.ensureLoaded()
+            }
+            // Wait deterministically until both initiator and joiner are awaiting `inFlightLoad`.
+            var bothAttached = false
+            for _ in 0..<200 {
+                if await cache.inFlightWaiterCountForTesting >= 2 {
+                    bothAttached = true
+                    break
+                }
+                try? await Task.sleep(for: .milliseconds(1))
+            }
+            #expect(bothAttached == true)
+
+            await cache.evict()
+            // Unblock GCD AFTER evict() so the underlying load still produces a FakeRuntime.
+            gate.signal()
+
+            let initiatorResult = await initiator.result
+            let joinerResult = await joiner.result
+
+            switch initiatorResult {
+            case .success:
+                Issue.record("Trial \(trial): initiator unexpectedly received evicted runtime")
+            case .failure(let error):
+                #expect(error is CancellationError)
+            }
+            switch joinerResult {
+            case .success:
+                Issue.record("Trial \(trial): joiner unexpectedly received evicted runtime")
+            case .failure(let error):
+                #expect(error is CancellationError)
+            }
+
+            #expect(await cache.hasInFlightLoadForTesting == false)
+            #expect(await cache.hasCachedRuntimeForTesting == false)
+
+            // Subsequent load succeeds cleanly with a fresh runtime.
+            let fresh = try await cache.ensureLoaded()
+            #expect(fresh.id == trial * 100 + 2)
+        }
+    }
+
+    @Test("Explicit cold transcription waits for keyboard prefill lease while warm reload bypasses it immediately")
+    func explicitColdTranscriptionCoordinatesOnCompileLease() async throws {
+        let installed = makeDummyInstalled()
+        let leaseDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("companion-lease-test-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: leaseDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: leaseDir) }
+
+        let warmedBox = OSAllocatedUnfairLock<Bool>(initialState: false)
+        let loadObservedLeaseOwner = OSAllocatedUnfairLock<OnDeviceANECompileLease.Owner?>(initialState: nil)
+        let loadCount = OSAllocatedUnfairLock<Int>(initialState: 0)
+
+        let cache = CompanionPronunciationRuntimeCache<FakeRuntime>(
+            idleTTL: .seconds(60),
+            resolveInstalled: { installed },
+            isAppWarmed: { warmedBox.withLock { $0 } },
+            markAppWarmed: { warmedBox.withLock { $0 = true } },
+            acquireColdLease: {
+                try await CompanionPronunciationTranscriber.acquireCompanionLease(
+                    tryAcquire: { OnDeviceANECompileLease.tryAcquire(owner: .companionSpeech, directory: leaseDir) },
+                    isKeyboardWarmupInProgress: { false },
+                    isKeyboardPrefillInProgress: { false },
+                    pollInterval: .milliseconds(5),
+                    maxWaitAttempts: 200
+                )
+            },
+            releaseColdLease: { OnDeviceANECompileLease.release($0) },
+            setCompanionWarmupActive: { _ in },
+            onLoadingStateChanged: { _, _ in },
+            onLoadedStateChanged: { _ in },
+            loadRuntime: { _, _ in
+                loadObservedLeaseOwner.withLock { $0 = OnDeviceANECompileLease.activeOwner(directory: leaseDir) }
+                let n = loadCount.withLock { c -> Int in
+                    c += 1
+                    return c
+                }
+                return FakeRuntime(id: n)
+            }
+        )
+
+        // Hold the compile lease as keyboard prefill before explicit transcription starts.
+        let kbLease = try #require(
+            OnDeviceANECompileLease.tryAcquire(owner: .keyboardPrefill, directory: leaseDir)
+        )
+
+        let coldTranscribe = Task {
+            try await cache.withLoadedRuntime { $0.id }
+        }
+        try? await Task.sleep(for: .milliseconds(30))
+        // Must NOT enter Core ML load while keyboard prefill holds the lease.
+        #expect(loadCount.withLock { $0 } == 0)
+
+        OnDeviceANECompileLease.release(kbLease)
+        let firstID = try await coldTranscribe.value
+        #expect(firstID == 1)
+        #expect(loadObservedLeaseOwner.withLock { $0 } == .companionSpeech)
+        // Lease is cleanly released once cold compile finishes.
+        #expect(OnDeviceANECompileLease.activeOwner(directory: leaseDir) == nil)
+
+        // Evict cached runtime from RAM (keeping warmed-on-disk marker), re-acquire keyboard lease,
+        // and confirm warm reload (~150 ms) runs immediately without waiting on the compile lease.
+        await cache.evict()
+        let kbLease2 = try #require(
+            OnDeviceANECompileLease.tryAcquire(owner: .keyboardPrefill, directory: leaseDir)
+        )
+        defer { OnDeviceANECompileLease.release(kbLease2) }
+
+        let secondID = try await cache.withLoadedRuntime { $0.id }
+        #expect(secondID == 2)
+        #expect(loadObservedLeaseOwner.withLock { $0 } == .keyboardPrefill)
     }
 }

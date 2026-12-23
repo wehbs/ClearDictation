@@ -19,6 +19,7 @@ final class CompanionPronunciationWarmup {
         var isLocalCleanupDownloadBusy: @MainActor () -> Bool
         var isKeyboardWarmupInProgress: @Sendable () -> Bool
         var isKeyboardPrefillWarmupInProgress: @Sendable () -> Bool
+        var activeCompileLeaseOwner: @Sendable () -> OnDeviceANECompileLease.Owner?
         var isKeyboardSpeechWarmupRecorded: @Sendable () -> Bool
         var needsKeyboardLocalCleanupWarmup: @Sendable () -> Bool
         var prewarmAction: @Sendable (TaskPriority) async throws -> Void
@@ -38,6 +39,7 @@ final class CompanionPronunciationWarmup {
             isLocalCleanupDownloadBusy: { LocalCleanupDownloadManager.shared.isBusy },
             isKeyboardWarmupInProgress: { CohereNanoModelStore.isKeyboardWarmupInProgress() },
             isKeyboardPrefillWarmupInProgress: { LocalCleanupModelStore.isKeyboardPrefillWarmupInProgress() },
+            activeCompileLeaseOwner: { OnDeviceANECompileLease.activeOwner() },
             isKeyboardSpeechWarmupRecorded: { CohereNanoModelStore.isKeyboardWarmupRecorded() },
             needsKeyboardLocalCleanupWarmup: {
                 LocalCleanupModelStore.isInstalled()
@@ -137,44 +139,48 @@ final class CompanionPronunciationWarmup {
     }
 
     /// Quietly performs the companion app's one-time Cohere Nano E5RT compilation on launch or
-    /// keyboard hide once the keyboard's own setup has finished. If `ANECompilerService` or a model
-    /// download is actively busy (for example Clear Cleanup's deferred background `prefill`), waits
-    /// cleanly instead of piling onto `ANECompilerService` concurrently.
+    /// keyboard hide once the keyboard's own setup has finished. If downloads or keyboard ANE/
+    /// `prefill` compilation are actively running, preserves a deferred prewarm so we kick in
+    /// automatically once `ANECompilerService` is free.
     func prewarmOnAppLaunchIfNeeded() {
         guard !deps.isAppRuntimeWarmed(),
               !isRuntimeLoaded,
-              warmupTask == nil,
-              deps.isCohereInstalled() else {
-            return
-        }
-        // Check persisted App Group warmup markers directly rather than relying on async
-        // download-manager `state` (which starts `.notInstalled` on cold launch before disk
-        // inspection resolves) so we never contend with `aned` while the keyboard still needs setup.
-        guard deps.isKeyboardSpeechWarmupRecorded(),
-              !deps.needsKeyboardLocalCleanupWarmup() else {
+              warmupTask == nil else {
             return
         }
         if isANEContendedForColdPrewarm() {
             scheduleDeferredPrewarm(trigger: .appLaunch, priority: .utility)
             return
         }
-        cancelDeferredPrewarm()
+        // Check persisted App Group warmup markers directly rather than relying on async
+        // download-manager `state` (which starts `.notInstalled` on cold launch before disk
+        // inspection resolves) so we never contend with `aned` while the keyboard still needs setup.
+        guard deps.isCohereInstalled(),
+              deps.isKeyboardSpeechWarmupRecorded(),
+              !deps.needsKeyboardLocalCleanupWarmup() else {
+            return
+        }
+        cancelDeferredPrewarm(clearPending: true)
         prewarm(priority: .utility)
     }
 
     /// Warms (or reloads from disk cache) Cohere Nano when opening Dictionary or the Term editor
     /// so tapping the pronunciation mic finishes in ~150 ms. Warm reloads run immediately; cold
-    /// compiles wait cleanly if Clear Cleanup downloads or keyboard ANE/`prefill` compilation are
-    /// actively in flight.
+    /// compiles and in-progress Clear Speech downloads defer cleanly until ready without dropping
+    /// the pending Dictionary request.
     func prewarmForDictionary() {
-        guard !deps.isCohereDownloadBusy(),
-              !isRuntimeLoaded,
-              warmupTask == nil,
-              deps.isCohereInstalled() else {
+        guard !isRuntimeLoaded, warmupTask == nil else {
+            return
+        }
+        if deps.isCohereDownloadBusy() {
+            scheduleDeferredPrewarm(trigger: .dictionary, priority: .userInitiated)
+            return
+        }
+        guard deps.isCohereInstalled() else {
             return
         }
         if deps.isAppRuntimeWarmed() {
-            cancelDeferredPrewarm()
+            cancelDeferredPrewarm(clearPending: true)
             prewarm(priority: .userInitiated)
             return
         }
@@ -182,20 +188,34 @@ final class CompanionPronunciationWarmup {
             scheduleDeferredPrewarm(trigger: .dictionary, priority: .userInitiated)
             return
         }
-        cancelDeferredPrewarm()
+        cancelDeferredPrewarm(clearPending: true)
         prewarm(priority: .userInitiated)
     }
 
-    func handleAppBecameActive() {
+    func handleAppBecameActive(resumePendingPrewarm: Bool = true) {
         isAppActive = true
         if isWarmingUp && activeWarmupSegmentStartedAt == nil {
             activeWarmupSegmentStartedAt = deps.now()
+        }
+        guard resumePendingPrewarm else {
+            cancelDeferredPrewarm(clearPending: true)
+            return
+        }
+        if let pendingTrigger = pendingDeferredTrigger, deferredPrewarmTask == nil {
+            switch pendingTrigger {
+            case .dictionary:
+                prewarmForDictionary()
+            case .appLaunch:
+                prewarmOnAppLaunchIfNeeded()
+            }
         }
     }
 
     func handleAppBackgrounded() {
         isAppActive = false
-        cancelDeferredPrewarm()
+        // Pause active polling while backgrounded, but preserve `pendingDeferredTrigger` so
+        // returning to the app re-evaluates any pending Dictionary or launch prewarm.
+        cancelDeferredPrewarm(clearPending: false)
         if isWarmingUp, let segmentStart = activeWarmupSegmentStartedAt {
             accumulatedActiveWarmupSeconds += max(0, deps.now().timeIntervalSince(segmentStart))
             activeWarmupSegmentStartedAt = nil
@@ -211,7 +231,7 @@ final class CompanionPronunciationWarmup {
     }
 
     func reset() {
-        cancelDeferredPrewarm()
+        cancelDeferredPrewarm(clearPending: true)
         warmupGeneration &+= 1
         warmupTask?.cancel()
         warmupTask = nil
@@ -238,7 +258,7 @@ final class CompanionPronunciationWarmup {
 
     func updateLoadingState(isLoading: Bool, isCold: Bool) {
         if isLoading {
-            cancelDeferredPrewarm()
+            cancelDeferredPrewarm(clearPending: true)
             let now = deps.now()
             if !isWarmingUp {
                 accumulatedActiveWarmupSeconds = 0
@@ -264,18 +284,25 @@ final class CompanionPronunciationWarmup {
         deferredPrewarmTask != nil
     }
 
+    var hasPendingDeferredTriggerForTesting: Bool {
+        pendingDeferredTrigger != nil
+    }
+
     private func isANEContendedForColdPrewarm() -> Bool {
         deps.isCohereDownloadBusy()
             || deps.isLocalCleanupDownloadBusy()
             || deps.isKeyboardWarmupInProgress()
             || deps.isKeyboardPrefillWarmupInProgress()
+            || deps.activeCompileLeaseOwner() != nil
     }
 
-    private func cancelDeferredPrewarm() {
+    private func cancelDeferredPrewarm(clearPending: Bool) {
         deferredGeneration &+= 1
         deferredPrewarmTask?.cancel()
         deferredPrewarmTask = nil
-        pendingDeferredTrigger = nil
+        if clearPending {
+            pendingDeferredTrigger = nil
+        }
     }
 
     private func scheduleDeferredPrewarm(trigger: PrewarmTrigger, priority: TaskPriority) {
@@ -286,7 +313,7 @@ final class CompanionPronunciationWarmup {
             pendingDeferredTrigger = .appLaunch
             pendingDeferredPriority = priority
         }
-        guard deferredPrewarmTask == nil else { return }
+        guard isAppActive, deferredPrewarmTask == nil else { return }
         deferredGeneration &+= 1
         let activeGen = deferredGeneration
         let pollInterval = deps.deferPollInterval
@@ -295,35 +322,58 @@ final class CompanionPronunciationWarmup {
             defer {
                 if let self, self.deferredGeneration == activeGen {
                     self.deferredPrewarmTask = nil
-                    self.pendingDeferredTrigger = nil
                 }
             }
             for _ in 0..<maxPolls {
                 try? await Task.sleep(for: pollInterval)
                 guard let self, !Task.isCancelled, self.deferredGeneration == activeGen, self.isAppActive else { return }
-                guard !self.isRuntimeLoaded,
-                      self.warmupTask == nil,
-                      self.deps.isCohereInstalled() else {
+                guard !self.isRuntimeLoaded, self.warmupTask == nil else {
+                    self.pendingDeferredTrigger = nil
                     return
                 }
                 let currentTrigger = self.pendingDeferredTrigger ?? trigger
                 let currentPriority = self.pendingDeferredPriority
                 if currentTrigger == .appLaunch {
-                    guard !self.deps.isAppRuntimeWarmed(),
-                          self.deps.isKeyboardSpeechWarmupRecorded(),
-                          !self.deps.needsKeyboardLocalCleanupWarmup() else {
+                    if self.deps.isAppRuntimeWarmed() {
+                        self.pendingDeferredTrigger = nil
                         return
                     }
-                } else if self.deps.isAppRuntimeWarmed() {
-                    if !self.deps.isCohereDownloadBusy() {
-                        self.prewarm(priority: currentPriority)
+                    if self.isANEContendedForColdPrewarm() {
+                        continue
                     }
-                    return
-                }
-                if !self.isANEContendedForColdPrewarm() {
+                    guard self.deps.isCohereInstalled(),
+                          self.deps.isKeyboardSpeechWarmupRecorded(),
+                          !self.deps.needsKeyboardLocalCleanupWarmup() else {
+                        self.pendingDeferredTrigger = nil
+                        return
+                    }
+                    self.pendingDeferredTrigger = nil
                     self.prewarm(priority: currentPriority)
                     return
+                } else {
+                    if self.deps.isCohereDownloadBusy() {
+                        continue
+                    }
+                    guard self.deps.isCohereInstalled() else {
+                        self.pendingDeferredTrigger = nil
+                        return
+                    }
+                    if self.deps.isAppRuntimeWarmed() {
+                        self.pendingDeferredTrigger = nil
+                        self.prewarm(priority: currentPriority)
+                        return
+                    }
+                    if !self.isANEContendedForColdPrewarm() {
+                        self.pendingDeferredTrigger = nil
+                        self.prewarm(priority: currentPriority)
+                        return
+                    }
                 }
+            }
+            // If we reached the poll ceiling while no downloads/warmups are active, clear the
+            // pending trigger; if a long download is still running, keep it for foreground return.
+            if let self, self.deferredGeneration == activeGen, !self.isANEContendedForColdPrewarm() {
+                self.pendingDeferredTrigger = nil
             }
         }
     }
@@ -386,44 +436,346 @@ final class CompanionPronunciationWarmup {
     }
 }
 
-/// Lightweight companion-app actor caching `CohereNanoRuntime` for instant repeat pronunciation
-/// captures while staying completely separate from the keyboard extension's process memory.
-private actor CompanionPronunciationTranscriber {
-    static let shared = CompanionPronunciationTranscriber()
-    private static let idleTTL: Duration = .seconds(90)
-    private static let transientXPCRetryDelay: Duration = .milliseconds(1500)
-    private static let loadQueue = DispatchQueue(
-        label: "wehbellc.ClearDictation.companionPronunciation.load",
-        qos: .userInitiated
-    )
+/// Generic actor caching the companion app's on-device speech runtime with:
+/// - Distinct `loadEpoch` (incremented only on `evict()`) vs `idleEvictionToken` (reset on every
+///   `scheduleEviction()`), so joining callers completing first never invalidate the shared load.
+/// - Atomic shared-load finalization inside the actor before releasing any waiter, and full
+///   `loadEpoch` + cancellation validation on every waiter so evicted loads never leak stale
+///   runtimes after GCD completion.
+/// - Cross-process `OnDeviceANECompileLease` acquisition at the actual cold-load boundary so
+///   both passive prewarm and explicit transcription serialize cleanly with keyboard `prefill`.
+actor CompanionPronunciationRuntimeCache<Runtime: Sendable> {
+    private struct InFlightLoad {
+        let epoch: UInt64
+        let task: Task<Runtime, Error>
+    }
 
-    private var cachedCohere: CohereNanoRuntime?
+    private var cachedRuntime: Runtime?
     private var cachedInstalled: CohereNanoModelStore.Installed?
-    private var inFlightLoad: Task<CohereNanoRuntime, Error>?
+    private var inFlightLoad: InFlightLoad?
+    private var inFlightWaiterCount = 0
     private var evictionTask: Task<Void, Never>?
-    private var generation: UInt64 = 0
+    private var loadEpoch: UInt64 = 0
+    private var idleEvictionToken: UInt64 = 0
+    private let loadingStateSeq = OSAllocatedUnfairLock<UInt64>(initialState: 0)
+    private let loadedStateSeq = OSAllocatedUnfairLock<UInt64>(initialState: 0)
+
+    private let idleTTL: Duration
+    private let resolveInstalled: @Sendable () -> CohereNanoModelStore.Installed?
+    private let isAppWarmed: @Sendable () -> Bool
+    private let markAppWarmed: @Sendable () -> Void
+    private let acquireColdLease: @Sendable () async throws -> OnDeviceANECompileLease.Token?
+    private let releaseColdLease: @Sendable (OnDeviceANECompileLease.Token) -> Void
+    private let setCompanionWarmupActive: @Sendable (Bool) -> Void
+    private let onLoadingStateChanged: @MainActor @Sendable (Bool, Bool) -> Void
+    private let onLoadedStateChanged: @MainActor @Sendable (Bool) -> Void
+    private let loadRuntime: @Sendable (CohereNanoModelStore.Installed, Bool) async throws -> Runtime
+
+    init(
+        idleTTL: Duration = .seconds(90),
+        resolveInstalled: @escaping @Sendable () -> CohereNanoModelStore.Installed? = { CohereNanoModelStore.installed() },
+        isAppWarmed: @escaping @Sendable () -> Bool = { CompanionPronunciationWarmup.isAppRuntimeWarmed() },
+        markAppWarmed: @escaping @Sendable () -> Void = { CompanionPronunciationWarmup.markAppRuntimeWarmed() },
+        acquireColdLease: @escaping @Sendable () async throws -> OnDeviceANECompileLease.Token? = {
+            try await CompanionPronunciationTranscriber.acquireCompanionLease()
+        },
+        releaseColdLease: @escaping @Sendable (OnDeviceANECompileLease.Token) -> Void = {
+            OnDeviceANECompileLease.release($0)
+        },
+        setCompanionWarmupActive: @escaping @Sendable (Bool) -> Void = {
+            CohereNanoModelStore.setCompanionWarmupInProgress($0)
+        },
+        onLoadingStateChanged: @escaping @MainActor @Sendable (Bool, Bool) -> Void = { isLoading, isCold in
+            CompanionPronunciationWarmup.shared.updateLoadingState(isLoading: isLoading, isCold: isCold)
+        },
+        onLoadedStateChanged: @escaping @MainActor @Sendable (Bool) -> Void = { loaded in
+            CompanionPronunciationWarmup.shared.markLoadedState(loaded)
+        },
+        loadRuntime: @escaping @Sendable (CohereNanoModelStore.Installed, Bool) async throws -> Runtime
+    ) {
+        self.idleTTL = idleTTL
+        self.resolveInstalled = resolveInstalled
+        self.isAppWarmed = isAppWarmed
+        self.markAppWarmed = markAppWarmed
+        self.acquireColdLease = acquireColdLease
+        self.releaseColdLease = releaseColdLease
+        self.setCompanionWarmupActive = setCompanionWarmupActive
+        self.onLoadingStateChanged = onLoadingStateChanged
+        self.onLoadedStateChanged = onLoadedStateChanged
+        self.loadRuntime = loadRuntime
+    }
+
+    var hasInFlightLoadForTesting: Bool {
+        inFlightLoad != nil
+    }
+
+    var inFlightWaiterCountForTesting: Int {
+        inFlightWaiterCount
+    }
+
+    var hasCachedRuntimeForTesting: Bool {
+        cachedRuntime != nil
+    }
 
     func prewarm() async throws {
         _ = try await ensureLoaded()
         scheduleEviction()
     }
 
-    func transcribe(
+    func withLoadedRuntime<T: Sendable>(
+        _ operation: @Sendable (Runtime) throws -> T
+    ) async throws -> T {
+        let runtime = try await ensureLoaded()
+        try Task.checkCancellation()
+        let result = try operation(runtime)
+        scheduleEviction()
+        return result
+    }
+
+    func evict() {
+        loadEpoch &+= 1
+        idleEvictionToken &+= 1
+        evictionTask?.cancel()
+        evictionTask = nil
+        let hadInFlight = inFlightLoad != nil
+        inFlightLoad?.task.cancel()
+        inFlightLoad = nil
+        cachedRuntime = nil
+        cachedInstalled = nil
+        let loadedSeq = nextLoadedSeq()
+        let loadingSeq = hadInFlight ? nextLoadingSeq() : nil
+        let loadedLock = loadedStateSeq
+        let loadingLock = loadingStateSeq
+        let notifyLoaded = onLoadedStateChanged
+        let notifyLoading = onLoadingStateChanged
+        Task { @MainActor in
+            if loadedLock.withLock({ $0 == loadedSeq }) {
+                notifyLoaded(false)
+            }
+            if let loadingSeq, loadingLock.withLock({ $0 == loadingSeq }) {
+                notifyLoading(false, false)
+            }
+        }
+    }
+
+    private func nextLoadingSeq() -> UInt64 {
+        loadingStateSeq.withLock { current -> UInt64 in
+            current &+= 1
+            return current
+        }
+    }
+
+    private func nextLoadedSeq() -> UInt64 {
+        loadedStateSeq.withLock { current -> UInt64 in
+            current &+= 1
+            return current
+        }
+    }
+
+    private func emitLoadingState(_ isLoading: Bool, isCold: Bool) async {
+        let seq = nextLoadingSeq()
+        let lock = loadingStateSeq
+        let notify = onLoadingStateChanged
+        await MainActor.run {
+            guard lock.withLock({ $0 == seq }) else { return }
+            notify(isLoading, isCold)
+        }
+    }
+
+    private func emitLoadedState(_ loaded: Bool) async {
+        let seq = nextLoadedSeq()
+        let lock = loadedStateSeq
+        let notify = onLoadedStateChanged
+        await MainActor.run {
+            guard lock.withLock({ $0 == seq }) else { return }
+            notify(loaded)
+        }
+    }
+
+    func ensureLoaded() async throws -> Runtime {
+        evictionTask?.cancel()
+        evictionTask = nil
+
+        guard let installed = resolveInstalled() else {
+            throw DictionaryPronunciationError.cohereNotInstalled
+        }
+        if let existing = cachedRuntime, cachedInstalled == installed {
+            return existing
+        }
+
+        let activeFlight: InFlightLoad
+        if let existing = inFlightLoad, existing.epoch == loadEpoch {
+            activeFlight = existing
+        } else {
+            let flightEpoch = loadEpoch
+            let isCold = !isAppWarmed()
+            let task = Task<Runtime, Error> {
+                try await self.runSharedLoad(
+                    installed: installed,
+                    flightEpoch: flightEpoch,
+                    isCold: isCold
+                )
+            }
+            activeFlight = InFlightLoad(epoch: flightEpoch, task: task)
+            inFlightLoad = activeFlight
+        }
+
+        inFlightWaiterCount += 1
+        defer { inFlightWaiterCount -= 1 }
+        let runtime = try await activeFlight.task.value
+        guard !Task.isCancelled, loadEpoch == activeFlight.epoch else {
+            throw CancellationError()
+        }
+        return runtime
+    }
+
+    private func runSharedLoad(
+        installed: CohereNanoModelStore.Installed,
+        flightEpoch: UInt64,
+        isCold: Bool
+    ) async throws -> Runtime {
+        guard loadEpoch == flightEpoch, !Task.isCancelled else {
+            if inFlightLoad?.epoch == flightEpoch {
+                inFlightLoad = nil
+            }
+            throw CancellationError()
+        }
+
+        await emitLoadingState(true, isCold: isCold)
+
+        guard loadEpoch == flightEpoch, !Task.isCancelled else {
+            if inFlightLoad?.epoch == flightEpoch {
+                inFlightLoad = nil
+            }
+            if inFlightLoad == nil {
+                await emitLoadingState(false, isCold: false)
+            }
+            throw CancellationError()
+        }
+
+        let loadFn = loadRuntime
+        let acquireLease = acquireColdLease
+        let releaseLease = releaseColdLease
+        let setActive = setCompanionWarmupActive
+        let isColdCapture = isCold
+
+        let workTask = Task.detached(priority: .userInitiated) { () throws -> Runtime in
+            try Task.checkCancellation()
+            var leaseToken: OnDeviceANECompileLease.Token?
+            if isColdCapture {
+                leaseToken = try await acquireLease()
+                try Task.checkCancellation()
+                setActive(true)
+            }
+            defer {
+                if isColdCapture {
+                    setActive(false)
+                    if let leaseToken {
+                        releaseLease(leaseToken)
+                    }
+                }
+            }
+            try Task.checkCancellation()
+            return try await loadFn(installed, isColdCapture)
+        }
+
+        let result: Result<Runtime, Error> = await withTaskCancellationHandler {
+            do {
+                return .success(try await workTask.value)
+            } catch {
+                return .failure(error)
+            }
+        } onCancel: {
+            workTask.cancel()
+        }
+
+        // Always finalize `inFlightLoad` and UI state atomically on the actor BEFORE returning
+        // to ANY waiter (initiator or joiners).
+        if inFlightLoad?.epoch == flightEpoch {
+            inFlightLoad = nil
+        }
+
+        guard loadEpoch == flightEpoch, !Task.isCancelled else {
+            if inFlightLoad == nil {
+                await emitLoadingState(false, isCold: false)
+            }
+            throw CancellationError()
+        }
+
+        switch result {
+        case .success(let runtime):
+            cachedRuntime = runtime
+            cachedInstalled = installed
+            markAppWarmed()
+            await emitLoadedState(true)
+            await emitLoadingState(false, isCold: false)
+            return runtime
+        case .failure(let error):
+            await emitLoadingState(false, isCold: false)
+            throw error
+        }
+    }
+
+    private func scheduleEviction() {
+        idleEvictionToken &+= 1
+        let expectedToken = idleEvictionToken
+        let ttl = idleTTL
+        evictionTask?.cancel()
+        evictionTask = Task { [weak self] in
+            try? await Task.sleep(for: ttl)
+            guard !Task.isCancelled, let self else { return }
+            await self.evictIfIdle(expectedToken: expectedToken)
+        }
+    }
+
+    private func evictIfIdle(expectedToken: UInt64) async {
+        guard idleEvictionToken == expectedToken, inFlightLoad == nil else { return }
+        cachedRuntime = nil
+        cachedInstalled = nil
+        evictionTask = nil
+        await emitLoadedState(false)
+    }
+}
+
+/// Companion-app pronunciation transcription entry point backed by `CompanionPronunciationRuntimeCache`,
+/// staying completely separate from the keyboard extension's process memory.
+enum CompanionPronunciationTranscriber {
+    static let shared = CompanionPronunciationRuntimeCache<CohereNanoRuntime>(
+        loadRuntime: { installed, isCold in
+            try await loadRuntimeOffCooperativePool(
+                installed: installed,
+                allowTransientXPCRetry: isCold
+            )
+        }
+    )
+
+    private static let transientXPCRetryDelay: Duration = .milliseconds(1500)
+    private static let leasePollInterval: Duration = .milliseconds(250)
+    private static let maxLeaseWaitAttempts = 180
+    private static let loadQueue = DispatchQueue(
+        label: "wehbellc.ClearDictation.companionPronunciation.load",
+        qos: .userInitiated
+    )
+
+    static func prewarm() async throws {
+        try await shared.prewarm()
+    }
+
+    static func transcribe(
         wavURL: URL,
         engine: TranscriptionEngine,
         languageCode: String
     ) async throws -> String {
         switch engine {
         case .cohereNano:
-            let runtime = try await ensureLoaded()
             let langToken = CohereNanoModelStore.tokenID(for: languageCode)
-            let text = try runtime.transcribe(
-                audioURL: wavURL,
-                languageTokenID: langToken,
-                transcriptMode: .verbatim
-            )
-            scheduleEviction()
-            return text
+            return try await shared.withLoadedRuntime { runtime in
+                try runtime.transcribe(
+                    audioURL: wavURL,
+                    languageTokenID: langToken,
+                    transcriptMode: .verbatim
+                )
+            }
 
         case .appleSpeech:
             return try await AppleOnDeviceTranscriber.transcribe(
@@ -434,80 +786,33 @@ private actor CompanionPronunciationTranscriber {
         }
     }
 
-    func evict() {
-        generation &+= 1
-        evictionTask?.cancel()
-        evictionTask = nil
-        inFlightLoad?.cancel()
-        inFlightLoad = nil
-        cachedCohere = nil
-        cachedInstalled = nil
-        Task { @MainActor in
-            CompanionPronunciationWarmup.shared.markLoadedState(false)
-        }
+    static func evict() async {
+        await shared.evict()
     }
 
-    private func ensureLoaded() async throws -> CohereNanoRuntime {
-        evictionTask?.cancel()
-        evictionTask = nil
-
-        guard let installed = CohereNanoModelStore.installed() else {
-            throw DictionaryPronunciationError.cohereNotInstalled
-        }
-        if let existing = cachedCohere, cachedInstalled == installed {
-            return existing
-        }
-        if let existingTask = inFlightLoad {
-            return try await existingTask.value
-        }
-
-        let loadGeneration = generation
-        let isCold = !CompanionPronunciationWarmup.isAppRuntimeWarmed()
-        let loadTask = Task.detached(priority: .userInitiated) { () throws -> CohereNanoRuntime in
+    static func acquireCompanionLease(
+        tryAcquire: @Sendable () -> OnDeviceANECompileLease.Token? = {
+            OnDeviceANECompileLease.tryAcquire(owner: .companionSpeech)
+        },
+        isKeyboardWarmupInProgress: @Sendable () -> Bool = {
+            CohereNanoModelStore.isKeyboardWarmupInProgress()
+        },
+        isKeyboardPrefillInProgress: @Sendable () -> Bool = {
+            LocalCleanupModelStore.isKeyboardPrefillWarmupInProgress()
+        },
+        pollInterval: Duration = leasePollInterval,
+        maxWaitAttempts: Int = maxLeaseWaitAttempts
+    ) async throws -> OnDeviceANECompileLease.Token? {
+        for _ in 0..<maxWaitAttempts {
             try Task.checkCancellation()
-            if isCold {
-                CohereNanoModelStore.setCompanionWarmupInProgress(true)
+            if !isKeyboardWarmupInProgress() && !isKeyboardPrefillInProgress(),
+               let token = tryAcquire() {
+                return token
             }
-            defer {
-                if isCold {
-                    CohereNanoModelStore.setCompanionWarmupInProgress(false)
-                }
-            }
-            await MainActor.run {
-                guard !Task.isCancelled else { return }
-                CompanionPronunciationWarmup.shared.updateLoadingState(isLoading: true, isCold: isCold)
-            }
-            try Task.checkCancellation()
-            return try await Self.loadRuntimeOffCooperativePool(
-                installed: installed,
-                allowTransientXPCRetry: isCold
-            )
+            try await Task.sleep(for: pollInterval)
         }
-        inFlightLoad = loadTask
-
-        do {
-            let loaded = try await loadTask.value
-            guard generation == loadGeneration else {
-                throw CancellationError()
-            }
-            inFlightLoad = nil
-            cachedCohere = loaded
-            cachedInstalled = installed
-            CompanionPronunciationWarmup.markAppRuntimeWarmed()
-            await MainActor.run {
-                CompanionPronunciationWarmup.shared.markLoadedState(true)
-                CompanionPronunciationWarmup.shared.updateLoadingState(isLoading: false, isCold: false)
-            }
-            return loaded
-        } catch {
-            if generation == loadGeneration {
-                inFlightLoad = nil
-                await MainActor.run {
-                    CompanionPronunciationWarmup.shared.updateLoadingState(isLoading: false, isCold: false)
-                }
-            }
-            throw error
-        }
+        try Task.checkCancellation()
+        return tryAcquire()
     }
 
     private static func isTransientANECompilerXPCError(_ error: Error) -> Bool {
@@ -555,27 +860,6 @@ private actor CompanionPronunciationTranscriber {
                     continuation.resume(throwing: error)
                 }
             }
-        }
-    }
-
-    private func scheduleEviction() {
-        generation &+= 1
-        let expectedGen = generation
-        evictionTask?.cancel()
-        evictionTask = Task { [weak self] in
-            try? await Task.sleep(for: Self.idleTTL)
-            guard !Task.isCancelled, let self else { return }
-            await self.evictIfIdle(expectedGeneration: expectedGen)
-        }
-    }
-
-    private func evictIfIdle(expectedGeneration: UInt64) {
-        guard generation == expectedGeneration else { return }
-        cachedCohere = nil
-        cachedInstalled = nil
-        evictionTask = nil
-        Task { @MainActor in
-            CompanionPronunciationWarmup.shared.markLoadedState(false)
         }
     }
 }
@@ -1015,7 +1299,7 @@ final class DictionaryPronunciationRecorder {
             guard let self else { return }
             do {
                 let raw = try await Task.detached(priority: .userInitiated) {
-                    try await CompanionPronunciationTranscriber.shared.transcribe(
+                    try await CompanionPronunciationTranscriber.transcribe(
                         wavURL: wavURL,
                         engine: engine,
                         languageCode: languageCode
