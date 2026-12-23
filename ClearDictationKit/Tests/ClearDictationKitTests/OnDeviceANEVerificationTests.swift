@@ -1585,5 +1585,69 @@ struct OnDeviceANEVerificationTests {
         releaseGate.continuation.yield()
         releaseGate.continuation.finish()
         try await holder.value
+
+        // Companion cold Clear Speech compile active -> background prefill defers cleanly without contending.
+        let companionBusyCache = LocalCleanupRuntimeCache(
+            coordinator: OnDeviceModelCoordinator(),
+            isRuntimeWarmed: { _ in true },
+            isPrefillWarmed: { _ in false },
+            isCompanionWarmupInProgress: { true },
+            deferColdPrefill: true
+        )
+        #expect(await companionBusyCache.prewarmPrefillInBackgroundIfNeeded(installed: multiInstalled) == false)
+    }
+
+    @Test("Cross-process prefill and companion warmup in-progress flags honor TTL and cleanup markers")
+    func crossProcessWarmupInProgressFlags() throws {
+        let suite = "test.cleardictation.crossProcessWarmup.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { UserDefaults.standard.removePersistentDomain(forName: suite) }
+
+        let tmp = FileManager.default.temporaryDirectory
+            .appendingPathComponent("cross-process-warmup-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        let prefillMarker = tmp.appendingPathComponent("prefill-warmed.txt")
+
+        let t0 = Date(timeIntervalSince1970: 1_700_000_000)
+
+        // 1. Keyboard background prefill in-progress flag: active -> expires at 90 s -> cleared by mark/clear.
+        #expect(LocalCleanupModelStore.isKeyboardPrefillWarmupInProgress(now: t0, defaults: defaults) == false)
+        LocalCleanupModelStore.setKeyboardPrefillWarmupInProgress(true, now: t0, defaults: defaults)
+        #expect(LocalCleanupModelStore.isKeyboardPrefillWarmupInProgress(now: t0.addingTimeInterval(30), defaults: defaults) == true)
+        #expect(LocalCleanupModelStore.isKeyboardPrefillWarmupInProgress(now: t0.addingTimeInterval(91), defaults: defaults) == false)
+
+        // Marking prefill warmed clears the in-progress timestamp and records the cross-process token.
+        LocalCleanupModelStore.setKeyboardPrefillWarmupInProgress(true, now: t0, defaults: defaults)
+        #expect(LocalCleanupModelStore.isKeyboardPrefillWarmupRecorded(
+            for: "marker-a", osVersion: "iOS 27.3", build: "203", defaults: defaults
+        ) == false)
+        LocalCleanupModelStore.markKeyboardPrefillWarmed(
+            for: "marker-a", osVersion: "iOS 27.3", build: "203", markerURL: prefillMarker, defaults: defaults
+        )
+        #expect(LocalCleanupModelStore.isKeyboardPrefillWarmupInProgress(now: t0.addingTimeInterval(5), defaults: defaults) == false)
+        #expect(LocalCleanupModelStore.isKeyboardPrefillWarmupRecorded(
+            for: "marker-a", osVersion: "iOS 27.3", build: "203", defaults: defaults
+        ) == true)
+
+        // Clearing runtime warmup clears both recorded prefill token and any active in-progress flag.
+        LocalCleanupModelStore.setKeyboardPrefillWarmupInProgress(true, now: t0, defaults: defaults)
+        LocalCleanupModelStore.clearKeyboardRuntimeWarmup(
+            markerURL: tmp.appendingPathComponent("decode-warmed.txt"),
+            prefillMarkerURL: prefillMarker,
+            defaults: defaults
+        )
+        #expect(LocalCleanupModelStore.isKeyboardPrefillWarmupInProgress(now: t0.addingTimeInterval(5), defaults: defaults) == false)
+        #expect(LocalCleanupModelStore.isKeyboardPrefillWarmupRecorded(
+            for: "marker-a", osVersion: "iOS 27.3", build: "203", defaults: defaults
+        ) == false)
+
+        // 2. Companion Clear Speech cold warmup in-progress flag: active -> expires at 90 s -> cleared explicitly.
+        #expect(CohereNanoModelStore.isCompanionWarmupInProgress(now: t0, defaults: defaults) == false)
+        CohereNanoModelStore.setCompanionWarmupInProgress(true, now: t0, defaults: defaults)
+        #expect(CohereNanoModelStore.isCompanionWarmupInProgress(now: t0.addingTimeInterval(45), defaults: defaults) == true)
+        #expect(CohereNanoModelStore.isCompanionWarmupInProgress(now: t0.addingTimeInterval(90), defaults: defaults) == false)
+        CohereNanoModelStore.setCompanionWarmupInProgress(false, defaults: defaults)
+        #expect(CohereNanoModelStore.isCompanionWarmupInProgress(now: t0.addingTimeInterval(5), defaults: defaults) == false)
     }
 }

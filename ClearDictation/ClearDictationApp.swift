@@ -41,6 +41,7 @@ struct ClearDictationApp: App {
                     switch newPhase {
                     case .active:
                         BackgroundModelDownloadService.shared.setAppInBackground(false)
+                        CompanionPronunciationWarmup.shared.handleAppBecameActive()
                         viewModel.clearPendingOnboardingReturnFromSettings()
                         viewModel.refreshLiveState()
                         CohereNanoDownloadManager.shared.refreshStatus()
@@ -54,7 +55,11 @@ struct ClearDictationApp: App {
                             CompanionPronunciationWarmup.shared.prewarmOnAppLaunchIfNeeded()
                         }
                     case .inactive, .background:
-                        BackgroundModelDownloadService.shared.setAppInBackground(newPhase == .background)
+                        let isBackground = newPhase == .background
+                        BackgroundModelDownloadService.shared.setAppInBackground(isBackground)
+                        if isBackground {
+                            CompanionPronunciationWarmup.shared.handleAppBackgrounded()
+                        }
                         viewModel.flushPendingConfigSave()
                     @unknown default:
                         break

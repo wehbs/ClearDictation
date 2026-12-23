@@ -2472,6 +2472,8 @@ public actor LocalCleanupRuntimeCache {
     nonisolated private let isRuntimeWarmed: @Sendable (String) -> Bool
     nonisolated private let isPrefillWarmed: @Sendable (String) -> Bool
     nonisolated private let markPrefillWarmed: @Sendable (String) -> Void
+    nonisolated private let setPrefillWarmupInProgress: @Sendable (Bool) -> Void
+    nonisolated private let isCompanionWarmupInProgress: @Sendable () -> Bool
     nonisolated private let deferColdPrefill: Bool
     nonisolated private let loadCoordination = OSAllocatedUnfairLock(initialState: LoadCoordinationState())
 
@@ -2487,6 +2489,8 @@ public actor LocalCleanupRuntimeCache {
             isRuntimeWarmed: { LocalCleanupModelStore.isKeyboardRuntimeWarmed(for: $0) },
             isPrefillWarmed: { LocalCleanupModelStore.isKeyboardPrefillWarmed(for: $0) },
             markPrefillWarmed: { LocalCleanupModelStore.markKeyboardPrefillWarmed(for: $0) },
+            setPrefillWarmupInProgress: { LocalCleanupModelStore.setKeyboardPrefillWarmupInProgress($0) },
+            isCompanionWarmupInProgress: { CohereNanoModelStore.isCompanionWarmupInProgress() },
             deferColdPrefill: LocalCleanupRuntime.isAppExtension
         )
     }
@@ -2497,6 +2501,8 @@ public actor LocalCleanupRuntimeCache {
         isRuntimeWarmed: @escaping @Sendable (String) -> Bool,
         isPrefillWarmed: @escaping @Sendable (String) -> Bool = { LocalCleanupModelStore.isKeyboardPrefillWarmed(for: $0) },
         markPrefillWarmed: @escaping @Sendable (String) -> Void = { LocalCleanupModelStore.markKeyboardPrefillWarmed(for: $0) },
+        setPrefillWarmupInProgress: @escaping @Sendable (Bool) -> Void = { LocalCleanupModelStore.setKeyboardPrefillWarmupInProgress($0) },
+        isCompanionWarmupInProgress: @escaping @Sendable () -> Bool = { CohereNanoModelStore.isCompanionWarmupInProgress() },
         deferColdPrefill: Bool = LocalCleanupRuntime.isAppExtension
     ) {
         self.coordinator = coordinator
@@ -2504,6 +2510,8 @@ public actor LocalCleanupRuntimeCache {
         self.isRuntimeWarmed = isRuntimeWarmed
         self.isPrefillWarmed = isPrefillWarmed
         self.markPrefillWarmed = markPrefillWarmed
+        self.setPrefillWarmupInProgress = setPrefillWarmupInProgress
+        self.isCompanionWarmupInProgress = isCompanionWarmupInProgress
         self.deferColdPrefill = deferColdPrefill
         coordinator.registerEvictor(for: .localCleanup) { [weak self] in
             await self?.evictIfIdleForPeer() ?? false
@@ -2720,6 +2728,7 @@ public actor LocalCleanupRuntimeCache {
               activeCleanCount == 0,
               inFlightLoad == nil,
               !coordinator.isLoadInFlight,
+              !isCompanionWarmupInProgress(),
               LocalCleanupModelStore.allowsKeyboardBackgroundPrefillCompile(),
               shouldAbortBeforeLoad?() != true else {
             return false
@@ -2739,6 +2748,8 @@ public actor LocalCleanupRuntimeCache {
         let cancelledGate = flight.cancelled
         let memoryWarningGate = flight.receivedMemoryWarning
         let markPrefill = markPrefillWarmed
+        let setPrefillActive = setPrefillWarmupInProgress
+        let isCompanionActive = isCompanionWarmupInProgress
         let usesDefaultStoreDirectory = resolvedInstalled.directory.standardizedFileURL
             == LocalCleanupModelStore.directory.standardizedFileURL
         backgroundPrefillFlight = flight
@@ -2751,6 +2762,7 @@ public actor LocalCleanupRuntimeCache {
             }
             guard !Task.isCancelled,
                   !cancelledGate.withLock({ $0 }),
+                  !isCompanionActive(),
                   shouldAbortBeforeLoad?() != true,
                   LocalCleanupModelStore.allowsKeyboardBackgroundPrefillCompile() else {
                 return false
@@ -2771,10 +2783,13 @@ public actor LocalCleanupRuntimeCache {
             var modelBox: UncheckedModelBox? = await withCheckedContinuation { continuation in
                 Self.backgroundPrefillQueue.async {
                     guard !cancelledGate.withLock({ $0 }),
+                          !isCompanionActive(),
                           shouldAbortBeforeLoad?() != true else {
                         continuation.resume(returning: nil)
                         return
                     }
+                    setPrefillActive(true)
+                    defer { setPrefillActive(false) }
                     let loaded: UncheckedModelBox? = autoreleasepool {
                         guard let candidate = LocalCleanupRuntime.loadPrefillModel(at: resolvedInstalled.model),
                               LocalCleanupRuntime.validatePrefillModel(
