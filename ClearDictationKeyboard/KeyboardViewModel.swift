@@ -1160,7 +1160,7 @@ final class KeyboardViewModel {
             }
             if willChainCleanup {
                 prewarmLocalCleanupIfNeeded(followedSpeechWarmup: wasBlocking)
-            } else if wasBlocking && isKeyboardVisible && hasFullAccess {
+            } else if wasBlocking && isKeyboardVisible && setupIssue == nil {
                 webCapture.prewarmIfPermitted(hasFullAccess: true, onReady: nil)
             }
             return
@@ -1335,6 +1335,14 @@ final class KeyboardViewModel {
         hasFullAccess: Bool,
         requireVisible: Bool
     ) {
+        // Never boot WKWebView or start a single-stage cold E5RT compile while setup is still
+        // incomplete or models are still downloading — otherwise Clear Speech can start compiling
+        // behind "Downloading Models…" before Clear Cleanup lands, locking the process-scoped
+        // warmup coordinator into single-stage mode and breaking Twin Dials.
+        guard setupIssue == nil else {
+            isPendingColdWarmup = false
+            return
+        }
         let engine = config.transcriptionEngine
         let shouldWarmLocalSTT = (usesDefaultLocalSTTRunner || localSTTWarmupHandler != nil)
             && (engine != .cohereNano || !shouldCheckLocalSpeechModelInstalled || cohereModelInstalledChecker())
@@ -1391,6 +1399,7 @@ final class KeyboardViewModel {
             Task { @MainActor [weak self] in
                 guard let self,
                       !Task.isCancelled,
+                      self.setupIssue == nil,
                       self.hasFullAccess,
                       (!requireVisible || self.isKeyboardVisible) else { return }
                 self.invokeLocalSTTWarmup(for: engine)
@@ -1399,7 +1408,8 @@ final class KeyboardViewModel {
     }
 
     private func willPerformColdLocalCleanupWarmup() -> Bool {
-        guard usesDefaultLocalSTTRunner,
+        guard setupIssue == nil,
+              usesDefaultLocalSTTRunner,
               localCleanupCleaner == nil,
               hasFullAccess,
               config.needsLocalCleanupModel,
@@ -1413,7 +1423,8 @@ final class KeyboardViewModel {
     }
 
     private func prewarmLocalCleanupIfNeeded(followedSpeechWarmup: Bool = false) {
-        guard !KeyboardWarmupSequenceCoordinator.shared.isActive,
+        guard setupIssue == nil,
+              !KeyboardWarmupSequenceCoordinator.shared.isActive,
               !KeyboardLocalCleanupWarmupRunner.shared.isWarmingUp,
               isKeyboardVisible,
               !state.isActiveCapture,
@@ -1439,7 +1450,8 @@ final class KeyboardViewModel {
     /// `cleanupMs`. Never runs cold E5RT compiles, never evicts Cohere Nano, and never shows the
     /// blocking Twin Dials setup UI.
     private func triggerWarmLocalCleanupPrewarmIfNeeded(for activeConfig: DictationConfig) {
-        guard activeConfig.needsLocalCleanupModel,
+        guard setupIssue == nil,
+              activeConfig.needsLocalCleanupModel,
               !KeyboardWarmupSequenceCoordinator.shared.isActive,
               !KeyboardLocalCleanupWarmupRunner.shared.isWarmingUp else {
             return
