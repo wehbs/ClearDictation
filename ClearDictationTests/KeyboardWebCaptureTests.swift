@@ -451,20 +451,26 @@ struct KeyboardWebCaptureTests {
             if (srcCtx.state === 'suspended') {
               try { await srcCtx.resume(); } catch (_) {}
             }
-            const osc = srcCtx.createOscillator();
-            osc.type = 'sine';
-            osc.frequency.value = 440;
-            const gain = srcCtx.createGain();
-            gain.gain.value = callIndex === 1 ? 0.0 : 0.25;
+            const amplitude = callIndex === 1 ? 0.0 : 0.25;
+            const sr = srcCtx.sampleRate || 48000;
+            const buffer = srcCtx.createBuffer(1, Math.max(1024, Math.round(sr)), sr);
+            if (amplitude > 0) {
+              const data = buffer.getChannelData(0);
+              for (let i = 0; i < data.length; i++) {
+                data[i] = amplitude * Math.sin(2 * Math.PI * 440 * i / sr);
+              }
+            }
+            const source = srcCtx.createBufferSource();
+            source.buffer = buffer;
+            source.loop = true;
             const dest = srcCtx.createMediaStreamDestination();
-            osc.connect(gain);
-            gain.connect(dest);
-            osc.start();
+            source.connect(dest);
+            source.start();
             const stream = dest.stream;
             stream.getTracks().forEach((t) => {
               const origStop = t.stop.bind(t);
               t.stop = function () {
-                try { osc.stop(); } catch (_) {}
+                try { source.stop(); } catch (_) {}
                 try { srcCtx.close(); } catch (_) {}
                 origStop();
               };
@@ -528,18 +534,19 @@ struct KeyboardWebCaptureTests {
             if (srcCtx.state === 'suspended') {
               try { await srcCtx.resume(); } catch (_) {}
             }
-            const osc = srcCtx.createOscillator();
-            const gain = srcCtx.createGain();
-            gain.gain.value = 0.0;
+            const sr = srcCtx.sampleRate || 48000;
+            const buffer = srcCtx.createBuffer(1, Math.max(1024, Math.round(sr)), sr);
+            const source = srcCtx.createBufferSource();
+            source.buffer = buffer;
+            source.loop = true;
             const dest = srcCtx.createMediaStreamDestination();
-            osc.connect(gain);
-            gain.connect(dest);
-            osc.start();
+            source.connect(dest);
+            source.start();
             const stream = dest.stream;
             stream.getTracks().forEach((t) => {
               const origStop = t.stop.bind(t);
               t.stop = function () {
-                try { osc.stop(); } catch (_) {}
+                try { source.stop(); } catch (_) {}
                 try { srcCtx.close(); } catch (_) {}
                 origStop();
               };
@@ -1028,20 +1035,24 @@ struct KeyboardWebCaptureTests {
             if (srcCtx.state === 'suspended') {
               try { await srcCtx.resume(); } catch (_) {}
             }
-            const osc = srcCtx.createOscillator();
-            osc.type = 'sine';
-            osc.frequency.value = 440;
-            const gain = srcCtx.createGain();
-            gain.gain.value = callIndex === 1 ? 5e-6 : 0.25;
+            const amplitude = callIndex === 1 ? 5e-6 : 0.25;
+            const sr = srcCtx.sampleRate || 48000;
+            const buffer = srcCtx.createBuffer(1, Math.max(1024, Math.round(sr)), sr);
+            const data = buffer.getChannelData(0);
+            for (let i = 0; i < data.length; i++) {
+              data[i] = amplitude * Math.sin(2 * Math.PI * 440 * i / sr);
+            }
+            const source = srcCtx.createBufferSource();
+            source.buffer = buffer;
+            source.loop = true;
             const dest = srcCtx.createMediaStreamDestination();
-            osc.connect(gain);
-            gain.connect(dest);
-            osc.start();
+            source.connect(dest);
+            source.start();
             const stream = dest.stream;
             stream.getTracks().forEach((t) => {
               const origStop = t.stop.bind(t);
               t.stop = function () {
-                try { osc.stop(); } catch (_) {}
+                try { source.stop(); } catch (_) {}
                 try { srcCtx.close(); } catch (_) {}
                 origStop();
               };
@@ -1113,15 +1124,14 @@ struct KeyboardWebCaptureTests {
             if (srcCtx.state === 'suspended') {
               try { await srcCtx.resume(); } catch (_) {}
             }
-            const osc = srcCtx.createOscillator();
-            osc.type = 'sine';
-            osc.frequency.value = 440;
-            const gain = srcCtx.createGain();
-            gain.gain.value = 0.0;
+            const sr = srcCtx.sampleRate || 48000;
+            const buffer = srcCtx.createBuffer(1, Math.max(1024, Math.round(sr)), sr);
+            const source = srcCtx.createBufferSource();
+            source.buffer = buffer;
+            source.loop = true;
             const dest = srcCtx.createMediaStreamDestination();
-            osc.connect(gain);
-            gain.connect(dest);
-            osc.start();
+            source.connect(dest);
+            source.start();
             const stream = dest.stream;
             const track = stream.getAudioTracks()[0];
             if (callIndex === 2 && track) {
@@ -1134,7 +1144,7 @@ struct KeyboardWebCaptureTests {
             stream.getTracks().forEach((t) => {
               const origStop = t.stop.bind(t);
               t.stop = function () {
-                try { osc.stop(); } catch (_) {}
+                try { source.stop(); } catch (_) {}
                 try { srcCtx.close(); } catch (_) {}
                 origStop();
               };
@@ -1228,20 +1238,26 @@ struct KeyboardWebCaptureTests {
             if (srcCtx.state === 'suspended') {
               try { await srcCtx.resume(); } catch (_) {}
             }
-            const osc = srcCtx.createOscillator();
-            osc.type = 'sine';
-            osc.frequency.value = 440;
-            const gain = srcCtx.createGain();
-            gain.gain.value = callIndex === 1 ? 0.0 : 0.25;
+            const amplitude = callIndex === 1 ? 0.0 : 0.25;
+            const sr = srcCtx.sampleRate || 48000;
+            const buffer = srcCtx.createBuffer(1, Math.max(1024, Math.round(sr)), sr);
+            if (amplitude > 0) {
+              const data = buffer.getChannelData(0);
+              for (let i = 0; i < data.length; i++) {
+                data[i] = amplitude * Math.sin(2 * Math.PI * 440 * i / sr);
+              }
+            }
+            const source = srcCtx.createBufferSource();
+            source.buffer = buffer;
+            source.loop = true;
             const dest = srcCtx.createMediaStreamDestination();
-            osc.connect(gain);
-            gain.connect(dest);
-            osc.start();
+            source.connect(dest);
+            source.start();
             const stream = dest.stream;
             stream.getTracks().forEach((t) => {
               const origStop = t.stop.bind(t);
               t.stop = function () {
-                try { osc.stop(); } catch (_) {}
+                try { source.stop(); } catch (_) {}
                 try { srcCtx.close(); } catch (_) {}
                 origStop();
               };
