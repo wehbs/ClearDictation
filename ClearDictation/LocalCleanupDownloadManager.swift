@@ -36,6 +36,7 @@ final class LocalCleanupDownloadManager {
     private(set) var keyboardLoadDiagnostic: String?
     private(set) var verificationDiagnostic: String?
     private(set) var hasPartialDownload = false
+    private(set) var partialDownloadBytes: Int64 = 0
     private(set) var hasInstalledFiles = false
     private(set) var isKeyboardRuntimeWarmed = false
 
@@ -43,6 +44,7 @@ final class LocalCleanupDownloadManager {
     @ObservationIgnored private var pendingCleanupTask: Task<Void, Never>?
     @ObservationIgnored private var statusCheckTask: Task<Void, Never>?
     @ObservationIgnored private var generation: UInt64 = 0
+    @ObservationIgnored private var lastProgressSequence: UInt64 = 0
     @ObservationIgnored private var aneWarmupFailedToken: String?
     @ObservationIgnored private var aneWarmupFailureKind: VerificationFailureKind?
     @ObservationIgnored private let backgroundTaskLock = OSAllocatedUnfairLock<UIBackgroundTaskIdentifier>(initialState: .invalid)
@@ -116,9 +118,12 @@ final class LocalCleanupDownloadManager {
         refreshKeyboardWarmupStatus()
         guard downloadTask == nil else { return }
         let activeGen = generation
+        let priorCleanup = pendingCleanupTask
 
         statusCheckTask?.cancel()
         statusCheckTask = Task.detached(priority: .utility) { [weak self] in
+            await priorCleanup?.value
+            guard !Task.isCancelled else { return }
             let installed = LocalCleanupModelStore.installed()
             guard !Task.isCancelled else { return }
             let bytes = installed != nil
@@ -130,7 +135,11 @@ final class LocalCleanupDownloadManager {
                 guard let self, self.generation == activeGen, self.downloadTask == nil else { return }
                 self.statusCheckTask = nil
                 self.hasResolvedStatus = true
-                self.hasPartialDownload = (installed == nil) && partialSize > 0
+                let validPartialBytes = (installed == nil && partialSize > 0 && partialSize <= LocalCleanupModelStore.release.bytes)
+                    ? partialSize
+                    : 0
+                self.partialDownloadBytes = validPartialBytes
+                self.hasPartialDownload = validPartialBytes > 0
                 self.hasInstalledFiles = installed != nil
                 if let installed {
                     if let resolved = self.resolvedStateForInstalledModel(
@@ -196,17 +205,27 @@ final class LocalCleanupDownloadManager {
         let priorCleanup = pendingCleanupTask
         generation &+= 1
         let activeGen = generation
+        lastProgressSequence = 0
         let totalExpected = LocalCleanupModelStore.release.bytes
+        let initialReceived: Int64 = (priorCleanup == nil && partialDownloadBytes > 0 && partialDownloadBytes <= totalExpected)
+            ? partialDownloadBytes
+            : 0
         hasResolvedStatus = true
-        state = .downloading(received: 0, total: totalExpected)
+        state = .downloading(received: initialReceived, total: totalExpected)
         beginBackgroundWork(name: "ClearDictation.LocalCleanupInstall")
 
+        let progressSeq = OSAllocatedUnfairLock<UInt64>(initialState: 0)
         let onProgress: @Sendable (Int64, Int64) -> Void = { [weak self] received, total in
+            let seq = progressSeq.withLock { current -> UInt64 in
+                current &+= 1
+                return current
+            }
             Task { @MainActor [weak self] in
                 guard let self,
                       self.generation == activeGen,
-                      case .downloading(let prev, _) = self.state,
-                      received >= prev else { return }
+                      seq > self.lastProgressSequence,
+                      case .downloading = self.state else { return }
+                self.lastProgressSequence = seq
                 self.state = .downloading(received: received, total: total)
             }
         }
@@ -281,10 +300,12 @@ final class LocalCleanupDownloadManager {
                     return
                 }
                 let message = error.localizedDescription
-                let partialExists = (CohereNanoModelStore.fileSize(of: LocalCleanupInstaller.partialURL()) ?? 0) > 0
+                let partialSize = CohereNanoModelStore.fileSize(of: LocalCleanupInstaller.partialURL()) ?? 0
+                let validPartialBytes = (partialSize > 0 && partialSize <= totalExpected) ? partialSize : 0
                 await MainActor.run { [weak self] in
                     guard let self, self.generation == activeGen else { return }
-                    self.hasPartialDownload = partialExists
+                    self.partialDownloadBytes = validPartialBytes
+                    self.hasPartialDownload = validPartialBytes > 0
                     self.downloadTask = nil
                     self.endBackgroundWork()
                     self.state = .failed(message)
@@ -304,6 +325,7 @@ final class LocalCleanupDownloadManager {
         previousTask?.cancel()
         endBackgroundWork()
         hasPartialDownload = false
+        partialDownloadBytes = 0
         hasInstalledFiles = false
         isKeyboardRuntimeWarmed = false
         state = .notInstalled
@@ -327,6 +349,7 @@ final class LocalCleanupDownloadManager {
         statusCheckTask?.cancel()
         statusCheckTask = nil
         hasPartialDownload = false
+        partialDownloadBytes = 0
         if case .failed = state {
             state = .notInstalled
         }
@@ -362,6 +385,7 @@ final class LocalCleanupDownloadManager {
         wasKeyboardLoadInterrupted = false
         keyboardLoadDiagnostic = nil
         hasPartialDownload = false
+        partialDownloadBytes = 0
         hasInstalledFiles = false
         isKeyboardRuntimeWarmed = false
         state = .notInstalled
@@ -475,6 +499,7 @@ final class LocalCleanupDownloadManager {
         }
         if clearPartialFlag {
             hasPartialDownload = false
+            partialDownloadBytes = 0
         }
         downloadTask = nil
         endBackgroundWork()

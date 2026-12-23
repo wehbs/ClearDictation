@@ -145,22 +145,39 @@ struct HomeView: View {
             .padding(.horizontal, AppTheme.pageMargin)
         } else if needsCohereDownload || needsLocalCleanupDownload {
             let pendingCount = (needsCohereDownload ? 1 : 0) + (needsLocalCleanupDownload ? 1 : 0)
-            let sizeLabel = setupCoordinator.formattedPendingSize(
+            let hasPartial = (needsCohereDownload && localModels.hasPartialDownload)
+                || (needsLocalCleanupDownload && localCleanup.hasPartialDownload)
+            let totalPending = setupCoordinator.pendingBytes(
                 needsCohere: needsCohereDownload,
                 needsLocalCleanup: needsLocalCleanupDownload
+            )
+            let savedPartial = (needsCohereDownload ? localModels.partialDownloadBytes : 0)
+                + (needsLocalCleanupDownload ? localCleanup.partialDownloadBytes : 0)
+            let remaining = max(Int64(0), totalPending - savedPartial)
+            let sizeLabel = ByteCountFormatter.string(
+                fromByteCount: (hasPartial && remaining > 0) ? remaining : totalPending,
+                countStyle: .file
             )
             let isCohereUpdate = pendingCount == 1 && needsCohereDownload && localModels.hasLegacyInstall
             let title = pendingCount == 2
                 ? "On-Device Models"
                 : (needsCohereDownload ? "Cohere Nano" : "Clear Local")
-            let subtitle = pendingCount == 2
-                ? "Cohere Nano & Clear Local\n\(sizeLabel) total"
-                : (isCohereUpdate ? "Update available · \(sizeLabel)" : "\(sizeLabel) download")
+            let subtitle: String = if hasPartial {
+                if pendingCount == 2 {
+                    "Cohere Nano & Clear Local\n\(remaining > 0 ? "\(sizeLabel) remaining" : "Ready to install")"
+                } else {
+                    remaining > 0 ? "\(sizeLabel) remaining" : "Ready to install"
+                }
+            } else if pendingCount == 2 {
+                "Cohere Nano & Clear Local\n\(sizeLabel) total"
+            } else {
+                isCohereUpdate ? "Update available · \(sizeLabel)" : "\(sizeLabel) download"
+            }
 
             HomeModelDownloadCard(
                 title: title,
                 subtitle: subtitle,
-                buttonTitle: isCohereUpdate ? "Update" : "Download"
+                buttonTitle: isCohereUpdate ? "Update" : (hasPartial ? "Resume" : "Download")
             ) {
                 viewModel.persistInitialConfigIfUnset()
                 setupCoordinator.startDownloads(

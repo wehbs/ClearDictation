@@ -13,6 +13,8 @@ public enum CohereNanoInstaller {
     public enum InstallError: Error, Equatable, LocalizedError {
         case badStatus(Int)
         case sizeMismatch(got: Int64, expected: Int64)
+        case downloadInterrupted(received: Int64, expected: Int64)
+        case unexpectedResponse
         case checksumMismatch
         case invalidBundle
         case insufficientDiskSpace(needed: Int64, available: Int64)
@@ -23,7 +25,15 @@ public enum CohereNanoInstaller {
             case .badStatus(let status):
                 "Model download failed with HTTP \(status)."
             case .sizeMismatch(let got, let expected):
-                "Downloaded \(got) bytes for Cohere Nano, expected \(expected)."
+                "Downloaded \(ByteCountFormatter.string(fromByteCount: got, countStyle: .file)) for Cohere Nano, expected \(ByteCountFormatter.string(fromByteCount: expected, countStyle: .file))."
+            case .downloadInterrupted(let received, let expected):
+                if received > 0 {
+                    "Download paused at \(ByteCountFormatter.string(fromByteCount: received, countStyle: .file)) of \(ByteCountFormatter.string(fromByteCount: expected, countStyle: .file)) because the connection dropped. Try again to resume."
+                } else {
+                    "Could not finish downloading Cohere Nano. Check your connection and try again."
+                }
+            case .unexpectedResponse:
+                "The network returned an unexpected response (such as a Wi-Fi sign-in page). Check your connection and try again."
             case .checksumMismatch:
                 "Downloaded Cohere Nano archive failed SHA-256 verification."
             case .invalidBundle:
@@ -140,7 +150,9 @@ public enum CohereNanoInstaller {
             try await fetch(partial)
         } catch let installError as InstallError {
             switch installError {
-            case .badStatus(416), .sizeMismatch:
+            case .badStatus(416):
+                try? fm.removeItem(at: partial)
+            case .sizeMismatch(let got, let expected) where got > expected:
                 try? fm.removeItem(at: partial)
             default:
                 break
@@ -247,7 +259,7 @@ public enum CohereNanoInstaller {
             switch installError {
             case .invalidBundle, .checksumMismatch, .sizeMismatch:
                 return true
-            case .badStatus, .insufficientDiskSpace, .compileFailed:
+            case .badStatus, .downloadInterrupted, .unexpectedResponse, .insufficientDiskSpace, .compileFailed:
                 return false
             }
         }
@@ -632,21 +644,48 @@ public enum CohereNanoInstaller {
     public static func fetchArchive(
         release: CohereNanoModelStore.Release = CohereNanoModelStore.release,
         to partial: URL,
-        session: URLSession = .shared,
+        session: URLSession? = nil,
         progress: @escaping @Sendable (Int64, Int64) -> Void = { _, _ in }
     ) async throws {
-        let offset = CohereNanoModelStore.fileSize(of: partial) ?? 0
-        guard offset < release.bytes else {
-            progress(release.bytes, release.bytes)
-            return
+        try await fetchArchive(
+            release: release,
+            to: partial,
+            session: session,
+            retryPolicy: .default,
+            progress: progress
+        )
+    }
+
+    internal static func fetchArchive(
+        release: CohereNanoModelStore.Release = CohereNanoModelStore.release,
+        to partial: URL,
+        session: URLSession? = nil,
+        retryPolicy: ResumableArchiveDownloader.RetryPolicy,
+        progress: @escaping @Sendable (Int64, Int64) -> Void = { _, _ in },
+        sleep: @escaping @Sendable (UInt64) async throws -> Void = { try await Task.sleep(nanoseconds: $0) }
+    ) async throws {
+        do {
+            try await ResumableArchiveDownloader.download(
+                from: release.downloadURL,
+                to: partial,
+                expectedBytes: release.bytes,
+                session: session ?? ResumableArchiveDownloader.defaultSession,
+                retryPolicy: retryPolicy,
+                progress: progress,
+                sleep: sleep
+            )
+        } catch let downloadError as ResumableArchiveDownloader.DownloadError {
+            switch downloadError {
+            case .badStatus(let status):
+                throw InstallError.badStatus(status)
+            case .oversizedResponse(let got, let expected):
+                throw InstallError.sizeMismatch(got: got, expected: expected)
+            case .interrupted(let received, let expected):
+                throw InstallError.downloadInterrupted(received: received, expected: expected)
+            case .unexpectedResponse:
+                throw InstallError.unexpectedResponse
+            }
         }
-        var request = URLRequest(url: release.downloadURL)
-        request.cachePolicy = .reloadIgnoringLocalCacheData
-        if offset > 0 {
-            request.setValue("bytes=\(offset)-", forHTTPHeaderField: "Range")
-        }
-        let writer = CohereNanoArchiveWriter(url: partial, offset: offset, expected: release.bytes, progress: progress)
-        try await writer.run(request, session: session)
     }
 
     private static func isDirectory(_ url: URL, _ fm: FileManager) -> Bool {
@@ -657,142 +696,5 @@ public enum CohereNanoInstaller {
     private static func isRegularFile(_ url: URL, _ fm: FileManager) -> Bool {
         var isDir: ObjCBool = false
         return fm.fileExists(atPath: url.path, isDirectory: &isDir) && !isDir.boolValue
-    }
-}
-
-private final class CohereNanoArchiveWriter: NSObject, URLSessionDataDelegate, @unchecked Sendable {
-    private let lock = NSLock()
-    private let url: URL
-    private let offset: Int64
-    private let expected: Int64
-    private let progress: @Sendable (Int64, Int64) -> Void
-    private var handle: FileHandle?
-    private var written: Int64 = 0
-    private var lastReported: Int64 = -1
-    private var failure: Error?
-    private var continuation: CheckedContinuation<Void, Error>?
-    private var isCancelled = false
-
-    init(url: URL, offset: Int64, expected: Int64, progress: @escaping @Sendable (Int64, Int64) -> Void) {
-        self.url = url
-        self.offset = offset
-        self.expected = expected
-        self.progress = progress
-        if !FileManager.default.fileExists(atPath: url.path) {
-            _ = FileManager.default.createFile(atPath: url.path, contents: nil)
-        }
-    }
-
-    func run(_ request: URLRequest, session: URLSession) async throws {
-        let task = session.dataTask(with: request)
-        task.delegate = self
-        try await withTaskCancellationHandler {
-            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-                let shouldResumeTask: Bool = lock.withLock {
-                    if isCancelled {
-                        return false
-                    }
-                    self.continuation = continuation
-                    return true
-                }
-                if shouldResumeTask {
-                    task.resume()
-                } else {
-                    continuation.resume(throwing: CancellationError())
-                }
-            }
-        } onCancel: {
-            lock.withLock { isCancelled = true }
-            task.cancel()
-        }
-    }
-
-    func urlSession(
-        _ session: URLSession,
-        dataTask: URLSessionDataTask,
-        didReceive response: URLResponse,
-        completionHandler: @escaping @Sendable (URLSession.ResponseDisposition) -> Void
-    ) {
-        let httpResponse = response as? HTTPURLResponse
-        let status = httpResponse?.statusCode ?? (response.url?.isFileURL == true ? 200 : 0)
-        let contentRange = httpResponse?.value(forHTTPHeaderField: "Content-Range")
-        let opened: (Bool, Int64) = lock.withLock {
-            guard status == 200 || status == 206 else {
-                failure = CohereNanoInstaller.InstallError.badStatus(status)
-                return (false, 0)
-            }
-            let start: Int64
-            if status == 206 {
-                guard offset > 0, let contentRange, contentRange.hasPrefix("bytes \(offset)-") else {
-                    failure = CohereNanoInstaller.InstallError.badStatus(416)
-                    return (false, 0)
-                }
-                start = offset
-            } else {
-                start = 0
-            }
-            do {
-                let handle = try FileHandle(forWritingTo: url)
-                try handle.truncate(atOffset: UInt64(start))
-                _ = try handle.seekToEnd()
-                written = start
-                lastReported = start
-                self.handle = handle
-                return (true, start)
-            } catch {
-                failure = error
-                return (false, 0)
-            }
-        }
-        if opened.0 && opened.1 > 0 {
-            progress(opened.1, expected)
-        }
-        completionHandler(opened.0 ? .allow : .cancel)
-    }
-
-    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
-        let (report, shouldCancel): (Int64?, Bool) = lock.withLock {
-            guard failure == nil, let handle else { return (nil, false) }
-            let next = written + Int64(data.count)
-            guard next <= expected else {
-                failure = CohereNanoInstaller.InstallError.sizeMismatch(got: next, expected: expected)
-                try? handle.close()
-                self.handle = nil
-                return (nil, true)
-            }
-            do {
-                try handle.write(contentsOf: data)
-            } catch {
-                failure = error
-                try? handle.close()
-                self.handle = nil
-                return (nil, true)
-            }
-            written = next
-            let step = max(Int64(1), expected / 200)
-            guard written - lastReported >= step || written == expected else { return (nil, false) }
-            lastReported = written
-            return (written, false)
-        }
-        if shouldCancel {
-            dataTask.cancel()
-        } else if let report {
-            progress(report, expected)
-        }
-    }
-
-    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
-        let (continuation, result): (CheckedContinuation<Void, Error>?, Error?) = lock.withLock {
-            try? handle?.close()
-            handle = nil
-            let continuation = self.continuation
-            self.continuation = nil
-            return (continuation, failure ?? error)
-        }
-        if let result {
-            continuation?.resume(throwing: result)
-        } else {
-            continuation?.resume()
-        }
     }
 }
