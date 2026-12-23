@@ -46,8 +46,10 @@ final class AppViewModel {
     private let settingsStore: DictationSettingsStore
     private let appDefaults: UserDefaults
     private let keychain: SharedKeychain
-    let hardwareProfile: DeviceHardwareProfile
+    private(set) var hardwareProfile: DeviceHardwareProfile
+    private let hardwareProfileProvider: (@Sendable () -> DeviceHardwareProfile)?
     private let openAIKeyValidator: @Sendable (String) async throws -> Void
+    private let cohereInstalledChecker: @Sendable () -> Bool
     private let localCleanupInstalledChecker: @Sendable () -> Bool
     private let pccAvailabilityProvider: @Sendable () -> ApplePrivateCloudAvailability
     private let keyboardFullAccessProvider: @MainActor () -> Bool
@@ -72,7 +74,9 @@ final class AppViewModel {
     private(set) var pccAvailability: ApplePrivateCloudAvailability
     private(set) var chatGPTStatus = ChatGPTSessionStore.shared.status
     private(set) var hasOpenAIAPIKey: Bool
+    private(set) var isCohereNanoInstalled: Bool
     private(set) var isLocalCleanupInstalled: Bool
+    private(set) var hasConfirmedSetupChoice: Bool
     private(set) var openAIKeyValidationState: APIKeyValidationState = .idle
     @ObservationIgnored private var registeredUndos: [WeakUndoAction] = []
     @ObservationIgnored private var historyGeneration = UUID()
@@ -125,7 +129,8 @@ final class AppViewModel {
         settingsStore: DictationSettingsStore = .shared,
         appDefaults: UserDefaults = .standard,
         keychain: SharedKeychain = .shared,
-        hardwareProfile: DeviceHardwareProfile = .current(),
+        hardwareProfile: DeviceHardwareProfile? = nil,
+        hardwareProfileProvider: (@Sendable () -> DeviceHardwareProfile)? = nil,
         openAIKeyValidator: @escaping @Sendable (String) async throws -> Void = { key in
             try await OpenAIResponsesClient.validateAPIKey(key)
         },
@@ -135,14 +140,26 @@ final class AppViewModel {
         appleAvailability: AppleOnDeviceAvailability? = nil,
         pccAvailability: ApplePrivateCloudAvailability? = nil,
         pccAvailabilityProvider: (@Sendable () -> ApplePrivateCloudAvailability)? = nil,
+        cohereInstalledChecker: (@Sendable () -> Bool)? = nil,
         localCleanupInstalledChecker: (@Sendable () -> Bool)? = nil,
         now: Date = Date()
     ) {
         self.settingsStore = settingsStore
         self.appDefaults = appDefaults
         self.keychain = keychain
-        self.hardwareProfile = hardwareProfile
+        if let hardwareProfileProvider {
+            self.hardwareProfileProvider = hardwareProfileProvider
+            self.hardwareProfile = hardwareProfileProvider()
+        } else if let hardwareProfile {
+            self.hardwareProfileProvider = nil
+            self.hardwareProfile = hardwareProfile
+        } else {
+            self.hardwareProfileProvider = { DeviceHardwareProfile.current() }
+            self.hardwareProfile = DeviceHardwareProfile.current()
+        }
         self.openAIKeyValidator = openAIKeyValidator
+        let resolvedCohereChecker = cohereInstalledChecker ?? { CohereNanoModelStore.installed() != nil }
+        self.cohereInstalledChecker = resolvedCohereChecker
         let resolvedLocalCleanupChecker = localCleanupInstalledChecker ?? { LocalCleanupModelStore.installed() != nil }
         self.localCleanupInstalledChecker = resolvedLocalCleanupChecker
         let resolvedPCCProvider: @Sendable () -> ApplePrivateCloudAvailability
@@ -173,7 +190,9 @@ final class AppViewModel {
         self.appleAvailability = appleAvailability ?? AppleOnDeviceCleaner.availability()
         self.pccAvailability = resolvedPCCProvider()
         self.hasOpenAIAPIKey = keychain.hasOpenAIAPIKey()
+        self.isCohereNanoInstalled = resolvedCohereChecker()
         self.isLocalCleanupInstalled = resolvedLocalCleanupChecker()
+        self.hasConfirmedSetupChoice = settingsStore.hasConfirmedSetupChoice()
         self.hasPendingRestoredOnboarding = Self.consumePendingOnboardingReturn(from: appDefaults, now: now)
         settingsStore.cleanupLegacyGeminiKeychainIfNeeded(keychain: keychain)
     }
@@ -275,6 +294,16 @@ final class AppViewModel {
         hardwareProfile.cleanupProviderUnavailableReason(provider)
     }
 
+    /// True when the active speech engine is ready on this device.
+    var isSpeechReady: Bool {
+        switch config.transcriptionEngine {
+        case .cohereNano:
+            isCohereNanoInstalled && hardwareProfile.supportsCohereNano
+        case .appleSpeech:
+            true
+        }
+    }
+
     /// True when the active cleanup mode is ready to use on this device.
     var isCleanupReady: Bool {
         switch config.provider {
@@ -285,7 +314,7 @@ final class AppViewModel {
         case .appleIntelligence:
             appleAvailability.isAvailable
         case .chatGPT:
-            chatGPTStatus.issue == nil
+            chatGPTStatus.account != nil && chatGPTStatus.issue == nil
         case .openAIFast:
             hasOpenAIAPIKey
         case .off:
@@ -293,9 +322,24 @@ final class AppViewModel {
         }
     }
 
+    var isChatGPTConnected: Bool {
+        chatGPTStatus.account != nil && chatGPTStatus.issue == nil
+    }
+
+    var onboardingSetupPlan: OnboardingSetupPlan {
+        OnboardingSetupPlan.resolve(
+            hardware: hardwareProfile,
+            language: currentLanguage,
+            pccAvailability: pccAvailability,
+            isCohereInstalled: isCohereNanoInstalled,
+            isClearLocalInstalled: isLocalCleanupInstalled,
+            isChatGPTConnected: isChatGPTConnected
+        )
+    }
+
     /// False when this device's hardware does not support Apple Intelligence / Private Cloud Compute
     /// and an Apple cleanup mode is selected. ChatGPT and OpenAI Fast are supported on any device,
-    /// and Clear Local requires an 8 GB+ iPhone.
+    /// and Clear Cleanup requires an 8 GB+ iPhone.
     var isAppleCleanupSupported: Bool {
         switch config.provider {
         case .applePrivateCloud:
@@ -322,18 +366,22 @@ final class AppViewModel {
         isAppleCleanupSupported && !isCleanupReady
     }
 
+    var isModelsAndSetupReady: Bool {
+        hasConfirmedSetupChoice && isSpeechReady && isCleanupReady
+    }
+
     var totalSetupSteps: Int {
-        isAppleCleanupSupported ? 3 : 2
+        3
     }
 
     var completedSetupSteps: Int {
         (isMicGranted ? 1 : 0)
-            + (isAppleCleanupSupported && isCleanupReady ? 1 : 0)
             + (isKeyboardEnabled ? 1 : 0)
+            + (isModelsAndSetupReady ? 1 : 0)
     }
 
     var isSetupComplete: Bool {
-        completedSetupSteps == totalSetupSteps
+        isMicGranted && isKeyboardEnabled && isModelsAndSetupReady
     }
 
     func sortedVocabularyEntries(for selection: DictionarySelection) -> [(term: String, rule: String)] {
@@ -447,9 +495,23 @@ final class AppViewModel {
                 openAIKeyValidationState = .idle
             }
         }
+        if let hardwareProfileProvider {
+            let latestProfile = hardwareProfileProvider()
+            if hardwareProfile != latestProfile {
+                hardwareProfile = latestProfile
+            }
+        }
+        let latestCohereInstalled = cohereInstalledChecker()
+        if isCohereNanoInstalled != latestCohereInstalled {
+            isCohereNanoInstalled = latestCohereInstalled
+        }
         let latestLocalCleanupInstalled = localCleanupInstalledChecker()
         if isLocalCleanupInstalled != latestLocalCleanupInstalled {
             isLocalCleanupInstalled = latestLocalCleanupInstalled
+        }
+        let latestSetupConfirmed = settingsStore.hasConfirmedSetupChoice()
+        if hasConfirmedSetupChoice != latestSetupConfirmed {
+            hasConfirmedSetupChoice = latestSetupConfirmed
         }
         flushPendingConfigSave()
         let latestConfig = settingsStore.loadConfig()
@@ -563,6 +625,9 @@ final class AppViewModel {
         if config != merged {
             config = merged
         }
+        if !hasConfirmedSetupChoice {
+            settingsStore.setSetupChoiceConfirmed(false)
+        }
         settingsStore.saveConfig(merged)
         discardObsoleteUndos()
     }
@@ -582,9 +647,31 @@ final class AppViewModel {
         saveConfig()
     }
 
+    func confirmSetupChoice() {
+        if !hasConfirmedSetupChoice {
+            hasConfirmedSetupChoice = true
+        }
+        settingsStore.setSetupChoiceConfirmed(true)
+    }
+
+    func commitSetupOption(_ option: OnboardingSetupOption) {
+        syncCleanupFromDiskIfUnedited()
+        syncLanguageFromDiskIfUnedited()
+        confirmSetupChoice()
+        config.applyTranscriptionEngineChange(option.speechEngine)
+        config.applyProviderChange(option.cleanupProvider)
+        saveConfig(explicitlyChangedCleanup: true)
+        if option.cleanupProvider == .applePrivateCloud {
+            pccAvailability = pccAvailabilityProvider()
+        }
+        triggerLightHaptic()
+        announce("Selected \(option.title)")
+    }
+
     func selectTranscriptionEngine(_ engine: TranscriptionEngine) {
         syncCleanupFromDiskIfUnedited()
         syncLanguageFromDiskIfUnedited()
+        confirmSetupChoice()
         guard config.transcriptionEngine != engine else { return }
         config.applyTranscriptionEngineChange(engine)
         saveConfig()
@@ -607,7 +694,7 @@ final class AppViewModel {
         guard config.resolvedLanguage != previousResolved else { return }
         triggerLightHaptic()
         if config.isCleanupBypassedForLanguage {
-            announce("Spanish, speech only. Clear Local supports English only.")
+            announce("Spanish, speech only. Clear Cleanup supports English only.")
         } else if wasBypassed && config.isEffectiveCleanupActive {
             announce("English, \(config.style.displayName) cleanup.")
         } else {
@@ -641,15 +728,17 @@ final class AppViewModel {
     /// been saved yet (so starting a model download keeps companion app and keyboard aligned even
     /// if free storage drops afterward).
     func persistInitialConfigIfUnset() {
+        confirmSetupChoice()
         _ = settingsStore.persistConfigIfUnset(config)
     }
 
     /// Switches immediately to Apple Private Cloud (and optionally built-in Apple Speech when
-    /// Cohere Nano is not yet installed) so users on 8 GB+ hardware can start dictating without
+    /// Clear Speech is not yet installed) so users on 8 GB+ hardware can start dictating without
     /// waiting for pending model downloads.
     func startWithoutDownloadsUsingAppleCloud(switchSpeechToApple: Bool = true) {
         syncCleanupFromDiskIfUnedited()
         syncLanguageFromDiskIfUnedited()
+        confirmSetupChoice()
         if switchSpeechToApple {
             config.applyTranscriptionEngineChange(.appleSpeech)
         }
@@ -669,6 +758,7 @@ final class AppViewModel {
     func switchToHardwareRecommendedModels() {
         syncCleanupFromDiskIfUnedited()
         syncLanguageFromDiskIfUnedited()
+        confirmSetupChoice()
         let recommendedSpeech = hardwareProfile.recommendedSpeechEngine
         let recommendedCleanup = hardwareProfile.recommendedCleanupProvider(for: currentLanguage)
         config.applyTranscriptionEngineChange(recommendedSpeech)
@@ -712,6 +802,7 @@ final class AppViewModel {
     func selectProvider(_ newProvider: CleanupProvider) {
         syncCleanupFromDiskIfUnedited()
         syncLanguageFromDiskIfUnedited()
+        confirmSetupChoice()
         guard config.provider != newProvider else { return }
         config.applyProviderChange(newProvider)
         saveConfig(explicitlyChangedCleanup: true)
@@ -731,6 +822,7 @@ final class AppViewModel {
         }
         syncCleanupFromDiskIfUnedited()
         syncLanguageFromDiskIfUnedited()
+        confirmSetupChoice()
         if config.isCleanupEnabled {
             guard config.provider != newProvider else { return }
             config.applyProviderChange(newProvider)
@@ -779,7 +871,7 @@ final class AppViewModel {
         }
         triggerLightHaptic()
         if config.isCleanupBypassedForLanguage {
-            announce("Spanish, speech only. Clear Local supports English only.")
+            announce("Spanish, speech only. Clear Cleanup supports English only.")
         } else {
             announce(enabled ? "Cleanup: \(config.provider.displayName)" : "Cleanup: Off")
         }

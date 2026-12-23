@@ -11,12 +11,16 @@ public final class DictationSettingsStore: @unchecked Sendable {
         static let heldDictation = "clearDictation.heldDictation.v1"
         static let keyboardVerifiedFullAccessAt = "clearDictation.keyboardVerifiedFullAccessAt.v1"
         static let cleanedLegacyGeminiKeychain = "clearDictation.cleanedLegacyGeminiKeychain.v1"
+        static let hasConfirmedSetupChoice = "clearDictation.hasConfirmedSetupChoice.v1"
+        static let activeModelDownloadUpdatedAt = "clearDictation.activeModelDownloadUpdatedAt.v1"
     }
 
     private static let maxHistoryItems = 100
+    public static let defaultActiveModelDownloadTTL: TimeInterval = 20
 
     private let defaults: UserDefaults
     private let hardwareProfile: DeviceHardwareProfile
+    private let isCohereNanoInstalled: Bool
     private let isClearLocalInstalled: Bool
     private let defaultConfig: DictationConfig
     private let encoder = JSONEncoder()
@@ -38,6 +42,7 @@ public final class DictationSettingsStore: @unchecked Sendable {
         let isProductionSuite = suiteName == ClearDictationConstants.appGroupID
         let cohereInstalled = isCohereNanoInstalled ?? (isProductionSuite ? (CohereNanoModelStore.installed() != nil) : false)
         let clearLocalInstalled = isClearLocalInstalled ?? (isProductionSuite ? (LocalCleanupModelStore.installed() != nil) : false)
+        self.isCohereNanoInstalled = cohereInstalled
         self.isClearLocalInstalled = clearLocalInstalled
         self.defaultConfig = hardwareProfile.recommendedFreshInstallConfig(
             isCohereNanoInstalled: cohereInstalled,
@@ -214,6 +219,57 @@ public final class DictationSettingsStore: @unchecked Sendable {
     public func hasVerifiedKeyboardFullAccess() -> Bool {
         lock.withLock {
             defaults.double(forKey: StorageKey.keyboardVerifiedFullAccessAt) > 0
+        }
+    }
+
+    /// True once the user has explicitly confirmed their initial setup choice (or migrated from an
+    /// existing installation that already persisted config, dictation history, or on-device models).
+    /// Intentionally ignores `keyboardVerifiedFullAccessAt` alone so a fresh user who enables Full
+    /// Access in Step 2 and switches straight to Messages still sees Step 3 gating.
+    public func hasConfirmedSetupChoice() -> Bool {
+        lock.withLock {
+            if defaults.object(forKey: StorageKey.hasConfirmedSetupChoice) != nil {
+                return defaults.bool(forKey: StorageKey.hasConfirmedSetupChoice)
+            }
+            if defaults.data(forKey: StorageKey.config) != nil
+                || defaults.data(forKey: StorageKey.history) != nil
+                || isCohereNanoInstalled
+                || isClearLocalInstalled {
+                return true
+            }
+            return false
+        }
+    }
+
+    public func setSetupChoiceConfirmed(_ confirmed: Bool) {
+        lock.withLock {
+            defaults.set(confirmed, forKey: StorageKey.hasConfirmedSetupChoice)
+        }
+    }
+
+    /// Lightweight heartbeat written by the companion app while on-device model downloads are in
+    /// flight so the keyboard extension can distinguish active downloads from unstarted setup.
+    public func recordActiveModelDownloadHeartbeat(at date: Date = Date()) {
+        lock.withLock {
+            defaults.set(date.timeIntervalSince1970, forKey: StorageKey.activeModelDownloadUpdatedAt)
+        }
+    }
+
+    public func clearActiveModelDownloadHeartbeat() {
+        lock.withLock {
+            defaults.removeObject(forKey: StorageKey.activeModelDownloadUpdatedAt)
+        }
+    }
+
+    public func isModelDownloadActive(
+        now: Date = Date(),
+        ttl: TimeInterval = defaultActiveModelDownloadTTL
+    ) -> Bool {
+        lock.withLock {
+            let timestamp = defaults.double(forKey: StorageKey.activeModelDownloadUpdatedAt)
+            guard timestamp > 0 else { return false }
+            let elapsed = now.timeIntervalSince1970 - timestamp
+            return elapsed >= -5 && elapsed <= ttl
         }
     }
 

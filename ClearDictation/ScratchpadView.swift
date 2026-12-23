@@ -13,7 +13,7 @@ struct ScratchpadView: View {
     }
 
     private var needsLocalCleanupOptimization: Bool {
-        viewModel.config.provider == .localCleanup
+        viewModel.config.needsLocalCleanupModel
             && localCleanup.needsKeyboardOptimization
     }
 
@@ -21,8 +21,22 @@ struct ScratchpadView: View {
         needsCohereOptimization || needsLocalCleanupOptimization
     }
 
+    private var optimizationSecondsEstimate: Int {
+        (needsCohereOptimization && needsLocalCleanupOptimization) ? 25 : 15
+    }
+
+    private var showsFirstDictationDemoPrompt: Bool {
+        viewModel.history.isEmpty
+            && viewModel.isSetupComplete
+            && viewModel.config.isEffectiveCleanupActive
+    }
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
+        VStack(alignment: .leading, spacing: 10) {
+            if needsKeyboardOptimization {
+                warmupGuidanceBanner
+            }
+
             TextEditor(text: $viewModel.playgroundText)
                 .font(.title3)
                 .lineSpacing(5)
@@ -32,13 +46,7 @@ struct ScratchpadView: View {
                 .accessibilityLabel("Scratchpad")
                 .overlay(alignment: .topLeading) {
                     if viewModel.playgroundText.isEmpty {
-                        Group {
-                            if !viewModel.isKeyboardEnabled || (needsKeyboardOptimization && !localModels.isKeyboardWarmupInProgress) {
-                                Text("Hold \(Image(systemName: "globe")) and choose Clear Dictation.")
-                            } else {
-                                Text("Start writing…")
-                            }
-                        }
+                        placeholderView
                             .font(.title3)
                             .foregroundStyle(AppTheme.textFaint)
                             .padding(.leading, 5)
@@ -67,6 +75,47 @@ struct ScratchpadView: View {
                 localCleanup.refreshKeyboardWarmupStatus()
                 try? await Task.sleep(for: .milliseconds(750))
             }
+        }
+    }
+
+    private var warmupGuidanceBanner: some View {
+        HStack(spacing: 10) {
+            if localModels.isKeyboardWarmupInProgress {
+                ProgressView()
+                    .controlSize(.small)
+                    .tint(AppTheme.accent)
+            } else {
+                Image(systemName: "globe")
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(AppTheme.textMuted)
+                    .accessibilityHidden(true)
+            }
+
+            Group {
+                if localModels.isKeyboardWarmupInProgress {
+                    Text("Optimizing on-device models… Ready in a moment.")
+                } else {
+                    Text("One-time setup (~\(optimizationSecondsEstimate)s): Hold \(Image(systemName: "globe")) and choose Clear Dictation.")
+                }
+            }
+            .font(.footnote)
+            .foregroundStyle(AppTheme.textMuted)
+            .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(AppTheme.bgBase, in: RoundedRectangle(cornerRadius: AppTheme.controlRadius, style: .continuous))
+    }
+
+    @ViewBuilder
+    private var placeholderView: some View {
+        if !viewModel.isKeyboardEnabled {
+            Text("Hold \(Image(systemName: "globe")) and choose Clear Dictation.")
+        } else if showsFirstDictationDemoPrompt {
+            Text("Try saying: “Let’s move the meeting to Thursday—actually make that Friday at 2 PM.”")
+        } else {
+            Text("Start writing…")
         }
     }
 }

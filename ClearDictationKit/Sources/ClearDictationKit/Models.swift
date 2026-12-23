@@ -50,7 +50,7 @@ public enum CleanupProvider: String, Codable, CaseIterable, Sendable, Identifiab
     public var displayName: String {
         switch self {
         case .applePrivateCloud: "Apple Private Cloud"
-        case .localCleanup: "Clear Local"
+        case .localCleanup: "Clear Cleanup"
         case .appleIntelligence: "Apple On-Device"
         case .chatGPT: "ChatGPT"
         case .openAIFast: "OpenAI Fast"
@@ -94,7 +94,7 @@ public enum TranscriptionEngine: String, Codable, CaseIterable, Sendable, Identi
 
     public var shortName: String {
         switch self {
-        case .cohereNano: "Cohere Nano"
+        case .cohereNano: "Clear Speech"
         case .appleSpeech: "Apple Speech"
         }
     }
