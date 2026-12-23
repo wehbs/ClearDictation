@@ -28,27 +28,28 @@
     <article>
         <h1>Privacy Policy</h1>
 
-        <p>Effective date: December 22, 2026</p>
+        <p>Effective date: December 23, 2026</p>
 
         <h2>Overview</h2>
         <p>Clear Dictation is built to be private by design. Clear Dictation requires no account or subscription. There are no ads, analytics SDKs, or tracking. Wehbe LLC does not operate backend servers and does not collect, receive, log, or sell your audio, transcripts, API keys, or typing.</p>
 
         <h2>On-Device Audio &amp; Speech Recognition</h2>
-        <p>When you dictate using the Clear Dictation keyboard, microphone audio is captured locally on your iPhone and transcribed 100% on-device using either Cohere Transcribe 2.0 Nano (Core ML) or built-in Apple Speech. Temporary audio files are deleted immediately after transcription finishes, or within 30 seconds (and immediately when you dismiss the keyboard) if a retryable error occurs. Your voice audio never leaves your iPhone.</p>
+        <p>When you dictate using the Clear Dictation keyboard, microphone audio is captured locally on your iPhone and transcribed 100% on-device using either Clear Speech (Cohere Transcribe 2.0 Nano, Core ML) or built-in Apple Speech. Temporary audio files are deleted immediately after transcription finishes, or within 30 seconds (and immediately when you dismiss the keyboard) if a retryable error occurs. Your voice audio never leaves your iPhone.</p>
 
         <h2>Why the Keyboard Requests "Allow Full Access"</h2>
         <p>iOS requires "Allow Full Access" for the following technical capabilities:</p>
         <ul>
             <li><strong>In-keyboard microphone capture:</strong> Recording speech directly inside the keyboard without switching apps.</li>
-            <li><strong>Shared on-device storage:</strong> Sharing your preferences, custom dictionaries, voice snippets, optional local history, and optional on-device speech model between the companion app and keyboard via Apple's local App Group container.</li>
+            <li><strong>Shared on-device storage:</strong> Sharing your preferences, custom dictionaries, voice snippets, optional local history, and optional on-device speech and cleanup models between the companion app and keyboard via Apple's local App Group container.</li>
             <li><strong>Apple Private Cloud Compute:</strong> Allowing the keyboard extension to invoke Apple's native Private Cloud Compute cleanup model when enabled.</li>
             <li><strong>Optional cloud modes (off by default):</strong> Allowing the keyboard extension to send text cleanup requests directly to OpenAI if you sign in with ChatGPT or enter your own OpenAI API key in Settings.</li>
         </ul>
         <p>Clear Dictation never sends your audio or keystrokes to Wehbe LLC or any third-party analytics or ad server.</p>
 
-        <h2>Transcript Cleanup (Apple Intelligence)</h2>
+        <h2>On-Device &amp; Apple Intelligence Cleanup</h2>
         <ul>
-            <li><strong>Apple Private Cloud (default on eligible devices):</strong> When enabled, your raw transcript, a small bounded slice of nearby cursor text (up to 200 characters before and 60 characters after the cursor for capitalization and spelling consistency; password, one-time-code, and payment fields are never read), and your active style, dictionary, and snippet instructions are processed using Apple's Private Cloud Compute (<code>PrivateCloudComputeLanguageModel</code>). This processing is governed by <a href="https://www.apple.com/legal/privacy/">Apple's Privacy Policy</a> and Apple's Private Cloud Compute privacy guarantees. Wehbe LLC has no access to this data.</li>
+            <li><strong>Clear Cleanup (100% offline, recommended for English on iPhone 15 Pro or newer):</strong> Runs completely on your iPhone's Neural Engine with no network requests. Uses your raw transcript, bounded nearby cursor text (up to 200 characters before and 60 characters after the cursor; password, one-time-code, and payment fields are never read), and your active style, dictionary, and snippet preferences strictly on-device.</li>
+            <li><strong>Apple Private Cloud:</strong> When enabled, your raw transcript, bounded nearby cursor text (with the same sensitive-field exclusions), and your active style, dictionary, and snippet instructions are processed using Apple's Private Cloud Compute (<code>PrivateCloudComputeLanguageModel</code>). This processing is governed by <a href="https://www.apple.com/legal/privacy/">Apple's Privacy Policy</a> and Apple's Private Cloud Compute privacy guarantees. Wehbe LLC has no access to this data.</li>
             <li><strong>Apple On-Device:</strong> Runs 100% offline on your iPhone using Apple's on-device language model.</li>
             <li><strong>Cleanup Off:</strong> Inserts raw on-device transcription with no language model pass.</li>
         </ul>
@@ -65,8 +66,13 @@
         <h2>Local Storage &amp; History</h2>
         <p>Your settings, custom dictionaries, voice snippets, held dictations, and optional dictation history are stored strictly on your device in your local App Group container. You can turn off dictation history or delete all saved entries at any time in the History screen. Shared <code>.cleardict</code> template files are created and imported locally on your device using Apple's standard share and file pickers.</p>
 
-        <h2>Optional Speech Model Download</h2>
-        <p>If you choose to download the optional Cohere Transcribe 2.0 Nano speech model (357 MB), the app fetches a static, SHA-256-verified archive directly from our public GitHub Releases page (<a href="https://github.com/wehbs/ClearDictation/releases/tag/cohere-nano-v2">wehbs/ClearDictation</a>). GitHub may receive standard HTTP request metadata (such as IP address and user agent) when serving that static file under <a href="https://docs.github.com/en/site-policy/privacy-policies/github-general-privacy-statement">GitHub's Privacy Statement</a>. No personal data or audio is sent.</p>
+        <h2>Optional On-Device Model Downloads</h2>
+        <p>If you choose to download optional on-device models, the app fetches static, SHA-256-verified archives directly from our public GitHub Releases page (<a href="https://github.com/wehbs/ClearDictation/releases">wehbs/ClearDictation</a>):</p>
+        <ul>
+            <li><strong>Clear Speech</strong> (Cohere Transcribe 2.0 Nano, 357 MB): <a href="https://github.com/wehbs/ClearDictation/releases/tag/cohere-nano-v2"><code>cohere-nano-v2</code></a></li>
+            <li><strong>Clear Cleanup</strong> (LFM3-1.7B, 1.2 GB): <a href="https://github.com/wehbs/ClearDictation/releases/tag/clear-local-v4"><code>clear-local-v4</code></a></li>
+        </ul>
+        <p>GitHub may receive standard HTTP request metadata (such as IP address and user agent) when serving those static files under <a href="https://docs.github.com/en/site-policy/privacy-policies/github-general-privacy-statement">GitHub's Privacy Statement</a>. No personal data or audio is sent.</p>
 
         <h2>Analytics &amp; Tracking</h2>
         <p>Clear Dictation contains no third-party analytics, crash-reporting, or advertising SDKs and does not track you across apps or websites.</p>
