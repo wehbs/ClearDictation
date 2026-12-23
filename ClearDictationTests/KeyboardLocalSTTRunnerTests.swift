@@ -328,13 +328,52 @@ struct KeyboardLocalSTTRunnerTests {
         // Simulate VC #1 deallocating mid-compile: removing observer 1 must not clobber observer 2.
         cleanupRunner.removeObserver(id1)
 
-        let deadline = ContinuousClock.now + .seconds(2)
-        while cleanupRunner.isWarmingUp && ContinuousClock.now < deadline {
-            try? await Task.sleep(for: .milliseconds(10))
-        }
+        await waitUntilIdle(cleanupRunner)
 
         #expect(cleanupRunner.isWarmingUp == false)
         #expect(observed2 == [true, false])
+    }
+
+    @MainActor
+    private func waitUntilIdle(
+        _ runner: KeyboardLocalCleanupWarmupRunner,
+        timeout: Duration = .seconds(10)
+    ) async {
+        guard runner.isWarmingUp else { return }
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            MainActor.assumeIsolated {
+                var resumed = false
+                var observerID: UUID?
+                var timeoutTask: Task<Void, Never>?
+
+                @MainActor
+                func finish() {
+                    guard !resumed else { return }
+                    resumed = true
+                    if let id = observerID {
+                        runner.removeObserver(id)
+                        observerID = nil
+                    }
+                    timeoutTask?.cancel()
+                    timeoutTask = nil
+                    continuation.resume()
+                }
+
+                observerID = runner.addObserver { state in
+                    if !state.isLoading {
+                        finish()
+                    }
+                }
+                if !runner.isWarmingUp {
+                    finish()
+                    return
+                }
+                timeoutTask = Task { @MainActor in
+                    try? await Task.sleep(for: timeout)
+                    finish()
+                }
+            }
+        }
     }
 
     @Test("KeyboardLocalCleanupWarmupRunner retries transient lowMemoryHeadroom before succeeding")
