@@ -231,6 +231,7 @@ final class CohereNanoDownloadManager {
         refreshKeyboardWarmupStatus()
         state = .ready(bytesOnDisk: bytes)
         onDownloadCompleted?(true)
+        CompanionPronunciationWarmup.shared.recheckPendingPrewarmIfNeeded()
     }
 
     func startDownload() {

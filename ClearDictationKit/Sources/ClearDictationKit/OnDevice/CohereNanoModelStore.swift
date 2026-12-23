@@ -336,6 +336,8 @@ public enum CohereNanoModelStore {
     private static let keyboardWarmupActiveAtKey = "cleardictation.cohereNano.keyboardWarmupActiveAt"
     private static let keyboardWarmupMarkerFilename = "cleardictation.cohereNano.e5rt-warmed.txt"
     private static let keyboardWarmupActiveTTL: TimeInterval = 90
+    private static let companionWarmupActiveAtKey = "cleardictation.cohereNano.companionWarmupActiveAt"
+    private static let companionWarmupActiveTTL: TimeInterval = 90
 
     /// Combines the model SHA-256 with the host OS build string so iOS updates that invalidate
     /// `aned`'s plan cache trigger a fresh companion-app warm-up.
@@ -638,6 +640,35 @@ public enum CohereNanoModelStore {
         guard startedAt > 0 else { return false }
         let elapsed = now.timeIntervalSince1970 - startedAt
         return elapsed >= 0 && elapsed < keyboardWarmupActiveTTL
+    }
+
+    /// Marks whether the companion app is actively running a one-time cold Cohere Nano E5RT
+    /// compile so the keyboard's optional background `prefill` compile defers instead of piling
+    /// onto `ANECompilerService` concurrently.
+    public static func setCompanionWarmupInProgress(
+        _ active: Bool,
+        now: Date = Date(),
+        defaults: UserDefaults? = nil
+    ) {
+        let store = defaults ?? sharedDefaults
+        if active {
+            store.set(now.timeIntervalSince1970, forKey: companionWarmupActiveAtKey)
+        } else {
+            store.removeObject(forKey: companionWarmupActiveAtKey)
+        }
+    }
+
+    /// True when the companion app recently reported an active cold Cohere Nano E5RT compile
+    /// (auto-expires after 90 s so a crash or kill can never stall background keyboard warm-up).
+    public static func isCompanionWarmupInProgress(
+        now: Date = Date(),
+        defaults: UserDefaults? = nil
+    ) -> Bool {
+        let store = defaults ?? sharedDefaults
+        let startedAt = store.double(forKey: companionWarmupActiveAtKey)
+        guard startedAt > 0 else { return false }
+        let elapsed = now.timeIntervalSince1970 - startedAt
+        return elapsed >= 0 && elapsed < companionWarmupActiveTTL
     }
 
     /// Clears recorded keyboard E5RT warm-up state (called when removing or reinstalling the model).

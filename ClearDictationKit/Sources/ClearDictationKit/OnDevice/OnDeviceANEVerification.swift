@@ -1,4 +1,5 @@
 import CoreML
+import Darwin
 import Foundation
 import os
 
@@ -768,5 +769,130 @@ public final class OnDeviceModelCoordinator: Sendable {
         let afterMiB = Int64(after >> 20)
         let diff = afterMiB - beforeMiB
         return diff >= 0 ? "+\(diff)" : "\(diff)"
+    }
+}
+
+/// Cross-process mutual-exclusion lease coordinating heavy one-time `ANECompilerService` compiles
+/// across the keyboard extension (Clear Cleanup background `prefill`) and companion app (Clear
+/// Speech cold pronunciation compile).
+///
+/// Uses a microsecond-duration `flock` ONLY for the atomic read/check/write of the lease file —
+/// never held across `MLModel(contentsOf:)` or background suspension (avoiding iOS `0xdead10cc`
+/// watchdog terminations) — while giving simultaneous starts a single deterministic kernel-atomic
+/// winner and auto-expiring after `defaultTTL` (90 s) if a holder is Jetsam-killed.
+public enum OnDeviceANECompileLease {
+    public enum Owner: String, Codable, Equatable, Sendable {
+        case keyboardPrefill
+        case companionSpeech
+    }
+
+    public struct Token: Equatable, Sendable {
+        public let id: UUID
+        public let owner: Owner
+        public let directory: URL
+
+        public init(
+            id: UUID = UUID(),
+            owner: Owner,
+            directory: URL = CohereNanoModelStore.modelsRoot
+        ) {
+            self.id = id
+            self.owner = owner
+            self.directory = directory
+        }
+    }
+
+    private struct Record: Codable, Equatable {
+        let id: UUID
+        let owner: Owner
+        let expiresAt: TimeInterval
+    }
+
+    public static let defaultTTL: TimeInterval = 90
+    private static let lockFilename = ".ane-compile-lease.lock"
+    private static let recordFilename = ".ane-compile-lease.json"
+
+    public static func tryAcquire(
+        owner: Owner,
+        ttl: TimeInterval = defaultTTL,
+        now: Date = Date(),
+        directory: URL = CohereNanoModelStore.modelsRoot
+    ) -> Token? {
+        withShortFileLock(in: directory) { recordURL in
+            let nowEpoch = now.timeIntervalSince1970
+            if let existing = readRecord(at: recordURL), existing.expiresAt > nowEpoch {
+                return nil
+            }
+            let token = Token(id: UUID(), owner: owner, directory: directory)
+            let record = Record(id: token.id, owner: owner, expiresAt: nowEpoch + ttl)
+            guard writeRecord(record, to: recordURL) else {
+                return nil
+            }
+            return token
+        } ?? nil
+    }
+
+    public static func release(_ token: Token) {
+        _ = withShortFileLock(in: token.directory) { recordURL in
+            guard let existing = readRecord(at: recordURL), existing.id == token.id else {
+                return
+            }
+            try? FileManager.default.removeItem(at: recordURL)
+        }
+    }
+
+    public static func activeOwner(
+        now: Date = Date(),
+        directory: URL = CohereNanoModelStore.modelsRoot
+    ) -> Owner? {
+        withShortFileLock(in: directory) { recordURL in
+            guard let existing = readRecord(at: recordURL),
+                  existing.expiresAt > now.timeIntervalSince1970 else {
+                return nil
+            }
+            return existing.owner
+        } ?? nil
+    }
+
+    public static func clear(directory: URL = CohereNanoModelStore.modelsRoot) {
+        _ = withShortFileLock(in: directory) { recordURL in
+            try? FileManager.default.removeItem(at: recordURL)
+        }
+    }
+
+    private static func withShortFileLock<T>(
+        in directory: URL,
+        _ body: (URL) -> T
+    ) -> T? {
+        do {
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        } catch {
+            return nil
+        }
+        let lockURL = directory.appendingPathComponent(lockFilename, isDirectory: false)
+        let recordURL = directory.appendingPathComponent(recordFilename, isDirectory: false)
+        let fd = open(lockURL.path, O_CREAT | O_RDWR | O_CLOEXEC, 0o600)
+        guard fd >= 0 else { return nil }
+        defer { close(fd) }
+        while flock(fd, LOCK_EX) != 0 {
+            guard errno == EINTR else { return nil }
+        }
+        defer { _ = flock(fd, LOCK_UN) }
+        return body(recordURL)
+    }
+
+    private static func readRecord(at url: URL) -> Record? {
+        guard let data = try? Data(contentsOf: url) else { return nil }
+        return try? JSONDecoder().decode(Record.self, from: data)
+    }
+
+    private static func writeRecord(_ record: Record, to url: URL) -> Bool {
+        guard let data = try? JSONEncoder().encode(record) else { return false }
+        do {
+            try data.write(to: url, options: .atomic)
+            return true
+        } catch {
+            return false
+        }
     }
 }

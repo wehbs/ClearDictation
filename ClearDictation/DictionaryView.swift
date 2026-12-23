@@ -583,7 +583,7 @@ private struct DictionaryEditorSheet: View {
                                pronunciationWarmup.isWarmingUp,
                                let warmupStart = pronunciationWarmup.warmupStartedAt {
                                 TimelineView(.periodic(from: warmupStart, by: 1.0)) { context in
-                                    let elapsed = max(0, Int(context.date.timeIntervalSince(warmupStart)))
+                                    let elapsed = pronunciationWarmup.elapsedActiveSeconds(at: context.date)
                                     let showOneTime = pronunciationWarmup.isColdCompiling || elapsed >= 2
                                     Text(
                                         showOneTime
@@ -593,7 +593,12 @@ private struct DictionaryEditorSheet: View {
                                         .font(.subheadline.weight(.semibold))
                                         .monospacedDigit()
                                         .foregroundStyle(AppTheme.textBase)
-                                    if !showOneTime, let secondary = micSecondaryLabel {
+                                    if showOneTime {
+                                        Text("One-time setup.")
+                                            .font(.caption)
+                                            .foregroundStyle(AppTheme.textMuted)
+                                            .fixedSize(horizontal: false, vertical: true)
+                                    } else if let secondary = micSecondaryLabel {
                                         Text(secondary)
                                             .font(.caption)
                                             .foregroundStyle(AppTheme.textMuted)
@@ -602,19 +607,14 @@ private struct DictionaryEditorSheet: View {
                                 }
                             } else if transcriptionEngine == .cohereNano,
                                       recorder.phase == .idle,
-                                      pronunciationWarmup.isColdCompiling,
-                                      let warmupStart = pronunciationWarmup.warmupStartedAt {
+                                      pronunciationWarmup.isColdCompiling {
                                 Text(micPrimaryLabel)
                                     .font(.subheadline.weight(.semibold))
                                     .foregroundStyle(AppTheme.textBase)
-                                TimelineView(.periodic(from: warmupStart, by: 1.0)) { context in
-                                    let elapsed = max(0, Int(context.date.timeIntervalSince(warmupStart)))
-                                    Text(elapsed >= 1 ? "Preparing Clear Speech… \(elapsed)s" : "Preparing Clear Speech…")
-                                        .font(.caption)
-                                        .monospacedDigit()
-                                        .foregroundStyle(AppTheme.textMuted)
-                                        .fixedSize(horizontal: false, vertical: true)
-                                }
+                                Text("One-time speech setup…")
+                                    .font(.caption)
+                                    .foregroundStyle(AppTheme.textMuted)
+                                    .fixedSize(horizontal: false, vertical: true)
                             } else {
                                 Text(micPrimaryLabel)
                                     .font(.subheadline.weight(.semibold))

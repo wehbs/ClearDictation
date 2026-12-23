@@ -1585,5 +1585,145 @@ struct OnDeviceANEVerificationTests {
         releaseGate.continuation.yield()
         releaseGate.continuation.finish()
         try await holder.value
+
+        // Companion cold Clear Speech compile active -> background prefill defers cleanly without contending.
+        let companionBusyCache = LocalCleanupRuntimeCache(
+            coordinator: OnDeviceModelCoordinator(),
+            isRuntimeWarmed: { _ in true },
+            isPrefillWarmed: { _ in false },
+            isCompanionWarmupInProgress: { true },
+            deferColdPrefill: true
+        )
+        #expect(await companionBusyCache.prewarmPrefillInBackgroundIfNeeded(installed: multiInstalled) == false)
+
+        // Companion holds ANE compile lease -> background prefill defers cleanly without touching MLModel.
+        let leaseDir = tmp.appendingPathComponent("lease-dir", isDirectory: true)
+        let companionLease = try #require(
+            OnDeviceANECompileLease.tryAcquire(owner: .companionSpeech, directory: leaseDir)
+        )
+        defer { OnDeviceANECompileLease.release(companionLease) }
+        let leaseContendedCache = LocalCleanupRuntimeCache(
+            coordinator: OnDeviceModelCoordinator(),
+            isRuntimeWarmed: { _ in true },
+            isPrefillWarmed: { _ in false },
+            setPrefillWarmupInProgress: { _ in },
+            isCompanionWarmupInProgress: { false },
+            tryAcquirePrefillLease: {
+                OnDeviceANECompileLease.tryAcquire(owner: .keyboardPrefill, directory: leaseDir)
+            },
+            releasePrefillLease: { OnDeviceANECompileLease.release($0) },
+            deferColdPrefill: true
+        )
+        #expect(await leaseContendedCache.prewarmPrefillInBackgroundIfNeeded(installed: multiInstalled) == false)
+    }
+
+    @Test("OnDeviceANECompileLease enforces kernel-atomic single-winner acquisition, token-scoped release, and TTL expiry")
+    func aneCompileLeaseMutualExclusionAndTTL() async throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ane-lease-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let t0 = Date(timeIntervalSince1970: 1_700_000_000)
+        #expect(OnDeviceANECompileLease.activeOwner(now: t0, directory: dir) == nil)
+
+        // 1. Acquire by keyboard prefill blocks companion until released or expired.
+        let kbToken = try #require(
+            OnDeviceANECompileLease.tryAcquire(owner: .keyboardPrefill, ttl: 90, now: t0, directory: dir)
+        )
+        #expect(OnDeviceANECompileLease.activeOwner(now: t0.addingTimeInterval(10), directory: dir) == .keyboardPrefill)
+        #expect(OnDeviceANECompileLease.tryAcquire(owner: .companionSpeech, ttl: 90, now: t0.addingTimeInterval(10), directory: dir) == nil)
+
+        // 2. Releasing with a mismatched token cannot steal or clear the live lease.
+        let bogusToken = OnDeviceANECompileLease.Token(owner: .keyboardPrefill, directory: dir)
+        OnDeviceANECompileLease.release(bogusToken)
+        #expect(OnDeviceANECompileLease.activeOwner(now: t0.addingTimeInterval(20), directory: dir) == .keyboardPrefill)
+
+        // 3. Expired lease (>= 90s) allows clean takeover without prior release.
+        let companionToken = try #require(
+            OnDeviceANECompileLease.tryAcquire(owner: .companionSpeech, ttl: 90, now: t0.addingTimeInterval(90), directory: dir)
+        )
+        #expect(OnDeviceANECompileLease.activeOwner(now: t0.addingTimeInterval(100), directory: dir) == .companionSpeech)
+
+        // Old keyboard token releasing late cannot clear companion's newer lease.
+        OnDeviceANECompileLease.release(kbToken)
+        #expect(OnDeviceANECompileLease.activeOwner(now: t0.addingTimeInterval(100), directory: dir) == .companionSpeech)
+
+        // Matching release clears cleanly.
+        OnDeviceANECompileLease.release(companionToken)
+        #expect(OnDeviceANECompileLease.activeOwner(now: t0.addingTimeInterval(100), directory: dir) == nil)
+
+        // 4. Simultaneous concurrent acquires across 16 tasks produce strictly 1 winner per round.
+        for _ in 0..<10 {
+            let winners: [OnDeviceANECompileLease.Token] = await withTaskGroup(of: OnDeviceANECompileLease.Token?.self) { group in
+                for i in 0..<16 {
+                    let owner: OnDeviceANECompileLease.Owner = (i % 2 == 0) ? .keyboardPrefill : .companionSpeech
+                    group.addTask {
+                        OnDeviceANECompileLease.tryAcquire(owner: owner, ttl: 90, now: t0, directory: dir)
+                    }
+                }
+                var acquired: [OnDeviceANECompileLease.Token] = []
+                for await token in group {
+                    if let token { acquired.append(token) }
+                }
+                return acquired
+            }
+            #expect(winners.count == 1)
+            OnDeviceANECompileLease.release(winners[0])
+        }
+    }
+
+    @Test("Cross-process prefill and companion warmup in-progress flags honor TTL and cleanup markers")
+    func crossProcessWarmupInProgressFlags() throws {
+        let suite = "test.cleardictation.crossProcessWarmup.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { UserDefaults.standard.removePersistentDomain(forName: suite) }
+
+        let tmp = FileManager.default.temporaryDirectory
+            .appendingPathComponent("cross-process-warmup-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        let prefillMarker = tmp.appendingPathComponent("prefill-warmed.txt")
+
+        let t0 = Date(timeIntervalSince1970: 1_700_000_000)
+
+        // 1. Keyboard background prefill in-progress flag: active -> expires at 90 s -> cleared by mark/clear.
+        #expect(LocalCleanupModelStore.isKeyboardPrefillWarmupInProgress(now: t0, defaults: defaults) == false)
+        LocalCleanupModelStore.setKeyboardPrefillWarmupInProgress(true, now: t0, defaults: defaults)
+        #expect(LocalCleanupModelStore.isKeyboardPrefillWarmupInProgress(now: t0.addingTimeInterval(30), defaults: defaults) == true)
+        #expect(LocalCleanupModelStore.isKeyboardPrefillWarmupInProgress(now: t0.addingTimeInterval(91), defaults: defaults) == false)
+
+        // Marking prefill warmed clears the in-progress timestamp and records the cross-process token.
+        LocalCleanupModelStore.setKeyboardPrefillWarmupInProgress(true, now: t0, defaults: defaults)
+        #expect(LocalCleanupModelStore.isKeyboardPrefillWarmupRecorded(
+            for: "marker-a", osVersion: "iOS 27.3", build: "203", defaults: defaults
+        ) == false)
+        LocalCleanupModelStore.markKeyboardPrefillWarmed(
+            for: "marker-a", osVersion: "iOS 27.3", build: "203", markerURL: prefillMarker, defaults: defaults
+        )
+        #expect(LocalCleanupModelStore.isKeyboardPrefillWarmupInProgress(now: t0.addingTimeInterval(5), defaults: defaults) == false)
+        #expect(LocalCleanupModelStore.isKeyboardPrefillWarmupRecorded(
+            for: "marker-a", osVersion: "iOS 27.3", build: "203", defaults: defaults
+        ) == true)
+
+        // Clearing runtime warmup clears both recorded prefill token and any active in-progress flag.
+        LocalCleanupModelStore.setKeyboardPrefillWarmupInProgress(true, now: t0, defaults: defaults)
+        LocalCleanupModelStore.clearKeyboardRuntimeWarmup(
+            markerURL: tmp.appendingPathComponent("decode-warmed.txt"),
+            prefillMarkerURL: prefillMarker,
+            defaults: defaults
+        )
+        #expect(LocalCleanupModelStore.isKeyboardPrefillWarmupInProgress(now: t0.addingTimeInterval(5), defaults: defaults) == false)
+        #expect(LocalCleanupModelStore.isKeyboardPrefillWarmupRecorded(
+            for: "marker-a", osVersion: "iOS 27.3", build: "203", defaults: defaults
+        ) == false)
+
+        // 2. Companion Clear Speech cold warmup in-progress flag: active -> expires at 90 s -> cleared explicitly.
+        #expect(CohereNanoModelStore.isCompanionWarmupInProgress(now: t0, defaults: defaults) == false)
+        CohereNanoModelStore.setCompanionWarmupInProgress(true, now: t0, defaults: defaults)
+        #expect(CohereNanoModelStore.isCompanionWarmupInProgress(now: t0.addingTimeInterval(45), defaults: defaults) == true)
+        #expect(CohereNanoModelStore.isCompanionWarmupInProgress(now: t0.addingTimeInterval(90), defaults: defaults) == false)
+        CohereNanoModelStore.setCompanionWarmupInProgress(false, defaults: defaults)
+        #expect(CohereNanoModelStore.isCompanionWarmupInProgress(now: t0.addingTimeInterval(5), defaults: defaults) == false)
     }
 }

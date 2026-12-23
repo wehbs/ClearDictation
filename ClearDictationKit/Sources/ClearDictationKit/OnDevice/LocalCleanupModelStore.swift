@@ -679,6 +679,8 @@ public enum LocalCleanupModelStore {
     private static let keyboardWarmupMarkerFilename = "cleardictation.localCleanup.e5rt-warmed.txt"
     private static let keyboardPrefillWarmedTokenKey = "cleardictation.localCleanup.keyboardPrefillWarmedToken"
     private static let keyboardPrefillWarmupMarkerFilename = "cleardictation.localCleanup.prefill-e5rt-warmed.txt"
+    private static let keyboardPrefillWarmupActiveAtKey = "cleardictation.localCleanup.keyboardPrefillWarmupActiveAt"
+    private static let keyboardPrefillWarmupActiveTTL: TimeInterval = 90
     public static let loadGuardKeyPrefix = "cleardictation.localCleanup.loadGuard"
 
     public static func makeLoadGuard(
@@ -904,6 +906,19 @@ public enum LocalCleanupModelStore {
         return localToken.trimmingCharacters(in: .whitespacesAndNewlines) == expected
     }
 
+    /// Shared App Group check used by the companion app to know whether the keyboard extension
+    /// has already finished its deferred background `prefill` compilation for this model, OS, and build.
+    public static func isKeyboardPrefillWarmupRecorded(
+        for marker: String? = nil,
+        osVersion: String = ProcessInfo.processInfo.operatingSystemVersionString,
+        build: String = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "",
+        defaults: UserDefaults? = nil
+    ) -> Bool {
+        let store = defaults ?? sharedDefaults
+        return store.string(forKey: keyboardPrefillWarmedTokenKey)
+            == keyboardWarmupToken(for: marker, osVersion: osVersion, build: build)
+    }
+
     public static func markKeyboardPrefillWarmed(
         for marker: String? = nil,
         osVersion: String = ProcessInfo.processInfo.operatingSystemVersionString,
@@ -918,6 +933,36 @@ public enum LocalCleanupModelStore {
         try? Data(token.utf8).write(to: url, options: .atomic)
         let store = defaults ?? sharedDefaults
         store.set(token, forKey: keyboardPrefillWarmedTokenKey)
+        store.removeObject(forKey: keyboardPrefillWarmupActiveAtKey)
+    }
+
+    /// Marks whether the keyboard extension is actively compiling its deferred background `prefill`
+    /// function inside `ANECompilerService` so the companion app defers its own cold Clear Speech
+    /// compile instead of contending on `ANECompilerService`.
+    public static func setKeyboardPrefillWarmupInProgress(
+        _ active: Bool,
+        now: Date = Date(),
+        defaults: UserDefaults? = nil
+    ) {
+        let store = defaults ?? sharedDefaults
+        if active {
+            store.set(now.timeIntervalSince1970, forKey: keyboardPrefillWarmupActiveAtKey)
+        } else {
+            store.removeObject(forKey: keyboardPrefillWarmupActiveAtKey)
+        }
+    }
+
+    /// True when the keyboard extension recently reported an active background `prefill` compile
+    /// (auto-expires after 90 s so a Jetsam kill can never permanently block companion warm-up).
+    public static func isKeyboardPrefillWarmupInProgress(
+        now: Date = Date(),
+        defaults: UserDefaults? = nil
+    ) -> Bool {
+        let store = defaults ?? sharedDefaults
+        let startedAt = store.double(forKey: keyboardPrefillWarmupActiveAtKey)
+        guard startedAt > 0 else { return false }
+        let elapsed = now.timeIntervalSince1970 - startedAt
+        return elapsed >= 0 && elapsed < keyboardPrefillWarmupActiveTTL
     }
 
     public static func clearKeyboardRuntimeWarmup(
@@ -935,6 +980,7 @@ public enum LocalCleanupModelStore {
         let store = defaults ?? sharedDefaults
         store.removeObject(forKey: keyboardWarmedTokenKey)
         store.removeObject(forKey: keyboardPrefillWarmedTokenKey)
+        store.removeObject(forKey: keyboardPrefillWarmupActiveAtKey)
     }
 
     private static func resolveCompiledModel(
