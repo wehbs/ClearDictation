@@ -966,7 +966,7 @@ struct KeyboardViewModelTests {
             return false
         })
         #expect(clearLocalProxy.insertedTexts == ["Checking Clear Local fallback."])
-        #expect(store.loadHistory().first?.model == "Clear Local (Fallback)")
+        #expect(store.loadHistory().first?.model == "Clear Cleanup (Fallback)")
     }
 
     @Test("Keyboard language switch updates config, persists to App Group store, and cancels auto-start")
@@ -1132,8 +1132,8 @@ struct KeyboardViewModelTests {
         #expect(vm.activeLanguage == .spanish)
         #expect(vm.effectiveCleanupState == .active(.applePrivateCloud))
 
-        // 8. Turning Cleanup Off from Clear Local when Cohere Nano is uninstalled keeps top bar clean (.idle),
-        // deferring the speech-setup warning until the user attempts to dictate.
+        // 8. Missing Clear Speech puts keyboard into `.modelSetupRequired` setup state, blocking both
+        //    toggles and dictation until Clear Speech is downloaded in Clear Dictation.
         var missingCohereCfg = store.loadConfig()
         missingCohereCfg.transcriptionEngine = .cohereNano
         missingCohereCfg.provider = .localCleanup
@@ -1147,15 +1147,14 @@ struct KeyboardViewModelTests {
         )
         missingCohereVM.bind(proxyProvider: { nil }, advanceInputMode: {}, handleInputModeList: { _, _ in }, openURL: { _ in })
         missingCohereVM.handleAppear(hostView: UIView(), hasFullAccess: true, needsInputModeSwitchKey: false)
-        missingCohereVM.setCleanupEnabled(false)
-        #expect(missingCohereVM.config.provider == .off)
+        #expect(missingCohereVM.setupIssue == .modelSetupRequired)
         #expect(missingCohereVM.state == .idle)
 
         missingCohereVM.toggleHandsFreeLock()
         if case .error(let msg) = missingCohereVM.state {
-            #expect(msg.contains("Set up speech"))
+            #expect(msg.contains("downloading models"))
         } else {
-            Issue.record("Expected missing Cohere Nano warning on dictation attempt, got \(missingCohereVM.state)")
+            Issue.record("Expected missing Clear Speech warning on dictation attempt, got \(missingCohereVM.state)")
         }
     }
 
@@ -1337,6 +1336,7 @@ struct KeyboardViewModelTests {
     func styleAndLanguageGuardedDuringRecordingAndNoFullAccess() async throws {
         let suite = "test.cleardictation.guard.\(UUID().uuidString)"
         let store = DictationSettingsStore(suiteName: suite)
+        store.setSetupChoiceConfirmed(true)
         defer { UserDefaults.standard.removePersistentDomain(forName: suite) }
 
         let capture = MockAudioCapture()
@@ -1593,6 +1593,7 @@ struct KeyboardViewModelTests {
     func keyboardWarmupHintLifecycle() async throws {
         let suite = "test.cleardictation.kb.warmup.\(UUID().uuidString)"
         let store = DictationSettingsStore(suiteName: suite)
+        store.setSetupChoiceConfirmed(true)
         defer { UserDefaults.standard.removePersistentDomain(forName: suite) }
 
         let vm = KeyboardViewModel(
@@ -1924,14 +1925,15 @@ struct KeyboardViewModelTests {
         #expect(vm.config.provider == .openAIFast)
         #expect(vm.config.style == .naturalClean)
 
-        // Uninstalled Cohere Nano blocks starting a doomed recording.
+        // Uninstalled Clear Speech blocks starting a doomed recording.
         flags.isCohereInstalled = false
         vm.toggleHandsFreeLock()
         #expect(vm.state.isRecording == false)
+        #expect(vm.setupIssue == .modelSetupRequired)
         if case .error(let msg) = vm.state {
-            #expect(msg.contains("Set up speech"))
+            #expect(msg.contains("downloading models"))
         } else {
-            Issue.record("Expected missing Cohere Nano error before recording, got \(vm.state)")
+            Issue.record("Expected missing Clear Speech error before recording, got \(vm.state)")
         }
     }
 
@@ -1968,7 +1970,7 @@ struct KeyboardViewModelTests {
             vm.teardown()
         }
 
-        // 2. Uninstalled Cohere Nano blocks auto-start when local STT is required.
+        // 2. Uninstalled Clear Speech calmly gates keyboard (`setupIssue == .modelSetupRequired`) and blocks auto-start.
         do {
             let (store, suite) = makeIsolatedStore()
             defer { UserDefaults.standard.removePersistentDomain(forName: suite) }
@@ -1989,17 +1991,15 @@ struct KeyboardViewModelTests {
             vm.bind(proxyProvider: { nil }, advanceInputMode: {}, handleInputModeList: { _, _ in })
             vm.handleAppear(hostView: UIView(), hasFullAccess: true, needsInputModeSwitchKey: true)
             vm.handleDidAppear()
+            try? await Task.sleep(for: .milliseconds(50))
 
-            #expect(await waitUntil {
-                if case .error(let msg) = vm.state { return msg.contains("Set up speech") }
-                return false
-            })
+            #expect(vm.setupIssue == .modelSetupRequired)
             #expect(vm.state.isRecording == false)
             #expect(capture.startCalls == 0)
             vm.teardown()
         }
 
-        // 3. Uninstalled Cohere Nano also blocks auto-start when OpenAI Fast has a valid key.
+        // 3. Uninstalled Clear Speech also calmly gates and blocks auto-start when OpenAI Fast has a valid key.
         do {
             let (store, suite) = makeIsolatedStore()
             defer { UserDefaults.standard.removePersistentDomain(forName: suite) }
@@ -2021,11 +2021,9 @@ struct KeyboardViewModelTests {
             vm.bind(proxyProvider: { nil }, advanceInputMode: {}, handleInputModeList: { _, _ in })
             vm.handleAppear(hostView: UIView(), hasFullAccess: true, needsInputModeSwitchKey: true)
             vm.handleDidAppear()
+            try? await Task.sleep(for: .milliseconds(50))
 
-            #expect(await waitUntil {
-                if case .error(let msg) = vm.state { return msg.contains("Set up speech") }
-                return false
-            })
+            #expect(vm.setupIssue == .modelSetupRequired)
             #expect(vm.state.isRecording == false)
             #expect(capture.startCalls == 0)
             vm.teardown()
@@ -2650,6 +2648,7 @@ struct KeyboardViewModelTests {
         )
         let suite = "test.cleardictation.kb.low.\(UUID().uuidString)"
         let store = DictationSettingsStore(suiteName: suite, hardwareProfile: lowProfile)
+        store.setSetupChoiceConfirmed(true)
         defer { UserDefaults.standard.removePersistentDomain(forName: suite) }
 
         let vm = KeyboardViewModel(
@@ -2706,6 +2705,91 @@ struct KeyboardViewModelTests {
         vm.updateWarmupSequencePhase(.idle)
         vm.teardown()
     }
+
+    @Test("KeyboardViewModel surfaces setupIssue for unconfirmed setup, active download, and missing Clear Cleanup while keeping utility keys working")
+    func keyboardSetupIssueGatingAndUtilityKeys() async {
+        let suite = "cleardictation.test.kb.setupissue.\(UUID().uuidString)"
+        let enProfile = DeviceHardwareProfile(
+            physicalMemory: 8_000_000_000,
+            supportsApple9NeuralEngine: true,
+            isAppleIntelligenceHardwareEligible: true,
+            freeDiskSpaceBytes: 20_000_000_000,
+            preferredLanguages: ["en-US"]
+        )
+        let store = DictationSettingsStore(
+            suiteName: suite,
+            hardwareProfile: enProfile,
+            isCohereNanoInstalled: false,
+            isClearLocalInstalled: false
+        )
+        defer { UserDefaults.standard.removePersistentDomain(forName: suite) }
+
+        let modelFlags = OSAllocatedUnfairLock(initialState: (cohere: false, cleanup: false))
+        let capture = MockAudioCapture()
+        let proxy = MockTextProxy()
+        let vm = KeyboardViewModel(
+            settingsStore: store,
+            hardwareProfile: enProfile,
+            webCapture: capture,
+            localTranscriber: { _, _ in "hello" },
+            cohereModelInstalledChecker: { modelFlags.withLock { $0.cohere } },
+            localCleanupModelInstalledChecker: { modelFlags.withLock { $0.cleanup } }
+        )
+        vm.bind(proxyProvider: { proxy }, advanceInputMode: {}, handleInputModeList: { _, _ in }, openURL: { _ in })
+
+        // 1. Without Full Access -> .fullAccessRequired.
+        vm.handleAppear(hostView: UIView(), hasFullAccess: false, needsInputModeSwitchKey: true)
+        #expect(vm.setupIssue == .fullAccessRequired)
+
+        // 2. Full Access granted on fresh install before Step 3 -> .setupIncomplete (even after recording Full Access).
+        vm.handleAppear(hostView: UIView(), hasFullAccess: true, needsInputModeSwitchKey: true)
+        #expect(store.hasVerifiedKeyboardFullAccess() == true)
+        #expect(vm.setupIssue == .setupIncomplete)
+
+        // Utility keys (Space / Return / Backspace) still work during setup gating (App Store Guideline 4.4.1).
+        vm.insertSpace()
+        vm.insertReturn()
+        #expect(proxy.insertedTexts == [" ", "\n"])
+        vm.deleteBackward()
+        #expect(proxy.deletedCount == 1)
+
+        // 3. After confirming On-Device choice, missing Clear Speech + Clear Cleanup -> .modelSetupRequired.
+        var cfg = store.loadConfig()
+        cfg.transcriptionEngine = .cohereNano
+        cfg.provider = .localCleanup
+        cfg.autoStartOnOpen = true
+        store.setSetupChoiceConfirmed(true)
+        store.saveConfig(cfg)
+        vm.refreshEnvironment()
+        #expect(vm.setupIssue == .modelSetupRequired)
+
+        // Auto-start must stay suppressed while setupIssue is non-nil.
+        vm.handleDidAppear()
+        try? await Task.sleep(for: .milliseconds(20))
+        #expect(vm.state.isRecording == false)
+
+        // 4. Active download heartbeat flips setupIssue cleanly to .modelsDownloading.
+        store.recordActiveModelDownloadHeartbeat()
+        vm.refreshEnvironment()
+        #expect(vm.setupIssue == .modelsDownloading)
+
+        // 5. Clear Speech finishes while Clear Cleanup is still downloading -> STILL gated (.modelsDownloading),
+        //    never silently dropping to raw speech!
+        modelFlags.withLock { $0.cohere = true }
+        vm.refreshEnvironment()
+        #expect(vm.setupIssue == .modelsDownloading)
+
+        // Download stops without Clear Cleanup installed -> .modelSetupRequired.
+        store.clearActiveModelDownloadHeartbeat()
+        vm.refreshEnvironment()
+        #expect(vm.setupIssue == .modelSetupRequired)
+
+        // 6. Both Clear Speech and Clear Cleanup installed -> setupIssue clears cleanly!
+        modelFlags.withLock { $0.cleanup = true }
+        vm.refreshEnvironment()
+        #expect(vm.setupIssue == nil)
+        vm.teardown()
+    }
 }
 
 @Suite("AppViewModel")
@@ -2734,14 +2818,24 @@ struct AppViewModelCompatibilityTests {
             micPermission: .granted,
             isKeyboardEnabled: true,
             appleAvailability: .deviceNotEligible,
-            pccAvailability: .deviceNotEligible
+            pccAvailability: .deviceNotEligible,
+            cohereInstalledChecker: { false }
         )
         #expect(!ineligible.isAppleCleanupSupported)
         #expect(!ineligible.isCleanupReady)
         #expect(!ineligible.needsCleanupAttention)
-        #expect(ineligible.totalSetupSteps == 2)
+        #expect(ineligible.totalSetupSteps == 3)
         #expect(ineligible.completedSetupSteps == 2)
+        #expect(!ineligible.isSetupComplete)
+
+        // Switching to Apple Speech + Off completes all 3 unified setup steps cleanly on < 8 GB hardware.
+        ineligible.selectTranscriptionEngine(.appleSpeech)
+        ineligible.selectProvider(.off)
+        #expect(ineligible.completedSetupSteps == 3)
         #expect(ineligible.isSetupComplete)
+
+        // Restore saved PCC config for the eligible-hardware assertions below.
+        store.saveConfig(pccConfig)
 
         let eligibleHardware = DeviceHardwareProfile(
             physicalMemory: 8_000_000_000,
@@ -2757,7 +2851,8 @@ struct AppViewModelCompatibilityTests {
             micPermission: .granted,
             isKeyboardEnabled: true,
             appleAvailability: .appleIntelligenceNotEnabled,
-            pccAvailability: .systemNotReady
+            pccAvailability: .systemNotReady,
+            cohereInstalledChecker: { true }
         )
         #expect(appleOff.isAppleCleanupSupported)
         #expect(!appleOff.isCleanupReady)
@@ -2766,15 +2861,29 @@ struct AppViewModelCompatibilityTests {
         #expect(appleOff.completedSetupSteps == 2)
         #expect(!appleOff.isSetupComplete)
 
-        // Eligible hardware with PCC ready completes all 3 steps cleanly.
+        // Eligible hardware with PCC ready AND Clear Speech uninstalled stays incomplete until Clear Speech installs.
+        let missingSpeech = AppViewModel(
+            settingsStore: store,
+            hardwareProfile: eligibleHardware,
+            micPermission: .granted,
+            isKeyboardEnabled: true,
+            pccAvailability: .available(approachingLimit: false),
+            cohereInstalledChecker: { false }
+        )
+        #expect(missingSpeech.isSpeechReady == false)
+        #expect(missingSpeech.isSetupComplete == false)
+
+        // Eligible hardware with PCC ready and Clear Speech installed completes all 3 steps cleanly.
         let eligibleReady = AppViewModel(
             settingsStore: store,
             hardwareProfile: eligibleHardware,
             micPermission: .granted,
             isKeyboardEnabled: true,
-            pccAvailability: .available(approachingLimit: false)
+            pccAvailability: .available(approachingLimit: false),
+            cohereInstalledChecker: { true }
         )
         #expect(eligibleReady.isAppleCleanupSupported)
+        #expect(eligibleReady.isSpeechReady)
         #expect(eligibleReady.isCleanupReady)
         #expect(!eligibleReady.needsCleanupAttention)
         #expect(eligibleReady.totalSetupSteps == 3)
@@ -2807,12 +2916,27 @@ struct AppViewModelCompatibilityTests {
         #expect(lowVM.config.transcriptionEngine == .appleSpeech)
         #expect(lowVM.config.provider == .off)
         #expect(lowVM.displayActiveProvider == nil)
-        #expect(lowVM.isSetupComplete == true)
-        #expect(lowVM.totalSetupSteps == 2)
+        #expect(lowVM.hasConfirmedSetupChoice == false)
+        #expect(lowVM.isSetupComplete == false)
+        #expect(lowVM.totalSetupSteps == 3)
         #expect(lowVM.setCleanupEnabled(true) == false)
         #expect(lowVM.config.provider == .off)
         #expect(lowVM.selectStyle(.conciseChat) == false)
         #expect(lowVM.config.provider == .off)
+
+        // Editing Dictionary before Step 3 must NOT falsely confirm the setup choice.
+        lowVM.upsertVocabularyTerm(term: "Conor", rule: "son's name")
+        #expect(lowVM.hasConfirmedSetupChoice == false)
+        #expect(lowStore.hasConfirmedSetupChoice() == false)
+
+        // Committing Speech Only in Step 3 confirms setup and completes all 3 steps on < 8 GB hardware.
+        if let speechOnlyOption = lowVM.onboardingSetupPlan.options.first(where: { $0.kind == .speechOnly }) {
+            lowVM.commitSetupOption(speechOnlyOption)
+        } else {
+            Issue.record("Expected Speech Only option on < 8 GB hardware")
+        }
+        #expect(lowVM.hasConfirmedSetupChoice == true)
+        #expect(lowVM.isSetupComplete == true)
 
         // Picking ChatGPT while Off remembers ChatGPT and allows toggling AI Cleanup on.
         lowVM.selectActiveProvider(.chatGPT)
@@ -2884,7 +3008,7 @@ struct AppViewModelCompatibilityTests {
         #expect(esVM.recommendedCleanupProvider == .applePrivateCloud)
     }
 
-    @Test("ModelSetupCoordinator chains Cohere Nano then Clear Local, clears queue on failure/cancel, and computes pending bytes")
+    @Test("ModelSetupCoordinator chains Clear Speech then Clear Cleanup, reports combined progress, pulses heartbeat, and resumes after background pause")
     func modelSetupCoordinatorSequentialChaining() {
         @MainActor
         final class FakeCohere: CohereDownloadControlling {
@@ -2897,21 +3021,41 @@ struct AppViewModelCompatibilityTests {
                 }
             }
             var isKeyboardHardwareEligible = true
+            var partialDownloadBytes: Int64 = 0
+            var isPausedForBackground = false
             var onDownloadCompleted: ((Bool) -> Void)?
+            var onDownloadPausedForBackground: (() -> Void)?
             var startCalls = 0
             var cancelCalls = 0
+            var resumeCalls = 0
 
             func startDownload() {
                 startCalls += 1
-                state = .downloading(received: 0, total: CohereNanoModelStore.release.bytes)
+                isPausedForBackground = false
+                state = .downloading(received: partialDownloadBytes, total: CohereNanoModelStore.release.bytes)
             }
             func cancelDownload() {
                 cancelCalls += 1
+                isPausedForBackground = false
+                partialDownloadBytes = 0
                 state = .notInstalled
                 onDownloadCompleted?(false)
             }
+            func resumeIfPausedForBackground() {
+                guard isPausedForBackground else { return }
+                resumeCalls += 1
+                startDownload()
+            }
+            func simulateBackgroundPause(received: Int64) {
+                partialDownloadBytes = received
+                isPausedForBackground = true
+                state = .notInstalled
+                onDownloadPausedForBackground?()
+            }
             func finish(succeeded: Bool) {
+                isPausedForBackground = false
                 if succeeded {
+                    partialDownloadBytes = 0
                     state = .ready(bytesOnDisk: CohereNanoModelStore.release.bytes, aneWarmed: true)
                 } else {
                     state = .failed("Network lost")
@@ -2932,22 +3076,46 @@ struct AppViewModelCompatibilityTests {
             }
             var isKeyboardHardwareEligible = true
             var isDownloadConfigured = true
+            var partialDownloadBytes: Int64 = 0
+            var isPausedForBackground = false
+            var onDownloadCompleted: ((Bool) -> Void)?
+            var onDownloadPausedForBackground: (() -> Void)?
             var startCalls = 0
             var cancelCalls = 0
+            var resumeCalls = 0
 
             func startDownload() {
                 startCalls += 1
-                state = .downloading(received: 0, total: LocalCleanupModelStore.release.bytes)
+                isPausedForBackground = false
+                state = .downloading(received: partialDownloadBytes, total: LocalCleanupModelStore.release.bytes)
             }
             func cancelDownload() {
                 cancelCalls += 1
+                isPausedForBackground = false
+                partialDownloadBytes = 0
                 state = .notInstalled
+                onDownloadCompleted?(false)
+            }
+            func resumeIfPausedForBackground() {
+                guard isPausedForBackground else { return }
+                resumeCalls += 1
+                startDownload()
+            }
+            func simulateBackgroundPause(received: Int64) {
+                partialDownloadBytes = received
+                isPausedForBackground = true
+                state = .notInstalled
+                onDownloadPausedForBackground?()
             }
         }
 
+        let suite = "test.cleardictation.coordinator.\(UUID().uuidString)"
+        let store = DictationSettingsStore(suiteName: suite)
+        defer { UserDefaults.standard.removePersistentDomain(forName: suite) }
+
         let cohere = FakeCohere()
         let local = FakeLocalCleanup()
-        let coordinator = ModelSetupCoordinator(cohere: cohere, localCleanup: local)
+        let coordinator = ModelSetupCoordinator(cohere: cohere, localCleanup: local, settingsStore: store)
 
         // Pending bytes include both when neither is installed.
         #expect(
@@ -2955,23 +3123,39 @@ struct AppViewModelCompatibilityTests {
                 == CohereNanoModelStore.release.bytes + LocalCleanupModelStore.release.bytes
         )
 
-        // Starting both starts Cohere first and queues Clear Local.
+        // Starting both starts Clear Speech first, queues Clear Cleanup, and records keyboard heartbeat.
         coordinator.startDownloads(needsCohere: true, needsLocalCleanup: true)
         #expect(cohere.startCalls == 1)
         #expect(local.startCalls == 0)
         #expect(coordinator.isLocalCleanupQueuedAfterCohere == true)
         #expect(coordinator.localCleanupStatus() == .queued)
         #expect(coordinator.isDownloadingAny == true)
+        #expect(store.isModelDownloadActive() == true)
 
-        // Cohere failure clears the queue and does NOT start Clear Local.
+        // Combined progress reflects stage 1 of 2 cleanly.
+        cohere.state = .downloading(received: 100_000_000, total: CohereNanoModelStore.release.bytes)
+        let stage1 = coordinator.combinedProgress(includesCohere: true, includesLocalCleanup: true)
+        #expect(stage1.receivedBytes == 100_000_000)
+        #expect(stage1.phaseTitle == "1 of 2 · Clear Speech")
+
+        // Background pause preserves the queued Clear Cleanup and auto-resumes silently on foreground return.
+        cohere.simulateBackgroundPause(received: 180_000_000)
+        #expect(coordinator.hasBackgroundPausedDownload == true)
+        #expect(coordinator.isLocalCleanupQueuedAfterCohere == true)
+        coordinator.resumeBackgroundInterruptedDownloadsIfNeeded()
+        #expect(cohere.resumeCalls == 1)
+        #expect(coordinator.hasBackgroundPausedDownload == false)
+
+        // Clear Speech failure clears the queue, stops heartbeat, and does NOT start Clear Cleanup.
         cohere.finish(succeeded: false)
         #expect(coordinator.isLocalCleanupQueuedAfterCohere == false)
         #expect(local.startCalls == 0)
         #expect(coordinator.isDownloadingAny == false)
+        #expect(store.isModelDownloadActive() == false)
 
-        // Retrying both and completing Cohere chains Clear Local automatically.
+        // Retrying both and completing Clear Speech chains Clear Cleanup automatically with combined progress.
         coordinator.startDownloads(needsCohere: true, needsLocalCleanup: true)
-        #expect(cohere.startCalls == 2)
+        #expect(cohere.startCalls == 3)
         #expect(coordinator.isLocalCleanupQueuedAfterCohere == true)
         cohere.finish(succeeded: true)
         #expect(coordinator.isLocalCleanupQueuedAfterCohere == false)
@@ -2979,12 +3163,18 @@ struct AppViewModelCompatibilityTests {
         #expect(coordinator.cohereStatus() == .installed)
         #expect(coordinator.isDownloadingAny == true)
 
-        // Cancelling stops active Clear Local download cleanly while preserving installed Cohere Nano.
+        local.state = .downloading(received: 250_000_000, total: LocalCleanupModelStore.release.bytes)
+        let stage2 = coordinator.combinedProgress(includesCohere: true, includesLocalCleanup: true)
+        #expect(stage2.receivedBytes == CohereNanoModelStore.release.bytes + 250_000_000)
+        #expect(stage2.phaseTitle == "2 of 2 · Clear Cleanup")
+
+        // Cancelling stops active Clear Cleanup download cleanly and clears heartbeat while preserving Clear Speech.
         coordinator.cancelAllDownloads()
         #expect(local.cancelCalls == 1)
         #expect(cohere.cancelCalls == 0)
         #expect(coordinator.cohereStatus() == .installed)
         #expect(coordinator.isDownloadingAny == false)
+        #expect(store.isModelDownloadActive() == false)
     }
 
     @Test("AppViewModel creates, updates, deduplicates, and deletes individual voice snippets")
@@ -3035,7 +3225,8 @@ struct AppViewModelCompatibilityTests {
             settingsStore: store,
             micPermission: .granted,
             isKeyboardEnabled: true,
-            pccAvailability: .systemNotReady
+            pccAvailability: .systemNotReady,
+            cohereInstalledChecker: { true }
         )
         #expect(vm.isAppleCleanupSupported)
         #expect(vm.isCleanupReady)
@@ -3302,7 +3493,8 @@ struct AppViewModelCompatibilityTests {
             },
             micPermission: .granted,
             isKeyboardEnabled: true,
-            pccAvailability: .deviceNotEligible
+            pccAvailability: .deviceNotEligible,
+            cohereInstalledChecker: { true }
         )
 
         // OpenAI BYOK is supported even on non-Apple-Intelligence devices, and waits for an API key.
@@ -3782,12 +3974,14 @@ struct AppViewModelCompatibilityTests {
         let freshStoreSuite = "cleardictation.test.fullaccess.cold.\(UUID().uuidString)"
         let freshStore = DictationSettingsStore(suiteName: freshStoreSuite)
         defer { UserDefaults(suiteName: freshStoreSuite)?.removePersistentDomain(forName: freshStoreSuite) }
+        freshStore.setSetupChoiceConfirmed(true)
 
         let coldLaunchVM = AppViewModel(
             settingsStore: freshStore,
             micPermission: .granted,
             keyboardFullAccessProvider: { true },
             pccAvailability: .available(approachingLimit: false),
+            cohereInstalledChecker: { true },
             localCleanupInstalledChecker: { true }
         )
         #expect(freshStore.hasVerifiedKeyboardFullAccess() == false)
@@ -3881,6 +4075,7 @@ struct AppViewModelCompatibilityTests {
         let storeSuite = "cleardictation.test.onboarding.restore.store.\(UUID().uuidString)"
         let appSuite = "cleardictation.test.onboarding.restore.app.\(UUID().uuidString)"
         let store = DictationSettingsStore(suiteName: storeSuite)
+        store.setSetupChoiceConfirmed(true)
         let appDefaults = UserDefaults(suiteName: appSuite)!
         defer {
             UserDefaults(suiteName: storeSuite)?.removePersistentDomain(forName: storeSuite)
@@ -3896,6 +4091,7 @@ struct AppViewModelCompatibilityTests {
             micPermission: .granted,
             keyboardFullAccessProvider: { false },
             pccAvailability: .available(approachingLimit: false),
+            cohereInstalledChecker: { true },
             localCleanupInstalledChecker: { true },
             now: t0
         )
@@ -3910,6 +4106,7 @@ struct AppViewModelCompatibilityTests {
             micPermission: .granted,
             keyboardFullAccessProvider: { true },
             pccAvailability: .available(approachingLimit: false),
+            cohereInstalledChecker: { true },
             localCleanupInstalledChecker: { true },
             now: t0.addingTimeInterval(12)
         )
@@ -3977,5 +4174,45 @@ struct AppViewModelCompatibilityTests {
         deepLinkVM.presentRestoredOnboardingIfNeeded()
         #expect(deepLinkVM.activeRootSheet == nil)
         #expect(deepLinkVM.navigationPath == [.settings])
+    }
+
+    @Test("AppViewModel refreshes live disk space on refreshLiveState and unlocks On-Device once storage is freed")
+    func liveDiskSpaceRefreshUnlocksOnDevice() {
+        let suite = "cleardictation.test.appvm.diskrefresh.\(UUID().uuidString)"
+        let store = DictationSettingsStore(suiteName: suite, isCohereNanoInstalled: false, isClearLocalInstalled: false)
+        defer { UserDefaults.standard.removePersistentDomain(forName: suite) }
+
+        let freeSpace = OSAllocatedUnfairLock<Int64>(initialState: 2_000_000_000)
+        let vm = AppViewModel(
+            settingsStore: store,
+            hardwareProfileProvider: {
+                DeviceHardwareProfile(
+                    physicalMemory: 8_000_000_000,
+                    supportsApple9NeuralEngine: true,
+                    isAppleIntelligenceHardwareEligible: true,
+                    freeDiskSpaceBytes: freeSpace.withLock { $0 },
+                    preferredLanguages: ["en-US"]
+                )
+            },
+            micPermission: .granted,
+            isKeyboardEnabled: true,
+            pccAvailability: .available(approachingLimit: false),
+            cohereInstalledChecker: { false },
+            localCleanupInstalledChecker: { false }
+        )
+
+        // Initially low disk (< 3.45 GB): Apple Private Cloud is Recommended and On-Device is disabled.
+        let lowPlan = vm.onboardingSetupPlan
+        #expect(lowPlan.options.first?.kind == .applePrivateCloud)
+        #expect(lowPlan.options.last?.kind == .onDevice)
+        #expect(lowPlan.options.last?.isAvailable == false)
+
+        // User frees up storage in iOS Settings and returns -> refreshLiveState immediately unlocks On-Device.
+        freeSpace.withLock { $0 = 15_000_000_000 }
+        vm.refreshLiveState()
+        let unlockedPlan = vm.onboardingSetupPlan
+        #expect(unlockedPlan.options.first?.kind == .onDevice)
+        #expect(unlockedPlan.options.first?.isAvailable == true)
+        #expect(unlockedPlan.options.first?.badge == "Recommended")
     }
 }

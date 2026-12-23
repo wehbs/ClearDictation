@@ -26,9 +26,9 @@ final class LocalCleanupDownloadManager {
     private static let logger = Logger(subsystem: "wehbellc.ClearDictation", category: "LocalCleanupDownload")
     private static let aneWarmedTokenKey = "cleardictation.localCleanup.aneWarmedToken"
     static let aneVerificationFailedMessage =
-        "Clear Local could not verify 100% Neural Engine execution on this device."
+        "Clear Cleanup could not verify 100% Neural Engine execution on this device."
     static let aneVerificationInconclusiveMessage =
-        "Could not finish verifying Clear Local on the Neural Engine. Tap Retry to try again."
+        "Could not finish verifying Clear Cleanup on the Neural Engine. Tap Retry to try again."
 
     private(set) var state: State = .notInstalled
     private(set) var hasResolvedStatus = false
@@ -37,6 +37,7 @@ final class LocalCleanupDownloadManager {
     private(set) var verificationDiagnostic: String?
     private(set) var hasPartialDownload = false
     private(set) var partialDownloadBytes: Int64 = 0
+    private(set) var isPausedForBackground = false
     private(set) var hasInstalledFiles = false
     private(set) var isKeyboardRuntimeWarmed = false
 
@@ -48,7 +49,10 @@ final class LocalCleanupDownloadManager {
     @ObservationIgnored private var aneWarmupFailedToken: String?
     @ObservationIgnored private var aneWarmupFailureKind: VerificationFailureKind?
     @ObservationIgnored private let backgroundTaskLock = OSAllocatedUnfairLock<UIBackgroundTaskIdentifier>(initialState: .invalid)
+    @ObservationIgnored private let backgroundExpiredLock = OSAllocatedUnfairLock<Bool>(initialState: false)
     @ObservationIgnored private let sharedDefaults: UserDefaults
+    @ObservationIgnored var onDownloadCompleted: ((Bool) -> Void)?
+    @ObservationIgnored var onDownloadPausedForBackground: (() -> Void)?
 
     init(
         sharedDefaults: UserDefaults = UserDefaults(suiteName: ClearDictationConstants.appGroupID) ?? .standard,
@@ -199,6 +203,7 @@ final class LocalCleanupDownloadManager {
 
         statusCheckTask?.cancel()
         statusCheckTask = nil
+        isPausedForBackground = false
         aneWarmupFailedToken = nil
         aneWarmupFailureKind = nil
         verificationDiagnostic = nil
@@ -302,13 +307,30 @@ final class LocalCleanupDownloadManager {
                 let message = error.localizedDescription
                 let partialSize = CohereNanoModelStore.fileSize(of: LocalCleanupInstaller.partialURL()) ?? 0
                 let validPartialBytes = (partialSize > 0 && partialSize <= totalExpected) ? partialSize : 0
+                let wasBackgroundExpired = self?.backgroundExpiredLock.withLock { $0 } ?? false
                 await MainActor.run { [weak self] in
                     guard let self, self.generation == activeGen else { return }
+                    let appNotActive = UIApplication.shared.applicationState != .active
+                    let isInterruptibleTransferError: Bool = {
+                        if let installError = error as? LocalCleanupInstaller.InstallError {
+                            if case .downloadInterrupted = installError { return true }
+                            return false
+                        }
+                        return error is URLError
+                    }()
                     self.partialDownloadBytes = validPartialBytes
                     self.hasPartialDownload = validPartialBytes > 0
                     self.downloadTask = nil
                     self.endBackgroundWork()
-                    self.state = .failed(message)
+                    if (wasBackgroundExpired || appNotActive) && isInterruptibleTransferError {
+                        self.isPausedForBackground = true
+                        self.state = .notInstalled
+                        self.onDownloadPausedForBackground?()
+                    } else {
+                        self.isPausedForBackground = false
+                        self.state = .failed(message)
+                        self.onDownloadCompleted?(false)
+                    }
                 }
             }
         }
@@ -324,11 +346,13 @@ final class LocalCleanupDownloadManager {
         statusCheckTask = nil
         previousTask?.cancel()
         endBackgroundWork()
+        isPausedForBackground = false
         hasPartialDownload = false
         partialDownloadBytes = 0
         hasInstalledFiles = false
         isKeyboardRuntimeWarmed = false
         state = .notInstalled
+        onDownloadCompleted?(false)
 
         pendingCleanupTask = Task.detached(priority: .utility) { [weak self] in
             await previousCleanup?.value
@@ -386,9 +410,11 @@ final class LocalCleanupDownloadManager {
         keyboardLoadDiagnostic = nil
         hasPartialDownload = false
         partialDownloadBytes = 0
+        isPausedForBackground = false
         hasInstalledFiles = false
         isKeyboardRuntimeWarmed = false
         state = .notInstalled
+        onDownloadCompleted?(false)
 
         pendingCleanupTask = Task.detached(priority: .utility) { [weak self] in
             await previousCleanup?.value
@@ -501,10 +527,12 @@ final class LocalCleanupDownloadManager {
             hasPartialDownload = false
             partialDownloadBytes = 0
         }
+        isPausedForBackground = false
         downloadTask = nil
         endBackgroundWork()
         hasResolvedStatus = true
         refreshKeyboardWarmupStatus()
+        onDownloadCompleted?(isInstalled)
     }
 
     func resolvedStateForInstalledModel(
@@ -525,9 +553,12 @@ final class LocalCleanupDownloadManager {
 
     private func beginBackgroundWork(name: String) {
         endBackgroundWork()
+        backgroundExpiredLock.withLock { $0 = false }
         UIApplication.shared.isIdleTimerDisabled = true
         let lock = backgroundTaskLock
-        let newID = UIApplication.shared.beginBackgroundTask(withName: name) {
+        let expiredFlag = backgroundExpiredLock
+        let newID = UIApplication.shared.beginBackgroundTask(withName: name) { [weak self] in
+            expiredFlag.withLock { $0 = true }
             let expiredID = lock.withLock { current -> UIBackgroundTaskIdentifier in
                 let id = current
                 current = .invalid
@@ -536,8 +567,33 @@ final class LocalCleanupDownloadManager {
             if expiredID != .invalid {
                 UIApplication.shared.endBackgroundTask(expiredID)
             }
+            Task { @MainActor [weak self] in
+                self?.pauseDownloadForBackgroundExpiration()
+            }
         }
         lock.withLock { $0 = newID }
+    }
+
+    private func pauseDownloadForBackgroundExpiration() {
+        guard case .downloading = state, let activeTask = downloadTask else { return }
+        generation &+= 1
+        downloadTask = nil
+        activeTask.cancel()
+        endBackgroundWork()
+        let partialSize = CohereNanoModelStore.fileSize(of: LocalCleanupInstaller.partialURL()) ?? partialDownloadBytes
+        let totalExpected = LocalCleanupModelStore.release.bytes
+        let validPartialBytes = (partialSize > 0 && partialSize <= totalExpected) ? partialSize : partialDownloadBytes
+        partialDownloadBytes = validPartialBytes
+        hasPartialDownload = validPartialBytes > 0
+        isPausedForBackground = true
+        state = .notInstalled
+        onDownloadPausedForBackground?()
+    }
+
+    func resumeIfPausedForBackground() {
+        guard isPausedForBackground, downloadTask == nil, !isInstalled else { return }
+        isPausedForBackground = false
+        startDownload()
     }
 
     private func endBackgroundWork() {

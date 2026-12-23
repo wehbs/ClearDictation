@@ -20,6 +20,7 @@ struct ClearDictationApp: App {
                         viewModel.refreshLiveState()
                         CohereNanoDownloadManager.shared.refreshStatus()
                         LocalCleanupDownloadManager.shared.refreshStatus()
+                        ModelSetupCoordinator.shared.resumeBackgroundInterruptedDownloadsIfNeeded()
                         if viewModel.config.transcriptionEngine == .appleSpeech {
                             let code = DictationLanguage.resolved(from: viewModel.config.language).rawValue
                             CohereNanoDownloadManager.shared.refreshAppleSpeechStatus(languageCode: code)

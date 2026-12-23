@@ -48,11 +48,20 @@ final class KeyboardViewModel {
 
     enum SetupIssue: Equatable {
         case fullAccessRequired
+        case setupIncomplete
+        case modelsDownloading
+        case modelSetupRequired
 
         var badgeText: String {
             switch self {
             case .fullAccessRequired:
                 return "Allow Full Access"
+            case .setupIncomplete:
+                return "Finish Setup"
+            case .modelsDownloading:
+                return "Downloading Models…"
+            case .modelSetupRequired:
+                return "Download Models"
             }
         }
 
@@ -60,6 +69,32 @@ final class KeyboardViewModel {
             switch self {
             case .fullAccessRequired:
                 return "Settings → Apps → Clear Dictation → Keyboards → Allow Full Access"
+            case .setupIncomplete:
+                return "Open Clear Dictation to choose your setup."
+            case .modelsDownloading:
+                return "Open Clear Dictation to check download progress."
+            case .modelSetupRequired:
+                return "Open Clear Dictation to finish downloading models."
+            }
+        }
+
+        var systemImage: String {
+            switch self {
+            case .fullAccessRequired, .modelSetupRequired:
+                return "exclamationmark.triangle"
+            case .setupIncomplete:
+                return "gearshape"
+            case .modelsDownloading:
+                return "arrow.down.circle"
+            }
+        }
+
+        var isWarningIcon: Bool {
+            switch self {
+            case .fullAccessRequired, .modelSetupRequired:
+                return true
+            case .setupIncomplete, .modelsDownloading:
+                return false
             }
         }
     }
@@ -271,7 +306,22 @@ final class KeyboardViewModel {
     }
 
     var setupIssue: SetupIssue? {
-        hasFullAccess ? nil : .fullAccessRequired
+        if !hasFullAccess {
+            return .fullAccessRequired
+        }
+        if !hasConfirmedSetupChoice {
+            return .setupIncomplete
+        }
+        let missingSpeech = config.transcriptionEngine == .cohereNano
+            && shouldCheckLocalSpeechModelInstalled
+            && !isCohereModelInstalled
+        let missingCleanup = config.needsLocalCleanupModel
+            && shouldCheckLocalCleanupModelInstalled
+            && !isLocalCleanupModelInstalled
+        if missingSpeech || missingCleanup {
+            return isModelDownloadActive ? .modelsDownloading : .modelSetupRequired
+        }
+        return nil
     }
 
     private static func usedOnDeviceFallback(
@@ -292,7 +342,7 @@ final class KeyboardViewModel {
             }
             switch result.fallbackProvider {
             case .localCleanup:
-                return "Clear Local (Fallback)"
+                return "Clear Cleanup (Fallback)"
             case .appleIntelligence:
                 return "Apple On-Device (Fallback)"
             default:
@@ -304,8 +354,8 @@ final class KeyboardViewModel {
             return "Apple Private Cloud"
         case .localCleanup:
             return result.cleanupOutcome == .off
-                ? "Clear Local (Spanish Pass-Through)"
-                : "Clear Local (LFM3-1.7B)"
+                ? "Clear Cleanup (Spanish Pass-Through)"
+                : "Clear Cleanup (LFM3-1.7B)"
         case .appleIntelligence:
             return "Apple On-Device"
         case .chatGPT:
@@ -376,6 +426,8 @@ final class KeyboardViewModel {
         let message: String
         if !hardwareProfile.isCleanupProviderSupported(provider) {
             message = "Choose a cloud cleanup provider in Clear Dictation Settings"
+        } else if provider == .localCleanup && config.needsLocalCleanupModel && shouldCheckLocalCleanupModelInstalled && !localCleanupModelInstalledChecker() {
+            message = "Download Clear Cleanup in Clear Dictation"
         } else if provider == .chatGPT, openAICleaner == nil, let issue = ChatGPTSessionStore.shared.status.issue {
             message = issue.message
         } else if provider.requiresOpenAIAPIKey && shouldCheckOpenAIKey && !openAIKeyChecker() {
@@ -424,7 +476,7 @@ final class KeyboardViewModel {
         case .active(let provider):
             announcement = "Cleanup on, \(provider.displayName), \(updated.style.displayName)"
         case .bypassedForLanguage:
-            announcement = "Spanish, speech only. Clear Local supports English only."
+            announcement = "Spanish, speech only. Clear Cleanup supports English only."
         case .off:
             announcement = "Cleanup off"
         }
@@ -458,7 +510,7 @@ final class KeyboardViewModel {
             UIAccessibility.post(
                 notification: .announcement,
                 argument: updated.isCleanupBypassedForLanguage
-                    ? "Spanish, speech only. Clear Local supports English only."
+                    ? "Spanish, speech only. Clear Cleanup supports English only."
                     : "Cleanup on, \(updated.provider.displayName), \(style.displayName)"
             )
         }
@@ -530,7 +582,7 @@ final class KeyboardViewModel {
             showTransientStatusNotice("Spanish · Speech only", duration: 1.8)
             UIAccessibility.post(
                 notification: .announcement,
-                argument: "Spanish, speech only. Clear Local supports English only."
+                argument: "Spanish, speech only. Clear Cleanup supports English only."
             )
         } else {
             clearTransientStatusNotice()
@@ -563,9 +615,16 @@ final class KeyboardViewModel {
     private let cohereModelInstalledChecker: @Sendable () -> Bool
     private let usesDefaultCohereInstalledChecker: Bool
     private let shouldCheckLocalSpeechModelInstalled: Bool
+    private let localCleanupModelInstalledChecker: @Sendable () -> Bool
+    private let shouldCheckLocalCleanupModelInstalled: Bool
     private let localSTTWarmupHandler: (@MainActor (TranscriptionEngine) -> Void)?
     private let localCleanupWarmPrewarmer: (@MainActor () -> Void)?
     private let autoStartDelay: Duration
+
+    private(set) var hasConfirmedSetupChoice = true
+    private(set) var isModelDownloadActive = false
+    private(set) var isCohereModelInstalled = true
+    private(set) var isLocalCleanupModelInstalled = true
 
     @ObservationIgnored private var proxyProvider: (() -> UITextDocumentProxy?)?
     @ObservationIgnored private var advanceInputModeHandler: (() -> Void)?
@@ -852,6 +911,7 @@ final class KeyboardViewModel {
         },
         openAIKeyChecker: (@Sendable () -> Bool)? = nil,
         cohereModelInstalledChecker: (@Sendable () -> Bool)? = nil,
+        localCleanupModelInstalledChecker: (@Sendable () -> Bool)? = nil,
         localSTTWarmupHandler: (@MainActor (TranscriptionEngine) -> Void)? = nil,
         localCleanupWarmPrewarmer: (@MainActor () -> Void)? = nil,
         autoStartDelay: Duration = .zero,
@@ -894,11 +954,15 @@ final class KeyboardViewModel {
         self.cohereModelInstalledChecker = cohereModelInstalledChecker ?? { CohereNanoModelStore.installed() != nil }
         self.usesDefaultCohereInstalledChecker = cohereModelInstalledChecker == nil
         self.shouldCheckLocalSpeechModelInstalled = cohereModelInstalledChecker != nil || self.usesDefaultLocalSTTRunner
+        self.localCleanupModelInstalledChecker = localCleanupModelInstalledChecker ?? { LocalCleanupModelStore.isInstalled() }
+        self.shouldCheckLocalCleanupModelInstalled = localCleanupModelInstalledChecker != nil
+            || (self.usesDefaultLocalSTTRunner && localCleanupCleaner == nil)
         self.localSTTWarmupHandler = localSTTWarmupHandler
         self.localCleanupWarmPrewarmer = localCleanupWarmPrewarmer
         self.autoStartDelay = autoStartDelay
         self.config = settingsStore.loadConfig()
         self.heldDictation = settingsStore.loadHeldDictation()
+        self.refreshReadinessCaches()
         if self.usesDefaultLocalSTTRunner {
             let sequenceCoordinator = KeyboardWarmupSequenceCoordinator.shared
             self.warmupSequenceObserverID = sequenceCoordinator.addObserver { [weak self] phase in
@@ -986,7 +1050,7 @@ final class KeyboardViewModel {
                 triggerImpact(.light)
                 UIAccessibility.post(
                     notification: .announcement,
-                    argument: "Cohere Nano ready, optimizing Clear Local"
+                    argument: "Clear Speech ready, optimizing Clear Cleanup"
                 )
             }
 
@@ -999,7 +1063,7 @@ final class KeyboardViewModel {
                 let announcement: String = if includesBoth {
                     "Speech and cleanup models ready"
                 } else if finalStage == .cleanup {
-                    "Clear Local ready"
+                    "Clear Cleanup ready"
                 } else {
                     "Speech model ready"
                 }
@@ -1045,7 +1109,7 @@ final class KeyboardViewModel {
             syncSharedWarmupInProgress()
             if !managedBySequence && wasBlocking && isKeyboardVisible {
                 triggerImpact(.light)
-                UIAccessibility.post(notification: .announcement, argument: "Clear Local ready")
+                UIAccessibility.post(notification: .announcement, argument: "Clear Cleanup ready")
                 if hasFullAccess {
                     prewarmCaptureAndLocalSTT(hasFullAccess: true, requireVisible: true)
                 }
@@ -1180,7 +1244,7 @@ final class KeyboardViewModel {
             settingsStore.recordKeyboardFullAccessVerified()
             ApplePrivateCloudCleaner.startNetworkMonitoring()
         }
-        refreshCohereInstalledCacheIfNeeded()
+        refreshReadinessCaches()
         webCapture.attach(to: hostView)
         prewarmCaptureAndLocalSTT(hasFullAccess: hasFullAccess, requireVisible: false)
     }
@@ -1634,6 +1698,37 @@ final class KeyboardViewModel {
         let latestHeld = settingsStore.loadHeldDictation()
         if heldDictation != latestHeld {
             heldDictation = latestHeld
+        }
+        refreshReadinessCaches()
+    }
+
+    private func refreshReadinessCaches() {
+        let confirmed = settingsStore.hasConfirmedSetupChoice()
+        if hasConfirmedSetupChoice != confirmed {
+            hasConfirmedSetupChoice = confirmed
+        }
+        let downloading = settingsStore.isModelDownloadActive()
+        if isModelDownloadActive != downloading {
+            isModelDownloadActive = downloading
+        }
+        if shouldCheckLocalSpeechModelInstalled {
+            let cohereInstalled = cohereModelInstalledChecker()
+            if usesDefaultCohereInstalledChecker {
+                cachedCohereInstalled = cohereInstalled
+            }
+            if isCohereModelInstalled != cohereInstalled {
+                isCohereModelInstalled = cohereInstalled
+            }
+        } else if !isCohereModelInstalled {
+            isCohereModelInstalled = true
+        }
+        if shouldCheckLocalCleanupModelInstalled {
+            let cleanupInstalled = localCleanupModelInstalledChecker()
+            if isLocalCleanupModelInstalled != cleanupInstalled {
+                isLocalCleanupModelInstalled = cleanupInstalled
+            }
+        } else if !isLocalCleanupModelInstalled {
+            isLocalCleanupModelInstalled = true
         }
     }
 
@@ -2112,9 +2207,11 @@ final class KeyboardViewModel {
     }
 
     private func ensureReadyForDictation() -> Bool {
+        refreshReadinessCaches()
         if let issue = setupIssue {
             triggerNotification(.warning)
-            showTransientError(issue.badgeText, duration: 3.0)
+            let message = issue == .fullAccessRequired ? issue.badgeText : issue.guidanceText
+            showTransientError(message, duration: issue == .fullAccessRequired ? 3.0 : 4.5)
             return false
         }
         guard providerReady(config.provider) else { return false }
@@ -2122,7 +2219,7 @@ final class KeyboardViewModel {
            shouldCheckLocalSpeechModelInstalled,
            !isCohereModelInstalledForDictation() {
             triggerNotification(.warning)
-            showTransientError("Set up speech in Clear Dictation", duration: 4.5)
+            showTransientError("Download Clear Speech in Clear Dictation", duration: 4.5)
             return false
         }
         return true

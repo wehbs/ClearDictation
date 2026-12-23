@@ -1,5 +1,7 @@
 import ClearDictationKit
+import Network
 import SwiftUI
+import UIKit
 
 struct OnboardingSheetView: View {
     let viewModel: AppViewModel
@@ -12,442 +14,829 @@ struct OnboardingSheetView: View {
     @State private var localModels = CohereNanoDownloadManager.shared
     @State private var localCleanup = LocalCleanupDownloadManager.shared
     @State private var setupCoordinator = ModelSetupCoordinator.shared
-    @State private var showStartWithoutDownloadsAlert = false
 
-    private var needsCohereSpeech: Bool {
+    @State private var selectedOptionID: String = ""
+    @State private var isEditingChoice = false
+    @State private var isOnCellular = false
+
+    // Inline ChatGPT OAuth state for Step 3
+    @State private var chatGPTActivity: String?
+    @State private var chatGPTErrorMessage: String?
+    @State private var chatGPTSignInTask: Task<Void, Never>?
+    @State private var savedChatGPTAccounts: [ChatGPTSignIn.Account] = []
+    @State private var showChatGPTPlanConfirmation = false
+
+    // MARK: - Derived State
+
+    private var setupPlan: OnboardingSetupPlan {
+        viewModel.onboardingSetupPlan
+    }
+
+    private var selectedOption: OnboardingSetupOption? {
+        if let match = setupPlan.options.first(where: { $0.id == selectedOptionID && $0.isAvailable }) {
+            return match
+        }
+        return setupPlan.defaultOption
+    }
+
+    private var usesClearSpeech: Bool {
         viewModel.config.transcriptionEngine == .cohereNano
     }
 
-    private var needsLocalCleanup: Bool {
+    private var usesClearCleanup: Bool {
         viewModel.config.provider == .localCleanup
     }
 
-    private var showsModelStep: Bool {
-        needsCohereSpeech || needsLocalCleanup
+    private var isSpeechInstalledForConfig: Bool {
+        !usesClearSpeech || localModels.isInstalled
     }
 
-    private var hasResolvedNeededStatuses: Bool {
-        (!needsCohereSpeech || localModels.hasResolvedStatus)
-            && (!needsLocalCleanup || localCleanup.hasResolvedStatus)
+    private var isCleanupReadyForConfig: Bool {
+        switch viewModel.config.provider {
+        case .localCleanup:
+            localCleanup.isInstalled && viewModel.hardwareProfile.supportsClearLocal
+        default:
+            viewModel.isCleanupReady
+        }
     }
 
-    private var pendingCohere: Bool {
-        needsCohereSpeech && !localModels.isInstalled
+    private var isSetupStepComplete: Bool {
+        viewModel.hasConfirmedSetupChoice
+            && isSpeechInstalledForConfig
+            && isCleanupReadyForConfig
+            && !isEditingChoice
     }
 
-    private var pendingLocalCleanup: Bool {
-        needsLocalCleanup && !localCleanup.isInstalled
+    private var isDownloadingChosenModels: Bool {
+        guard viewModel.hasConfirmedSetupChoice, !isEditingChoice else { return false }
+        let speechActive = usesClearSpeech && (localModels.isBusy || localModels.isPausedForBackground)
+        let cleanupActive = usesClearCleanup && (localCleanup.isBusy || localCleanup.isPausedForBackground)
+        return speechActive || cleanupActive || setupCoordinator.isDownloadingAny
     }
 
-    private var pendingModelCount: Int {
-        (pendingCohere ? 1 : 0) + (pendingLocalCleanup ? 1 : 0)
+    private var showsChoicePicker: Bool {
+        !viewModel.hasConfirmedSetupChoice || isEditingChoice
     }
 
-    private var allRequiredModelsInstalled: Bool {
-        pendingModelCount == 0
+    private var needsCohereOptimization: Bool {
+        usesClearSpeech && localModels.needsKeyboardOptimization
     }
 
-    private var isHardwareEligibleForRequiredModels: Bool {
-        (!needsCohereSpeech || localModels.isKeyboardHardwareEligible)
-            && (!needsLocalCleanup || localCleanup.isKeyboardHardwareEligible)
+    private var needsLocalCleanupOptimization: Bool {
+        viewModel.config.needsLocalCleanupModel && localCleanup.needsKeyboardOptimization
     }
 
     private var needsKeyboardOptimization: Bool {
-        (needsCohereSpeech && localModels.needsKeyboardOptimization)
-            || (needsLocalCleanup && localCleanup.needsKeyboardOptimization)
+        needsCohereOptimization || needsLocalCleanupOptimization
     }
 
     private var optimizationSecondsEstimate: Int {
-        if needsCohereSpeech && needsLocalCleanup {
-            return 25
-        }
-        return 15
-    }
-
-    private var showsNonLocalCleanupStep: Bool {
-        switch viewModel.config.provider {
-        case .localCleanup, .off:
-            return false
-        case .applePrivateCloud, .appleIntelligence:
-            return viewModel.isAppleCleanupSupported && !viewModel.isCleanupReady
-        case .chatGPT, .openAIFast:
-            return !viewModel.isCleanupReady
-        }
+        (needsCohereOptimization && needsLocalCleanupOptimization) ? 25 : 15
     }
 
     private var isReadyForScratchpad: Bool {
         viewModel.isMicGranted
             && viewModel.isKeyboardEnabled
-            && (!showsModelStep || allRequiredModelsInstalled)
-            && !showsNonLocalCleanupStep
+            && isSetupStepComplete
     }
 
-    private var modelStepTitle: String {
-        if allRequiredModelsInstalled {
-            let names: [String] = [
-                needsCohereSpeech ? "Cohere Nano" : nil,
-                needsLocalCleanup ? "Clear Local" : nil,
-            ].compactMap { $0 }
-            return names.joined(separator: " & ")
-        }
-        return (needsCohereSpeech && needsLocalCleanup) ? "Recommended Models" : "Recommended Model"
+    private var isFullyReadyWithoutWarmup: Bool {
+        isReadyForScratchpad && !needsKeyboardOptimization
     }
 
-    private var modelStepSubtitle: String {
-        if needsCohereSpeech && needsLocalCleanup {
-            return "Dictate and clean up English on this iPhone."
+    private var completedSetupStepTitle: String {
+        if usesClearSpeech && usesClearCleanup {
+            return "On-Device Models"
         }
-        if needsCohereSpeech {
-            if viewModel.config.provider == .applePrivateCloud {
-                return "Dictate on this iPhone. Apple Private Cloud cleans up your text online."
-            }
-            return "Dictate on this iPhone."
+        if usesClearSpeech {
+            return viewModel.config.isCleanupEnabled
+                ? "Clear Speech & \(viewModel.config.provider.displayName)"
+                : "Clear Speech"
         }
-        return "Clean up English on this iPhone."
+        if viewModel.config.isCleanupEnabled {
+            return viewModel.config.provider.displayName
+        }
+        return "Speech Only"
     }
 
-    private var hasPendingPartialDownload: Bool {
-        (pendingCohere && localModels.hasPartialDownload)
-            || (pendingLocalCleanup && localCleanup.hasPartialDownload)
+    private var downloadingStepTitle: String {
+        if usesClearSpeech && usesClearCleanup {
+            return "Downloading On-Device Models"
+        }
+        if usesClearSpeech && !localModels.isInstalled {
+            return "Downloading Clear Speech"
+        }
+        return "Downloading Clear Cleanup"
     }
 
-    private var remainingDownloadBytes: Int64 {
-        let totalPending = setupCoordinator.pendingBytes(
-            needsCohere: pendingCohere,
-            needsLocalCleanup: pendingLocalCleanup
-        )
-        let savedPartial = (pendingCohere ? localModels.partialDownloadBytes : 0)
-            + (pendingLocalCleanup ? localCleanup.partialDownloadBytes : 0)
-        return max(Int64(0), totalPending - savedPartial)
+    private var pendingLocalModelsTitle: String {
+        if usesClearSpeech && !localModels.isInstalled && usesClearCleanup && !localCleanup.isInstalled {
+            return "On-Device Models"
+        }
+        if usesClearSpeech && !localModels.isInstalled {
+            return "Clear Speech"
+        }
+        if usesClearCleanup && !localCleanup.isInstalled {
+            return "Clear Cleanup"
+        }
+        return "Choose Your Setup"
     }
 
-    private var pendingDownloadSizeLabel: String {
-        let totalPending = setupCoordinator.pendingBytes(
-            needsCohere: pendingCohere,
-            needsLocalCleanup: pendingLocalCleanup
-        )
-        let remaining = remainingDownloadBytes
-        return ByteCountFormatter.string(fromByteCount: (hasPendingPartialDownload && remaining > 0) ? remaining : totalPending, countStyle: .file)
+    private var instantSwitchAlternative: OnboardingSetupOption? {
+        setupPlan.options.first {
+            $0.isAvailable
+                && !$0.requiresAnyDownload
+                && !$0.requiresChatGPTSignIn
+                && $0.kind == .applePrivateCloud
+        }
     }
 
-    private var primaryDownloadButtonTitle: String {
-        if pendingModelCount == 1 && pendingLocalCleanup && localCleanup.hasInstalledFiles {
-            return "Retry Verification"
-        }
-        if hasPendingPartialDownload {
-            if remainingDownloadBytes == 0 {
-                return "Finish Installing"
-            }
-            return "Resume Download · \(pendingDownloadSizeLabel)"
-        }
-        if pendingModelCount == 2 {
-            return "Download Both · \(pendingDownloadSizeLabel)"
-        }
-        return "Download · \(pendingDownloadSizeLabel)"
-    }
-
-    private var secondaryAlternativeTitle: String? {
-        if viewModel.config.provider == .applePrivateCloud && pendingCohere {
-            return "Use Apple Speech Instead"
-        }
-        if viewModel.config.provider == .localCleanup && viewModel.hardwareProfile.supportsApplePrivateCloud {
-            return "Use Apple Private Cloud…"
-        }
-        if pendingCohere {
-            return "Use Apple Speech Instead"
-        }
-        return nil
-    }
-
-    private var onboardingSummaryFooter: String? {
-        guard !showsNonLocalCleanupStep else { return nil }
-        if !viewModel.hardwareProfile.supportsAnyOnDeviceOrAppleCleanup && !viewModel.config.isCleanupEnabled {
-            return nil
-        }
-        if viewModel.config.provider == .applePrivateCloud && allRequiredModelsInstalled {
-            if viewModel.currentLanguage == .spanish || viewModel.config.transcriptionEngine == .appleSpeech {
-                return "Audio stays on your iPhone. Apple cleans up your text online."
-            }
-        }
-        if !viewModel.config.isCleanupEnabled {
-            return "\(viewModel.config.transcriptionEngine.shortName) transcribes on this iPhone. Cleanup is off."
-        }
-        return nil
-    }
+    // MARK: - Body
 
     var body: some View {
         PlainPageScaffold(title: "Set Up Keyboard", onClose: { dismiss() }) {
             SetupStep(title: "Microphone", complete: viewModel.isMicGranted) {
-                Text(microphoneStepSubtitle)
+                Text("Audio is transcribed on your iPhone.")
                 Button(viewModel.isMicDenied ? "Open iOS Settings" : "Allow Microphone") {
                     if viewModel.isMicDenied { openAppSettings() }
                     else { Task { await viewModel.requestMicrophonePermission() } }
                 }
             }
 
-            if showsModelStep && hasResolvedNeededStatuses {
-                PlainDivider(leading: 36)
-                SetupStep(title: modelStepTitle, complete: allRequiredModelsInstalled) {
-                    if !isHardwareEligibleForRequiredModels {
-                        Text("These models aren’t available on this iPhone.")
-                        Button("Use Recommended Settings") {
-                            viewModel.switchToHardwareRecommendedModels()
-                        }
-                    } else {
-                        Text(modelStepSubtitle)
-
-                        VStack(alignment: .leading, spacing: 8) {
-                            if needsCohereSpeech {
-                                modelStatusRow(
-                                    name: "Cohere Nano",
-                                    status: setupCoordinator.cohereStatus()
-                                )
-                            }
-                            if needsLocalCleanup {
-                                modelStatusRow(
-                                    name: "Clear Local",
-                                    status: setupCoordinator.localCleanupStatus()
-                                )
-                            }
-                        }
-                        .padding(.top, 4)
-
-                        if setupCoordinator.isDownloadingAny {
-                            Button("Cancel Download", role: .destructive) {
-                                setupCoordinator.cancelAllDownloads()
-                            }
-                        } else if pendingModelCount > 0 {
-                            Button {
-                                viewModel.persistInitialConfigIfUnset()
-                                setupCoordinator.startDownloads(
-                                    needsCohere: pendingCohere,
-                                    needsLocalCleanup: pendingLocalCleanup
-                                )
-                            } label: {
-                                PlainPrimaryButtonLabel(
-                                    title: LocalizedStringKey(primaryDownloadButtonTitle)
-                                )
-                            }
-                            .buttonStyle(PlainActionButtonStyle())
-                            .padding(.top, 4)
-
-                            if let altTitle = secondaryAlternativeTitle {
-                                Button(altTitle) {
-                                    if viewModel.config.provider == .localCleanup
-                                        && viewModel.hardwareProfile.supportsApplePrivateCloud {
-                                        showStartWithoutDownloadsAlert = true
-                                    } else {
-                                        viewModel.selectTranscriptionEngine(.appleSpeech)
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-
             PlainDivider(leading: 36)
+
             SetupStep(title: "Keyboard & Full Access", complete: viewModel.isKeyboardEnabled) {
                 Text("Turn on Clear Dictation and Allow Full Access under Keyboards.")
                 Button("Open iOS Settings") { openAppSettings() }
             }
 
-            if showsNonLocalCleanupStep {
-                PlainDivider(leading: 36)
-                SetupStep(title: "Text Cleanup", complete: viewModel.isCleanupReady) {
-                    Text(cleanupStepSubtitle)
-                    Button("Review Settings") { onOpenSettings() }
-                }
-            }
+            PlainDivider(leading: 36)
 
-            if let summary = onboardingSummaryFooter {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(summary)
-                        .font(.footnote)
-                        .foregroundStyle(AppTheme.textFaint)
-                        .fixedSize(horizontal: false, vertical: true)
-                    Button("Review Settings") { onOpenSettings() }
-                        .buttonStyle(SetupLinkStyle())
-                }
-                .padding(.leading, 36)
-                .padding(.top, 4)
-            }
+            setupSelectionStep
 
-            VStack(spacing: 12) {
-                if isReadyForScratchpad {
-                    HStack(spacing: 8) {
-                        Image(systemName: "checkmark.circle.fill")
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(AppTheme.success)
-                            .accessibilityHidden(true)
-                        Text("You’re all set")
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(AppTheme.textBase)
-                    }
-                    .frame(maxWidth: .infinity, alignment: .center)
-                    .padding(.bottom, 2)
-                    .accessibilityElement(children: .combine)
-                }
-
-                Button(action: onOpenScratchpad) {
-                    HStack(spacing: 8) {
-                        Image(systemName: "keyboard")
-                            .font(.subheadline.weight(.semibold))
-                        Text(viewModel.scratchpadActionTitle)
-                            .font(.subheadline.weight(.semibold))
-                            .multilineTextAlignment(.center)
-                    }
-                    .foregroundStyle(isReadyForScratchpad ? AppTheme.textContrast : AppTheme.textBase)
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 12)
-                    .frame(maxWidth: .infinity, minHeight: 46)
-                    .background(
-                        isReadyForScratchpad ? AppTheme.accent : AppTheme.layer01,
-                        in: RoundedRectangle(cornerRadius: AppTheme.controlRadius, style: .continuous)
-                    )
-                }
-                .buttonStyle(PlainActionButtonStyle())
-
-                Text(
-                    needsKeyboardOptimization
-                        ? "Switch keyboards to finish setup. About \(optimizationSecondsEstimate) seconds."
-                        : "Hold to dictate or tap for hands-free."
-                )
-                    .font(.footnote)
-                    .foregroundStyle(AppTheme.textMuted)
-                    .multilineTextAlignment(.center)
-            }
-            .padding(.top, 16)
+            bottomScratchpadSection
         }
         .animation(.easeInOut(duration: 0.2), value: viewModel.isKeyboardEnabled)
+        .animation(.easeInOut(duration: 0.2), value: isSetupStepComplete)
+        .animation(.easeInOut(duration: 0.2), value: isDownloadingChosenModels)
         .animation(.easeInOut(duration: 0.2), value: isReadyForScratchpad)
         .onAppear {
             viewModel.refreshLiveState()
             localModels.refreshStatus()
             localCleanup.refreshStatus()
+            refreshSavedChatGPTAccounts()
+            syncDefaultSelectionIfNeeded()
+        }
+        .onDisappear {
+            chatGPTSignInTask?.cancel()
+        }
+        .task {
+            await monitorCellularPath()
+        }
+        .onChange(of: setupPlan) { _, _ in
+            syncDefaultSelectionIfNeeded()
+        }
+        .onChange(of: localModels.isInstalled) { _, _ in
+            viewModel.refreshLiveState()
         }
         .onChange(of: localCleanup.isInstalled) { _, _ in
             viewModel.refreshLiveState()
         }
         .onChange(of: isReadyForScratchpad) { wasReady, isReady in
             if !wasReady && isReady {
-                viewModel.announce("You’re all set. Open Scratchpad to try it out.")
+                let generator = UINotificationFeedbackGenerator()
+                generator.prepare()
+                generator.notificationOccurred(.success)
+                if needsKeyboardOptimization {
+                    viewModel.announce("Models ready. Open Scratchpad to finish one-time keyboard setup.")
+                } else {
+                    viewModel.announce("You’re all set. Open Scratchpad to try it out.")
+                }
             }
         }
-        .alert(
-            pendingCohere ? "Start Without Downloads" : "Use Apple Private Cloud",
-            isPresented: $showStartWithoutDownloadsAlert
-        ) {
-            Button("Use Apple Private Cloud") {
-                let switchSpeechToApple = pendingCohere
-                setupCoordinator.cancelAllDownloads()
-                viewModel.startWithoutDownloadsUsingAppleCloud(switchSpeechToApple: switchSpeechToApple)
+        .sheet(isPresented: $showChatGPTPlanConfirmation) {
+            ChatGPTPlanWelcomeSheet()
+                .presentationDetents([.medium, .large])
+                .presentationDragIndicator(.visible)
+        }
+    }
+
+    // MARK: - Step 3: Choose Your Setup
+
+    @ViewBuilder
+    private var setupSelectionStep: some View {
+        if isSetupStepComplete {
+            SetupStep(title: completedSetupStepTitle, complete: true) {
+                EmptyView()
             }
-            Button("Cancel", role: .cancel) {}
-        } message: {
-            Text(
-                pendingCohere
-                    ? "Use Apple Speech and Apple Private Cloud without downloading models. Audio stays on your iPhone."
-                    : "Use Apple Private Cloud without downloading Clear Local. Audio stays on your iPhone."
-            )
+        } else if isDownloadingChosenModels {
+            SetupStep(title: downloadingStepTitle, complete: false) {
+                downloadingProgressContent
+            }
+        } else if showsChoicePicker {
+            SetupStep(title: "Choose Your Setup", complete: false) {
+                setupChoicePickerContent
+            }
+        } else {
+            SetupStep(title: pendingLocalModelsTitle, complete: false) {
+                confirmedPendingContent
+            }
         }
     }
 
     @ViewBuilder
-    private func modelStatusRow(name: String, status: ModelSetupCoordinator.ModelRowStatus) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
-            if dynamicTypeSize.isAccessibilitySize {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(name)
-                        .font(.subheadline)
-                        .foregroundStyle(AppTheme.textBase)
-                    modelStatusTrailingLabel(status)
+    private var setupChoicePickerContent: some View {
+        PlainCard {
+            ForEach(Array(setupPlan.options.enumerated()), id: \.element.id) { index, option in
+                if index > 0 {
+                    PlainDivider(leading: 14)
                 }
-            } else {
-                HStack(spacing: 8) {
-                    Text(name)
-                        .font(.subheadline)
-                        .foregroundStyle(AppTheme.textBase)
-                    Spacer(minLength: 8)
-                    modelStatusTrailingLabel(status)
-                }
+                setupOptionRow(option, selected: selectedOption?.id == option.id)
+            }
+        }
+        .padding(.top, 2)
+
+        if let active = selectedOption {
+            if active.requiresChatGPTSignIn {
+                chatGPTInlineDisclosure
             }
 
-            if case .downloading(let received, let total) = status, total > 0 {
-                ProgressView(value: min(1.0, Double(received) / Double(total)))
+            Button {
+                handlePrimaryChoiceCommit(active)
+            } label: {
+                if let chatGPTActivity {
+                    HStack(spacing: 8) {
+                        ProgressView()
+                            .controlSize(.small)
+                            .tint(AppTheme.textContrast)
+                        Text(chatGPTActivity)
+                            .font(.subheadline.weight(.semibold))
+                    }
+                    .foregroundStyle(AppTheme.textContrast)
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 12)
+                    .frame(maxWidth: .infinity, minHeight: 46)
+                    .background(
+                        AppTheme.accent,
+                        in: RoundedRectangle(cornerRadius: AppTheme.controlRadius, style: .continuous)
+                    )
+                } else {
+                    PlainPrimaryButtonLabel(title: LocalizedStringKey(active.primaryActionTitle))
+                }
+            }
+            .buttonStyle(PlainActionButtonStyle())
+            .disabled(chatGPTActivity != nil)
+            .padding(.top, 4)
+
+            if active.requiresAnyDownload && isOnCellular {
+                Text("Wi-Fi recommended for model downloads.")
+                    .font(.footnote)
+                    .foregroundStyle(AppTheme.textFaint)
+            }
+
+            if active.requiresChatGPTSignIn, !savedChatGPTAccounts.isEmpty, chatGPTActivity == nil {
+                Button("Use Another ChatGPT Account") {
+                    startInlineChatGPTSignIn(choice: .another, for: active)
+                }
+            }
+        }
+
+        if let chatGPTErrorMessage {
+            Text(chatGPTErrorMessage)
+                .font(.footnote)
+                .foregroundStyle(AppTheme.warning)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+
+        if setupPlan.showsQuietSpeechOnlyLink {
+            Button("Or start with Speech Only") {
+                commitSpeechOnlyFallback()
+            }
+            .disabled(chatGPTActivity != nil)
+        }
+
+        Button {
+            onOpenSettings()
+        } label: {
+            HStack(spacing: 4) {
+                Text(setupPlan.moreOptionsLabel)
+                Image(systemName: "chevron.right")
+                    .font(.caption.weight(.semibold))
+                    .accessibilityHidden(true)
+            }
+        }
+        .disabled(chatGPTActivity != nil)
+
+        if let footer = setupPlan.footerNote {
+            Text(footer)
+                .font(.footnote)
+                .foregroundStyle(AppTheme.textFaint)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    private func setupOptionRow(_ option: OnboardingSetupOption, selected: Bool) -> some View {
+        Button {
+            guard option.isAvailable else { return }
+            chatGPTErrorMessage = nil
+            selectedOptionID = option.id
+        } label: {
+            HStack(alignment: .top, spacing: 12) {
+                VStack(alignment: .leading, spacing: 4) {
+                    if dynamicTypeSize.isAccessibilitySize {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(option.title)
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(AppTheme.textBase)
+                            if let badge = option.badge {
+                                recommendedBadge(badge)
+                            }
+                        }
+                    } else {
+                        HStack(spacing: 6) {
+                            Text(option.title)
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(AppTheme.textBase)
+                            if let badge = option.badge {
+                                recommendedBadge(badge)
+                            }
+                        }
+                    }
+
+                    Text(option.subtitle)
+                        .font(.footnote)
+                        .foregroundStyle(AppTheme.textMuted)
+                        .multilineTextAlignment(.leading)
+                        .fixedSize(horizontal: false, vertical: true)
+
+                    if let unavailable = option.unavailableReason {
+                        Text(unavailable)
+                            .font(.caption)
+                            .foregroundStyle(AppTheme.warning)
+                            .multilineTextAlignment(.leading)
+                            .fixedSize(horizontal: false, vertical: true)
+                    } else {
+                        Text(option.metadata)
+                            .font(.caption)
+                            .foregroundStyle(AppTheme.textFaint)
+                            .multilineTextAlignment(.leading)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+
+                selectionRadio(selected: selected, available: option.isAvailable)
+                    .padding(.top, 2)
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 13)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(selected && option.isAvailable ? AppTheme.layer01.opacity(0.45) : Color.clear)
+            .opacity(option.isAvailable ? 1.0 : 0.55)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(PlainRowButtonStyle())
+        .disabled(!option.isAvailable || chatGPTActivity != nil)
+        .accessibilityElement(children: .combine)
+        .accessibilityAddTraits(selected ? [.isSelected] : [])
+        .accessibilityValue(option.isAvailable ? (selected ? "Selected" : "") : "Unavailable")
+    }
+
+    private func recommendedBadge(_ text: String) -> some View {
+        Text(text)
+            .font(.caption2.weight(.semibold))
+            .foregroundStyle(AppTheme.textBase)
+            .padding(.horizontal, 7)
+            .padding(.vertical, 2)
+            .background(AppTheme.layer02, in: Capsule())
+            .overlay(
+                Capsule().strokeBorder(AppTheme.borderWeak, lineWidth: 1)
+            )
+    }
+
+    private func selectionRadio(selected: Bool, available: Bool) -> some View {
+        ZStack {
+            Circle()
+                .strokeBorder(
+                    selected && available ? AppTheme.accent : AppTheme.borderStrong,
+                    lineWidth: 1.75
+                )
+                .frame(width: 20, height: 20)
+            if selected && available {
+                Circle()
+                    .fill(AppTheme.accent)
+                    .frame(width: 20, height: 20)
+                Circle()
+                    .fill(AppTheme.textContrast)
+                    .frame(width: 7, height: 7)
+            }
+        }
+        .accessibilityHidden(true)
+    }
+
+    private var chatGPTInlineDisclosure: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text("OpenAI receives your transcript, nearby text, writing preferences, dictionary and snippets. Audio stays on your iPhone.")
+                .font(.caption)
+                .foregroundStyle(AppTheme.textFaint)
+                .fixedSize(horizontal: false, vertical: true)
+            Text("Uses your ChatGPT plan or credits.")
+                .font(.caption)
+                .foregroundStyle(AppTheme.textFaint)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(.top, 2)
+    }
+
+    // MARK: - Step 3: Downloading Progress (Single Unified Bar + Escape Hatch)
+
+    @ViewBuilder
+    private var downloadingProgressContent: some View {
+        let progress = setupCoordinator.combinedProgress(
+            includesCohere: usesClearSpeech,
+            includesLocalCleanup: usesClearCleanup
+        )
+        let receivedLabel = ByteCountFormatter.string(fromByteCount: progress.receivedBytes, countStyle: .file)
+        let totalLabel = ByteCountFormatter.string(fromByteCount: progress.totalBytes, countStyle: .file)
+
+        PlainCard {
+            VStack(alignment: .leading, spacing: 10) {
+                if dynamicTypeSize.isAccessibilitySize {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(progress.phaseTitle)
+                            .font(.subheadline.weight(.medium))
+                            .foregroundStyle(AppTheme.textBase)
+                        progressTrailingLabel(
+                            progress: progress,
+                            receivedLabel: receivedLabel,
+                            totalLabel: totalLabel
+                        )
+                    }
+                } else {
+                    HStack(spacing: 8) {
+                        Text(progress.phaseTitle)
+                            .font(.subheadline.weight(.medium))
+                            .foregroundStyle(AppTheme.textBase)
+                        Spacer(minLength: 8)
+                        progressTrailingLabel(
+                            progress: progress,
+                            receivedLabel: receivedLabel,
+                            totalLabel: totalLabel
+                        )
+                    }
+                }
+
+                ProgressView(value: progress.fraction)
                     .tint(nil)
-            }
 
-            if case .failed(let message) = status {
-                Text(message)
+                Text(
+                    progress.isPausedForBackground
+                        ? "Resuming from where you left off…"
+                        : "Keep Clear Dictation open while downloading."
+                )
+                .font(.footnote)
+                .foregroundStyle(AppTheme.textFaint)
+                .fixedSize(horizontal: false, vertical: true)
+            }
+            .padding(14)
+        }
+        .padding(.top, 2)
+
+        Button("Cancel Download", role: .destructive) {
+            setupCoordinator.cancelAllDownloads()
+            isEditingChoice = true
+        }
+
+        if let instant = instantSwitchAlternative {
+            Button("Switch to \(instant.title) instead") {
+                setupCoordinator.cancelAllDownloads()
+                commitChoiceImmediately(instant)
+            }
+        } else {
+            Button("Choose another setup") {
+                setupCoordinator.cancelAllDownloads()
+                isEditingChoice = true
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func progressTrailingLabel(
+        progress: ModelSetupCoordinator.CombinedProgress,
+        receivedLabel: String,
+        totalLabel: String
+    ) -> some View {
+        if let statusLabel = progress.statusLabel {
+            HStack(spacing: 6) {
+                ProgressView()
+                    .controlSize(.mini)
+                Text(statusLabel)
+                    .font(.footnote)
+                    .foregroundStyle(AppTheme.textMuted)
+            }
+        } else {
+            Text("\(receivedLabel) of \(totalLabel)")
+                .font(.footnote)
+                .monospacedDigit()
+                .foregroundStyle(AppTheme.textMuted)
+        }
+    }
+
+    // MARK: - Step 3: Confirmed Choice With Pending / Failed State
+
+    @ViewBuilder
+    private var confirmedPendingContent: some View {
+        let pendingCohere = usesClearSpeech && !localModels.isInstalled
+        let pendingLocalCleanup = usesClearCleanup && !localCleanup.isInstalled
+        let needsLocalDownload = pendingCohere || pendingLocalCleanup
+
+        if needsLocalDownload {
+            let cohereFailed = pendingCohere && localModels.isFailed
+            let cleanupFailed = pendingLocalCleanup && localCleanup.isFailed
+            let failureMessage: String? = {
+                if case .failed(let msg) = localModels.state, pendingCohere { return msg }
+                if case .failed(let msg) = localCleanup.state, pendingLocalCleanup { return msg }
+                return nil
+            }()
+            let hasPartial = (pendingCohere && localModels.hasPartialDownload)
+                || (pendingLocalCleanup && localCleanup.hasPartialDownload)
+            let totalPending = setupCoordinator.pendingBytes(
+                needsCohere: pendingCohere,
+                needsLocalCleanup: pendingLocalCleanup
+            )
+            let savedPartial = (pendingCohere ? localModels.partialDownloadBytes : 0)
+                + (pendingLocalCleanup ? localCleanup.partialDownloadBytes : 0)
+            let remaining = max(Int64(0), totalPending - savedPartial)
+            let sizeLabel = ByteCountFormatter.string(
+                fromByteCount: (hasPartial && remaining > 0) ? remaining : totalPending,
+                countStyle: .file
+            )
+            let buttonTitle: String = {
+                if !pendingCohere && pendingLocalCleanup && localCleanup.hasInstalledFiles {
+                    return "Retry Verification"
+                }
+                if cohereFailed || cleanupFailed {
+                    return hasPartial && remaining > 0 ? "Retry Download · \(sizeLabel)" : "Retry Download"
+                }
+                if hasPartial {
+                    return remaining > 0 ? "Resume Download · \(sizeLabel)" : "Finish Installing"
+                }
+                return "Download · \(sizeLabel)"
+            }()
+
+            if let failureMessage {
+                Text(failureMessage)
                     .font(.footnote)
                     .foregroundStyle(AppTheme.danger)
                     .fixedSize(horizontal: false, vertical: true)
+            } else {
+                Text("Download required on-device models to finish setup.")
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            Button {
+                viewModel.persistInitialConfigIfUnset()
+                setupCoordinator.startDownloads(
+                    needsCohere: pendingCohere,
+                    needsLocalCleanup: pendingLocalCleanup
+                )
+            } label: {
+                PlainPrimaryButtonLabel(title: LocalizedStringKey(buttonTitle))
+            }
+            .buttonStyle(PlainActionButtonStyle())
+            .padding(.top, 4)
+
+            Button("Change Setup") {
+                isEditingChoice = true
+            }
+        } else {
+            Text(nonLocalCleanupPendingSubtitle)
+                .fixedSize(horizontal: false, vertical: true)
+
+            if viewModel.config.provider == .chatGPT {
+                chatGPTInlineDisclosure
+                Button {
+                    let option = OnboardingSetupOption(
+                        kind: usesClearSpeech ? .cohereChatGPT : .chatGPT,
+                        title: "ChatGPT",
+                        subtitle: "",
+                        metadata: "",
+                        badge: nil,
+                        primaryActionTitle: "Continue with ChatGPT",
+                        speechEngine: viewModel.config.transcriptionEngine,
+                        cleanupProvider: .chatGPT,
+                        requiresCohereDownload: false,
+                        requiresClearLocalDownload: false,
+                        requiresChatGPTSignIn: true
+                    )
+                    handlePrimaryChoiceCommit(option)
+                } label: {
+                    PlainPrimaryButtonLabel(
+                        title: LocalizedStringKey(chatGPTActivity ?? "Continue with ChatGPT")
+                    )
+                }
+                .buttonStyle(PlainActionButtonStyle())
+                .disabled(chatGPTActivity != nil)
+                .padding(.top, 4)
+
+                if let chatGPTErrorMessage {
+                    Text(chatGPTErrorMessage)
+                        .font(.footnote)
+                        .foregroundStyle(AppTheme.warning)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            } else {
+                Button("Review Settings") { onOpenSettings() }
+            }
+
+            Button("Change Setup") {
+                isEditingChoice = true
             }
         }
     }
 
-    @ViewBuilder
-    private func modelStatusTrailingLabel(_ status: ModelSetupCoordinator.ModelRowStatus) -> some View {
-        switch status {
-        case .installed:
-            Text("Downloaded")
-                .font(.footnote)
-                .foregroundStyle(AppTheme.textMuted)
-        case .downloading(let received, let total):
-            let got = ByteCountFormatter.string(fromByteCount: received, countStyle: .file)
-            let exp = ByteCountFormatter.string(fromByteCount: total, countStyle: .file)
-            Text("\(got) of \(exp)")
-                .font(.footnote)
-                .monospacedDigit()
-                .foregroundStyle(AppTheme.textMuted)
-        case .preparing:
-            HStack(spacing: 6) {
-                ProgressView()
-                    .controlSize(.mini)
-                Text("Preparing…")
-                    .font(.footnote)
-                    .foregroundStyle(AppTheme.textMuted)
-            }
-        case .warming:
-            HStack(spacing: 6) {
-                ProgressView()
-                    .controlSize(.mini)
-                Text("Verifying…")
-                    .font(.footnote)
-                    .foregroundStyle(AppTheme.textMuted)
-            }
-        case .queued:
-            Text("Queued")
-                .font(.footnote)
-                .foregroundStyle(AppTheme.textFaint)
-        case .notInstalled(let bytes):
-            Text(ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file))
-                .font(.footnote)
-                .monospacedDigit()
-                .foregroundStyle(AppTheme.textMuted)
-        case .failed:
-            Text("Failed")
-                .font(.footnote)
-                .foregroundStyle(AppTheme.danger)
-        }
-    }
-
-    private var microphoneStepSubtitle: String {
-        "Audio is transcribed on your iPhone."
-    }
-
-    private var cleanupStepSubtitle: String {
+    private var nonLocalCleanupPendingSubtitle: String {
         if viewModel.config.provider == .chatGPT {
-            return "Sign in to ChatGPT."
+            return "Sign in to ChatGPT to enable AI cleanup."
         }
         if viewModel.config.provider.requiresOpenAIAPIKey {
-            return "Add your OpenAI API key."
+            return "Add your OpenAI API key in Settings."
         }
         if viewModel.appleAvailability == .appleIntelligenceNotEnabled {
             return "Turn on Apple Intelligence in iOS Settings."
         }
         return "\(viewModel.config.provider.displayName) isn’t ready yet."
+    }
+
+    // MARK: - Bottom Scratchpad Section (Pure Option C)
+
+    private var bottomScratchpadSection: some View {
+        VStack(spacing: 12) {
+            if isFullyReadyWithoutWarmup {
+                HStack(spacing: 8) {
+                    Image(systemName: "checkmark.circle.fill")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(AppTheme.success)
+                        .accessibilityHidden(true)
+                    Text("You’re all set")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(AppTheme.textBase)
+                }
+                .frame(maxWidth: .infinity, alignment: .center)
+                .padding(.bottom, 2)
+                .accessibilityElement(children: .combine)
+            }
+
+            let buttonTitle: LocalizedStringKey = if isReadyForScratchpad && needsKeyboardOptimization {
+                "Finish Setup in Scratchpad"
+            } else {
+                viewModel.scratchpadActionTitle
+            }
+
+            Button(action: onOpenScratchpad) {
+                HStack(spacing: 8) {
+                    Image(systemName: "keyboard")
+                        .font(.subheadline.weight(.semibold))
+                    Text(buttonTitle)
+                        .font(.subheadline.weight(.semibold))
+                        .multilineTextAlignment(.center)
+                }
+                .foregroundStyle(isReadyForScratchpad ? AppTheme.textContrast : AppTheme.textFaint)
+                .padding(.horizontal, 16)
+                .padding(.vertical, 12)
+                .frame(maxWidth: .infinity, minHeight: 46)
+                .background(
+                    isReadyForScratchpad ? AppTheme.accent : AppTheme.layer01,
+                    in: RoundedRectangle(cornerRadius: AppTheme.controlRadius, style: .continuous)
+                )
+            }
+            .buttonStyle(PlainActionButtonStyle())
+            .disabled(!isReadyForScratchpad)
+            .opacity(isReadyForScratchpad ? 1.0 : 0.55)
+
+            Text(bottomScratchpadFootnote)
+                .font(.footnote)
+                .foregroundStyle(AppTheme.textMuted)
+                .multilineTextAlignment(.center)
+        }
+        .padding(.top, 16)
+    }
+
+    private var bottomScratchpadFootnote: String {
+        if isReadyForScratchpad {
+            if needsKeyboardOptimization {
+                return "Switch to Clear Dictation. One-time setup takes about \(optimizationSecondsEstimate) seconds."
+            }
+            return "Hold to dictate or tap for hands-free."
+        }
+        if isDownloadingChosenModels {
+            return "Scratchpad unlocks once models finish downloading."
+        }
+        return "Complete the steps above to try Clear Dictation."
+    }
+
+    // MARK: - Actions
+
+    private func syncDefaultSelectionIfNeeded() {
+        let validCurrent = setupPlan.options.contains { $0.id == selectedOptionID && $0.isAvailable }
+        if !validCurrent {
+            selectedOptionID = setupPlan.defaultOption?.id ?? setupPlan.defaultSelectionID
+        }
+    }
+
+    private func handlePrimaryChoiceCommit(_ option: OnboardingSetupOption) {
+        chatGPTErrorMessage = nil
+        if option.requiresChatGPTSignIn && !viewModel.isChatGPTConnected {
+            let choice: ChatGPTSignIn.Choice = savedChatGPTAccounts.first.map { .saved($0) } ?? .first
+            startInlineChatGPTSignIn(choice: choice, for: option)
+            return
+        }
+        commitChoiceImmediately(option)
+    }
+
+    private func commitChoiceImmediately(_ option: OnboardingSetupOption) {
+        isEditingChoice = false
+        viewModel.commitSetupOption(option)
+
+        if option.speechEngine == .appleSpeech {
+            let langCode = viewModel.currentLanguage.rawValue
+            Task {
+                await localModels.prepareAppleSpeech(languageCode: langCode)
+            }
+        }
+
+        if option.requiresAnyDownload {
+            setupCoordinator.startDownloads(
+                needsCohere: option.requiresCohereDownload,
+                needsLocalCleanup: option.requiresClearLocalDownload
+            )
+        }
+    }
+
+    private func commitSpeechOnlyFallback() {
+        let speechOnly = OnboardingSetupOption(
+            kind: .speechOnly,
+            title: "Speech Only",
+            subtitle: "",
+            metadata: "",
+            badge: nil,
+            primaryActionTitle: "Use Speech Only",
+            speechEngine: .appleSpeech,
+            cleanupProvider: .off,
+            requiresCohereDownload: false,
+            requiresClearLocalDownload: false,
+            requiresChatGPTSignIn: false
+        )
+        commitChoiceImmediately(speechOnly)
+    }
+
+    private func refreshSavedChatGPTAccounts() {
+        savedChatGPTAccounts = (try? ChatGPTSignIn.savedAccounts()) ?? []
+    }
+
+    private func startInlineChatGPTSignIn(choice: ChatGPTSignIn.Choice, for option: OnboardingSetupOption) {
+        chatGPTActivity = "Connecting to ChatGPT…"
+        chatGPTErrorMessage = nil
+        chatGPTSignInTask = Task {
+            defer {
+                chatGPTActivity = nil
+                chatGPTSignInTask = nil
+            }
+            do {
+                try await ChatGPTSignIn.connect(choice)
+                viewModel.refreshChatGPTStatus()
+                refreshSavedChatGPTAccounts()
+                if ChatGPTSignIn.consumeFirstPlanConfirmation() {
+                    showChatGPTPlanConfirmation = true
+                }
+                commitChoiceImmediately(option)
+            } catch is CancellationError {
+                return
+            } catch let error as ChatGPTSignInError {
+                chatGPTErrorMessage = error.message
+            } catch is SharedKeychainError {
+                chatGPTErrorMessage = "Couldn’t save your ChatGPT session in Keychain."
+            } catch {
+                chatGPTErrorMessage = "Couldn’t connect to ChatGPT. Check your connection and try again."
+            }
+        }
+    }
+
+    private func monitorCellularPath() async {
+        let stream = AsyncStream<Bool> { continuation in
+            let monitor = NWPathMonitor()
+            let queue = DispatchQueue(label: "wehbellc.ClearDictation.onboardingNetwork")
+            monitor.pathUpdateHandler = { path in
+                continuation.yield(path.isExpensive)
+            }
+            continuation.onTermination = { _ in
+                monitor.cancel()
+            }
+            monitor.start(queue: queue)
+        }
+        for await expensive in stream {
+            isOnCellular = expensive
+        }
     }
 
     private func openAppSettings() {

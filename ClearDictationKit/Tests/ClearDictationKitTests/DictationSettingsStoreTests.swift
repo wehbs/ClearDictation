@@ -1126,4 +1126,200 @@ struct DictationSettingsStoreTests {
         #expect(migrated.rememberedAutoLanguage == true)
         #expect(migrated.availableLanguages == [.english, .spanish])
     }
+
+    @Test("Setup choice confirmation distinguishes fresh installs from existing users and tracks download heartbeats")
+    func setupChoiceConfirmationAndDownloadHeartbeat() {
+        // 1. Truly fresh install starts unconfirmed, even after keyboard verifies Full Access in Step 2.
+        let freshSuite = "wehbellc.ClearDictation.tests.setupConfirm.fresh.\(UUID().uuidString)"
+        defer { cleanupSuite(freshSuite) }
+        let freshStore = DictationSettingsStore(
+            suiteName: freshSuite,
+            isCohereNanoInstalled: false,
+            isClearLocalInstalled: false
+        )
+        #expect(freshStore.hasConfirmedSetupChoice() == false)
+        freshStore.recordKeyboardFullAccessVerified()
+        #expect(freshStore.hasConfirmedSetupChoice() == false)
+
+        freshStore.setSetupChoiceConfirmed(true)
+        #expect(freshStore.hasConfirmedSetupChoice() == true)
+        freshStore.setSetupChoiceConfirmed(false)
+        #expect(freshStore.hasConfirmedSetupChoice() == false)
+
+        // 2. Existing install with saved config migrates to confirmed automatically.
+        let configSuite = "wehbellc.ClearDictation.tests.setupConfirm.config.\(UUID().uuidString)"
+        defer { cleanupSuite(configSuite) }
+        let configStore = DictationSettingsStore(
+            suiteName: configSuite,
+            isCohereNanoInstalled: false,
+            isClearLocalInstalled: false
+        )
+        configStore.saveConfig(DictationConfig.default)
+        #expect(configStore.hasConfirmedSetupChoice() == true)
+
+        // 3. Existing install with dictation history or installed local model migrates to confirmed automatically.
+        let historySuite = "wehbellc.ClearDictation.tests.setupConfirm.history.\(UUID().uuidString)"
+        defer { cleanupSuite(historySuite) }
+        let historyStore = DictationSettingsStore(
+            suiteName: historySuite,
+            isCohereNanoInstalled: false,
+            isClearLocalInstalled: false
+        )
+        historyStore.appendHistory(
+            DictationHistoryItem(
+                rawTranscript: "hello",
+                cleanedText: "Hello.",
+                provider: .applePrivateCloud,
+                model: "Apple Private Cloud",
+                transcriptionMs: 50,
+                cleanupMs: 80
+            )
+        )
+        #expect(historyStore.hasConfirmedSetupChoice() == true)
+
+        let modelSuite = "wehbellc.ClearDictation.tests.setupConfirm.model.\(UUID().uuidString)"
+        defer { cleanupSuite(modelSuite) }
+        let modelStore = DictationSettingsStore(
+            suiteName: modelSuite,
+            isCohereNanoInstalled: true,
+            isClearLocalInstalled: false
+        )
+        #expect(modelStore.hasConfirmedSetupChoice() == true)
+
+        // 4. Active download heartbeat respects TTL and clears cleanly.
+        let t0 = Date(timeIntervalSinceReferenceDate: 500_000)
+        #expect(freshStore.isModelDownloadActive(now: t0) == false)
+        freshStore.recordActiveModelDownloadHeartbeat(at: t0)
+        #expect(freshStore.isModelDownloadActive(now: t0.addingTimeInterval(10), ttl: 20) == true)
+        #expect(freshStore.isModelDownloadActive(now: t0.addingTimeInterval(25), ttl: 20) == false)
+        freshStore.clearActiveModelDownloadHeartbeat()
+        #expect(freshStore.isModelDownloadActive(now: t0.addingTimeInterval(1), ttl: 20) == false)
+    }
+
+    @Test("OnboardingSetupPlan resolves all 6 device, language, disk, and Apple Intelligence scenarios cleanly")
+    func onboardingSetupPlanMatrix() {
+        #expect(TranscriptionEngine.cohereNano.shortName == "Clear Speech")
+        #expect(CleanupProvider.localCleanup.displayName == "Clear Cleanup")
+
+        let en8GB = DeviceHardwareProfile(
+            physicalMemory: 8_000_000_000,
+            supportsApple9NeuralEngine: true,
+            isAppleIntelligenceHardwareEligible: true,
+            freeDiskSpaceBytes: 20_000_000_000,
+            preferredLanguages: ["en-US"]
+        )
+
+        // 1. 8 GB+ English, sufficient disk, Apple Intelligence ready -> On-Device [Recommended] vs Apple Private Cloud.
+        let case1 = OnboardingSetupPlan.resolve(
+            hardware: en8GB,
+            language: .english,
+            pccAvailability: .available(approachingLimit: false),
+            isCohereInstalled: false,
+            isClearLocalInstalled: false,
+            isChatGPTConnected: false,
+            isClearLocalDownloadConfigured: true
+        )
+        #expect(case1.options.map(\.kind) == [.onDevice, .applePrivateCloud])
+        #expect(case1.defaultSelectionID == OnboardingSetupOption.Kind.onDevice.rawValue)
+        #expect(case1.options[0].badge == "Recommended")
+        #expect(case1.options[0].metadata.contains("Clear Speech + Clear Cleanup"))
+        #expect(case1.options[0].requiresCohereDownload == true)
+        #expect(case1.options[0].requiresClearLocalDownload == true)
+        #expect(case1.options[1].requiresAnyDownload == false)
+        #expect(case1.showsQuietSpeechOnlyLink == false)
+
+        // 2. 8 GB+ English, sufficient disk, Apple Intelligence off -> On-Device [Recommended] vs ChatGPT + quiet Speech Only link.
+        let case2 = OnboardingSetupPlan.resolve(
+            hardware: en8GB,
+            language: .english,
+            pccAvailability: .systemNotReady,
+            isCohereInstalled: false,
+            isClearLocalInstalled: false,
+            isChatGPTConnected: false,
+            isClearLocalDownloadConfigured: true
+        )
+        #expect(case2.options.map(\.kind) == [.onDevice, .chatGPT])
+        #expect(case2.defaultSelectionID == OnboardingSetupOption.Kind.onDevice.rawValue)
+        #expect(case2.options[1].requiresChatGPTSignIn == true)
+        #expect(case2.showsQuietSpeechOnlyLink == true)
+
+        // 3. 8 GB+ Spanish, Apple Intelligence ready -> Clear Speech + Apple Cloud [Recommended] vs Apple Built-In.
+        let case3 = OnboardingSetupPlan.resolve(
+            hardware: en8GB,
+            language: .spanish,
+            pccAvailability: .available(approachingLimit: false),
+            isCohereInstalled: false,
+            isClearLocalInstalled: false,
+            isChatGPTConnected: false,
+            isClearLocalDownloadConfigured: true
+        )
+        #expect(case3.options.map(\.kind) == [.cohereAppleCloud, .applePrivateCloud])
+        #expect(case3.defaultSelectionID == OnboardingSetupOption.Kind.cohereAppleCloud.rawValue)
+        #expect(case3.options[0].title == "Clear Speech + Apple Cloud")
+        #expect(case3.options[0].requiresCohereDownload == true)
+        #expect(case3.options[0].requiresClearLocalDownload == false)
+
+        // 4. 8 GB+ Spanish, Apple Intelligence off -> Clear Speech + ChatGPT [Recommended] vs Speech Only.
+        let case4 = OnboardingSetupPlan.resolve(
+            hardware: en8GB,
+            language: .spanish,
+            pccAvailability: .systemNotReady,
+            isCohereInstalled: false,
+            isClearLocalInstalled: false,
+            isChatGPTConnected: false,
+            isClearLocalDownloadConfigured: true
+        )
+        #expect(case4.options.map(\.kind) == [.cohereChatGPT, .speechOnly])
+        #expect(case4.defaultSelectionID == OnboardingSetupOption.Kind.cohereChatGPT.rawValue)
+        #expect(case4.options[0].requiresChatGPTSignIn == true)
+        #expect(case4.options[0].requiresCohereDownload == true)
+        #expect(case4.options[1].cleanupProvider == .off)
+
+        // 5. 8 GB+ English, Low Disk (< 3.45 GB) -> Apple Private Cloud [Recommended] + disabled On-Device with storage reason.
+        let lowDisk8GB = DeviceHardwareProfile(
+            physicalMemory: 8_000_000_000,
+            supportsApple9NeuralEngine: true,
+            isAppleIntelligenceHardwareEligible: true,
+            freeDiskSpaceBytes: 2_000_000_000,
+            preferredLanguages: ["en-US"]
+        )
+        let case5 = OnboardingSetupPlan.resolve(
+            hardware: lowDisk8GB,
+            language: .english,
+            pccAvailability: .available(approachingLimit: false),
+            isCohereInstalled: false,
+            isClearLocalInstalled: false,
+            isChatGPTConnected: false,
+            isClearLocalDownloadConfigured: true
+        )
+        #expect(case5.options.map(\.kind) == [.applePrivateCloud, .onDevice])
+        #expect(case5.defaultSelectionID == OnboardingSetupOption.Kind.applePrivateCloud.rawValue)
+        #expect(case5.options[0].badge == "Recommended")
+        #expect(case5.options[1].isAvailable == false)
+        #expect(case5.options[1].unavailableReason?.contains("free storage") == true)
+
+        // 6. Older iPhone (< 8 GB) -> Sign in with ChatGPT [Recommended] vs Speech Only.
+        let lowRAM = DeviceHardwareProfile(
+            physicalMemory: 6_000_000_000,
+            supportsApple9NeuralEngine: false,
+            isAppleIntelligenceHardwareEligible: false,
+            freeDiskSpaceBytes: 20_000_000_000,
+            preferredLanguages: ["en-US"]
+        )
+        let case6 = OnboardingSetupPlan.resolve(
+            hardware: lowRAM,
+            language: .english,
+            pccAvailability: .deviceNotEligible,
+            isCohereInstalled: false,
+            isClearLocalInstalled: false,
+            isChatGPTConnected: false,
+            isClearLocalDownloadConfigured: true
+        )
+        #expect(case6.options.map(\.kind) == [.chatGPT, .speechOnly])
+        #expect(case6.defaultSelectionID == OnboardingSetupOption.Kind.chatGPT.rawValue)
+        #expect(case6.options[0].badge == "Recommended")
+        #expect(case6.options[0].requiresChatGPTSignIn == true)
+        #expect(case6.options[1].cleanupProvider == .off)
+        #expect(case6.footerNote?.contains("iPhone 15 Pro") == true)
+    }
 }

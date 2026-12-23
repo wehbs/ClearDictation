@@ -587,7 +587,7 @@ private struct DictionaryEditorSheet: View {
                                     let showOneTime = pronunciationWarmup.isColdCompiling || elapsed >= 2
                                     Text(
                                         showOneTime
-                                            ? (elapsed >= 1 ? "Preparing Cohere Nano… \(elapsed)s" : "Preparing Cohere Nano…")
+                                            ? (elapsed >= 1 ? "Preparing Clear Speech… \(elapsed)s" : "Preparing Clear Speech…")
                                             : micPrimaryLabel
                                     )
                                         .font(.subheadline.weight(.semibold))
@@ -609,7 +609,7 @@ private struct DictionaryEditorSheet: View {
                                     .foregroundStyle(AppTheme.textBase)
                                 TimelineView(.periodic(from: warmupStart, by: 1.0)) { context in
                                     let elapsed = max(0, Int(context.date.timeIntervalSince(warmupStart)))
-                                    Text(elapsed >= 1 ? "Preparing Cohere Nano… \(elapsed)s" : "Preparing Cohere Nano…")
+                                    Text(elapsed >= 1 ? "Preparing Clear Speech… \(elapsed)s" : "Preparing Clear Speech…")
                                         .font(.caption)
                                         .monospacedDigit()
                                         .foregroundStyle(AppTheme.textMuted)

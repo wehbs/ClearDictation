@@ -381,7 +381,7 @@ struct SettingsPage: View {
                 .presentationDragIndicator(.visible)
         }
         .alert(
-            "Remove Cohere Transcribe 2.0 Nano?",
+            "Remove Clear Speech?",
             isPresented: $showRemoveModelConfirmation
         ) {
             Button("Remove Model", role: .destructive) {
@@ -389,10 +389,10 @@ struct SettingsPage: View {
             }
             Button("Cancel", role: .cancel) {}
         } message: {
-            Text("Frees ~390 MB of storage. Switch Model to Apple Speech or download Cohere Nano again to dictate.")
+            Text("Frees ~390 MB of storage. Switch Model to Apple Speech or download Clear Speech again to dictate.")
         }
         .alert(
-            "Remove Previous Cohere Nano Model?",
+            "Remove Previous Clear Speech Model?",
             isPresented: $showRemoveLegacyModelConfirmation
         ) {
             Button("Remove Previous Model", role: .destructive) {
@@ -403,7 +403,7 @@ struct SettingsPage: View {
             Text("Frees ~440 MB of storage from the previous version. Download the update or switch Model to Apple Speech to dictate.")
         }
         .alert(
-            "Remove Clear Local?",
+            "Remove Clear Cleanup?",
             isPresented: $showRemoveLocalCleanupConfirmation
         ) {
             Button("Remove Model", role: .destructive) {
@@ -411,7 +411,7 @@ struct SettingsPage: View {
             }
             Button("Cancel", role: .cancel) {}
         } message: {
-            Text("Frees ~1.4 GB of storage. Dictations will use raw speech-to-text until you re-download Clear Local or switch providers.")
+            Text("Frees ~1.4 GB of storage. Download Clear Cleanup again or choose another cleanup provider to dictate.")
         }
         .alert(
             "Remove OpenAI API Key?",
@@ -545,7 +545,7 @@ struct SettingsPage: View {
     private var cohereNanoRow: some View {
         VStack(alignment: .leading, spacing: 10) {
             let info = VStack(alignment: .leading, spacing: 3) {
-                Text("Cohere Nano")
+                Text("Clear Speech")
                     .font(.subheadline.weight(.medium))
                     .foregroundStyle(AppTheme.textBase)
                 if let subtitle = cohereNanoStatusSubtitle {
@@ -865,7 +865,7 @@ struct SettingsPage: View {
     private var localCleanupRow: some View {
         VStack(alignment: .leading, spacing: 10) {
             let info = VStack(alignment: .leading, spacing: 3) {
-                Text("Clear Local")
+                Text("Clear Cleanup")
                     .font(.subheadline.weight(.medium))
                     .foregroundStyle(AppTheme.textBase)
                 if let subtitle = localCleanupStatusSubtitle {
@@ -1467,8 +1467,8 @@ struct HistoryPage: View {
             return timestamp
         }
         let mode: String
-        if item.model == "Clear Local (Fallback)" {
-            mode = "Clear Local"
+        if item.model == "Clear Cleanup (Fallback)" || item.model == "Clear Local (Fallback)" {
+            mode = "Clear Cleanup"
         } else if item.model == "Apple On-Device (Fallback)" {
             mode = "On-Device"
         } else {
@@ -1842,8 +1842,8 @@ private struct HistoryDetailView: View {
 
     private func fallbackSummarySection(reason: CleanupFallbackReason) -> some View {
         let heading: String
-        if item.model == "Clear Local (Fallback)" {
-            heading = "Clear Local · \(reason.displayName)"
+        if item.model == "Clear Cleanup (Fallback)" || item.model == "Clear Local (Fallback)" {
+            heading = "Clear Cleanup · \(reason.displayName)"
         } else if item.model == "Apple On-Device (Fallback)" {
             heading = "Apple On-Device · \(reason.displayName)"
         } else {
@@ -1933,7 +1933,7 @@ struct ThirdPartyLicensesPage: View {
 
     var body: some View {
         PlainPageScaffold(title: "Third-Party Licenses") {
-            PlainSectionHeader(title: "Clear Local (Liquid AI LFM3-1.7B)")
+            PlainSectionHeader(title: "Clear Cleanup (Liquid AI LFM3-1.7B)")
 
             PlainCard {
                 VStack(alignment: .leading, spacing: 10) {
@@ -1950,7 +1950,7 @@ struct ThirdPartyLicensesPage: View {
                 .padding(16)
             }
 
-            PlainSectionHeader(title: "Cohere Transcribe 2.0 Nano")
+            PlainSectionHeader(title: "Clear Speech (Cohere Transcribe 2.0 Nano)")
 
             PlainCard {
                 VStack(alignment: .leading, spacing: 10) {
@@ -2102,10 +2102,10 @@ struct CleanupFallbackPage: View {
                 : "No on-device cleanup is available. Your transcript will still be inserted."
         }
         if isClearLocalUsable && appleReady {
-            return "Clear Local for English, then Apple On-Device."
+            return "Clear Cleanup for English, then Apple On-Device."
         }
         if isClearLocalUsable {
-            return "Uses Clear Local for English."
+            return "Uses Clear Cleanup for English."
         }
         if appleReady {
             return "Uses Apple On-Device."
@@ -2158,7 +2158,7 @@ struct CleanupFallbackPage: View {
 
                         if localCleanup.isInstalled && localCleanup.wasKeyboardLoadInterrupted {
                             HStack(spacing: 10) {
-                                Text("Clear Local is paused.")
+                                Text("Clear Cleanup is paused.")
                                     .font(.footnote)
                                     .foregroundStyle(AppTheme.warning)
                                 Spacer(minLength: 6)
@@ -2251,10 +2251,10 @@ struct CleanupFallbackPage: View {
                 } label: {
                     Text(
                         localCleanup.hasInstalledFiles
-                            ? "Retry Clear Local Verification"
+                            ? "Retry Clear Cleanup Verification"
                             : (localCleanup.hasPartialDownload
-                                ? "Resume Clear Local"
-                                : "Download Clear Local · \(localCleanup.downloadSizeFormatted)")
+                                ? "Resume Clear Cleanup"
+                                : "Download Clear Cleanup · \(localCleanup.downloadSizeFormatted)")
                     )
                         .font(.footnote.weight(.medium))
                         .foregroundStyle(AppTheme.textBase)
