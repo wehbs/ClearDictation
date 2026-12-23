@@ -135,7 +135,7 @@ public enum LocalCleanupInstaller {
     private static let milBlobDTypeInt8: UInt32 = 4
     private static let milBlobDTypeInt4: UInt32 = 8
     private static let blobMetadataHeaderBytes: UInt64 = 24
-    private static let dedupStreamBufferBytes = 256 * 1024
+    private static let dedupStreamBufferBytes = 1024 * 1024
 
     /// Uncompressed archive ceiling (`2.2 GB` across up to 64 entries — safely inside non-ZIP64 4 GB limit).
     public static let archiveLimits = CohereNanoArchive.Limits(entries: 64, bytes: 2_200 << 20)
@@ -161,6 +161,7 @@ public enum LocalCleanupInstaller {
         fetch: (URL) async throws -> Void,
         compile: (URL) async throws -> URL = { try await MLModel.compileModel(at: $0) },
         preparing: () -> Void = {},
+        precomputedSHA256: () -> String? = { nil },
         freeDiskSpace: (URL) -> Int64? = { CohereNanoModelStore.freeDiskSpaceBytes(at: $0) }
     ) async throws -> URL {
         guard release.isDownloadConfigured else {
@@ -209,7 +210,7 @@ public enum LocalCleanupInstaller {
         try Task.checkCancellation()
         preparing()
         do {
-            try verify(partial, release: release)
+            try verify(partial, release: release, precomputedSHA256: precomputedSHA256())
         } catch {
             try? fm.removeItem(at: partial)
             throw error
@@ -649,12 +650,22 @@ public enum LocalCleanupInstaller {
         }
     }
 
-    public static func verify(_ archive: URL, release: LocalCleanupModelStore.Release) throws {
+    public static func verify(
+        _ archive: URL,
+        release: LocalCleanupModelStore.Release,
+        precomputedSHA256: String? = nil
+    ) throws {
         let got = CohereNanoModelStore.fileSize(of: archive) ?? 0
         guard got == release.bytes else {
             throw InstallError.sizeMismatch(got: got, expected: release.bytes)
         }
-        guard try CohereNanoModelStore.sha256(of: archive) == release.sha256 else {
+        let actualSHA256: String
+        if let precomputedSHA256 {
+            actualSHA256 = precomputedSHA256
+        } else {
+            actualSHA256 = try CohereNanoModelStore.sha256(of: archive)
+        }
+        guard actualSHA256 == release.sha256 else {
             throw InstallError.checksumMismatch
         }
     }
@@ -716,14 +727,16 @@ public enum LocalCleanupInstaller {
         release: LocalCleanupModelStore.Release = LocalCleanupModelStore.release,
         to partial: URL,
         session: URLSession? = nil,
-        progress: @escaping @Sendable (Int64, Int64) -> Void = { _, _ in }
+        progress: @escaping @Sendable (Int64, Int64) -> Void = { _, _ in },
+        onSHA256Computed: (@Sendable (String) -> Void)? = nil
     ) async throws {
         try await fetchArchive(
             release: release,
             to: partial,
             session: session,
             retryPolicy: .default,
-            progress: progress
+            progress: progress,
+            onSHA256Computed: onSHA256Computed
         )
     }
 
@@ -733,13 +746,14 @@ public enum LocalCleanupInstaller {
         session: URLSession? = nil,
         retryPolicy: ResumableArchiveDownloader.RetryPolicy,
         progress: @escaping @Sendable (Int64, Int64) -> Void = { _, _ in },
+        onSHA256Computed: (@Sendable (String) -> Void)? = nil,
         sleep: @escaping @Sendable (UInt64) async throws -> Void = { try await Task.sleep(nanoseconds: $0) }
     ) async throws {
         guard release.isDownloadConfigured else {
             throw InstallError.releaseNotConfigured
         }
         do {
-            try await ResumableArchiveDownloader.download(
+            if let digest = try await ResumableArchiveDownloader.download(
                 from: release.downloadURL,
                 to: partial,
                 expectedBytes: release.bytes,
@@ -747,7 +761,9 @@ public enum LocalCleanupInstaller {
                 retryPolicy: retryPolicy,
                 progress: progress,
                 sleep: sleep
-            )
+            ) {
+                onSHA256Computed?(digest)
+            }
         } catch let downloadError as ResumableArchiveDownloader.DownloadError {
             switch downloadError {
             case .badStatus(let status):

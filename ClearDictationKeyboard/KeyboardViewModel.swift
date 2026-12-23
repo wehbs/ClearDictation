@@ -878,7 +878,13 @@ final class KeyboardViewModel {
     @ObservationIgnored private var retryableAudioExpiryTask: Task<Void, Never>?
     @ObservationIgnored private var idleWarmupHintTask: Task<Void, Never>?
     @ObservationIgnored private var warmLocalCleanupPrewarmTask: Task<Void, Never>?
+    @ObservationIgnored private var backgroundPrefillWarmupTask: Task<Void, Never>?
     @ObservationIgnored private let warmLocalCleanupDismissed = OSAllocatedUnfairLock<Bool>(initialState: false)
+    private static let backgroundPrefillIdleDelay: Duration = .milliseconds(1500)
+    /// Longer idle grace period immediately after Twin Dials finishes so a user tapping Dictate
+    /// right away in Scratchpad completes their first dictation without competing with the
+    /// one-time background `prefill` compile.
+    private static let postSetupBackgroundPrefillDelay: Duration = .seconds(5)
     @ObservationIgnored private var speechLoadObserverID: UUID?
     @ObservationIgnored private var localCleanupWarmupObserverID: UUID?
     @ObservationIgnored private var warmupSequenceObserverID: UUID?
@@ -1081,6 +1087,9 @@ final class KeyboardViewModel {
             syncSharedWarmupInProgress()
             if didFinishSuccessfully && isKeyboardVisible && hasFullAccess {
                 prewarmCaptureAndLocalSTT(hasFullAccess: true, requireVisible: true)
+                scheduleBackgroundLocalCleanupPrefillWarmupIfNeeded(
+                    delay: Self.postSetupBackgroundPrefillDelay
+                )
             }
         }
     }
@@ -1112,6 +1121,9 @@ final class KeyboardViewModel {
                 UIAccessibility.post(notification: .announcement, argument: "Clear Cleanup ready")
                 if hasFullAccess {
                     prewarmCaptureAndLocalSTT(hasFullAccess: true, requireVisible: true)
+                    scheduleBackgroundLocalCleanupPrefillWarmupIfNeeded(
+                        delay: Self.postSetupBackgroundPrefillDelay
+                    )
                 }
             }
         }
@@ -1283,6 +1295,7 @@ final class KeyboardViewModel {
         webCapture.attach(to: hostView)
         prewarmCaptureAndLocalSTT(hasFullAccess: hasFullAccess, requireVisible: true)
         prewarmLocalCleanupIfNeeded()
+        scheduleBackgroundLocalCleanupPrefillWarmupIfNeeded()
         syncSharedWarmupInProgress()
         sweepOrphanedTempAudioOnce()
     }
@@ -1320,6 +1333,7 @@ final class KeyboardViewModel {
         webCapture.attach(to: hostView)
         prewarmCaptureAndLocalSTT(hasFullAccess: hasFullAccess, requireVisible: true)
         prewarmLocalCleanupIfNeeded()
+        scheduleBackgroundLocalCleanupPrefillWarmupIfNeeded()
         syncSharedWarmupInProgress()
     }
 
@@ -1486,6 +1500,67 @@ final class KeyboardViewModel {
         }
     }
 
+    /// Lazily compiles Clear Cleanup's deferred `prefill` function once the keyboard is idle after
+    /// `decode`-only cold setup completes, without blocking `Dictate` or holding `withSerializedLoad`.
+    private func scheduleBackgroundLocalCleanupPrefillWarmupIfNeeded(
+        delay: Duration = KeyboardViewModel.backgroundPrefillIdleDelay
+    ) {
+        guard setupIssue == nil,
+              usesDefaultLocalSTTRunner,
+              localCleanupCleaner == nil,
+              hasFullAccess,
+              isKeyboardVisible,
+              config.needsLocalCleanupModel,
+              !state.isActiveCapture,
+              !state.isProcessing,
+              !KeyboardWarmupSequenceCoordinator.shared.isActive,
+              !KeyboardLocalCleanupWarmupRunner.shared.isWarmingUp,
+              backgroundPrefillWarmupTask == nil,
+              LocalCleanupModelStore.isKeyboardEligible(),
+              LocalCleanupModelStore.isInstalled(),
+              LocalCleanupModelStore.isKeyboardRuntimeWarmed(),
+              !LocalCleanupModelStore.isKeyboardPrefillWarmed(),
+              !LocalCleanupModelStore.isANEPlanMarkedUnsupported(),
+              !LocalCleanupModelStore.makeLoadGuard().lastLoadWasInterrupted else {
+            return
+        }
+        let expectedEpoch = ownerToken
+        let dismissedBox = warmLocalCleanupDismissed
+        backgroundPrefillWarmupTask = Task { @MainActor [weak self] in
+            defer {
+                self?.backgroundPrefillWarmupTask = nil
+            }
+            try? await Task.sleep(for: delay)
+            guard let self, !Task.isCancelled else { return }
+            // Wait briefly if Clear Speech's routine ~150 ms warm reload is still finishing.
+            for _ in 0..<2 where KeyboardLocalSTTRunner.shared.isLoadingCohereNano {
+                try? await Task.sleep(for: .milliseconds(750))
+                guard !Task.isCancelled else { return }
+            }
+            guard self.setupIssue == nil,
+                  self.isKeyboardVisible,
+                  self.hasFullAccess,
+                  self.config.needsLocalCleanupModel,
+                  !self.state.isActiveCapture,
+                  !self.state.isProcessing,
+                  !KeyboardWarmupSequenceCoordinator.shared.isActive,
+                  !KeyboardLocalCleanupWarmupRunner.shared.isWarmingUp,
+                  !KeyboardLocalSTTRunner.shared.isLoadingCohereNano else {
+                return
+            }
+            // Launch detached at `.utility` without awaiting on `@MainActor` so the background
+            // compile never inherits `@MainActor` (`userInteractive`) priority on the extension pool.
+            Task.detached(priority: .utility) {
+                _ = await LocalCleanupRuntimeCache.shared.prewarmPrefillInBackgroundIfNeeded(
+                    shouldAbortBeforeLoad: {
+                        dismissedBox.withLock { $0 }
+                            || !OnDeviceModelCoordinator.shared.isCurrentOwnerEpoch(expectedEpoch)
+                    }
+                )
+            }
+        }
+    }
+
     func handleKeyboardAppearanceChanged(_ appearance: UIKeyboardAppearance) {
         if keyboardAppearance != appearance {
             keyboardAppearance = appearance
@@ -1575,6 +1650,8 @@ final class KeyboardViewModel {
         warmLocalCleanupDismissed.withLock { $0 = true }
         warmLocalCleanupPrewarmTask?.cancel()
         warmLocalCleanupPrewarmTask = nil
+        backgroundPrefillWarmupTask?.cancel()
+        backgroundPrefillWarmupTask = nil
         hasAutoStartedThisAppearance = false
         isPendingColdWarmup = false
         endTrackpadCursorMode()
@@ -1623,6 +1700,8 @@ final class KeyboardViewModel {
         warmLocalCleanupDismissed.withLock { $0 = true }
         warmLocalCleanupPrewarmTask?.cancel()
         warmLocalCleanupPrewarmTask = nil
+        backgroundPrefillWarmupTask?.cancel()
+        backgroundPrefillWarmupTask = nil
         isLoadingLocalCleanupModel = false
         isLocalCleanupLoadingColdCompile = false
         if !isLocalCleanupColdCompiling {
@@ -1645,6 +1724,8 @@ final class KeyboardViewModel {
         warmLocalCleanupDismissed.withLock { $0 = true }
         warmLocalCleanupPrewarmTask?.cancel()
         warmLocalCleanupPrewarmTask = nil
+        backgroundPrefillWarmupTask?.cancel()
+        backgroundPrefillWarmupTask = nil
         hasAutoStartedThisAppearance = false
         endTrackpadCursorMode()
         autoStartTask?.cancel()
@@ -2249,6 +2330,8 @@ final class KeyboardViewModel {
     private func startRecording(locked: Bool) {
         statusResetTask?.cancel()
         statusResetTask = nil
+        backgroundPrefillWarmupTask?.cancel()
+        backgroundPrefillWarmupTask = nil
         startTask?.cancel()
         clearRetryableAudio()
         recentAudioLevels = Self.emptyWaveform
@@ -2576,6 +2659,7 @@ final class KeyboardViewModel {
                     }
                     // Now that capture & pipeline are idle, warm Cohere Nano if deferred during auto-start.
                     KeyboardLocalSTTRunner.shared.warmUpIfNeeded(for: activeConfig.transcriptionEngine)
+                    self.scheduleBackgroundLocalCleanupPrefillWarmupIfNeeded()
                 } else {
                     // Keyboard dismissed mid-flight: preserve cleaned text for one-tap recovery next time.
                     let textToHold: String

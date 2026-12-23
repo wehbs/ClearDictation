@@ -834,4 +834,127 @@ struct ResumableArchiveDownloaderTests {
             try await task.value
         }
     }
+
+    @Test("Streams SHA-256 across single-pass, multi-segment, and 416-restart downloads, and falls back to disk hash on prior partials")
+    func streamingSHA256AcrossTransferModes() async throws {
+        let tmp = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: tmp) }
+
+        let payload = Data((0..<45_000).map { UInt8(($0 &* 41 &+ 11) & 0xFF) })
+        let expectedSHA = SHA256.hash(data: payload).map { String(format: "%02x", $0) }.joined()
+        let release = CohereNanoModelStore.Release(
+            tag: "test-stream-sha",
+            asset: "stream.zip",
+            bytes: Int64(payload.count),
+            sha256: expectedSHA
+        )
+
+        // 1. Multi-segment transfer starting at byte 0 computes the exact streaming SHA-256.
+        let multiID = UUID().uuidString
+        StubURLProtocol.register(id: multiID) { request, proto, client in
+            let url = request.url!
+            if request.value(forHTTPHeaderField: "Range") == nil {
+                let response = HTTPURLResponse(
+                    url: url,
+                    statusCode: 200,
+                    httpVersion: "HTTP/2",
+                    headerFields: [
+                        "Content-Type": "application/octet-stream",
+                        "Content-Length": "\(payload.count)",
+                    ]
+                )!
+                client.urlProtocol(proto, didReceive: response, cacheStoragePolicy: .notAllowed)
+                client.urlProtocol(proto, didLoad: payload.subdata(in: 0..<18_000))
+                client.urlProtocolDidFinishLoading(proto)
+            } else {
+                let response = HTTPURLResponse(
+                    url: url,
+                    statusCode: 206,
+                    httpVersion: "HTTP/2",
+                    headerFields: [
+                        "Content-Type": "application/octet-stream",
+                        "Content-Range": "bytes 18000-\(payload.count - 1)/\(payload.count)",
+                        "Content-Length": "\(payload.count - 18_000)",
+                    ]
+                )!
+                client.urlProtocol(proto, didReceive: response, cacheStoragePolicy: .notAllowed)
+                client.urlProtocol(proto, didLoad: payload.subdata(in: 18_000..<payload.count))
+                client.urlProtocolDidFinishLoading(proto)
+            }
+        }
+        defer { StubURLProtocol.unregister(id: multiID) }
+
+        let multiPartial = tmp.appendingPathComponent("multi.zip.partial")
+        let multiSession = StubURLProtocol.makeSession(testID: multiID)
+        defer { multiSession.finishTasksAndInvalidate() }
+        let computedMulti = OSAllocatedUnfairLock<String?>(initialState: nil)
+        try await CohereNanoInstaller.fetchArchive(
+            release: release,
+            to: multiPartial,
+            session: multiSession,
+            retryPolicy: Self.fastPolicy,
+            onSHA256Computed: { digest in computedMulti.withLock { $0 = digest } },
+            sleep: { _ in }
+        )
+        #expect(computedMulti.withLock { $0 } == expectedSHA)
+        try CohereNanoInstaller.verify(multiPartial, release: release, precomputedSHA256: computedMulti.withLock { $0 })
+        #expect(throws: CohereNanoInstaller.InstallError.checksumMismatch) {
+            try CohereNanoInstaller.verify(multiPartial, release: release, precomputedSHA256: String(repeating: "0", count: 64))
+        }
+
+        // 2. Resuming a pre-existing partial from disk omits streaming SHA-256 (forces disk verification).
+        let resumePartial = tmp.appendingPathComponent("resume.zip.partial")
+        try payload.subdata(in: 0..<18_000).write(to: resumePartial)
+        let computedResume = OSAllocatedUnfairLock<String?>(initialState: nil)
+        try await CohereNanoInstaller.fetchArchive(
+            release: release,
+            to: resumePartial,
+            session: multiSession,
+            retryPolicy: Self.fastPolicy,
+            onSHA256Computed: { digest in computedResume.withLock { $0 = digest } },
+            sleep: { _ in }
+        )
+        #expect(computedResume.withLock { $0 } == nil)
+        try CohereNanoInstaller.verify(resumePartial, release: release, precomputedSHA256: nil)
+
+        // 3. HTTP 416 restart resets to byte 0 and still produces the exact streaming SHA-256.
+        let restartPartial = tmp.appendingPathComponent("restart416.zip.partial")
+        try Data(repeating: 0xAA, count: 10_000).write(to: restartPartial)
+        let restartID = UUID().uuidString
+        StubURLProtocol.register(id: restartID) { request, proto, client in
+            let url = request.url!
+            if request.value(forHTTPHeaderField: "Range") != nil {
+                let response = HTTPURLResponse(url: url, statusCode: 416, httpVersion: "HTTP/2", headerFields: nil)!
+                client.urlProtocol(proto, didReceive: response, cacheStoragePolicy: .notAllowed)
+                client.urlProtocolDidFinishLoading(proto)
+            } else {
+                let response = HTTPURLResponse(
+                    url: url,
+                    statusCode: 200,
+                    httpVersion: "HTTP/2",
+                    headerFields: [
+                        "Content-Type": "application/octet-stream",
+                        "Content-Length": "\(payload.count)",
+                    ]
+                )!
+                client.urlProtocol(proto, didReceive: response, cacheStoragePolicy: .notAllowed)
+                client.urlProtocol(proto, didLoad: payload)
+                client.urlProtocolDidFinishLoading(proto)
+            }
+        }
+        defer { StubURLProtocol.unregister(id: restartID) }
+
+        let restartSession = StubURLProtocol.makeSession(testID: restartID)
+        defer { restartSession.finishTasksAndInvalidate() }
+        let computedRestart = OSAllocatedUnfairLock<String?>(initialState: nil)
+        try await CohereNanoInstaller.fetchArchive(
+            release: release,
+            to: restartPartial,
+            session: restartSession,
+            retryPolicy: Self.fastPolicy,
+            onSHA256Computed: { digest in computedRestart.withLock { $0 = digest } },
+            sleep: { _ in }
+        )
+        #expect(computedRestart.withLock { $0 } == expectedSHA)
+    }
 }

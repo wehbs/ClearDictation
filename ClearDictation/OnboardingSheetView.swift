@@ -91,7 +91,10 @@ struct OnboardingSheetView: View {
     }
 
     private var optimizationSecondsEstimate: Int {
-        (needsCohereOptimization && needsLocalCleanupOptimization) ? 25 : 15
+        ModelSetupCoordinator.keyboardOptimizationSeconds(
+            needsCohere: needsCohereOptimization,
+            needsLocalCleanup: needsLocalCleanupOptimization
+        )
     }
 
     private var isReadyForScratchpad: Bool {
@@ -573,7 +576,7 @@ struct OnboardingSheetView: View {
             )
             let buttonTitle: String = {
                 if !pendingCohere && pendingLocalCleanup && localCleanup.hasInstalledFiles {
-                    return "Retry Verification"
+                    return "Retry"
                 }
                 if cohereFailed || cleanupFailed {
                     return hasPartial && remaining > 0 ? "Retry Download · \(sizeLabel)" : "Retry Download"

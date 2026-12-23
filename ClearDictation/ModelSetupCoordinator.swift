@@ -10,6 +10,7 @@ protocol CohereDownloadControlling: AnyObject {
     var isKeyboardHardwareEligible: Bool { get }
     var partialDownloadBytes: Int64 { get }
     var isPausedForBackground: Bool { get }
+    var onReadyForNextDownload: (() -> Void)? { get set }
     var onDownloadCompleted: ((Bool) -> Void)? { get set }
     var onDownloadPausedForBackground: (() -> Void)? { get set }
     func startDownload()
@@ -36,10 +37,10 @@ protocol LocalCleanupDownloadControlling: AnyObject {
 extension CohereNanoDownloadManager: CohereDownloadControlling {}
 extension LocalCleanupDownloadManager: LocalCleanupDownloadControlling {}
 
-/// Coordinates sequential on-device downloads (`Clear Speech` first, then `Clear Cleanup`) across
-/// Onboarding, Home, and Settings so one tap starts both downloads without overlapping peak RAM
-/// or storage decompression, keeps a single combined progress stream + keyboard heartbeat, and
-/// silently resumes background-interrupted transfers on foreground return.
+/// Coordinates on-device downloads (`Clear Speech` first, overlapping `Clear Cleanup`'s network
+/// fetch once `Clear Speech` verifies when storage allows) across Onboarding, Home, and Settings
+/// so one tap installs both cleanly, keeps a single combined progress stream + keyboard heartbeat,
+/// and silently resumes background-interrupted transfers on foreground return.
 @MainActor
 @Observable
 final class ModelSetupCoordinator {
@@ -47,7 +48,6 @@ final class ModelSetupCoordinator {
         case installed
         case downloading(received: Int64, total: Int64)
         case preparing
-        case warming
         case queued
         case notInstalled(bytes: Int64)
         case failed(String)
@@ -58,7 +58,7 @@ final class ModelSetupCoordinator {
 
         var isActive: Bool {
             switch self {
-            case .downloading, .preparing, .warming, .queued:
+            case .downloading, .preparing, .queued:
                 true
             default:
                 false
@@ -80,6 +80,29 @@ final class ModelSetupCoordinator {
     }
 
     static let shared = ModelSetupCoordinator()
+
+    /// Realistic one-time keyboard Neural Engine setup duration in seconds matching physical iPhone
+    /// timings (`~12–15 s` Clear Speech parallel load, `~18–20 s` Clear Cleanup `decode`
+    /// with `prefill` compiling silently in the background, `~32–35 s` combined).
+    static func keyboardOptimizationSeconds(
+        needsCohere: Bool,
+        needsLocalCleanup: Bool
+    ) -> Int {
+        if needsCohere && needsLocalCleanup {
+            return 35
+        }
+        if needsLocalCleanup {
+            return 20
+        }
+        return 15
+    }
+
+    static func keyboardOptimizationDurationText(
+        needsCohere: Bool,
+        needsLocalCleanup: Bool
+    ) -> String {
+        "About \(keyboardOptimizationSeconds(needsCohere: needsCohere, needsLocalCleanup: needsLocalCleanup)) seconds"
+    }
 
     private(set) var isLocalCleanupQueuedAfterCohere = false
 
@@ -113,7 +136,22 @@ final class ModelSetupCoordinator {
         backgroundService?.isLocalCleanupQueuedAfterCohere = queued
     }
 
+    private func startQueuedLocalCleanupIfEligible() {
+        guard isLocalCleanupQueuedAfterCohere else { return }
+        setLocalCleanupQueued(false)
+        if !localCleanup.isInstalled
+            && !localCleanup.isBusy
+            && localCleanup.isKeyboardHardwareEligible
+            && localCleanup.isDownloadConfigured {
+            localCleanup.startDownload()
+        }
+        syncDownloadHeartbeat()
+    }
+
     private func wireCallbacks() {
+        cohere.onReadyForNextDownload = { [weak self] in
+            self?.startQueuedLocalCleanupIfEligible()
+        }
         cohere.onDownloadCompleted = { [weak self] succeeded in
             guard let self else { return }
             let wasQueued = self.isLocalCleanupQueuedAfterCohere
@@ -189,8 +227,6 @@ final class ModelSetupCoordinator {
             return .downloading(received: received, total: total)
         case .preparing:
             return .preparing
-        case .warmingNeuralEngine:
-            return .warming
         case .failed(let message):
             return .failed(message)
         case .notInstalled:
@@ -200,14 +236,12 @@ final class ModelSetupCoordinator {
 
     func localCleanupStatus() -> ModelRowStatus {
         switch localCleanup.state {
-        case .ready(_, let aneWarmed):
-            return aneWarmed ? .installed : .warming
+        case .ready:
+            return .installed
         case .downloading(let received, let total):
             return .downloading(received: received, total: total)
         case .preparing:
             return .preparing
-        case .warmingNeuralEngine:
-            return .warming
         case .failed(let message):
             return .failed(message)
         case .notInstalled:
@@ -228,7 +262,7 @@ final class ModelSetupCoordinator {
         let cohereReceived: Int64 = {
             guard includesCohere else { return 0 }
             switch cohere.state {
-            case .ready, .preparing, .warmingNeuralEngine:
+            case .ready, .preparing:
                 return cohereTotal
             case .downloading(let received, _):
                 return min(max(0, received), cohereTotal)
@@ -240,7 +274,7 @@ final class ModelSetupCoordinator {
         let localReceived: Int64 = {
             guard includesLocalCleanup else { return 0 }
             switch localCleanup.state {
-            case .ready, .preparing, .warmingNeuralEngine:
+            case .ready, .preparing:
                 return localTotal
             case .downloading(let received, _):
                 return min(max(0, received), localTotal)
@@ -266,8 +300,6 @@ final class ModelSetupCoordinator {
             switch cohere.state {
             case .preparing:
                 statusLabel = "Preparing…"
-            case .warmingNeuralEngine:
-                statusLabel = "Verifying…"
             default:
                 statusLabel = nil
             }
@@ -277,10 +309,6 @@ final class ModelSetupCoordinator {
             switch localCleanup.state {
             case .preparing:
                 statusLabel = "Preparing…"
-            case .warmingNeuralEngine:
-                statusLabel = "Verifying…"
-            case .ready(_, let aneWarmed) where !aneWarmed:
-                statusLabel = "Verifying…"
             default:
                 statusLabel = nil
             }

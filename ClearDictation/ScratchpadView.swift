@@ -22,7 +22,10 @@ struct ScratchpadView: View {
     }
 
     private var optimizationSecondsEstimate: Int {
-        (needsCohereOptimization && needsLocalCleanupOptimization) ? 25 : 15
+        ModelSetupCoordinator.keyboardOptimizationSeconds(
+            needsCohere: needsCohereOptimization,
+            needsLocalCleanup: needsLocalCleanupOptimization
+        )
     }
 
     private var showsFirstDictationDemoPrompt: Bool {

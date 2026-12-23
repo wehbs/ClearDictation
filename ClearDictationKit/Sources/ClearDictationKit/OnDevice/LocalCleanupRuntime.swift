@@ -1,6 +1,7 @@
 import Accelerate
 import CoreML
 import Foundation
+import os
 
 public enum LocalCleanupRuntimeError: Error, LocalizedError, Equatable {
     case modelNotInstalled
@@ -343,13 +344,32 @@ public final class LocalCleanupRuntime: @unchecked Sendable {
         }
     }
 
+    private struct PrefillState: @unchecked Sendable {
+        var model: MLModel?
+        var chunkLen: Int
+
+        var supportsChunkedPrefill: Bool {
+            model != nil && chunkLen > 1
+        }
+    }
+
+    private final class UncheckedModelBox: @unchecked Sendable {
+        let model: MLModel
+
+        init(_ model: MLModel) {
+            self.model = model
+        }
+    }
+
     private let decodeModel: MLModel
-    private let prefillModel: MLModel?
+    private let prefillState: OSAllocatedUnfairLock<PrefillState>
     public let architecture: ArchitectureConfig
     public var modelType: String { architecture.modelType }
     public let embedDType: LocalCleanupModelStore.EmbedDType
     public let hasSlidingAttention: Bool
-    public let prefillChunkLen: Int
+    public var prefillChunkLen: Int {
+        prefillState.withLock { $0.chunkLen }
+    }
     public let promptContract: LocalCleanupPromptContract
     private let embedTokensData: Data
     private let embedScalesData: Data
@@ -361,7 +381,63 @@ public final class LocalCleanupRuntime: @unchecked Sendable {
     private let eosTokenIDs: Set<Int>
 
     public var supportsChunkedPrefill: Bool {
-        prefillModel != nil && prefillChunkLen > 1
+        prefillState.withLock { $0.supportsChunkedPrefill }
+    }
+
+    internal static func loadPrefillModel(at modelURL: URL) -> MLModel? {
+        let prefillConfig = MLModelConfiguration()
+        // Never `.all`: GPU weight copies spike dirty memory inside the keyboard extension.
+        prefillConfig.computeUnits = .cpuAndNeuralEngine
+        prefillConfig.functionName = "prefill"
+        return autoreleasepool {
+            try? MLModel(contentsOf: modelURL, configuration: prefillConfig)
+        }
+    }
+
+    internal static func validatePrefillModel(
+        _ candidate: MLModel,
+        declaredPrefillChunk: Int,
+        architecture: ArchitectureConfig,
+        hasSlidingAttention: Bool
+    ) -> Bool {
+        guard declaredPrefillChunk > 1,
+              matchesShape(candidate, input: "hidden_states", expected: [1, declaredPrefillChunk, architecture.hiddenSize]),
+              matchesShape(candidate, input: "k_cache", expected: [architecture.numAttnLayers, architecture.numKVHeads, architecture.maxSeqLen, architecture.headDim]),
+              matchesShape(candidate, input: "conv_states", expected: [architecture.numConvLayers, architecture.hiddenSize, architecture.convStateWidth]),
+              matchesShape(candidate, input: "attn_bias_full", expected: [1, 1, declaredPrefillChunk, architecture.maxSeqLen + declaredPrefillChunk]),
+              matchesShape(candidate, input: "rope_cos_full", expected: [1, 1, declaredPrefillChunk, architecture.headDim]) else {
+            return false
+        }
+        if hasSlidingAttention {
+            return matchesShape(
+                candidate,
+                input: "attn_bias_sliding",
+                expected: [1, 1, declaredPrefillChunk, architecture.maxSeqLen + declaredPrefillChunk]
+            )
+        }
+        return candidate.modelDescription.inputDescriptionsByName["attn_bias_sliding"] == nil
+    }
+
+    @discardableResult
+    internal func attachPrefillModel(_ candidate: MLModel) -> Bool {
+        let declaredPrefillChunk = architecture.prefillChunkLen
+        guard Self.validatePrefillModel(
+            candidate,
+            declaredPrefillChunk: declaredPrefillChunk,
+            architecture: architecture,
+            hasSlidingAttention: hasSlidingAttention
+        ) else {
+            return false
+        }
+        let box = UncheckedModelBox(candidate)
+        return prefillState.withLock { state in
+            if state.model != nil {
+                return true
+            }
+            state.model = box.model
+            state.chunkLen = declaredPrefillChunk
+            return true
+        }
     }
 
     /// Convenience initializer for loading directly from a local export or installed model directory
@@ -369,7 +445,9 @@ public final class LocalCleanupRuntime: @unchecked Sendable {
     public convenience init(
         localDirectory: URL,
         requiresMarker: Bool = false,
-        requireBinaryCache: Bool = LocalCleanupRuntime.isAppExtension
+        requireBinaryCache: Bool = LocalCleanupRuntime.isAppExtension,
+        loadPrefill: Bool = true,
+        parallelMultiFunctionLoad: Bool = false
     ) throws {
         guard let installed = LocalCleanupModelStore.installed(
             in: localDirectory,
@@ -377,12 +455,19 @@ public final class LocalCleanupRuntime: @unchecked Sendable {
         ) else {
             throw LocalCleanupRuntimeError.modelNotInstalled
         }
-        try self.init(installed: installed, requireBinaryCache: requireBinaryCache)
+        try self.init(
+            installed: installed,
+            requireBinaryCache: requireBinaryCache,
+            loadPrefill: loadPrefill,
+            parallelMultiFunctionLoad: parallelMultiFunctionLoad
+        )
     }
 
     public init(
         installed: LocalCleanupModelStore.Installed,
-        requireBinaryCache: Bool = LocalCleanupRuntime.isAppExtension
+        requireBinaryCache: Bool = LocalCleanupRuntime.isAppExtension,
+        loadPrefill: Bool = true,
+        parallelMultiFunctionLoad: Bool = false
     ) throws {
         try Task.checkCancellation()
         let parsedArchitecture: ArchitectureConfig
@@ -433,12 +518,38 @@ public final class LocalCleanupRuntime: @unchecked Sendable {
         eosTokenIDs = [Int(tokenizer.imEndTokenID), Int(tokenizer.endOfTextTokenID)]
 
         let declaredPrefillChunk = parsedArchitecture.prefillChunkLen
+        let shouldAttemptPrefill = loadPrefill && declaredPrefillChunk > 1
 
         try Task.checkCancellation()
-        let decodeConfig = MLModelConfiguration()
-        // Never `.all`: GPU weight copies spike dirty memory inside the keyboard extension.
-        decodeConfig.computeUnits = .cpuAndNeuralEngine
+        let prefillCandidateBox = OSAllocatedUnfairLock<UncheckedModelBox?>(initialState: nil)
+        let parallelGroup: DispatchGroup?
+        if shouldAttemptPrefill && parallelMultiFunctionLoad {
+            // Warm multi-function reload: load `decode` and `prefill` concurrently on separate
+            // `.cpuAndNeuralEngine` configurations (~1.8x faster than sequential on iPhone Duo).
+            let group = DispatchGroup()
+            let modelURL = installed.model
+            group.enter()
+            DispatchQueue.global(qos: .userInitiated).async {
+                if let candidate = Self.loadPrefillModel(at: modelURL) {
+                    let box = UncheckedModelBox(candidate)
+                    prefillCandidateBox.withLock { $0 = box }
+                }
+                group.leave()
+            }
+            parallelGroup = group
+        } else {
+            parallelGroup = nil
+        }
+        // Always drain any concurrent prefill load before throwing or returning so no detached
+        // Core ML load retains memory past `init`.
+        defer {
+            parallelGroup?.wait()
+        }
+
         let loadedDecode: MLModel = try autoreleasepool {
+            let decodeConfig = MLModelConfiguration()
+            // Never `.all`: GPU weight copies spike dirty memory inside the keyboard extension.
+            decodeConfig.computeUnits = .cpuAndNeuralEngine
             if declaredPrefillChunk > 1 {
                 decodeConfig.functionName = "decode"
                 if let multiFuncDecode = try? MLModel(contentsOf: installed.model, configuration: decodeConfig) {
@@ -474,35 +585,35 @@ public final class LocalCleanupRuntime: @unchecked Sendable {
 
         var loadedPrefill: MLModel?
         var resolvedPrefillChunk = 0
-        if declaredPrefillChunk > 1 {
-            try Task.checkCancellation()
-            let prefillConfig = MLModelConfiguration()
-            prefillConfig.computeUnits = .cpuAndNeuralEngine
-            prefillConfig.functionName = "prefill"
-            let candidate: MLModel? = autoreleasepool {
-                try? MLModel(contentsOf: installed.model, configuration: prefillConfig)
+        if shouldAttemptPrefill {
+            let candidate: MLModel?
+            if let parallelGroup {
+                parallelGroup.wait()
+                try Task.checkCancellation()
+                let resolvedBox: UncheckedModelBox? = prefillCandidateBox.withLock { box in
+                    let resolved = box
+                    box = nil
+                    return resolved
+                }
+                candidate = resolvedBox?.model
+            } else {
+                try Task.checkCancellation()
+                candidate = Self.loadPrefillModel(at: installed.model)
             }
             if let candidate,
-               Self.matchesShape(candidate, input: "hidden_states", expected: [1, declaredPrefillChunk, parsedArchitecture.hiddenSize]),
-               Self.matchesShape(candidate, input: "k_cache", expected: [parsedArchitecture.numAttnLayers, parsedArchitecture.numKVHeads, parsedArchitecture.maxSeqLen, parsedArchitecture.headDim]),
-               Self.matchesShape(candidate, input: "conv_states", expected: [parsedArchitecture.numConvLayers, parsedArchitecture.hiddenSize, parsedArchitecture.convStateWidth]),
-               Self.matchesShape(candidate, input: "attn_bias_full", expected: [1, 1, declaredPrefillChunk, parsedArchitecture.maxSeqLen + declaredPrefillChunk]),
-               Self.matchesShape(candidate, input: "rope_cos_full", expected: [1, 1, declaredPrefillChunk, parsedArchitecture.headDim]) {
-                let slidingShapeOK = slidingPresent
-                    ? Self.matchesShape(
-                        candidate,
-                        input: "attn_bias_sliding",
-                        expected: [1, 1, declaredPrefillChunk, parsedArchitecture.maxSeqLen + declaredPrefillChunk]
-                    )
-                    : (candidate.modelDescription.inputDescriptionsByName["attn_bias_sliding"] == nil)
-                if slidingShapeOK {
-                    loadedPrefill = candidate
-                    resolvedPrefillChunk = declaredPrefillChunk
-                }
+               Self.validatePrefillModel(
+                   candidate,
+                   declaredPrefillChunk: declaredPrefillChunk,
+                   architecture: parsedArchitecture,
+                   hasSlidingAttention: slidingPresent
+               ) {
+                loadedPrefill = candidate
+                resolvedPrefillChunk = declaredPrefillChunk
             }
         }
-        prefillModel = loadedPrefill
-        prefillChunkLen = resolvedPrefillChunk
+        prefillState = OSAllocatedUnfairLock(
+            initialState: PrefillState(model: loadedPrefill, chunkLen: resolvedPrefillChunk)
+        )
     }
 
     /// Cleans a dictated English transcript using the local 100%-ANE model, applying contextual
@@ -516,6 +627,10 @@ public final class LocalCleanupRuntime: @unchecked Sendable {
         let trimmedRaw = rawTranscript.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedRaw.isEmpty else { return "" }
 
+        // Snapshot prefill state once so prompt slot sizing and autoregressive decode stay
+        // consistent if background `prefill` compilation attaches mid-call.
+        let prefillSnapshot = prefillState.withLock { $0 }
+
         let rawTokenCount = tokenizer.encode(trimmedRaw).count
         let extraSnippetTokens = estimatedExtraSnippetTokens(for: trimmedRaw, snippets: config.effectiveSnippets)
         if rawTokenCount <= Self.fastSingleChunkTranscriptTokens {
@@ -524,6 +639,7 @@ public final class LocalCleanupRuntime: @unchecked Sendable {
                 config: config,
                 cursorContext: cursorContext,
                 extraSnippetTokens: extraSnippetTokens,
+                prefill: prefillSnapshot,
                 onPartialText: onPartialText
             )
         }
@@ -543,7 +659,7 @@ public final class LocalCleanupRuntime: @unchecked Sendable {
             includeCustomInstructions: true,
             includeFormattingInstructions: true
         )
-        let fullSlot = startSlot(forPromptCount: fullPrompt.ids.count)
+        let fullSlot = startSlot(forPromptCount: fullPrompt.ids.count, prefill: prefillSnapshot)
         if Self.canRunSinglePass(
             startSlot: fullSlot,
             transcriptTokens: rawTokenCount,
@@ -556,6 +672,7 @@ public final class LocalCleanupRuntime: @unchecked Sendable {
                 cursorContext: cursorContext,
                 extraSnippetTokens: extraSnippetTokens,
                 prebuiltPrompt: fullPrompt,
+                prefill: prefillSnapshot,
                 onPartialText: onPartialText
             )
         }
@@ -595,6 +712,7 @@ public final class LocalCleanupRuntime: @unchecked Sendable {
                 config: config,
                 cursorContext: chunkCursor,
                 extraSnippetTokens: chunkSnippetExtra,
+                prefill: prefillSnapshot,
                 onPartialText: chunkPartial
             )
             if !part.isEmpty {
@@ -604,11 +722,11 @@ public final class LocalCleanupRuntime: @unchecked Sendable {
         return cleanedParts.joined(separator: " ")
     }
 
-    private func startSlot(forPromptCount count: Int) -> Int {
+    private func startSlot(forPromptCount count: Int, prefill: PrefillState) -> Int {
         Self.startSlot(
             forPromptCount: count,
-            supportsChunkedPrefill: supportsChunkedPrefill,
-            prefillChunkLen: prefillChunkLen
+            supportsChunkedPrefill: prefill.supportsChunkedPrefill,
+            prefillChunkLen: prefill.chunkLen
         )
     }
 
@@ -637,6 +755,7 @@ public final class LocalCleanupRuntime: @unchecked Sendable {
         cursorContext: CursorContext?,
         extraSnippetTokens: Int = 0,
         prebuiltPrompt: (ids: [Int32], candidates: [LocalCleanupSpanRetriever.Candidate])? = nil,
+        prefill: PrefillState,
         onPartialText: (@Sendable (String) -> Void)?
     ) throws -> String {
         let transcriptTokens = tokenizer.encode(rawTranscript).count
@@ -649,9 +768,10 @@ public final class LocalCleanupRuntime: @unchecked Sendable {
             rawTranscript: rawTranscript,
             config: config,
             cursorContext: cursorContext,
-            desiredOutputBudget: desiredOutputBudget
+            desiredOutputBudget: desiredOutputBudget,
+            prefill: prefill
         )
-        let startSlot = self.startSlot(forPromptCount: promptIDs.count)
+        let startSlot = self.startSlot(forPromptCount: promptIDs.count, prefill: prefill)
         guard !promptIDs.isEmpty, startSlot < architecture.maxSeqLen - 4 else {
             return rawTranscript
         }
@@ -668,6 +788,7 @@ public final class LocalCleanupRuntime: @unchecked Sendable {
                 promptIDs: promptIDs,
                 maxNewTokens: maxNewTokens,
                 rawTranscriptLower: rawTranscript.lowercased(),
+                prefill: prefill,
                 onPartialText: styledPartialText
             )
         }
@@ -762,7 +883,8 @@ public final class LocalCleanupRuntime: @unchecked Sendable {
         rawTranscript: String,
         config: DictationConfig,
         cursorContext: CursorContext?,
-        desiredOutputBudget: Int
+        desiredOutputBudget: Int,
+        prefill: PrefillState
     ) -> (ids: [Int32], candidates: [LocalCleanupSpanRetriever.Candidate]) {
         let attempts: [(dictCap: Int, snipCap: Int, includeCursor: Bool, onlyDifferingDict: Bool, includeCustomInstructions: Bool, includeFormattingInstructions: Bool)] = [
             (LocalCleanupPromptBuilder.defaultMaxDictEntries, LocalCleanupPromptBuilder.defaultMaxSnippets, true, false, true, true),
@@ -789,7 +911,7 @@ public final class LocalCleanupRuntime: @unchecked Sendable {
             )
             lastIDs = ids
             lastCandidates = candidates
-            let slot = self.startSlot(forPromptCount: ids.count)
+            let slot = self.startSlot(forPromptCount: ids.count, prefill: prefill)
             if slot + desiredOutputBudget <= architecture.maxSeqLen {
                 return (ids, candidates)
             }
@@ -797,7 +919,7 @@ public final class LocalCleanupRuntime: @unchecked Sendable {
         // Never slice off `<|startoftext|><|im_start|>system` from the front of the prompt: if
         // even the minimal framing exceeds `maxSeqLen`, let `cleanSingleChunk` fall back cleanly
         // to returning `rawTranscript`.
-        let finalSlot = self.startSlot(forPromptCount: lastIDs.count)
+        let finalSlot = self.startSlot(forPromptCount: lastIDs.count, prefill: prefill)
         guard finalSlot < architecture.maxSeqLen - 16 else {
             return ([], lastCandidates)
         }
@@ -808,6 +930,7 @@ public final class LocalCleanupRuntime: @unchecked Sendable {
         promptIDs: [Int32],
         maxNewTokens: Int,
         rawTranscriptLower: String = "",
+        prefill: PrefillState,
         onPartialText: (@Sendable (String) -> Void)?
     ) throws -> String {
         let arch = architecture
@@ -979,8 +1102,8 @@ public final class LocalCleanupRuntime: @unchecked Sendable {
         var slot: Int
         var rpos: Int
 
-        if let prefillModel, prefillChunkLen > 1, promptIDs.count > 1 {
-            let chunkLen = prefillChunkLen
+        if let prefillModel = prefill.model, prefill.chunkLen > 1, promptIDs.count > 1 {
+            let chunkLen = prefill.chunkLen
             let prefixCount = promptIDs.count - 1
             let lastTokenID = Int(promptIDs[prefixCount])
             let numChunks = (prefixCount + chunkLen - 1) / chunkLen
@@ -2224,6 +2347,13 @@ public actor LocalCleanupRuntimeCache {
     public static let shared = LocalCleanupRuntimeCache(coordinator: .shared)
     public static let defaultIdleTTL: Duration = .seconds(300)
     private static let deferredIdleRetryDelay: Duration = .seconds(5)
+    /// Dedicated non-cooperative GCD queue for the ~20 s background `prefill` Core ML compile
+    /// so synchronous `MLModel(contentsOf:)` XPC work never occupies a Swift Concurrency
+    /// cooperative thread inside the keyboard extension.
+    nonisolated private static let backgroundPrefillQueue = DispatchQueue(
+        label: "wehbellc.ClearDictation.localCleanup.bgPrefill",
+        qos: .default
+    )
 
     public struct CleanOutput: Equatable, Sendable {
         public let text: String
@@ -2295,18 +2425,54 @@ public actor LocalCleanupRuntimeCache {
         }
     }
 
+    private final class UncheckedModelBox: @unchecked Sendable {
+        let model: MLModel
+
+        init(_ model: MLModel) {
+            self.model = model
+        }
+    }
+
+    internal struct LoadPlan: Equatable, Sendable {
+        let shouldLoadPrefill: Bool
+        let parallelMultiFunctionLoad: Bool
+    }
+
+    private final class BackgroundPrefillFlight {
+        let id: UUID
+        let installed: LocalCleanupModelStore.Installed
+        let startEpoch: UInt64
+        let receivedMemoryWarning = OSAllocatedUnfairLock<Bool>(initialState: false)
+        let cancelled = OSAllocatedUnfairLock<Bool>(initialState: false)
+        var task: Task<Bool, Never>?
+
+        init(
+            id: UUID,
+            installed: LocalCleanupModelStore.Installed,
+            startEpoch: UInt64
+        ) {
+            self.id = id
+            self.installed = installed
+            self.startEpoch = startEpoch
+        }
+    }
+
     private var cachedInstalled: LocalCleanupModelStore.Installed?
     private var cachedRuntime: LocalCleanupRuntime?
     private var evictionTask: Task<Void, Never>?
     private var generation: UInt64 = 0
     private var evictionEpoch: UInt64 = 0
     private var inFlightLoad: InFlightLoad?
+    private var backgroundPrefillFlight: BackgroundPrefillFlight?
     private var lastCleanWorkTask: Task<Void, Never>?
     private var activeCleanCount = 0
 
     nonisolated private let coordinator: OnDeviceModelCoordinator
     nonisolated private let idleTTL: Duration
     nonisolated private let isRuntimeWarmed: @Sendable (String) -> Bool
+    nonisolated private let isPrefillWarmed: @Sendable (String) -> Bool
+    nonisolated private let markPrefillWarmed: @Sendable (String) -> Void
+    nonisolated private let deferColdPrefill: Bool
     nonisolated private let loadCoordination = OSAllocatedUnfairLock(initialState: LoadCoordinationState())
 
     /// Creates a cache bound explicitly to `coordinator` so tests with isolated coordinators never
@@ -2318,18 +2484,27 @@ public actor LocalCleanupRuntimeCache {
         self.init(
             coordinator: coordinator,
             idleTTL: idleTTL,
-            isRuntimeWarmed: { LocalCleanupModelStore.isKeyboardRuntimeWarmed(for: $0) }
+            isRuntimeWarmed: { LocalCleanupModelStore.isKeyboardRuntimeWarmed(for: $0) },
+            isPrefillWarmed: { LocalCleanupModelStore.isKeyboardPrefillWarmed(for: $0) },
+            markPrefillWarmed: { LocalCleanupModelStore.markKeyboardPrefillWarmed(for: $0) },
+            deferColdPrefill: LocalCleanupRuntime.isAppExtension
         )
     }
 
     internal init(
         coordinator: OnDeviceModelCoordinator,
         idleTTL: Duration = defaultIdleTTL,
-        isRuntimeWarmed: @escaping @Sendable (String) -> Bool
+        isRuntimeWarmed: @escaping @Sendable (String) -> Bool,
+        isPrefillWarmed: @escaping @Sendable (String) -> Bool = { LocalCleanupModelStore.isKeyboardPrefillWarmed(for: $0) },
+        markPrefillWarmed: @escaping @Sendable (String) -> Void = { LocalCleanupModelStore.markKeyboardPrefillWarmed(for: $0) },
+        deferColdPrefill: Bool = LocalCleanupRuntime.isAppExtension
     ) {
         self.coordinator = coordinator
         self.idleTTL = idleTTL
         self.isRuntimeWarmed = isRuntimeWarmed
+        self.isPrefillWarmed = isPrefillWarmed
+        self.markPrefillWarmed = markPrefillWarmed
+        self.deferColdPrefill = deferColdPrefill
         coordinator.registerEvictor(for: .localCleanup) { [weak self] in
             await self?.evictIfIdleForPeer() ?? false
         }
@@ -2343,13 +2518,35 @@ public actor LocalCleanupRuntimeCache {
         inFlightLoad?.receivedMemoryWarning ?? false
     }
 
-    /// True when every Core ML function declared by `meta.json` (`decode` and, for multi-function
-    /// bundles, `prefill`) loaded successfully and can safely be marked warmed on disk.
+    /// Selects whether `LocalCleanupRuntime.init` should load `prefill` and whether `decode` and
+    /// `prefill` should load concurrently:
+    /// - When `deferColdPrefill` is enabled (keyboard extension) and `prefill` is not yet warmed,
+    ///   load `decode` only so first-time setup finishes in ~18–20 s and live dictations never hit
+    ///   an unexpected cold `prefill` compile before background warmup completes.
+    /// - Once both `decode` and `prefill` are warmed on disk, load them in parallel (~1.8x faster).
+    /// - Cold full compiles (`deferColdPrefill == false`) stay sequential to keep peak memory safe.
+    nonisolated internal static func loadPlan(
+        isColdCompile: Bool,
+        isPrefillWarmed: Bool,
+        deferColdPrefill: Bool
+    ) -> LoadPlan {
+        let shouldLoadPrefill = !deferColdPrefill || isPrefillWarmed
+        let parallelMultiFunctionLoad = shouldLoadPrefill && !isColdCompile && isPrefillWarmed
+        return LoadPlan(
+            shouldLoadPrefill: shouldLoadPrefill,
+            parallelMultiFunctionLoad: parallelMultiFunctionLoad
+        )
+    }
+
+    /// True when every required Core ML function loaded successfully and can safely be marked
+    /// warmed on disk. When `requirePrefill == false` (deferred keyboard Stage 2), `decode` alone
+    /// marks the runtime warmed while `prefill` compiles independently in the background.
     nonisolated internal static func shouldMarkRuntimeWarmed(
         declaredPrefillChunkLen: Int,
-        supportsChunkedPrefill: Bool
+        supportsChunkedPrefill: Bool,
+        requirePrefill: Bool = true
     ) -> Bool {
-        declaredPrefillChunkLen <= 1 || supportsChunkedPrefill
+        !requirePrefill || declaredPrefillChunkLen <= 1 || supportsChunkedPrefill
     }
 
     /// True when a finished cold prewarm should retain the loaded runtime in RAM; if a memory
@@ -2485,6 +2682,175 @@ public actor LocalCleanupRuntimeCache {
             return true
         } catch {
             return false
+        }
+    }
+
+    /// Compiles Clear Local's multi-token `prefill` function lazily in the background once `decode`
+    /// is already warmed and the keyboard is idle with comfortable headroom.
+    ///
+    /// Invariants:
+    /// - Never acquires `coordinator.withSerializedLoad` so live Cohere Nano reloads and
+    ///   `decode`-only Clear Local dictations never stall behind the ~18–20 s `prefill` compile.
+    /// - Never arms `LoadGuard`, so a background compile can never trigger a crash-guard lockout
+    ///   of a working `decode`-only installation.
+    /// - Once compiled, marks `prefill` warmed on disk and atomically attaches `prefillModel` to
+    ///   the resident `cachedRuntime` (if still current and healthy); otherwise releases the
+    ///   in-RAM handle off-actor while preserving the on-disk E5RT cache for future warm reloads.
+    @discardableResult
+    public func prewarmPrefillInBackgroundIfNeeded(
+        installed: LocalCleanupModelStore.Installed? = nil,
+        shouldAbortBeforeLoad: (@Sendable () -> Bool)? = nil
+    ) async -> Bool {
+        guard let resolvedInstalled = try? resolveInstalled(installed) else {
+            return false
+        }
+        if let active = backgroundPrefillFlight {
+            if active.installed == resolvedInstalled {
+                return await (active.task?.value ?? false)
+            }
+            active.cancelled.withLock { $0 = true }
+            active.task?.cancel()
+            backgroundPrefillFlight = nil
+        }
+        guard LocalCleanupModelStore.isKeyboardEligible(),
+              !LocalCleanupModelStore.isANEPlanMarkedUnsupported(for: resolvedInstalled.marker),
+              isRuntimeWarmed(resolvedInstalled.marker),
+              !isPrefillWarmed(resolvedInstalled.marker),
+              LocalCleanupModelStore.metadataDeclaresPrefillChunk(at: resolvedInstalled.metadata),
+              activeCleanCount == 0,
+              inFlightLoad == nil,
+              !coordinator.isLoadInFlight,
+              LocalCleanupModelStore.allowsKeyboardBackgroundPrefillCompile(),
+              shouldAbortBeforeLoad?() != true else {
+            return false
+        }
+        noteLaunchIfNeeded()
+        guard !LocalCleanupModelStore.makeLoadGuard().lastLoadWasInterrupted else {
+            return false
+        }
+
+        let flightID = UUID()
+        let startEpoch = evictionEpoch
+        let flight = BackgroundPrefillFlight(
+            id: flightID,
+            installed: resolvedInstalled,
+            startEpoch: startEpoch
+        )
+        let cancelledGate = flight.cancelled
+        let memoryWarningGate = flight.receivedMemoryWarning
+        let markPrefill = markPrefillWarmed
+        let usesDefaultStoreDirectory = resolvedInstalled.directory.standardizedFileURL
+            == LocalCleanupModelStore.directory.standardizedFileURL
+        backgroundPrefillFlight = flight
+
+        let task = Task.detached(priority: .utility) { [weak self] () async -> Bool in
+            defer {
+                Task { [weak self] in
+                    await self?.clearBackgroundPrefillFlightIfCurrent(id: flightID)
+                }
+            }
+            guard !Task.isCancelled,
+                  !cancelledGate.withLock({ $0 }),
+                  shouldAbortBeforeLoad?() != true,
+                  LocalCleanupModelStore.allowsKeyboardBackgroundPrefillCompile() else {
+                return false
+            }
+            let architecture: LocalCleanupRuntime.ArchitectureConfig
+            if let metaData = try? Data(contentsOf: resolvedInstalled.metadata),
+               let parsed = try? LocalCleanupRuntime.ArchitectureConfig.parse(from: metaData) {
+                architecture = parsed
+            } else {
+                return false
+            }
+            guard architecture.prefillChunkLen > 1 else {
+                return false
+            }
+            let expectedSliding = architecture.hasSlidingAttentionHint
+                ?? (resolvedInstalled.ropeCosSliding != nil && architecture.modelType != "lfm2")
+
+            var modelBox: UncheckedModelBox? = await withCheckedContinuation { continuation in
+                Self.backgroundPrefillQueue.async {
+                    guard !cancelledGate.withLock({ $0 }),
+                          shouldAbortBeforeLoad?() != true else {
+                        continuation.resume(returning: nil)
+                        return
+                    }
+                    let loaded: UncheckedModelBox? = autoreleasepool {
+                        guard let candidate = LocalCleanupRuntime.loadPrefillModel(at: resolvedInstalled.model),
+                              LocalCleanupRuntime.validatePrefillModel(
+                                  candidate,
+                                  declaredPrefillChunk: architecture.prefillChunkLen,
+                                  architecture: architecture,
+                                  hasSlidingAttention: expectedSliding
+                              ) else {
+                            return nil
+                        }
+                        return UncheckedModelBox(candidate)
+                    }
+                    continuation.resume(returning: loaded)
+                }
+            }
+            guard modelBox != nil else {
+                return false
+            }
+            // Verify the model was not removed, replaced, or marked unsupported while compiling.
+            let stillInstalled: Bool = if usesDefaultStoreDirectory {
+                LocalCleanupModelStore.installed()?.marker == resolvedInstalled.marker
+            } else {
+                FileManager.default.fileExists(atPath: resolvedInstalled.model.path)
+            }
+            guard stillInstalled,
+                  !LocalCleanupModelStore.isANEPlanMarkedUnsupported(for: resolvedInstalled.marker) else {
+                autoreleasepool { modelBox = nil }
+                return false
+            }
+
+            markPrefill(resolvedInstalled.marker)
+
+            if let box = modelBox {
+                _ = await self?.completeBackgroundPrefill(
+                    flightID: flightID,
+                    installed: resolvedInstalled,
+                    startEpoch: startEpoch,
+                    receivedMemoryWarning: memoryWarningGate.withLock { $0 },
+                    cancelled: cancelledGate.withLock { $0 },
+                    modelBox: box
+                )
+            }
+            // Release our local reference off-actor (if not attached to `cachedRuntime`, the
+            // MLModel deallocates here on the `.utility` thread while keeping the E5RT disk cache).
+            autoreleasepool { modelBox = nil }
+            return true
+        }
+        flight.task = task
+        return await task.value
+    }
+
+    private func completeBackgroundPrefill(
+        flightID: UUID,
+        installed: LocalCleanupModelStore.Installed,
+        startEpoch: UInt64,
+        receivedMemoryWarning: Bool,
+        cancelled: Bool,
+        modelBox: UncheckedModelBox
+    ) -> Bool {
+        if backgroundPrefillFlight?.id == flightID {
+            backgroundPrefillFlight = nil
+        }
+        guard !receivedMemoryWarning,
+              !cancelled,
+              evictionEpoch == startEpoch,
+              let runtime = cachedRuntime,
+              cachedInstalled == installed,
+              LocalCleanupModelStore.allowsKeyboardCleanup() else {
+            return false
+        }
+        return runtime.attachPrefillModel(modelBox.model)
+    }
+
+    private func clearBackgroundPrefillFlightIfCurrent(id flightID: UUID) {
+        if backgroundPrefillFlight?.id == flightID {
+            backgroundPrefillFlight = nil
         }
     }
 
@@ -2704,6 +3070,13 @@ public actor LocalCleanupRuntimeCache {
         }
 
         let isColdCompile = !isRuntimeWarmed(resolvedInstalled.marker)
+        let prefillAlreadyWarmed = isPrefillWarmed(resolvedInstalled.marker)
+        let plan = Self.loadPlan(
+            isColdCompile: isColdCompile,
+            isPrefillWarmed: prefillAlreadyWarmed,
+            deferColdPrefill: deferColdPrefill
+        )
+        let markPrefill = markPrefillWarmed
         if !allowPeerEviction && isColdCompile {
             throw CancellationError()
         }
@@ -2820,13 +3193,15 @@ public actor LocalCleanupRuntimeCache {
 
                     enum AttemptOutcome {
                         case ready(LocalCleanupRuntime, CohereNanoModelStore.KeyboardMemorySnapshot)
+                        case runComputePlan
                         case retryAfterPeerEviction(neuralBeforeEvict: UInt64)
                     }
 
+                    var ranComputePlan = false
                     var evictedPeer = false
-                    for attempt in 1...2 {
+                    for attempt in 1...3 {
                         telemetry.attempts = attempt
-                        let outcome: AttemptOutcome = try {
+                        let outcome: AttemptOutcome = try autoreleasepool {
                             // Atomically verify dismissal has not intervened before arming `beginLoad()` so
                             // `handleDisappear()` can never interleave `markCleanDismissal()` ahead of `beginLoad()`.
                             let attemptPre = CohereNanoModelStore.KeyboardMemorySnapshot.current()
@@ -2859,7 +3234,11 @@ public actor LocalCleanupRuntimeCache {
                                 }
                             }
 
-                            var loaded: LocalCleanupRuntime? = try LocalCleanupRuntime(installed: resolvedInstalled)
+                            var loaded: LocalCleanupRuntime? = try LocalCleanupRuntime(
+                                installed: resolvedInstalled,
+                                loadPrefill: plan.shouldLoadPrefill,
+                                parallelMultiFunctionLoad: plan.parallelMultiFunctionLoad
+                            )
                             let postMem = CohereNanoModelStore.KeyboardMemorySnapshot.current()
                             coordinatorRef.recordNeuralLedgerObservation(
                                 postMem.neural,
@@ -2870,6 +3249,8 @@ public actor LocalCleanupRuntimeCache {
                             let planVerified = LocalCleanupModelStore.isANEPlanVerified(for: resolvedInstalled.marker)
                             let runtimeVerified = LocalCleanupModelStore.isANERuntimeVerified(for: resolvedInstalled.marker)
                             let observedNonZero = coordinatorRef.hasObservedNonZeroNeuralLedger()
+                            let canMutatePeers = evictionGate.withLock { $0 }
+                            let allowPlanProbe = !ranComputePlan && canMutatePeers
                             let decision = NeuralEnginePlacementVerifier.evaluate(
                                 model: .localCleanup,
                                 before: attemptPre,
@@ -2883,7 +3264,7 @@ public actor LocalCleanupRuntimeCache {
                                 hasTrustedPlan: planVerified,
                                 hasRuntimeVerification: runtimeVerified,
                                 observedNonZeroLedgerOnOS: observedNonZero,
-                                allowOnDemandComputePlan: false
+                                allowOnDemandComputePlan: allowPlanProbe
                             )
 
                             switch decision {
@@ -2894,11 +3275,12 @@ public actor LocalCleanupRuntimeCache {
                                 guard let loadedRuntime = loaded else {
                                     throw LocalCleanupRuntimeError.verificationInconclusive
                                 }
-                                let allDeclaredFunctionsLoaded = Self.shouldMarkRuntimeWarmed(
+                                let allRequiredFunctionsLoaded = Self.shouldMarkRuntimeWarmed(
                                     declaredPrefillChunkLen: loadedRuntime.architecture.prefillChunkLen,
-                                    supportsChunkedPrefill: loadedRuntime.supportsChunkedPrefill
+                                    supportsChunkedPrefill: loadedRuntime.supportsChunkedPrefill,
+                                    requirePrefill: plan.shouldLoadPrefill
                                 )
-                                if isColdPrewarm && !liveCleanupGate.withLock({ $0 }) && !allDeclaredFunctionsLoaded {
+                                if isColdPrewarm && !liveCleanupGate.withLock({ $0 }) && !allRequiredFunctionsLoaded {
                                     loaded = nil
                                     loadGuard.recordFailureDiagnostic(
                                         "Prefill function unavailable during cold warmup (footprint=\(postMem.footprint >> 20) MB, avail=\(postMem.available >> 20) MB)"
@@ -2906,8 +3288,11 @@ public actor LocalCleanupRuntimeCache {
                                     throw LocalCleanupRuntimeError.lowMemoryHeadroom
                                 }
                                 succeeded = true
-                                if allDeclaredFunctionsLoaded {
+                                if allRequiredFunctionsLoaded {
                                     LocalCleanupModelStore.markKeyboardRuntimeWarmed(for: resolvedInstalled.marker)
+                                }
+                                if loadedRuntime.supportsChunkedPrefill {
+                                    markPrefill(resolvedInstalled.marker)
                                 }
                                 loadGuard.recordDiagnostic(
                                     "Ready (\(postMem.footprint >> 20) MB used, \(postMem.available >> 20) MB free, \(postMem.neural >> 20) MB ANE)"
@@ -2915,12 +3300,18 @@ public actor LocalCleanupRuntimeCache {
                                 try Task.checkCancellation()
                                 return .ready(loadedRuntime, postMem)
 
-                            case .needsPeerEvictionRetry where attempt == 1 && evictionGate.withLock({ $0 }):
+                            case .needsComputePlan where allowPlanProbe:
+                                // Release runtime weights before inspecting MLComputePlan; LoadGuard unwinds on scope exit.
+                                loaded = nil
+                                return .runComputePlan
+
+                            case .needsPeerEvictionRetry where !evictedPeer && canMutatePeers:
                                 loaded = nil
                                 return .retryAfterPeerEviction(neuralBeforeEvict: attemptPre.neural)
 
-                            case .needsPeerEvictionRetry where !evictionGate.withLock({ $0 }):
-                                // Speculative co-resident prewarm never evicts Cohere Nano.
+                            case .needsPeerEvictionRetry where !canMutatePeers,
+                                 .needsComputePlan where !canMutatePeers:
+                                // Speculative co-resident prewarm never evicts Cohere Nano or runs cold compute-plan probes.
                                 loaded = nil
                                 throw CancellationError()
 
@@ -2946,7 +3337,7 @@ public actor LocalCleanupRuntimeCache {
                                 )
                                 throw LocalCleanupRuntimeError.verificationInconclusive
                             }
-                        }()
+                        }
 
                         switch outcome {
                         case .ready(let readyRuntime, let postMem):
@@ -2979,6 +3370,40 @@ public actor LocalCleanupRuntimeCache {
                                 // deallocate here off-actor before `withSerializedLoad` unlocks.
                                 return LoadResultValue(runtime: nil, telemetry: telemetry)
                             case .evicted:
+                                throw LocalCleanupRuntimeError.lowMemoryHeadroom
+                            }
+
+                        case .runComputePlan:
+                            ranComputePlan = true
+                            try Task.checkCancellation()
+                            guard !(abortGate.withLock { $0 } && shouldAbortBeforeLoad?() == true) else {
+                                throw CancellationError()
+                            }
+                            let expectsPrefill = plan.shouldLoadPrefill
+                                && LocalCleanupModelStore.metadataDeclaresPrefillChunk(at: resolvedInstalled.metadata)
+                            switch await NeuralEngineComputePlanInspector.verifyLocalCleanupModel(
+                                at: resolvedInstalled.model,
+                                expectsPrefill: expectsPrefill
+                            ) {
+                            case .supported:
+                                LocalCleanupModelStore.markANEPlanVerified(for: resolvedInstalled.marker)
+                            case .unsupported(let detail):
+                                LocalCleanupModelStore.markANEPlanUnsupported(for: resolvedInstalled.marker)
+                                loadGuard.recordFailureDiagnostic("Unsupported on Neural Engine (\(detail))")
+                                throw LocalCleanupRuntimeError.neuralEngineUnavailable
+                            case .inconclusive(let detail):
+                                loadGuard.recordFailureDiagnostic("Compute plan inconclusive (\(detail))")
+                                throw LocalCleanupRuntimeError.verificationInconclusive
+                            }
+                            try Task.checkCancellation()
+                            guard !(abortGate.withLock { $0 } && shouldAbortBeforeLoad?() == true) else {
+                                throw CancellationError()
+                            }
+                            let retryMem = CohereNanoModelStore.KeyboardMemorySnapshot.current()
+                            guard LocalCleanupModelStore.allowsKeyboardModelLoad(snapshot: retryMem) else {
+                                loadGuard.recordDiagnostic(
+                                    "Low headroom (\(retryMem.available >> 20) MB free / \(retryMem.limit >> 20) MB limit)"
+                                )
                                 throw LocalCleanupRuntimeError.lowMemoryHeadroom
                             }
 
@@ -3119,6 +3544,7 @@ public actor LocalCleanupRuntimeCache {
         generation &+= 1
         evictionTask?.cancel()
         evictionTask = nil
+        backgroundPrefillFlight?.receivedMemoryWarning.withLock { $0 = true }
         if let active = inFlightLoad {
             let preserveColdPrewarm = active.isColdPrewarm && !active.hasLiveCleanupRequest.withLock { $0 }
             if preserveColdPrewarm {
@@ -3143,6 +3569,11 @@ public actor LocalCleanupRuntimeCache {
         evictionEpoch &+= 1
         evictionTask?.cancel()
         evictionTask = nil
+        if let bgPrefill = backgroundPrefillFlight {
+            backgroundPrefillFlight = nil
+            bgPrefill.cancelled.withLock { $0 = true }
+            bgPrefill.task?.cancel()
+        }
         if let active = inFlightLoad {
             inFlightLoad = nil
             active.task?.cancel()
