@@ -457,7 +457,7 @@ public struct DictationPipeline: Sendable {
                     usedOfflineFallback: isEmpty,
                     cleanupOutcome: isEmpty ? .rawFallback : .cleaned,
                     fallbackReason: isEmpty ? .emptyResponse : nil,
-                    fallbackDetail: isEmpty ? "Clear Local returned empty text." : nil,
+                    fallbackDetail: isEmpty ? "Clear Cleanup returned empty text." : nil,
                     attemptedCloudMs: nil,
                     localCleanupMetrics: localCleanupMetrics
                 )
@@ -835,7 +835,7 @@ public struct DictationPipeline: Sendable {
             } else if LocalCleanupModelStore.makeLoadGuard().lastLoadWasInterrupted {
                 clearLocalClosure = nil
                 clearLocalAppliesSnippetFallback = false
-                secondaryFailureNotes.append("Clear Local fallback unavailable (\(LocalCleanupRuntimeError.keyboardLoadPaused.localizedDescription)).")
+                secondaryFailureNotes.append("Clear Cleanup fallback unavailable (\(LocalCleanupRuntimeError.keyboardLoadPaused.localizedDescription)).")
             } else if let installed = LocalCleanupModelStore.installed() {
                 clearLocalClosure = { transcript, cfg in
                     let output = try await LocalCleanupRuntimeCache.shared.cleanWithMetrics(
@@ -883,11 +883,11 @@ public struct DictationPipeline: Sendable {
                             localCleanupMetrics: output.metrics
                         )
                     }
-                    secondaryFailureNotes.append("Clear Local fallback returned empty text.")
+                    secondaryFailureNotes.append("Clear Cleanup fallback returned empty text.")
                 } catch is CancellationError {
                     throw CancellationError()
                 } catch {
-                    secondaryFailureNotes.append("Clear Local fallback failed (\(error.localizedDescription)).")
+                    secondaryFailureNotes.append("Clear Cleanup fallback failed (\(error.localizedDescription)).")
                 }
             }
 

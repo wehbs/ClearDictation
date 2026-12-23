@@ -61,6 +61,9 @@ struct HomeView: View {
             localModels.refreshStatus()
             localCleanup.refreshStatus()
         }
+        .onChange(of: localModels.isInstalled) { _, _ in
+            viewModel.refreshLiveState()
+        }
         .onChange(of: localCleanup.isInstalled) { _, _ in
             viewModel.refreshLiveState()
         }
@@ -83,7 +86,7 @@ struct HomeView: View {
                 pendingStyleForEnglishSwitch = nil
             }
         } message: {
-            Text("Clear Local cleans up English only.")
+            Text("Clear Cleanup cleans up English only.")
         }
     }
 
@@ -111,94 +114,97 @@ struct HomeView: View {
     }
 
     private var hasBusyOrFailedRequiredModel: Bool {
-        (usesCohereNano && (localModels.isBusy || localModels.isFailed))
-            || (usesLocalCleanup && (localCleanup.isBusy || localCleanup.isFailed))
+        (usesCohereNano && (localModels.isBusy || localModels.isPausedForBackground || localModels.isFailed))
+            || (usesLocalCleanup && (localCleanup.isBusy || localCleanup.isPausedForBackground || localCleanup.isFailed))
     }
 
     @ViewBuilder
     private var modelBanner: some View {
-        let needsCohereOpt = usesCohereNano && localModels.needsKeyboardOptimization
-        let needsLocalCleanupOpt = viewModel.config.needsLocalCleanupModel && localCleanup.needsKeyboardOptimization
+        // Never surface a 1.6 GB download prompt on Home before the user has confirmed their setup choice.
+        if viewModel.hasConfirmedSetupChoice {
+            let needsCohereOpt = usesCohereNano && localModels.needsKeyboardOptimization
+            let needsLocalCleanupOpt = viewModel.config.needsLocalCleanupModel && localCleanup.needsKeyboardOptimization
 
-        if hasBusyOrFailedRequiredModel {
-            let cohereFailed = usesCohereNano && localModels.isFailed
-            let localCleanupFailed = usesLocalCleanup && localCleanup.isFailed
-            let hasFailure = cohereFailed || localCleanupFailed
-            let isInstalledSetupFailureOnly = localCleanupFailed && localCleanup.hasInstalledFiles && !cohereFailed
+            if hasBusyOrFailedRequiredModel {
+                let cohereFailed = usesCohereNano && localModels.isFailed
+                let localCleanupFailed = usesLocalCleanup && localCleanup.isFailed
+                let hasFailure = cohereFailed || localCleanupFailed
+                let isInstalledSetupFailureOnly = localCleanupFailed && localCleanup.hasInstalledFiles && !cohereFailed
 
-            HomeModelProgressCard(
-                showsCohere: usesCohereNano,
-                showsLocalCleanup: usesLocalCleanup,
-                cohereStatus: setupCoordinator.cohereStatus(),
-                localCleanupStatus: setupCoordinator.localCleanupStatus(),
-                hasFailure: hasFailure,
-                isInstalledSetupFailureOnly: isInstalledSetupFailureOnly,
-                onRetry: {
-                    viewModel.persistInitialConfigIfUnset()
-                    setupCoordinator.startDownloads(
-                        needsCohere: usesCohereNano && !localModels.isInstalled,
-                        needsLocalCleanup: usesLocalCleanup && !localCleanup.isInstalled
-                    )
-                }
-            )
-            .frame(maxWidth: AppTheme.maxColumnWidth)
-            .padding(.horizontal, AppTheme.pageMargin)
-        } else if needsCohereDownload || needsLocalCleanupDownload {
-            let pendingCount = (needsCohereDownload ? 1 : 0) + (needsLocalCleanupDownload ? 1 : 0)
-            let hasPartial = (needsCohereDownload && localModels.hasPartialDownload)
-                || (needsLocalCleanupDownload && localCleanup.hasPartialDownload)
-            let totalPending = setupCoordinator.pendingBytes(
-                needsCohere: needsCohereDownload,
-                needsLocalCleanup: needsLocalCleanupDownload
-            )
-            let savedPartial = (needsCohereDownload ? localModels.partialDownloadBytes : 0)
-                + (needsLocalCleanupDownload ? localCleanup.partialDownloadBytes : 0)
-            let remaining = max(Int64(0), totalPending - savedPartial)
-            let sizeLabel = ByteCountFormatter.string(
-                fromByteCount: (hasPartial && remaining > 0) ? remaining : totalPending,
-                countStyle: .file
-            )
-            let isCohereUpdate = pendingCount == 1 && needsCohereDownload && localModels.hasLegacyInstall
-            let title = pendingCount == 2
-                ? "On-Device Models"
-                : (needsCohereDownload ? "Cohere Nano" : "Clear Local")
-            let subtitle: String = if hasPartial {
-                if pendingCount == 2 {
-                    "Cohere Nano & Clear Local\n\(remaining > 0 ? "\(sizeLabel) remaining" : "Ready to install")"
-                } else {
-                    remaining > 0 ? "\(sizeLabel) remaining" : "Ready to install"
-                }
-            } else if pendingCount == 2 {
-                "Cohere Nano & Clear Local\n\(sizeLabel) total"
-            } else {
-                isCohereUpdate ? "Update available · \(sizeLabel)" : "\(sizeLabel) download"
-            }
-
-            HomeModelDownloadCard(
-                title: title,
-                subtitle: subtitle,
-                buttonTitle: isCohereUpdate ? "Update" : (hasPartial ? "Resume" : "Download")
-            ) {
-                viewModel.persistInitialConfigIfUnset()
-                setupCoordinator.startDownloads(
+                HomeModelProgressCard(
+                    showsCohere: usesCohereNano,
+                    showsLocalCleanup: usesLocalCleanup,
+                    cohereStatus: setupCoordinator.cohereStatus(),
+                    localCleanupStatus: setupCoordinator.localCleanupStatus(),
+                    hasFailure: hasFailure,
+                    isInstalledSetupFailureOnly: isInstalledSetupFailureOnly,
+                    onRetry: {
+                        viewModel.persistInitialConfigIfUnset()
+                        setupCoordinator.startDownloads(
+                            needsCohere: usesCohereNano && !localModels.isInstalled,
+                            needsLocalCleanup: usesLocalCleanup && !localCleanup.isInstalled
+                        )
+                    }
+                )
+                .frame(maxWidth: AppTheme.maxColumnWidth)
+                .padding(.horizontal, AppTheme.pageMargin)
+            } else if needsCohereDownload || needsLocalCleanupDownload {
+                let pendingCount = (needsCohereDownload ? 1 : 0) + (needsLocalCleanupDownload ? 1 : 0)
+                let hasPartial = (needsCohereDownload && localModels.hasPartialDownload)
+                    || (needsLocalCleanupDownload && localCleanup.hasPartialDownload)
+                let totalPending = setupCoordinator.pendingBytes(
                     needsCohere: needsCohereDownload,
                     needsLocalCleanup: needsLocalCleanupDownload
                 )
+                let savedPartial = (needsCohereDownload ? localModels.partialDownloadBytes : 0)
+                    + (needsLocalCleanupDownload ? localCleanup.partialDownloadBytes : 0)
+                let remaining = max(Int64(0), totalPending - savedPartial)
+                let sizeLabel = ByteCountFormatter.string(
+                    fromByteCount: (hasPartial && remaining > 0) ? remaining : totalPending,
+                    countStyle: .file
+                )
+                let isCohereUpdate = pendingCount == 1 && needsCohereDownload && localModels.hasLegacyInstall
+                let title = pendingCount == 2
+                    ? "On-Device Models"
+                    : (needsCohereDownload ? "Clear Speech" : "Clear Cleanup")
+                let subtitle: String = if hasPartial {
+                    if pendingCount == 2 {
+                        "Clear Speech & Clear Cleanup\n\(remaining > 0 ? "\(sizeLabel) remaining" : "Ready to install")"
+                    } else {
+                        remaining > 0 ? "\(sizeLabel) remaining" : "Ready to install"
+                    }
+                } else if pendingCount == 2 {
+                    "Clear Speech & Clear Cleanup\n\(sizeLabel) total"
+                } else {
+                    isCohereUpdate ? "Update available · \(sizeLabel)" : "\(sizeLabel) download"
+                }
+
+                HomeModelDownloadCard(
+                    title: title,
+                    subtitle: subtitle,
+                    buttonTitle: isCohereUpdate ? "Update" : (hasPartial ? "Resume" : "Download")
+                ) {
+                    viewModel.persistInitialConfigIfUnset()
+                    setupCoordinator.startDownloads(
+                        needsCohere: needsCohereDownload,
+                        needsLocalCleanup: needsLocalCleanupDownload
+                    )
+                }
+                .frame(maxWidth: AppTheme.maxColumnWidth)
+                .padding(.horizontal, AppTheme.pageMargin)
+            } else if (needsCohereOpt || needsLocalCleanupOpt), viewModel.isKeyboardEnabled {
+                let durationText = ModelSetupCoordinator.keyboardOptimizationDurationText(
+                    needsCohere: needsCohereOpt,
+                    needsLocalCleanup: needsLocalCleanupOpt
+                )
+                OptimizeKeyboardBanner(
+                    subtitle: "Switch to Clear Dictation in Scratchpad. \(durationText)."
+                ) {
+                    viewModel.showScratchpad()
+                }
+                .frame(maxWidth: AppTheme.maxColumnWidth)
+                .padding(.horizontal, AppTheme.pageMargin)
             }
-            .frame(maxWidth: AppTheme.maxColumnWidth)
-            .padding(.horizontal, AppTheme.pageMargin)
-        } else if (needsCohereOpt || needsLocalCleanupOpt), viewModel.isKeyboardEnabled {
-            let durationText = ModelSetupCoordinator.keyboardOptimizationDurationText(
-                needsCohere: needsCohereOpt,
-                needsLocalCleanup: needsLocalCleanupOpt
-            )
-            OptimizeKeyboardBanner(
-                subtitle: "Switch to Clear Dictation in Scratchpad. \(durationText)."
-            ) {
-                viewModel.showScratchpad()
-            }
-            .frame(maxWidth: AppTheme.maxColumnWidth)
-            .padding(.horizontal, AppTheme.pageMargin)
         }
     }
 
@@ -260,14 +266,6 @@ private struct ScratchpadStart: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(PlainActionButtonStyle())
-
-            if needsSetup {
-                Button(viewModel.scratchpadActionTitle) { viewModel.showScratchpad() }
-                    .fixedSize(horizontal: false, vertical: true)
-                    .font(.subheadline.weight(.medium))
-                    .foregroundStyle(AppTheme.accent)
-                    .frame(minHeight: 44)
-            }
         }
     }
 }
@@ -319,14 +317,14 @@ private struct WritingOptions: View {
         case .active:
             viewModel.config.style.displayName
         case .bypassedForLanguage:
-            "Speech only. Clear Local cleans up English only."
+            "Speech only. Clear Cleanup cleans up English only."
         case .off:
             "Off"
         }
 
         Menu {
             if effectiveState.isBypassedForLanguage {
-                Section("Clear Local cleans up English only") {
+                Section("Clear Cleanup cleans up English only") {
                     Button {
                         viewModel.switchToEnglishAndResumeCleanup()
                     } label: {
@@ -462,10 +460,10 @@ private struct HomeModelProgressCard: View {
             .foregroundStyle(AppTheme.textBase)
 
             if showsCohere {
-                progressRow(name: "Cohere Nano", status: cohereStatus)
+                progressRow(name: "Clear Speech", status: cohereStatus)
             }
             if showsLocalCleanup {
-                progressRow(name: "Clear Local", status: localCleanupStatus)
+                progressRow(name: "Clear Cleanup", status: localCleanupStatus)
             }
         }
     }

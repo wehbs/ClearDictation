@@ -269,7 +269,7 @@ enum DictionaryPronunciationError: LocalizedError {
         case .microphoneDenied:
             "Allow microphone access in iOS Settings to record pronunciation."
         case .cohereNotInstalled:
-            "Download Cohere Nano in Settings to capture how speech hears this word."
+            "Download Clear Speech in Settings to capture how speech hears this word."
         case .recorderFailed:
             "Couldn’t start the microphone. Try again."
         case .noSpeechDetected:

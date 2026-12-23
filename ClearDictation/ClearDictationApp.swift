@@ -2,8 +2,32 @@ import ClearDictationKit
 import SwiftUI
 import UIKit
 
+final class ClearDictationAppDelegate: NSObject, UIApplicationDelegate {
+    func application(
+        _ application: UIApplication,
+        didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil
+    ) -> Bool {
+        _ = ModelSetupCoordinator.shared
+        BackgroundModelDownloadService.shared.reconnectIfNeeded()
+        return true
+    }
+
+    func application(
+        _ application: UIApplication,
+        handleEventsForBackgroundURLSession identifier: String,
+        completionHandler: @escaping () -> Void
+    ) {
+        _ = ModelSetupCoordinator.shared
+        BackgroundModelDownloadService.shared.handleBackgroundSessionEvents(
+            identifier: identifier,
+            completionHandler: completionHandler
+        )
+    }
+}
+
 @main
 struct ClearDictationApp: App {
+    @UIApplicationDelegateAdaptor(ClearDictationAppDelegate.self) private var appDelegate
     @State private var viewModel = AppViewModel()
     @Environment(\.scenePhase) private var scenePhase
 
@@ -16,10 +40,13 @@ struct ClearDictationApp: App {
                 .onChange(of: scenePhase) { _, newPhase in
                     switch newPhase {
                     case .active:
+                        BackgroundModelDownloadService.shared.setAppInBackground(false)
                         viewModel.clearPendingOnboardingReturnFromSettings()
                         viewModel.refreshLiveState()
                         CohereNanoDownloadManager.shared.refreshStatus()
                         LocalCleanupDownloadManager.shared.refreshStatus()
+                        BackgroundModelDownloadService.shared.reconnectIfNeeded()
+                        ModelSetupCoordinator.shared.resumeBackgroundInterruptedDownloadsIfNeeded()
                         if viewModel.config.transcriptionEngine == .appleSpeech {
                             let code = DictationLanguage.resolved(from: viewModel.config.language).rawValue
                             CohereNanoDownloadManager.shared.refreshAppleSpeechStatus(languageCode: code)
@@ -27,6 +54,7 @@ struct ClearDictationApp: App {
                             CompanionPronunciationWarmup.shared.prewarmOnAppLaunchIfNeeded()
                         }
                     case .inactive, .background:
+                        BackgroundModelDownloadService.shared.setAppInBackground(newPhase == .background)
                         viewModel.flushPendingConfigSave()
                     @unknown default:
                         break

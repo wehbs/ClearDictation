@@ -172,9 +172,9 @@ struct DictationKeyboardView: View {
                     viewModel.openCompanionSettings()
                 } label: {
                     HStack(spacing: 5) {
-                        Image(systemName: "exclamationmark.triangle")
+                        Image(systemName: issue.systemImage)
                             .font(.caption.weight(.semibold))
-                            .foregroundStyle(Color(uiColor: .systemOrange))
+                            .foregroundStyle(issue.isWarningIcon ? Color(uiColor: .systemOrange) : p.textMuted)
                             .accessibilityHidden(true)
                         Text(issue.badgeText)
                             .font(.footnote.weight(.medium))
@@ -407,7 +407,7 @@ struct DictationKeyboardView: View {
                     case .active:
                         viewModel.config.style.displayName
                     case .bypassedForLanguage:
-                        "Speech only. Clear Local cleans up English only."
+                        "Speech only. Clear Cleanup cleans up English only."
                     case .off:
                         "Cleanup off, speech only"
                     }
@@ -517,7 +517,7 @@ struct DictationKeyboardView: View {
                             .foregroundStyle(p.textMuted)
                             .lineLimit(1)
                             .fixedSize()
-                            .accessibilityLabel("Clear Local cleans up English only")
+                            .accessibilityLabel("Clear Cleanup cleans up English only")
 
                         Button {
                             viewModel.switchToEnglishAndSelectStyle(pendingStyle)
@@ -576,7 +576,7 @@ struct DictationKeyboardView: View {
                             .foregroundStyle(p.textMuted)
                             .lineLimit(1)
                             .fixedSize()
-                            .accessibilityLabel("Clear Local cleans up English only")
+                            .accessibilityLabel("Clear Cleanup cleans up English only")
 
                         Button {
                             viewModel.switchToEnglishAndResumeCleanup()
@@ -1733,20 +1733,20 @@ private struct ModelWarmupDialsView: View {
     private var accessibilityDescription: String {
         if presentation.includesBothStages {
             if presentation.isCompleted {
-                return "One-time setup complete, Cohere Nano and Clear Local ready"
+                return "One-time setup complete, Clear Speech and Clear Cleanup ready"
             }
             return presentation.activeStage == .speech
-                ? "One-time setup, step 1 of 2, optimizing Cohere Nano speech model"
-                : "One-time setup, step 2 of 2, Cohere Nano ready, optimizing Clear Local cleanup model"
+                ? "One-time setup, step 1 of 2, optimizing Clear Speech model"
+                : "One-time setup, step 2 of 2, Clear Speech ready, optimizing Clear Cleanup model"
         }
         if presentation.isCompleted {
             return presentation.activeStage == .speech
-                ? "One-time setup complete, Cohere Nano ready"
-                : "One-time setup complete, Clear Local ready"
+                ? "One-time setup complete, Clear Speech ready"
+                : "One-time setup complete, Clear Cleanup ready"
         }
         return presentation.activeStage == .speech
-            ? "One-time setup, optimizing Cohere Nano speech model"
-            : "One-time setup, optimizing Clear Local cleanup model"
+            ? "One-time setup, optimizing Clear Speech model"
+            : "One-time setup, optimizing Clear Cleanup model"
     }
 
     private func twoStageLayout(compact: Bool) -> some View {
@@ -1756,7 +1756,7 @@ private struct ModelWarmupDialsView: View {
 
         return HStack(spacing: compact ? 7 : 12) {
             instrument(
-                title: "Cohere Nano",
+                title: "Clear Speech",
                 status: speechStatus,
                 startedAt: presentation.activeStartedAt,
                 dialSize: dialSize,
@@ -1785,7 +1785,7 @@ private struct ModelWarmupDialsView: View {
             .accessibilityHidden(true)
 
             instrument(
-                title: "Clear Local",
+                title: "Clear Cleanup",
                 status: cleanupStatus,
                 startedAt: presentation.activeStartedAt,
                 dialSize: dialSize,
@@ -1797,7 +1797,7 @@ private struct ModelWarmupDialsView: View {
     }
 
     private func singleStageLayout(compact: Bool) -> some View {
-        let title = presentation.activeStage == .speech ? "Cohere Nano" : "Clear Local"
+        let title = presentation.activeStage == .speech ? "Clear Speech" : "Clear Cleanup"
         let role = presentation.isCompleted
             ? "Ready"
             : (presentation.activeStage == .speech ? "Speech" : "Cleanup")

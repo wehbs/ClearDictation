@@ -25,31 +25,31 @@ public enum CohereNanoRuntimeError: Error, LocalizedError, Equatable {
     public var errorDescription: String? {
         switch self {
         case .modelNotInstalled:
-            "Download Cohere Nano in Clear Dictation Settings."
+            "Download Clear Speech in Clear Dictation Settings."
         case .hardwareUnsupported:
-            "Cohere Nano requires an 8 GB+ iPhone. Switch Model to Apple Speech in Settings."
+            "Clear Speech requires an 8 GB+ iPhone. Switch Model to Apple Speech in Settings."
         case .keyboardLoadPaused:
-            "Cohere Nano paused after a memory limit — tap Retry in Settings."
+            "Clear Speech paused after a memory limit — tap Retry in Settings."
         case .lowMemoryHeadroom:
             "Keyboard memory is tight — tap Retry or try again."
         case .neuralEngineUnavailable:
-            "Cohere Nano requires the Apple Neural Engine. Switch Model to Apple Speech in Settings."
+            "Clear Speech requires the Apple Neural Engine. Switch Model to Apple Speech in Settings."
         case .verificationInconclusive:
             "Speech model couldn't confirm Neural Engine — tap Retry."
         case .loadFailed:
             "Speech model couldn't start — tap Retry."
         case .invalidResourceSize:
-            "The Cohere Nano speech model files are damaged."
+            "The Clear Speech model files are damaged."
         case .invalidTokenizer:
-            "The Cohere Nano speech model vocabulary couldn't be read."
+            "The Clear Speech model vocabulary couldn't be read."
         case .invalidModelShape:
-            "The Cohere Nano speech model has an unexpected layout."
+            "The Clear Speech model has an unexpected layout."
         case .invalidAudio:
             "Couldn't read the recording."
         case .nonFiniteLogits:
-            "The Cohere Nano speech model produced an invalid result."
+            "The Clear Speech model produced an invalid result."
         case .missingOutput:
-            "The Cohere Nano speech model didn't return a result."
+            "The Clear Speech model didn't return a result."
         }
     }
 }

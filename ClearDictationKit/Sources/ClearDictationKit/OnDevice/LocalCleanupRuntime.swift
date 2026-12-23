@@ -19,27 +19,27 @@ public enum LocalCleanupRuntimeError: Error, LocalizedError, Equatable {
     public var errorDescription: String? {
         switch self {
         case .modelNotInstalled:
-            "Download Clear Local in Clear Dictation Settings."
+            "Download Clear Cleanup in Clear Dictation Settings."
         case .hardwareUnsupported:
-            "Clear Local requires an 8 GB+ iPhone."
+            "Clear Cleanup requires an 8 GB+ iPhone."
         case .keyboardLoadPaused:
-            "Clear Local paused after a memory limit — tap Retry in Settings."
+            "Clear Cleanup paused after a memory limit — tap Retry in Settings."
         case .lowMemoryHeadroom:
             "Keyboard memory is tight for local cleanup."
         case .neuralEngineUnavailable:
-            "Clear Local requires the Neural Engine."
+            "Clear Cleanup requires the Neural Engine."
         case .verificationInconclusive:
-            "Clear Local couldn't confirm Neural Engine — try again."
+            "Clear Cleanup couldn't confirm Neural Engine — try again."
         case .invalidResourceSize:
-            "The Clear Local cleanup model files are damaged."
+            "The Clear Cleanup model files are damaged."
         case .invalidTokenizer:
-            "The Clear Local tokenizer could not be loaded."
+            "The Clear Cleanup tokenizer could not be loaded."
         case .invalidModelShape:
-            "The Clear Local cleanup model has an unexpected layout."
+            "The Clear Cleanup model has an unexpected layout."
         case .nonFiniteLogits:
-            "Clear Local produced an invalid result."
+            "Clear Cleanup produced an invalid result."
         case .missingOutput:
-            "Clear Local did not return a result."
+            "Clear Cleanup did not return a result."
         }
     }
 }

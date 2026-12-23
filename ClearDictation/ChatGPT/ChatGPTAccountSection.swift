@@ -219,7 +219,7 @@ struct ChatGPTAccountSection: View {
     }
 }
 
-private struct ChatGPTPlanWelcomeSheet: View {
+struct ChatGPTPlanWelcomeSheet: View {
     @Environment(\.dismiss) private var dismiss
     @ScaledMetric(relativeTo: .title2) private var logoSize: CGFloat = 44
 

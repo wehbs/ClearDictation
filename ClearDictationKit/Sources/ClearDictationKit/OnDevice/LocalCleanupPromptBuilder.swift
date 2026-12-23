@@ -589,7 +589,10 @@ public enum LocalCleanupPromptBuilder {
                matchingSnippetRanges(trigger: item.trigger, in: rawTranscript).isEmpty {
                 continue
             }
-            let occurrences = boundaryAlignedOccurrences(of: item.expansion, in: output)
+            var occurrences = boundaryAlignedOccurrences(of: item.expansion, in: output)
+            if occurrences.isEmpty && output == output.lowercased() {
+                occurrences = boundaryAlignedOccurrences(of: item.expansion, in: output, caseInsensitive: true)
+            }
             existingExpansionCounts[item.trigger] = occurrences.count
             if !occurrences.isEmpty {
                 expansionProtectedRanges.append(contentsOf: occurrences)
@@ -684,13 +687,19 @@ public enum LocalCleanupPromptBuilder {
         return mutable as String
     }
 
-    private static func boundaryAlignedOccurrences(of substring: String, in text: String) -> [NSRange] {
-        guard !substring.isEmpty, text.contains(substring) else { return [] }
+    private static func boundaryAlignedOccurrences(
+        of substring: String,
+        in text: String,
+        caseInsensitive: Bool = false
+    ) -> [NSRange] {
+        guard !substring.isEmpty else { return [] }
+        let options: String.CompareOptions = caseInsensitive ? [.caseInsensitive] : []
+        guard text.range(of: substring, options: options) != nil else { return [] }
         let firstIsWord = substring.first.map { $0.isLetter || $0.isNumber } ?? false
         let lastIsWord = substring.last.map { $0.isLetter || $0.isNumber } ?? false
         var ranges: [NSRange] = []
         var searchStart = text.startIndex
-        while let match = text.range(of: substring, range: searchStart..<text.endIndex) {
+        while let match = text.range(of: substring, options: options, range: searchStart..<text.endIndex) {
             let leadingOK = !firstIsWord
                 || match.lowerBound == text.startIndex
                 || {

@@ -25,21 +25,21 @@ public enum CohereNanoInstaller {
             case .badStatus(let status):
                 "Model download failed with HTTP \(status)."
             case .sizeMismatch(let got, let expected):
-                "Downloaded \(ByteCountFormatter.string(fromByteCount: got, countStyle: .file)) for Cohere Nano, expected \(ByteCountFormatter.string(fromByteCount: expected, countStyle: .file))."
+                "Downloaded \(ByteCountFormatter.string(fromByteCount: got, countStyle: .file)) for Clear Speech, expected \(ByteCountFormatter.string(fromByteCount: expected, countStyle: .file))."
             case .downloadInterrupted(let received, let expected):
                 if received > 0 {
                     "Download paused at \(ByteCountFormatter.string(fromByteCount: received, countStyle: .file)) of \(ByteCountFormatter.string(fromByteCount: expected, countStyle: .file)) because the connection dropped. Try again to resume."
                 } else {
-                    "Could not finish downloading Cohere Nano. Check your connection and try again."
+                    "Could not finish downloading Clear Speech. Check your connection and try again."
                 }
             case .unexpectedResponse:
                 "The network returned an unexpected response (such as a Wi-Fi sign-in page). Check your connection and try again."
             case .checksumMismatch:
-                "Downloaded Cohere Nano archive failed SHA-256 verification."
+                "Downloaded Clear Speech archive failed SHA-256 verification."
             case .invalidBundle:
-                "The downloaded Cohere Nano archive is missing required files."
+                "The downloaded Clear Speech archive is missing required files."
             case .insufficientDiskSpace(let needed, _):
-                "Free up at least \(ByteCountFormatter.string(fromByteCount: needed, countStyle: .file)) to install Cohere Nano."
+                "Free up at least \(ByteCountFormatter.string(fromByteCount: needed, countStyle: .file)) to install Clear Speech."
             case .compileFailed(let message):
                 "Could not compile Core ML model: \(message)"
             }

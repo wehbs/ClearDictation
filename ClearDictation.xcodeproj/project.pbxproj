@@ -7,6 +7,7 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
+		046952F10B97DF72754D4808 /* BackgroundModelDownloadService.swift in Sources */ = {isa = PBXBuildFile; fileRef = 79F519CA843BE55A86CDF131 /* BackgroundModelDownloadService.swift */; };
 		0F957A34A6E1C382D88EF1E1 /* ClearDictationKit in Frameworks */ = {isa = PBXBuildFile; productRef = 6F5E42F2FAC0E3F54170EAB2 /* ClearDictationKit */; };
 		1512D7B10073A96163DE1FD4 /* ClearDictationKit in Frameworks */ = {isa = PBXBuildFile; productRef = 659435B8F11D5F657B898AC5 /* ClearDictationKit */; };
 		1844E7DC3ECF4EE7F57E985A /* ClearDictationApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = 298A21FEB154EE9D86BDDA9D /* ClearDictationApp.swift */; };
@@ -109,6 +110,7 @@
 		6B95BD9A6D7FF744AB27751A /* ContentView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ContentView.swift; sourceTree = "<group>"; };
 		6C32CA55A2339963D520FDC0 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist; path = Info.plist; sourceTree = "<group>"; };
 		6EC31694C6C51AC74B8024A8 /* ModelSetupCoordinator.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ModelSetupCoordinator.swift; sourceTree = "<group>"; };
+		79F519CA843BE55A86CDF131 /* BackgroundModelDownloadService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BackgroundModelDownloadService.swift; sourceTree = "<group>"; };
 		8464E7D226531519E9D54F7B /* DictionaryPronunciationRecorder.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DictionaryPronunciationRecorder.swift; sourceTree = "<group>"; };
 		850E9875EAB45B02CE76FDDC /* ClearDictation.app */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.application; path = ClearDictation.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		8A308B629D332C1E6BA7D79B /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist; path = Info.plist; sourceTree = "<group>"; };
@@ -211,6 +213,7 @@
 			children = (
 				4FF2A961AB5EC266ED4BEDFF /* AppViewModel.swift */,
 				1E9978E716679662E442C8CE /* Assets.xcassets */,
+				79F519CA843BE55A86CDF131 /* BackgroundModelDownloadService.swift */,
 				C72545A96BCD43E634F64C69 /* ClearDictation.entitlements */,
 				298A21FEB154EE9D86BDDA9D /* ClearDictationApp.swift */,
 				90DB29B0FF52903E667E305D /* CohereNanoDownloadManager.swift */,
@@ -418,6 +421,7 @@
 			buildActionMask = 2147483647;
 			files = (
 				633C8C636CE0242104A6DFB0 /* AppViewModel.swift in Sources */,
+				046952F10B97DF72754D4808 /* BackgroundModelDownloadService.swift in Sources */,
 				B8C3DF7B2884DFABFCB27639 /* ChatGPTAccountSection.swift in Sources */,
 				7B140E32FDFD9575090B1953 /* ChatGPTAuthorization.swift in Sources */,
 				B4497C6B4420227A6A036616 /* ChatGPTIdentity.swift in Sources */,

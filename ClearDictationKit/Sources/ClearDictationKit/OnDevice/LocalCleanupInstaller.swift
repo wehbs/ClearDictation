@@ -23,27 +23,27 @@ public enum LocalCleanupInstaller {
         public var errorDescription: String? {
             switch self {
             case .releaseNotConfigured:
-                "Clear Local model download isn't published for this build yet."
+                "Clear Cleanup model download isn't published for this build yet."
             case .badStatus(let status):
-                "Clear Local download failed with HTTP \(status)."
+                "Clear Cleanup download failed with HTTP \(status)."
             case .sizeMismatch(let got, let expected):
-                "Downloaded \(ByteCountFormatter.string(fromByteCount: got, countStyle: .file)) for Clear Local, expected \(ByteCountFormatter.string(fromByteCount: expected, countStyle: .file))."
+                "Downloaded \(ByteCountFormatter.string(fromByteCount: got, countStyle: .file)) for Clear Cleanup, expected \(ByteCountFormatter.string(fromByteCount: expected, countStyle: .file))."
             case .downloadInterrupted(let received, let expected):
                 if received > 0 {
                     "Download paused at \(ByteCountFormatter.string(fromByteCount: received, countStyle: .file)) of \(ByteCountFormatter.string(fromByteCount: expected, countStyle: .file)) because the connection dropped. Try again to resume."
                 } else {
-                    "Could not finish downloading Clear Local. Check your connection and try again."
+                    "Could not finish downloading Clear Cleanup. Check your connection and try again."
                 }
             case .unexpectedResponse:
                 "The network returned an unexpected response (such as a Wi-Fi sign-in page). Check your connection and try again."
             case .checksumMismatch:
-                "Downloaded Clear Local archive failed SHA-256 verification."
+                "Downloaded Clear Cleanup archive failed SHA-256 verification."
             case .invalidBundle:
-                "The Clear Local model archive is missing required files."
+                "The Clear Cleanup model archive is missing required files."
             case .insufficientDiskSpace(let needed, _):
-                "Free up at least \(ByteCountFormatter.string(fromByteCount: needed, countStyle: .file)) to install Clear Local."
+                "Free up at least \(ByteCountFormatter.string(fromByteCount: needed, countStyle: .file)) to install Clear Cleanup."
             case .compileFailed(let message):
-                "Could not compile Clear Local model: \(message)"
+                "Could not compile Clear Cleanup model: \(message)"
             }
         }
     }
