@@ -822,6 +822,10 @@ final class KeyboardViewModel {
     @ObservationIgnored private var backgroundPrefillWarmupTask: Task<Void, Never>?
     @ObservationIgnored private let warmLocalCleanupDismissed = OSAllocatedUnfairLock<Bool>(initialState: false)
     private static let backgroundPrefillIdleDelay: Duration = .milliseconds(1500)
+    /// Longer idle grace period immediately after Twin Dials finishes so a user tapping Dictate
+    /// right away in Scratchpad completes their first dictation without competing with the
+    /// one-time background `prefill` compile.
+    private static let postSetupBackgroundPrefillDelay: Duration = .seconds(5)
     @ObservationIgnored private var speechLoadObserverID: UUID?
     @ObservationIgnored private var localCleanupWarmupObserverID: UUID?
     @ObservationIgnored private var warmupSequenceObserverID: UUID?
@@ -1019,7 +1023,9 @@ final class KeyboardViewModel {
             syncSharedWarmupInProgress()
             if didFinishSuccessfully && isKeyboardVisible && hasFullAccess {
                 prewarmCaptureAndLocalSTT(hasFullAccess: true, requireVisible: true)
-                scheduleBackgroundLocalCleanupPrefillWarmupIfNeeded()
+                scheduleBackgroundLocalCleanupPrefillWarmupIfNeeded(
+                    delay: Self.postSetupBackgroundPrefillDelay
+                )
             }
         }
     }
@@ -1051,7 +1057,9 @@ final class KeyboardViewModel {
                 UIAccessibility.post(notification: .announcement, argument: "Clear Local ready")
                 if hasFullAccess {
                     prewarmCaptureAndLocalSTT(hasFullAccess: true, requireVisible: true)
-                    scheduleBackgroundLocalCleanupPrefillWarmupIfNeeded()
+                    scheduleBackgroundLocalCleanupPrefillWarmupIfNeeded(
+                        delay: Self.postSetupBackgroundPrefillDelay
+                    )
                 }
             }
         }
@@ -1418,7 +1426,9 @@ final class KeyboardViewModel {
 
     /// Lazily compiles Clear Local's deferred `prefill` function once the keyboard is idle after
     /// `decode`-only cold setup completes, without blocking `Dictate` or holding `withSerializedLoad`.
-    private func scheduleBackgroundLocalCleanupPrefillWarmupIfNeeded() {
+    private func scheduleBackgroundLocalCleanupPrefillWarmupIfNeeded(
+        delay: Duration = KeyboardViewModel.backgroundPrefillIdleDelay
+    ) {
         guard usesDefaultLocalSTTRunner,
               localCleanupCleaner == nil,
               hasFullAccess,
@@ -1443,7 +1453,7 @@ final class KeyboardViewModel {
             defer {
                 self?.backgroundPrefillWarmupTask = nil
             }
-            try? await Task.sleep(for: Self.backgroundPrefillIdleDelay)
+            try? await Task.sleep(for: delay)
             guard let self, !Task.isCancelled else { return }
             // Wait briefly if Cohere Nano's routine ~150 ms warm reload is still finishing.
             for _ in 0..<2 where KeyboardLocalSTTRunner.shared.isLoadingCohereNano {
@@ -1460,12 +1470,16 @@ final class KeyboardViewModel {
                   !KeyboardLocalSTTRunner.shared.isLoadingCohereNano else {
                 return
             }
-            _ = await LocalCleanupRuntimeCache.shared.prewarmPrefillInBackgroundIfNeeded(
-                shouldAbortBeforeLoad: {
-                    dismissedBox.withLock { $0 }
-                        || !OnDeviceModelCoordinator.shared.isCurrentOwnerEpoch(expectedEpoch)
-                }
-            )
+            // Launch detached at `.utility` without awaiting on `@MainActor` so the background
+            // compile never inherits `@MainActor` (`userInteractive`) priority on the extension pool.
+            Task.detached(priority: .utility) {
+                _ = await LocalCleanupRuntimeCache.shared.prewarmPrefillInBackgroundIfNeeded(
+                    shouldAbortBeforeLoad: {
+                        dismissedBox.withLock { $0 }
+                            || !OnDeviceModelCoordinator.shared.isCurrentOwnerEpoch(expectedEpoch)
+                    }
+                )
+            }
         }
     }
 

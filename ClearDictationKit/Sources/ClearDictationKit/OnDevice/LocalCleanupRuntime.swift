@@ -2347,6 +2347,13 @@ public actor LocalCleanupRuntimeCache {
     public static let shared = LocalCleanupRuntimeCache(coordinator: .shared)
     public static let defaultIdleTTL: Duration = .seconds(300)
     private static let deferredIdleRetryDelay: Duration = .seconds(5)
+    /// Dedicated non-cooperative GCD queue for the ~20 s background `prefill` Core ML compile
+    /// so synchronous `MLModel(contentsOf:)` XPC work never occupies a Swift Concurrency
+    /// cooperative thread inside the keyboard extension.
+    nonisolated private static let backgroundPrefillQueue = DispatchQueue(
+        label: "wehbellc.ClearDictation.localCleanup.bgPrefill",
+        qos: .default
+    )
 
     public struct CleanOutput: Equatable, Sendable {
         public let text: String
@@ -2761,17 +2768,27 @@ public actor LocalCleanupRuntimeCache {
             let expectedSliding = architecture.hasSlidingAttentionHint
                 ?? (resolvedInstalled.ropeCosSliding != nil && architecture.modelType != "lfm2")
 
-            var modelBox: UncheckedModelBox? = autoreleasepool {
-                guard let candidate = LocalCleanupRuntime.loadPrefillModel(at: resolvedInstalled.model),
-                      LocalCleanupRuntime.validatePrefillModel(
-                          candidate,
-                          declaredPrefillChunk: architecture.prefillChunkLen,
-                          architecture: architecture,
-                          hasSlidingAttention: expectedSliding
-                      ) else {
-                    return nil
+            var modelBox: UncheckedModelBox? = await withCheckedContinuation { continuation in
+                Self.backgroundPrefillQueue.async {
+                    guard !cancelledGate.withLock({ $0 }),
+                          shouldAbortBeforeLoad?() != true else {
+                        continuation.resume(returning: nil)
+                        return
+                    }
+                    let loaded: UncheckedModelBox? = autoreleasepool {
+                        guard let candidate = LocalCleanupRuntime.loadPrefillModel(at: resolvedInstalled.model),
+                              LocalCleanupRuntime.validatePrefillModel(
+                                  candidate,
+                                  declaredPrefillChunk: architecture.prefillChunkLen,
+                                  architecture: architecture,
+                                  hasSlidingAttention: expectedSliding
+                              ) else {
+                            return nil
+                        }
+                        return UncheckedModelBox(candidate)
+                    }
+                    continuation.resume(returning: loaded)
                 }
-                return UncheckedModelBox(candidate)
             }
             guard modelBox != nil else {
                 return false
