@@ -38,33 +38,48 @@ struct KeyboardWebCaptureTests {
         return condition()
     }
 
+    /// Generates JS that replaces `getUserMedia` on both `MediaDevices.prototype` and
+    /// `navigator.mediaDevices` and pins `navigator.mediaDevices` on `window`.
+    ///
+    /// WebKit's `MediaDevices` IDL lacks `GenerateIsReachable`, and `virtualHasPendingActivity()`
+    /// is `false` when no `devicechange` listener is attached — so setting only an own property on
+    /// `navigator.mediaDevices` lets JSC garbage-collect the `JSMediaDevices` wrapper mid-test and
+    /// revert later `getUserMedia` calls to the real Simulator microphone (`CoreAudioCaptureUnit`).
+    private func installMockGetUserMediaJS(body: String) -> String {
+        """
+        const __mockGetUserMedia = async function () {
+        \(body)
+        };
+        if (typeof MediaDevices !== 'undefined' && MediaDevices.prototype) {
+          try {
+            Object.defineProperty(MediaDevices.prototype, 'getUserMedia', {
+              value: __mockGetUserMedia,
+              configurable: true,
+              writable: true
+            });
+          } catch (_) {
+            MediaDevices.prototype.getUserMedia = __mockGetUserMedia;
+          }
+        }
+        if (!navigator.mediaDevices) {
+          try {
+            Object.defineProperty(navigator, 'mediaDevices', {
+              value: { getUserMedia: __mockGetUserMedia },
+              configurable: true
+            });
+          } catch (_) {}
+        } else {
+          navigator.mediaDevices.getUserMedia = __mockGetUserMedia;
+        }
+        window.__retainedMediaDevices = navigator.mediaDevices;
+        """
+    }
+
     /// Returns a document-start JS script that replaces `navigator.mediaDevices.getUserMedia`
     /// with a deterministic 440 Hz WebAudio sine stream (and optionally disables `AudioWorklet`
     /// before page prewarm so the `ScriptProcessorNode` fallback path is genuinely exercised).
     private func syntheticMicScript(disableAudioWorklet: Bool = false) -> String {
-        """
-        (function () {
-          const disableWorklet = \(disableAudioWorklet ? "true" : "false");
-          if (disableWorklet) {
-            try { window.AudioWorkletNode = undefined; } catch (_) {}
-            if (typeof AudioContext !== 'undefined') {
-              try {
-                Object.defineProperty(AudioContext.prototype, 'audioWorklet', {
-                  get: function () { return undefined; },
-                  configurable: true
-                });
-              } catch (_) {}
-            }
-          }
-          if (!navigator.mediaDevices) {
-            try {
-              Object.defineProperty(navigator, 'mediaDevices', {
-                value: {},
-                configurable: true
-              });
-            } catch (_) {}
-          }
-          navigator.mediaDevices.getUserMedia = async function () {
+        let mockGUM = installMockGetUserMediaJS(body: """
             const Ctx = window.AudioContext || window.webkitAudioContext;
             const srcCtx = new Ctx();
             srcCtx.__isSyntheticMicCtx = true;
@@ -90,7 +105,22 @@ struct KeyboardWebCaptureTests {
               };
             });
             return stream;
-          };
+        """)
+        return """
+        (function () {
+          const disableWorklet = \(disableAudioWorklet ? "true" : "false");
+          if (disableWorklet) {
+            try { window.AudioWorkletNode = undefined; } catch (_) {}
+            if (typeof AudioContext !== 'undefined') {
+              try {
+                Object.defineProperty(AudioContext.prototype, 'audioWorklet', {
+                  get: function () { return undefined; },
+                  configurable: true
+                });
+              } catch (_) {}
+            }
+          }
+        \(mockGUM)
         })();
         """
     }
@@ -431,6 +461,7 @@ struct KeyboardWebCaptureTests {
           window.__liveSeenBeforeRecovery = false;
           const handler = window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.capture;
           if (handler && handler.postMessage) {
+            window.__retainedCaptureHandler = handler;
             const origPost = handler.postMessage.bind(handler);
             handler.postMessage = function (msg) {
               if (msg && msg.type === 'live' && window.__gumCalls < 2) {
@@ -439,10 +470,7 @@ struct KeyboardWebCaptureTests {
               return origPost(msg);
             };
           }
-          if (!navigator.mediaDevices) {
-            try { Object.defineProperty(navigator, 'mediaDevices', { value: {}, configurable: true }); } catch (_) {}
-          }
-          navigator.mediaDevices.getUserMedia = async function () {
+        \(installMockGetUserMediaJS(body: """
             window.__gumCalls += 1;
             const callIndex = window.__gumCalls;
             const Ctx = window.AudioContext || window.webkitAudioContext;
@@ -451,26 +479,32 @@ struct KeyboardWebCaptureTests {
             if (srcCtx.state === 'suspended') {
               try { await srcCtx.resume(); } catch (_) {}
             }
-            const osc = srcCtx.createOscillator();
-            osc.type = 'sine';
-            osc.frequency.value = 440;
-            const gain = srcCtx.createGain();
-            gain.gain.value = callIndex === 1 ? 0.0 : 0.25;
+            const amplitude = callIndex === 1 ? 0.0 : 0.25;
+            const sr = srcCtx.sampleRate || 48000;
+            const buffer = srcCtx.createBuffer(1, Math.max(1024, Math.round(sr)), sr);
+            if (amplitude > 0) {
+              const data = buffer.getChannelData(0);
+              for (let i = 0; i < data.length; i++) {
+                data[i] = amplitude * Math.sin(2 * Math.PI * 440 * i / sr);
+              }
+            }
+            const source = srcCtx.createBufferSource();
+            source.buffer = buffer;
+            source.loop = true;
             const dest = srcCtx.createMediaStreamDestination();
-            osc.connect(gain);
-            gain.connect(dest);
-            osc.start();
+            source.connect(dest);
+            source.start();
             const stream = dest.stream;
             stream.getTracks().forEach((t) => {
               const origStop = t.stop.bind(t);
               t.stop = function () {
-                try { osc.stop(); } catch (_) {}
+                try { source.stop(); } catch (_) {}
                 try { srcCtx.close(); } catch (_) {}
                 origStop();
               };
             });
             return stream;
-          };
+        """))
         })();
         """
 
@@ -518,34 +552,34 @@ struct KeyboardWebCaptureTests {
 
         let alwaysZeroScript = """
         (function () {
-          if (!navigator.mediaDevices) {
-            try { Object.defineProperty(navigator, 'mediaDevices', { value: {}, configurable: true }); } catch (_) {}
-          }
-          navigator.mediaDevices.getUserMedia = async function () {
+          window.__gumCalls = 0;
+        \(installMockGetUserMediaJS(body: """
+            window.__gumCalls += 1;
             const Ctx = window.AudioContext || window.webkitAudioContext;
             const srcCtx = new Ctx();
             srcCtx.__isSyntheticMicCtx = true;
             if (srcCtx.state === 'suspended') {
               try { await srcCtx.resume(); } catch (_) {}
             }
-            const osc = srcCtx.createOscillator();
-            const gain = srcCtx.createGain();
-            gain.gain.value = 0.0;
+            const sr = srcCtx.sampleRate || 48000;
+            const buffer = srcCtx.createBuffer(1, Math.max(1024, Math.round(sr)), sr);
+            const source = srcCtx.createBufferSource();
+            source.buffer = buffer;
+            source.loop = true;
             const dest = srcCtx.createMediaStreamDestination();
-            osc.connect(gain);
-            gain.connect(dest);
-            osc.start();
+            source.connect(dest);
+            source.start();
             const stream = dest.stream;
             stream.getTracks().forEach((t) => {
               const origStop = t.stop.bind(t);
               t.stop = function () {
-                try { osc.stop(); } catch (_) {}
+                try { source.stop(); } catch (_) {}
                 try { srcCtx.close(); } catch (_) {}
                 origStop();
               };
             });
             return stream;
-          };
+        """))
         })();
         """
 
@@ -571,11 +605,25 @@ struct KeyboardWebCaptureTests {
         #expect(result1.maxPeak == 0)
         #expect(capture.debugWebView === initialWebView)
 
+        // Exercise JSC GC pressure between strikes to ensure the mocked getUserMedia stays
+        // intact even if WebKit sweeps unreferenced DOM wrappers.
+        _ = try await initialWebView.evaluateJavaScript("""
+        (function () {
+          for (let i = 0; i < 64; i++) {
+            const arr = new Array(200000);
+            arr[0] = i;
+          }
+          return true;
+        })()
+        """)
+
         // Strike 2: second consecutive all-zero capture escalates and respawns a fresh WKWebView.
         var live2 = false
         try await capture.startCapture(onLive: { live2 = true }, onLevel: { _ in }, onError: { _ in })
         #expect(await waitUntil(timeout: .seconds(3)) { live2 })
         try? await Task.sleep(for: .milliseconds(250))
+        let gumCalls = try await initialWebView.evaluateJavaScript("window.__gumCalls") as? Int
+        #expect(gumCalls == 4)
         let result2 = try #require(await capture.stopCapture())
         defer { try? FileManager.default.removeItem(at: result2.wavURL) }
         #expect(result2.frames > 0)
@@ -653,6 +701,7 @@ struct KeyboardWebCaptureTests {
 
           const handler = window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.capture;
           if (handler && handler.postMessage) {
+            window.__retainedCaptureHandler = handler;
             const origPost = handler.postMessage.bind(handler);
             handler.postMessage = function (msg) {
               if (msg && msg.type === 'stopped') {
@@ -788,10 +837,7 @@ struct KeyboardWebCaptureTests {
               return node;
             };
           }
-          if (!navigator.mediaDevices) {
-            try { Object.defineProperty(navigator, 'mediaDevices', { value: {}, configurable: true }); } catch (_) {}
-          }
-          navigator.mediaDevices.getUserMedia = async function () {
+        \(installMockGetUserMediaJS(body: """
             window.__gumCalls += 1;
             const Ctx = window.AudioContext || window.webkitAudioContext;
             const srcCtx = new Ctx();
@@ -825,7 +871,7 @@ struct KeyboardWebCaptureTests {
               };
             });
             return stream;
-          };
+        """))
         })();
         """
 
@@ -910,10 +956,7 @@ struct KeyboardWebCaptureTests {
               return node;
             };
           }
-          if (!navigator.mediaDevices) {
-            try { Object.defineProperty(navigator, 'mediaDevices', { value: {}, configurable: true }); } catch (_) {}
-          }
-          navigator.mediaDevices.getUserMedia = async function () {
+        \(installMockGetUserMediaJS(body: """
             window.__gumCalls += 1;
             const callIndex = window.__gumCalls;
             const Ctx = window.AudioContext || window.webkitAudioContext;
@@ -949,7 +992,7 @@ struct KeyboardWebCaptureTests {
               };
             });
             return stream;
-          };
+        """))
         })();
         """
 
@@ -1008,6 +1051,7 @@ struct KeyboardWebCaptureTests {
           window.__liveSeenBeforeRecovery = false;
           const handler = window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.capture;
           if (handler && handler.postMessage) {
+            window.__retainedCaptureHandler = handler;
             const origPost = handler.postMessage.bind(handler);
             handler.postMessage = function (msg) {
               if (msg && msg.type === 'live' && window.__gumCalls < 2) {
@@ -1016,10 +1060,7 @@ struct KeyboardWebCaptureTests {
               return origPost(msg);
             };
           }
-          if (!navigator.mediaDevices) {
-            try { Object.defineProperty(navigator, 'mediaDevices', { value: {}, configurable: true }); } catch (_) {}
-          }
-          navigator.mediaDevices.getUserMedia = async function () {
+        \(installMockGetUserMediaJS(body: """
             window.__gumCalls += 1;
             const callIndex = window.__gumCalls;
             const Ctx = window.AudioContext || window.webkitAudioContext;
@@ -1028,26 +1069,30 @@ struct KeyboardWebCaptureTests {
             if (srcCtx.state === 'suspended') {
               try { await srcCtx.resume(); } catch (_) {}
             }
-            const osc = srcCtx.createOscillator();
-            osc.type = 'sine';
-            osc.frequency.value = 440;
-            const gain = srcCtx.createGain();
-            gain.gain.value = callIndex === 1 ? 5e-6 : 0.25;
+            const amplitude = callIndex === 1 ? 5e-6 : 0.25;
+            const sr = srcCtx.sampleRate || 48000;
+            const buffer = srcCtx.createBuffer(1, Math.max(1024, Math.round(sr)), sr);
+            const data = buffer.getChannelData(0);
+            for (let i = 0; i < data.length; i++) {
+              data[i] = amplitude * Math.sin(2 * Math.PI * 440 * i / sr);
+            }
+            const source = srcCtx.createBufferSource();
+            source.buffer = buffer;
+            source.loop = true;
             const dest = srcCtx.createMediaStreamDestination();
-            osc.connect(gain);
-            gain.connect(dest);
-            osc.start();
+            source.connect(dest);
+            source.start();
             const stream = dest.stream;
             stream.getTracks().forEach((t) => {
               const origStop = t.stop.bind(t);
               t.stop = function () {
-                try { osc.stop(); } catch (_) {}
+                try { source.stop(); } catch (_) {}
                 try { srcCtx.close(); } catch (_) {}
                 origStop();
               };
             });
             return stream;
-          };
+        """))
         })();
         """
 
@@ -1101,10 +1146,7 @@ struct KeyboardWebCaptureTests {
             }
             return true;
           };
-          if (!navigator.mediaDevices) {
-            try { Object.defineProperty(navigator, 'mediaDevices', { value: {}, configurable: true }); } catch (_) {}
-          }
-          navigator.mediaDevices.getUserMedia = async function () {
+        \(installMockGetUserMediaJS(body: """
             window.__gumCalls += 1;
             const callIndex = window.__gumCalls;
             const Ctx = window.AudioContext || window.webkitAudioContext;
@@ -1113,15 +1155,14 @@ struct KeyboardWebCaptureTests {
             if (srcCtx.state === 'suspended') {
               try { await srcCtx.resume(); } catch (_) {}
             }
-            const osc = srcCtx.createOscillator();
-            osc.type = 'sine';
-            osc.frequency.value = 440;
-            const gain = srcCtx.createGain();
-            gain.gain.value = 0.0;
+            const sr = srcCtx.sampleRate || 48000;
+            const buffer = srcCtx.createBuffer(1, Math.max(1024, Math.round(sr)), sr);
+            const source = srcCtx.createBufferSource();
+            source.buffer = buffer;
+            source.loop = true;
             const dest = srcCtx.createMediaStreamDestination();
-            osc.connect(gain);
-            gain.connect(dest);
-            osc.start();
+            source.connect(dest);
+            source.start();
             const stream = dest.stream;
             const track = stream.getAudioTracks()[0];
             if (callIndex === 2 && track) {
@@ -1134,13 +1175,13 @@ struct KeyboardWebCaptureTests {
             stream.getTracks().forEach((t) => {
               const origStop = t.stop.bind(t);
               t.stop = function () {
-                try { osc.stop(); } catch (_) {}
+                try { source.stop(); } catch (_) {}
                 try { srcCtx.close(); } catch (_) {}
                 origStop();
               };
             });
             return stream;
-          };
+        """))
         })();
         """
 
@@ -1218,36 +1259,39 @@ struct KeyboardWebCaptureTests {
           window.AudioContext = WrappedAC;
           window.webkitAudioContext = WrappedAC;
 
-          if (!navigator.mediaDevices) {
-            try { Object.defineProperty(navigator, 'mediaDevices', { value: {}, configurable: true }); } catch (_) {}
-          }
-          navigator.mediaDevices.getUserMedia = async function () {
+        \(installMockGetUserMediaJS(body: """
             window.__gumCalls += 1;
             const callIndex = window.__gumCalls;
             const srcCtx = new OrigAC();
             if (srcCtx.state === 'suspended') {
               try { await srcCtx.resume(); } catch (_) {}
             }
-            const osc = srcCtx.createOscillator();
-            osc.type = 'sine';
-            osc.frequency.value = 440;
-            const gain = srcCtx.createGain();
-            gain.gain.value = callIndex === 1 ? 0.0 : 0.25;
+            const amplitude = callIndex === 1 ? 0.0 : 0.25;
+            const sr = srcCtx.sampleRate || 48000;
+            const buffer = srcCtx.createBuffer(1, Math.max(1024, Math.round(sr)), sr);
+            if (amplitude > 0) {
+              const data = buffer.getChannelData(0);
+              for (let i = 0; i < data.length; i++) {
+                data[i] = amplitude * Math.sin(2 * Math.PI * 440 * i / sr);
+              }
+            }
+            const source = srcCtx.createBufferSource();
+            source.buffer = buffer;
+            source.loop = true;
             const dest = srcCtx.createMediaStreamDestination();
-            osc.connect(gain);
-            gain.connect(dest);
-            osc.start();
+            source.connect(dest);
+            source.start();
             const stream = dest.stream;
             stream.getTracks().forEach((t) => {
               const origStop = t.stop.bind(t);
               t.stop = function () {
-                try { osc.stop(); } catch (_) {}
+                try { source.stop(); } catch (_) {}
                 try { srcCtx.close(); } catch (_) {}
                 origStop();
               };
             });
             return stream;
-          };
+        """))
         })();
         """
 
