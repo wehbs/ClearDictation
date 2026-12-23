@@ -2790,6 +2790,64 @@ struct KeyboardViewModelTests {
         #expect(vm.setupIssue == nil)
         vm.teardown()
     }
+
+    @Test("Opening keyboard while Clear Cleanup is still downloading does not prematurely warm Clear Speech")
+    func downloadingClearCleanupDefersSpeechWarmupForTwinDials() {
+        let suite = "cleardictation.test.kb.deferwarmup.\(UUID().uuidString)"
+        let enProfile = DeviceHardwareProfile(
+            physicalMemory: 12_000_000_000,
+            supportsApple9NeuralEngine: true,
+            isAppleIntelligenceHardwareEligible: true,
+            freeDiskSpaceBytes: 20_000_000_000,
+            preferredLanguages: ["en-US"]
+        )
+        let store = DictationSettingsStore(
+            suiteName: suite,
+            hardwareProfile: enProfile,
+            isCohereNanoInstalled: false,
+            isClearLocalInstalled: false
+        )
+        defer { UserDefaults.standard.removePersistentDomain(forName: suite) }
+
+        var cfg = store.loadConfig()
+        cfg.transcriptionEngine = .cohereNano
+        cfg.provider = .localCleanup
+        store.setSetupChoiceConfirmed(true)
+        store.saveConfig(cfg)
+        store.recordActiveModelDownloadHeartbeat()
+
+        let modelFlags = OSAllocatedUnfairLock(initialState: (cohere: true, cleanup: false))
+        var warmedEngines: [TranscriptionEngine] = []
+        let capture = MockAudioCapture()
+        let vm = KeyboardViewModel(
+            settingsStore: store,
+            hardwareProfile: enProfile,
+            webCapture: capture,
+            localTranscriber: { _, _ in "hello" },
+            cohereModelInstalledChecker: { modelFlags.withLock { $0.cohere } },
+            localCleanupModelInstalledChecker: { modelFlags.withLock { $0.cleanup } },
+            localSTTWarmupHandler: { engine in warmedEngines.append(engine) }
+        )
+        vm.bind(proxyProvider: { nil }, advanceInputMode: {}, handleInputModeList: { _, _ in })
+
+        // Clear Speech is installed while Clear Cleanup is still downloading -> .modelsDownloading.
+        // Neither capture nor Clear Speech may prewarm yet (so Twin Dials starts atomically once both land).
+        let host = UIView()
+        vm.handleLoad(hostView: host, hasFullAccess: true)
+        vm.handleAppear(hostView: host, hasFullAccess: true, needsInputModeSwitchKey: true)
+        #expect(vm.setupIssue == .modelsDownloading)
+        #expect(warmedEngines.isEmpty)
+        #expect(capture.prewarmCalls == 0)
+
+        // Once Clear Cleanup finishes installing and heartbeat clears, appearing unlocks warmup cleanly.
+        modelFlags.withLock { $0.cleanup = true }
+        store.clearActiveModelDownloadHeartbeat()
+        vm.handleAppear(hostView: host, hasFullAccess: true, needsInputModeSwitchKey: true)
+        #expect(vm.setupIssue == nil)
+        #expect(warmedEngines == [.cohereNano])
+        #expect(capture.prewarmCalls == 1)
+        vm.teardown()
+    }
 }
 
 @Suite("AppViewModel")
