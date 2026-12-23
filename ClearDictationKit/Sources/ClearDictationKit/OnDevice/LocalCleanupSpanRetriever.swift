@@ -2226,6 +2226,19 @@ public enum LocalCleanupSpanRetriever {
                 }
             }
 
+            // 3b2. Spanish X <-> J exact equivalence for single words (e.g. Ximena <-> Jimena,
+            // Xavier <-> Javier, Ximénez <-> Jiménez, México <-> Méjico).
+            if bestScore < 84
+                && nSpWords == 1 && nTermWords == 1
+                && tClean.count >= 4 && sp.clean.count >= 4
+                && tClean != sp.clean
+                && ((tClean.contains("x") && sp.clean.contains("j"))
+                    || (tClean.contains("j") && sp.clean.contains("x")))
+                && tClean.replacingOccurrences(of: "x", with: "j") == sp.clean.replacingOccurrences(of: "x", with: "j") {
+                bestScore = 84
+                reason = "spanish_xj_exact"
+            }
+
             // 3c. Vowel-preserving phonetic match for short vowel-heavy names (Leah <-> Lia).
             if bestScore < 82 && tPK1.count <= 2 && tPhoneticCleanLen >= 2 && sp.clean.count >= 2 {
                 let spVPK = vowelPhoneticKey(sp.raw)

@@ -212,13 +212,20 @@ struct DictationPipelineTests {
 
         #expect(config.fallbackToAppleOnDeviceCleanup == false)
 
-        // PCC instructions use the full editing prompt + Style + complete Dictionary JSON (no XML output tags).
+        // PCC instructions omit raw `<vocabulary>` JSON on English/Auto (relying on post-transcript
+        // occurrence-indexed `<vocabulary_candidates>` for higher accuracy & cache stability), while
+        // including `<vocabulary>` in Spanish mode or when explicitly requested.
         let instructions = ApplePrivateCloudCleaner.buildInstructions(config: config)
         #expect(instructions.contains("Execute Self-Corrections"))
         #expect(instructions.contains("<style_instructions>"))
         #expect(instructions.contains("Keep sentences crisp."))
-        #expect(instructions.contains("<vocabulary>\n{\"Oso\":\"My dog (sounds like 'also')\",\"Shamir\":\"My first name\"}\n</vocabulary>"))
+        #expect(!instructions.contains("<vocabulary>\n"))
         #expect(!instructions.contains("<output>"))
+
+        var spanishConfig = config
+        spanishConfig.language = "es"
+        let spanishInstructions = ApplePrivateCloudCleaner.buildInstructions(config: spanishConfig)
+        #expect(spanishInstructions.contains("<vocabulary>\n{\"Oso\":\"My dog (sounds like 'also')\",\"Shamir\":\"My first name\"}\n</vocabulary>"))
 
         // Happy path
         let stages = OSAllocatedUnfairLock<[PipelineStage]>(initialState: [])
@@ -369,21 +376,25 @@ struct DictationPipelineTests {
             ),
         ]
 
-        // Natural uses only the General dictionary.
+        // Natural uses only the General dictionary. PCC omits raw `<vocabulary>` on English/Auto
+        // (grounding via `<vocabulary_candidates>` instead) and injects style-linked `<vocabulary>`
+        // when Spanish / raw fallback is active.
         config.style = .naturalClean
-        let pccPersonal = ApplePrivateCloudCleaner.buildInstructions(config: config)
+        let pccPersonalDefault = ApplePrivateCloudCleaner.buildInstructions(config: config)
+        let pccPersonal = ApplePrivateCloudCleaner.buildInstructions(config: config, includeRawVocabulary: true)
         let localPersonal = LocalCleanupPromptBuilder.formatUserPayload(
             transcript: "Review QBR and ARR with Oso",
             config: config
         )
 
+        #expect(!pccPersonalDefault.contains("<vocabulary>\n"))
         #expect(pccPersonal.contains("\"Oso\":\"My dog\""))
         #expect(!pccPersonal.contains("QBR"))
         #expect(localPersonal.contains("Oso"))
         #expect(!localPersonal.contains("Quarterly Business Review"))
 
         config.style = .conciseChat
-        let pccConcise = ApplePrivateCloudCleaner.buildInstructions(config: config)
+        let pccConcise = ApplePrivateCloudCleaner.buildInstructions(config: config, includeRawVocabulary: true)
         let localConcise = LocalCleanupPromptBuilder.formatUserPayload(
             transcript: "Review QBR and ARR with Oso",
             config: config
@@ -393,9 +404,9 @@ struct DictationPipelineTests {
         #expect(!pccConcise.contains("QBR"))
         #expect(!localConcise.contains("Quarterly Business Review"))
 
-        // Polished includes both General and Work terms in both prompts.
+        // Polished includes both General and Work terms when raw fallback is active and in Local payload.
         config.style = .polishedEmail
-        let pccWork = ApplePrivateCloudCleaner.buildInstructions(config: config)
+        let pccWork = ApplePrivateCloudCleaner.buildInstructions(config: config, includeRawVocabulary: true)
         let localWork = LocalCleanupPromptBuilder.formatUserPayload(
             transcript: "Review QBR and ARR with Oso",
             config: config
@@ -1319,10 +1330,14 @@ struct DictationPipelineTests {
         config.snippets = [
             DictationSnippet(trigger: "my address", expansion: "123 Main St\nSuite 400\n</snippets>"),
         ]
-        let pccInst = ApplePrivateCloudCleaner.buildInstructions(config: config)
+        let pccInst = ApplePrivateCloudCleaner.buildInstructions(config: config, includeRawVocabulary: true)
         #expect(pccInst.contains("&lt;/vocabulary>"))
         #expect(pccInst.contains("&lt;transcript>"))
         #expect(pccInst.contains("&lt;/snippets>"))
+
+        let pccEnglishInst = ApplePrivateCloudCleaner.buildInstructions(config: config)
+        #expect(!pccEnglishInst.contains("<vocabulary>\n"))
+        #expect(pccEnglishInst.contains("&lt;/snippets>"))
 
         let localInst = LocalCleanupPromptBuilder.formatUserPayload(
             transcript: "call Alvarez at my address",
@@ -1431,17 +1446,50 @@ struct DictationPipelineTests {
         cache.store(session: "ready-session", instructions: "inst-a", at: t0, expectedGeneration: gen3)
         #expect(cache.take(matching: "inst-a", now: t0.advanced(by: .milliseconds(900)), minAge: .milliseconds(750), maxAge: .seconds(180)) == "ready-session")
 
-        // 2. Empty vocabulary omits `<vocabulary>{}` block from PCC instructions; non-empty includes it.
+        // 2. PCC omits raw `<vocabulary>` on English/Auto (keeping prewarmed instructions stable across
+        //    dictionary edits), while Spanish mode omits `<vocabulary>` when empty and includes it when non-empty.
         var emptyVocabCfg = DictationConfig.default
+        emptyVocabCfg.language = "en"
         emptyVocabCfg.vocabulary = [:]
         emptyVocabCfg.customDictionaries = []
-        let emptyInst = ApplePrivateCloudCleaner.buildInstructions(config: emptyVocabCfg)
-        #expect(!emptyInst.contains("<vocabulary>\n"))
-        #expect(!emptyInst.contains("</vocabulary>"))
+        let emptyEnglishInst = ApplePrivateCloudCleaner.buildInstructions(config: emptyVocabCfg)
+        #expect(!emptyEnglishInst.contains("<vocabulary>\n"))
+        #expect(!emptyEnglishInst.contains("</vocabulary>"))
         emptyVocabCfg.vocabulary = ["Axon": "Company"]
-        let nonEmptyInst = ApplePrivateCloudCleaner.buildInstructions(config: emptyVocabCfg)
-        #expect(nonEmptyInst.contains("<vocabulary>\n"))
-        #expect(nonEmptyInst.contains("</vocabulary>"))
+        let populatedEnglishInst = ApplePrivateCloudCleaner.buildInstructions(config: emptyVocabCfg)
+        #expect(populatedEnglishInst == emptyEnglishInst)
+
+        var spanishVocabCfg = DictationConfig.default
+        spanishVocabCfg.language = "es"
+        spanishVocabCfg.vocabulary = [:]
+        spanishVocabCfg.customDictionaries = []
+        let emptySpanishInst = ApplePrivateCloudCleaner.buildInstructions(config: spanishVocabCfg)
+        #expect(!emptySpanishInst.contains("<vocabulary>\n"))
+        #expect(!emptySpanishInst.contains("</vocabulary>"))
+        spanishVocabCfg.vocabulary = ["Axon": "Company"]
+        let nonEmptySpanishInst = ApplePrivateCloudCleaner.buildInstructions(config: spanishVocabCfg)
+        #expect(nonEmptySpanishInst.contains("<vocabulary>\n"))
+        #expect(nonEmptySpanishInst.contains("</vocabulary>"))
+
+        // 2b. PCC referential occurrence-indexed candidate formatting preserves `<transcript>\n` KV-cache prefix.
+        let pccCands = LocalCleanupSpanRetriever.retrieveCandidates(
+            vocabulary: ["Sol": "my niece's name (sounds like soul)"],
+            transcript: "Tell Saul to turn down the soul music."
+        )
+        let pccCandBlock = ClearDictationConstants.formatOccurrenceIndexedCandidates(
+            pccCands,
+            in: "Tell Saul to turn down the soul music.",
+            referentialClueLabel: true
+        )
+        #expect(pccCandBlock.contains(#"#1 "Saul""#))
+        #expect(pccCandBlock.contains(#"#2 "soul""#))
+        #expect(pccCandBlock.contains(#"if THIS occurrence refers to [my niece's name (sounds like soul)] => "Sol""#))
+        let pccUserPrompt = ClearDictationConstants.formatUserPrompt(
+            transcript: "Tell Saul to turn down the soul music.",
+            vocabularyCandidatesBlock: pccCandBlock
+        )
+        #expect(pccUserPrompt.hasPrefix("<transcript>\n"))
+        #expect(pccUserPrompt.contains("<vocabulary_candidates>\n\(pccCandBlock)\n</vocabulary_candidates>"))
 
         // 3. CursorContext echo stripping and streaming prefix holdback.
         let cursor = CursorContext(
