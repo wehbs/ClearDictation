@@ -4215,4 +4215,84 @@ struct AppViewModelCompatibilityTests {
         #expect(unlockedPlan.options.first?.isAvailable == true)
         #expect(unlockedPlan.options.first?.badge == "Recommended")
     }
+
+    @Test("BackgroundModelDownloadService validates HTTP status/size, moves completed archives atomically, and persists resumeData and queue state")
+    func backgroundModelDownloadServiceValidationAndPersistence() throws {
+        let fm = FileManager.default
+        let tempRoot = fm.temporaryDirectory.appendingPathComponent("bg-dl-test-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: tempRoot, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tempRoot) }
+
+        let suite = "cleardictation.test.bgdownload.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        let store = DictationSettingsStore(suiteName: suite)
+        defer { UserDefaults.standard.removePersistentDomain(forName: suite) }
+
+        let service = BackgroundModelDownloadService(defaults: defaults, settingsStore: store, modelsRoot: tempRoot)
+        let dest = tempRoot.appendingPathComponent("model.zip.partial", isDirectory: false)
+
+        // 1. Non-200 HTTP status is rejected without moving temp file.
+        let badTemp = tempRoot.appendingPathComponent("tmp-503", isDirectory: false)
+        try Data(repeating: 0xAA, count: 64).write(to: badTemp)
+        let statusResult = BackgroundModelDownloadService.validateAndMoveDownloadedFile(
+            from: badTemp,
+            to: dest,
+            httpStatusCode: 503,
+            expectedBytes: 64
+        )
+        if case .failure(let err) = statusResult {
+            #expect(err == .badStatus(503))
+        } else {
+            Issue.record("Expected badStatus(503), got \(statusResult)")
+        }
+        #expect(!fm.fileExists(atPath: dest.path))
+
+        // 2. Tiny HTML 200 captive-portal response is rejected as unexpectedResponse.
+        let captiveTemp = tempRoot.appendingPathComponent("tmp-captive", isDirectory: false)
+        try Data("<html>Login</html>".utf8).write(to: captiveTemp)
+        let captiveResult = BackgroundModelDownloadService.validateAndMoveDownloadedFile(
+            from: captiveTemp,
+            to: dest,
+            httpStatusCode: 200,
+            expectedBytes: 2_000_000
+        )
+        if case .failure(let err) = captiveResult {
+            #expect(err == .unexpectedResponse)
+        } else {
+            Issue.record("Expected unexpectedResponse, got \(captiveResult)")
+        }
+        #expect(!fm.fileExists(atPath: dest.path))
+
+        // 3. Valid HTTP 200 with exact expected byte length moves atomically to destination.
+        let goodTemp = tempRoot.appendingPathComponent("tmp-good", isDirectory: false)
+        let payload = Data(repeating: 0x5A, count: 128)
+        try payload.write(to: goodTemp)
+        let okResult = BackgroundModelDownloadService.validateAndMoveDownloadedFile(
+            from: goodTemp,
+            to: dest,
+            httpStatusCode: 200,
+            expectedBytes: 128
+        )
+        if case .failure(let err) = okResult {
+            Issue.record("Expected success, got \(err)")
+        }
+        #expect(try Data(contentsOf: dest) == payload)
+
+        // 4. Resume data + byte progress persist cleanly and clear on discard.
+        #expect(service.hasResumableDownload(for: .cohereNano, destinationURL: tempRoot.appendingPathComponent("missing")) == false)
+        service.saveResumeData(Data("plist-resume".utf8), bytesWritten: 120_000_000, for: .cohereNano)
+        #expect(service.hasResumableDownload(for: .cohereNano, destinationURL: tempRoot.appendingPathComponent("missing")) == true)
+        #expect(service.savedPartialBytes(for: .cohereNano, destinationURL: tempRoot.appendingPathComponent("missing")) == 120_000_000)
+        service.discardResumeData(for: .cohereNano)
+        #expect(service.hasResumableDownload(for: .cohereNano, destinationURL: tempRoot.appendingPathComponent("missing")) == false)
+        #expect(service.savedPartialBytes(for: .cohereNano, destinationURL: tempRoot.appendingPathComponent("missing")) == 0)
+
+        // 5. Persisted Clear Cleanup queue flag survives across service re-instantiation (background wakeup).
+        #expect(service.isLocalCleanupQueuedAfterCohere == false)
+        service.isLocalCleanupQueuedAfterCohere = true
+        let relaunchedService = BackgroundModelDownloadService(defaults: defaults, settingsStore: store, modelsRoot: tempRoot)
+        #expect(relaunchedService.isLocalCleanupQueuedAfterCohere == true)
+        relaunchedService.isLocalCleanupQueuedAfterCohere = false
+        #expect(service.isLocalCleanupQueuedAfterCohere == false)
+    }
 }

@@ -86,25 +86,40 @@ final class ModelSetupCoordinator {
     private let cohere: any CohereDownloadControlling
     private let localCleanup: any LocalCleanupDownloadControlling
     private let settingsStore: DictationSettingsStore
+    private let backgroundService: BackgroundModelDownloadService?
     @ObservationIgnored private var heartbeatTask: Task<Void, Never>?
 
     init(
         cohere: any CohereDownloadControlling = CohereNanoDownloadManager.shared,
         localCleanup: any LocalCleanupDownloadControlling = LocalCleanupDownloadManager.shared,
-        settingsStore: DictationSettingsStore = .shared
+        settingsStore: DictationSettingsStore = .shared,
+        backgroundService: BackgroundModelDownloadService? = nil
     ) {
         self.cohere = cohere
         self.localCleanup = localCleanup
         self.settingsStore = settingsStore
+        let usesSharedManagers = (cohere as AnyObject) === CohereNanoDownloadManager.shared
+            && (localCleanup as AnyObject) === LocalCleanupDownloadManager.shared
+        let resolvedBackgroundService = backgroundService ?? (usesSharedManagers ? .shared : nil)
+        self.backgroundService = resolvedBackgroundService
+        if let resolvedBackgroundService {
+            self.isLocalCleanupQueuedAfterCohere = resolvedBackgroundService.isLocalCleanupQueuedAfterCohere
+        }
         wireCallbacks()
+    }
+
+    private func setLocalCleanupQueued(_ queued: Bool) {
+        isLocalCleanupQueuedAfterCohere = queued
+        backgroundService?.isLocalCleanupQueuedAfterCohere = queued
     }
 
     private func wireCallbacks() {
         cohere.onDownloadCompleted = { [weak self] succeeded in
             guard let self else { return }
             let wasQueued = self.isLocalCleanupQueuedAfterCohere
-            self.isLocalCleanupQueuedAfterCohere = false
-            if wasQueued && succeeded
+            self.setLocalCleanupQueued(false)
+            let hasCompletedLocalArchive = self.backgroundService?.hasCompletedArchiveReadyToInstall(for: .localCleanup) ?? false
+            if (wasQueued || hasCompletedLocalArchive) && succeeded
                 && !self.localCleanup.isInstalled
                 && !self.localCleanup.isBusy
                 && self.localCleanup.isKeyboardHardwareEligible
@@ -121,6 +136,40 @@ final class ModelSetupCoordinator {
         }
         localCleanup.onDownloadPausedForBackground = { [weak self] in
             self?.syncDownloadHeartbeat()
+        }
+        backgroundService?.setReconnectionHandler { [weak self] snapshots in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                for snapshot in snapshots {
+                    switch snapshot.kind {
+                    case .cohereNano:
+                        if !self.cohere.isInstalled && !self.cohere.isBusy {
+                            self.cohere.startDownload()
+                        }
+                    case .localCleanup:
+                        if !self.localCleanup.isInstalled && !self.localCleanup.isBusy {
+                            self.localCleanup.startDownload()
+                        }
+                    }
+                }
+                self.syncDownloadHeartbeat()
+            }
+        }
+        backgroundService?.setBackgroundArchiveCompletedHandler { [weak self] kind in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                switch kind {
+                case .cohereNano:
+                    self.cohere.resumeIfPausedForBackground()
+                case .localCleanup:
+                    if !self.cohere.isBusy {
+                        self.localCleanup.resumeIfPausedForBackground()
+                    } else {
+                        self.setLocalCleanupQueued(true)
+                    }
+                }
+                self.syncDownloadHeartbeat()
+            }
         }
     }
 
@@ -274,12 +323,12 @@ final class ModelSetupCoordinator {
             && localCleanup.isDownloadConfigured
 
         if wantCohere {
-            isLocalCleanupQueuedAfterCohere = wantLocal && !localCleanup.isBusy
+            setLocalCleanupQueued(wantLocal && !localCleanup.isBusy)
             if !cohere.isBusy {
                 cohere.startDownload()
             }
         } else if wantLocal {
-            isLocalCleanupQueuedAfterCohere = false
+            setLocalCleanupQueued(false)
             if !localCleanup.isBusy {
                 localCleanup.startDownload()
             }
@@ -288,22 +337,32 @@ final class ModelSetupCoordinator {
     }
 
     func resumeBackgroundInterruptedDownloadsIfNeeded() {
-        if cohere.isPausedForBackground {
+        let cohereArchiveReady = !cohere.isInstalled && !cohere.isBusy
+            && (backgroundService?.hasCompletedArchiveReadyToInstall(for: .cohereNano) ?? false)
+        let localArchiveReady = !localCleanup.isInstalled && !localCleanup.isBusy
+            && (backgroundService?.hasCompletedArchiveReadyToInstall(for: .localCleanup) ?? false)
+
+        if cohere.isPausedForBackground || cohereArchiveReady {
+            if localArchiveReady {
+                setLocalCleanupQueued(true)
+            }
             cohere.resumeIfPausedForBackground()
-        } else if localCleanup.isPausedForBackground {
+        } else if localCleanup.isPausedForBackground || localArchiveReady {
             localCleanup.resumeIfPausedForBackground()
         }
         syncDownloadHeartbeat()
     }
 
     func cancelAllDownloads() {
-        isLocalCleanupQueuedAfterCohere = false
+        setLocalCleanupQueued(false)
         if cohere.isBusy || cohere.isPausedForBackground {
             cohere.cancelDownload()
         }
         if localCleanup.isBusy || localCleanup.isPausedForBackground {
             localCleanup.cancelDownload()
         }
+        backgroundService?.cancel(kind: .cohereNano, discardPartial: true)
+        backgroundService?.cancel(kind: .localCleanup, discardPartial: true)
         syncDownloadHeartbeat()
     }
 

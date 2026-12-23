@@ -1186,7 +1186,7 @@ struct DictationSettingsStoreTests {
         )
         #expect(modelStore.hasConfirmedSetupChoice() == true)
 
-        // 4. Active download heartbeat respects TTL and clears cleanly.
+        // 4. Active download heartbeat and persistent background download state respect TTL and clear cleanly.
         let t0 = Date(timeIntervalSinceReferenceDate: 500_000)
         #expect(freshStore.isModelDownloadActive(now: t0) == false)
         freshStore.recordActiveModelDownloadHeartbeat(at: t0)
@@ -1194,6 +1194,12 @@ struct DictationSettingsStoreTests {
         #expect(freshStore.isModelDownloadActive(now: t0.addingTimeInterval(25), ttl: 20) == false)
         freshStore.clearActiveModelDownloadHeartbeat()
         #expect(freshStore.isModelDownloadActive(now: t0.addingTimeInterval(1), ttl: 20) == false)
+
+        freshStore.recordBackgroundModelDownloadActive(at: t0)
+        #expect(freshStore.isModelDownloadActive(now: t0.addingTimeInterval(300), ttl: 20, backgroundTTL: 3600) == true)
+        #expect(freshStore.isModelDownloadActive(now: t0.addingTimeInterval(4000), ttl: 20, backgroundTTL: 3600) == false)
+        freshStore.clearBackgroundModelDownloadActive()
+        #expect(freshStore.isModelDownloadActive(now: t0.addingTimeInterval(1), ttl: 20, backgroundTTL: 3600) == false)
     }
 
     @Test("OnboardingSetupPlan resolves all 6 device, language, disk, and Apple Intelligence scenarios cleanly")
