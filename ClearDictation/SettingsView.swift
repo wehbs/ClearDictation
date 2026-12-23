@@ -652,7 +652,7 @@ struct SettingsPage: View {
                                 .contentShape(Rectangle())
                         }
                         .buttonStyle(PlainActionButtonStyle())
-                    } else if case .failed = localModels.state, localModels.hasPartialDownload {
+                    } else if localModels.hasPartialDownload {
                         Button(role: .destructive) {
                             localModels.discardPartialDownload()
                         } label: {
@@ -672,7 +672,11 @@ struct SettingsPage: View {
                             viewModel.persistInitialConfigIfUnset()
                             localModels.startDownload()
                         } label: {
-                            Text(localModels.hasLegacyInstall ? "Update" : "Download")
+                            Text(
+                                localModels.hasLegacyInstall
+                                    ? "Update"
+                                    : (localModels.hasPartialDownload ? "Resume" : "Download")
+                            )
                                 .font(.footnote.weight(.semibold))
                                 .foregroundStyle(AppTheme.textContrast)
                                 .padding(.horizontal, 14)
@@ -979,7 +983,7 @@ struct SettingsPage: View {
                                 .contentShape(Rectangle())
                         }
                         .buttonStyle(PlainActionButtonStyle())
-                    } else if case .failed = localCleanup.state, localCleanup.hasPartialDownload {
+                    } else if localCleanup.hasPartialDownload {
                         Button(role: .destructive) {
                             localCleanup.discardPartialDownload()
                         } label: {
@@ -998,7 +1002,11 @@ struct SettingsPage: View {
                         viewModel.persistInitialConfigIfUnset()
                         localCleanup.startDownload()
                     } label: {
-                        Text(localCleanup.hasInstalledFiles ? "Retry" : "Download")
+                        Text(
+                            localCleanup.hasInstalledFiles
+                                ? "Retry"
+                                : (localCleanup.hasPartialDownload ? "Resume" : "Download")
+                        )
                             .font(.footnote.weight(.semibold))
                             .foregroundStyle(AppTheme.textContrast)
                             .padding(.horizontal, 14)
@@ -2069,6 +2077,7 @@ struct CustomInstructionsPage: View {
 
 struct CleanupFallbackPage: View {
     @Bindable var viewModel: AppViewModel
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @State private var localCleanup = LocalCleanupDownloadManager.shared
 
     private var isOnDeviceSelected: Bool {
@@ -2236,27 +2245,29 @@ struct CleanupFallbackPage: View {
                         .foregroundStyle(AppTheme.danger)
                         .fixedSize(horizontal: false, vertical: true)
                 }
-                HStack(spacing: 8) {
-                    Button {
-                        viewModel.persistInitialConfigIfUnset()
-                        localCleanup.startDownload()
-                    } label: {
-                        Text(
-                            localCleanup.hasInstalledFiles
-                                ? "Retry Clear Local Verification"
-                                : "Download Clear Local · \(localCleanup.downloadSizeFormatted)"
-                        )
-                            .font(.footnote.weight(.medium))
-                            .foregroundStyle(AppTheme.textBase)
-                            .padding(.horizontal, 14)
-                            .padding(.vertical, 8)
-                            .background(AppTheme.layer02, in: Capsule())
-                            .frame(minHeight: 44)
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(PlainActionButtonStyle())
+                let primaryButton = Button {
+                    viewModel.persistInitialConfigIfUnset()
+                    localCleanup.startDownload()
+                } label: {
+                    Text(
+                        localCleanup.hasInstalledFiles
+                            ? "Retry Clear Local Verification"
+                            : (localCleanup.hasPartialDownload
+                                ? "Resume Clear Local"
+                                : "Download Clear Local · \(localCleanup.downloadSizeFormatted)")
+                    )
+                        .font(.footnote.weight(.medium))
+                        .foregroundStyle(AppTheme.textBase)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 8)
+                        .background(AppTheme.layer02, in: Capsule())
+                        .frame(minHeight: 44)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(PlainActionButtonStyle())
 
-                    if case .failed = localCleanup.state, localCleanup.hasPartialDownload {
+                let discardButton = Group {
+                    if !localCleanup.hasInstalledFiles && localCleanup.hasPartialDownload {
                         Button(role: .destructive) {
                             localCleanup.discardPartialDownload()
                         } label: {
@@ -2270,6 +2281,18 @@ struct CleanupFallbackPage: View {
                                 .contentShape(Rectangle())
                         }
                         .buttonStyle(PlainActionButtonStyle())
+                    }
+                }
+
+                if dynamicTypeSize.isAccessibilitySize {
+                    VStack(alignment: .leading, spacing: 8) {
+                        primaryButton
+                        discardButton
+                    }
+                } else {
+                    HStack(spacing: 8) {
+                        primaryButton
+                        discardButton
                     }
                 }
             }

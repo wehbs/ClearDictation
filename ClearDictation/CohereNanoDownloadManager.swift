@@ -37,6 +37,7 @@ final class CohereNanoDownloadManager {
     private(set) var wasKeyboardLoadInterrupted = false
     private(set) var keyboardLoadDiagnostic: String?
     private(set) var hasPartialDownload = false
+    private(set) var partialDownloadBytes: Int64 = 0
     private(set) var hasLegacyInstall = false
     private(set) var appleSpeechStatuses: [String: AppleSpeechStatus] = [:]
 
@@ -56,6 +57,7 @@ final class CohereNanoDownloadManager {
     @ObservationIgnored private var appleSpeechCheckTasks: [String: Task<Void, Never>] = [:]
     @ObservationIgnored private var appleSpeechPrepareTasks: [String: Task<Bool, Never>] = [:]
     @ObservationIgnored private var generation: UInt64 = 0
+    @ObservationIgnored private var lastProgressSequence: UInt64 = 0
     @ObservationIgnored private var aneWarmupFailedToken: String?
     @ObservationIgnored private let backgroundTaskLock = OSAllocatedUnfairLock<UIBackgroundTaskIdentifier>(initialState: .invalid)
     @ObservationIgnored private let sharedDefaults: UserDefaults =
@@ -138,7 +140,11 @@ final class CohereNanoDownloadManager {
                 self.statusCheckTask = nil
                 self.hasResolvedStatus = true
                 self.refreshKeyboardWarmupStatus()
-                self.hasPartialDownload = (installed == nil) && partialSize > 0
+                let validPartialBytes = (installed == nil && partialSize > 0 && partialSize <= CohereNanoModelStore.release.bytes)
+                    ? partialSize
+                    : 0
+                self.partialDownloadBytes = validPartialBytes
+                self.hasPartialDownload = validPartialBytes > 0
                 self.hasLegacyInstall = (installed == nil) && legacyExists
                 if let installed {
                     let expectedToken = CohereNanoModelStore.aneVerificationToken()
@@ -280,6 +286,7 @@ final class CohereNanoDownloadManager {
         }
         if clearPartialFlag {
             hasPartialDownload = false
+            partialDownloadBytes = 0
         }
         hasLegacyInstall = false
         downloadTask = nil
@@ -302,17 +309,27 @@ final class CohereNanoDownloadManager {
         let priorCleanup = pendingCleanupTask
         generation &+= 1
         let activeGen = generation
+        lastProgressSequence = 0
         let totalExpected = CohereNanoModelStore.release.bytes
+        let initialReceived: Int64 = (priorCleanup == nil && partialDownloadBytes > 0 && partialDownloadBytes <= totalExpected)
+            ? partialDownloadBytes
+            : 0
         hasResolvedStatus = true
-        state = .downloading(received: 0, total: totalExpected)
+        state = .downloading(received: initialReceived, total: totalExpected)
         beginBackgroundWork(name: "ClearDictation.CohereNanoInstall")
 
+        let progressSeq = OSAllocatedUnfairLock<UInt64>(initialState: 0)
         let onProgress: @Sendable (Int64, Int64) -> Void = { [weak self] received, total in
+            let seq = progressSeq.withLock { current -> UInt64 in
+                current &+= 1
+                return current
+            }
             Task { @MainActor [weak self] in
                 guard let self,
                       self.generation == activeGen,
-                      case .downloading(let prev, _) = self.state,
-                      received >= prev else { return }
+                      seq > self.lastProgressSequence,
+                      case .downloading = self.state else { return }
+                self.lastProgressSequence = seq
                 self.state = .downloading(received: received, total: total)
             }
         }
@@ -386,11 +403,13 @@ final class CohereNanoDownloadManager {
                     return
                 }
                 let message = error.localizedDescription
-                let partialExists = (CohereNanoModelStore.fileSize(of: CohereNanoInstaller.partialURL()) ?? 0) > 0
+                let partialSize = CohereNanoModelStore.fileSize(of: CohereNanoInstaller.partialURL()) ?? 0
+                let validPartialBytes = (partialSize > 0 && partialSize <= totalExpected) ? partialSize : 0
                 let legacyExists = CohereNanoModelStore.hasLegacyInstall()
                 await MainActor.run { [weak self] in
                     guard let self, self.generation == activeGen else { return }
-                    self.hasPartialDownload = partialExists
+                    self.partialDownloadBytes = validPartialBytes
+                    self.hasPartialDownload = validPartialBytes > 0
                     self.hasLegacyInstall = legacyExists
                     self.downloadTask = nil
                     self.endBackgroundWork()
@@ -412,6 +431,7 @@ final class CohereNanoDownloadManager {
         previousTask?.cancel()
         endBackgroundWork()
         hasPartialDownload = false
+        partialDownloadBytes = 0
         state = .notInstalled
         onDownloadCompleted?(false)
 
@@ -434,6 +454,7 @@ final class CohereNanoDownloadManager {
         statusCheckTask?.cancel()
         statusCheckTask = nil
         hasPartialDownload = false
+        partialDownloadBytes = 0
         if case .failed = state {
             state = .notInstalled
         }
@@ -469,6 +490,7 @@ final class CohereNanoDownloadManager {
         wasKeyboardLoadInterrupted = false
         keyboardLoadDiagnostic = nil
         hasPartialDownload = false
+        partialDownloadBytes = 0
         hasLegacyInstall = false
         state = .notInstalled
         onDownloadCompleted?(false)

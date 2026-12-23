@@ -106,11 +106,44 @@ struct OnboardingSheetView: View {
         return "Clean up English on this iPhone."
     }
 
-    private var pendingDownloadSizeLabel: String {
-        setupCoordinator.formattedPendingSize(
+    private var hasPendingPartialDownload: Bool {
+        (pendingCohere && localModels.hasPartialDownload)
+            || (pendingLocalCleanup && localCleanup.hasPartialDownload)
+    }
+
+    private var remainingDownloadBytes: Int64 {
+        let totalPending = setupCoordinator.pendingBytes(
             needsCohere: pendingCohere,
             needsLocalCleanup: pendingLocalCleanup
         )
+        let savedPartial = (pendingCohere ? localModels.partialDownloadBytes : 0)
+            + (pendingLocalCleanup ? localCleanup.partialDownloadBytes : 0)
+        return max(Int64(0), totalPending - savedPartial)
+    }
+
+    private var pendingDownloadSizeLabel: String {
+        let totalPending = setupCoordinator.pendingBytes(
+            needsCohere: pendingCohere,
+            needsLocalCleanup: pendingLocalCleanup
+        )
+        let remaining = remainingDownloadBytes
+        return ByteCountFormatter.string(fromByteCount: (hasPendingPartialDownload && remaining > 0) ? remaining : totalPending, countStyle: .file)
+    }
+
+    private var primaryDownloadButtonTitle: String {
+        if pendingModelCount == 1 && pendingLocalCleanup && localCleanup.hasInstalledFiles {
+            return "Retry Verification"
+        }
+        if hasPendingPartialDownload {
+            if remainingDownloadBytes == 0 {
+                return "Finish Installing"
+            }
+            return "Resume Download · \(pendingDownloadSizeLabel)"
+        }
+        if pendingModelCount == 2 {
+            return "Download Both · \(pendingDownloadSizeLabel)"
+        }
+        return "Download · \(pendingDownloadSizeLabel)"
     }
 
     private var secondaryAlternativeTitle: String? {
@@ -192,13 +225,7 @@ struct OnboardingSheetView: View {
                                 )
                             } label: {
                                 PlainPrimaryButtonLabel(
-                                    title: LocalizedStringKey(
-                                        pendingModelCount == 2
-                                            ? "Download Both · \(pendingDownloadSizeLabel)"
-                                            : (pendingLocalCleanup && localCleanup.hasInstalledFiles
-                                                ? "Retry Verification"
-                                                : "Download · \(pendingDownloadSizeLabel)")
-                                    )
+                                    title: LocalizedStringKey(primaryDownloadButtonTitle)
                                 )
                             }
                             .buttonStyle(PlainActionButtonStyle())

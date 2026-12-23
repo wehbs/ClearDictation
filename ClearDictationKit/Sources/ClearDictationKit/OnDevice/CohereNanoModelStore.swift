@@ -758,11 +758,12 @@ public enum CohereNanoModelStore {
     // MARK: - File & Checksum Utilities
 
     public static func fileSize(of url: URL) -> Int64? {
-        guard let values = try? url.resourceValues(forKeys: [.fileSizeKey]),
-              let size = values.fileSize else {
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
+              (attrs[.type] as? FileAttributeType) == .typeRegular,
+              let size = attrs[.size] as? NSNumber else {
             return nil
         }
-        return Int64(size)
+        return size.int64Value
     }
 
     public static func bytesOnDisk(at url: URL) -> Int64 {
