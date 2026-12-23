@@ -52,16 +52,23 @@ struct OnboardingSheetView: View {
             && (!needsLocalCleanup || localCleanup.isKeyboardHardwareEligible)
     }
 
-    private var needsKeyboardOptimization: Bool {
-        (needsCohereSpeech && localModels.needsKeyboardOptimization)
-            || (needsLocalCleanup && localCleanup.needsKeyboardOptimization)
+    private var needsCohereOptimization: Bool {
+        needsCohereSpeech && localModels.needsKeyboardOptimization
     }
 
-    private var optimizationSecondsEstimate: Int {
-        if needsCohereSpeech && needsLocalCleanup {
-            return 25
-        }
-        return 15
+    private var needsLocalCleanupOptimization: Bool {
+        needsLocalCleanup && localCleanup.needsKeyboardOptimization
+    }
+
+    private var needsKeyboardOptimization: Bool {
+        needsCohereOptimization || needsLocalCleanupOptimization
+    }
+
+    private var optimizationDurationText: String {
+        ModelSetupCoordinator.keyboardOptimizationDurationText(
+            needsCohere: needsCohereOptimization,
+            needsLocalCleanup: needsLocalCleanupOptimization
+        )
     }
 
     private var showsNonLocalCleanupStep: Bool {
@@ -132,7 +139,7 @@ struct OnboardingSheetView: View {
 
     private var primaryDownloadButtonTitle: String {
         if pendingModelCount == 1 && pendingLocalCleanup && localCleanup.hasInstalledFiles {
-            return "Retry Verification"
+            return "Retry"
         }
         if hasPendingPartialDownload {
             if remainingDownloadBytes == 0 {
@@ -310,7 +317,7 @@ struct OnboardingSheetView: View {
 
                 Text(
                     needsKeyboardOptimization
-                        ? "Switch keyboards to finish setup. About \(optimizationSecondsEstimate) seconds."
+                        ? "Switch keyboards to finish setup. \(optimizationDurationText)."
                         : "Hold to dictate or tap for hands-free."
                 )
                     .font(.footnote)
@@ -406,14 +413,6 @@ struct OnboardingSheetView: View {
                 ProgressView()
                     .controlSize(.mini)
                 Text("Preparing…")
-                    .font(.footnote)
-                    .foregroundStyle(AppTheme.textMuted)
-            }
-        case .warming:
-            HStack(spacing: 6) {
-                ProgressView()
-                    .controlSize(.mini)
-                Text("Verifying…")
                     .font(.footnote)
                     .foregroundStyle(AppTheme.textMuted)
             }

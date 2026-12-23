@@ -554,6 +554,36 @@ public enum LocalCleanupModelStore {
         return !mem.hasTaskVMInfo || mem.limit >= minimumKeyboardProcessLimit
     }
 
+    /// True when the keyboard is idle with sufficient headroom (`>= 72 MB` free, `>= 131 MB`
+    /// process limit) to compile the deferred `prefill` function in the background after `decode`
+    /// has already warmed without approaching the keyboard Jetsam ceiling.
+    public static func allowsKeyboardBackgroundPrefillCompile(
+        snapshot: CohereNanoModelStore.KeyboardMemorySnapshot? = nil,
+        allowUnconstrainedZeroTelemetry: Bool = {
+            #if os(macOS) || targetEnvironment(simulator)
+            return true
+            #else
+            return false
+            #endif
+        }()
+    ) -> Bool {
+        let mem: CohereNanoModelStore.KeyboardMemorySnapshot
+        if let snapshot {
+            mem = snapshot
+        } else {
+            #if os(macOS) || targetEnvironment(simulator)
+            return true
+            #else
+            mem = .current()
+            #endif
+        }
+        if allowUnconstrainedZeroTelemetry && mem.footprint == 0 && mem.available == 0 {
+            return true
+        }
+        guard mem.available >= minimumKeyboardCoResidentHeadroom else { return false }
+        return !mem.hasTaskVMInfo || mem.limit >= minimumKeyboardProcessLimit
+    }
+
     /// True when a Clear Local load should evict idle peers (Cohere Nano) before loading:
     /// - Always on a cold E5RT compile (`isColdCompile == true`) to keep peak compiler RAM safe.
     /// - On warm loads only when available headroom falls below `minimumKeyboardWarmCoResidentHeadroom`
@@ -647,6 +677,8 @@ public enum LocalCleanupModelStore {
     private static let anePlanUnsupportedTokenKey = "cleardictation.localCleanup.anePlanUnsupportedToken"
     private static let keyboardWarmedTokenKey = "cleardictation.localCleanup.keyboardWarmedToken"
     private static let keyboardWarmupMarkerFilename = "cleardictation.localCleanup.e5rt-warmed.txt"
+    private static let keyboardPrefillWarmedTokenKey = "cleardictation.localCleanup.keyboardPrefillWarmedToken"
+    private static let keyboardPrefillWarmupMarkerFilename = "cleardictation.localCleanup.prefill-e5rt-warmed.txt"
     public static let loadGuardKeyPrefix = "cleardictation.localCleanup.loadGuard"
 
     public static func makeLoadGuard(
@@ -711,6 +743,12 @@ public enum LocalCleanupModelStore {
         let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
             ?? FileManager.default.temporaryDirectory
         return caches.appendingPathComponent(keyboardWarmupMarkerFilename, isDirectory: false)
+    }
+
+    public static var defaultKeyboardPrefillWarmupMarkerURL: URL {
+        let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
+            ?? FileManager.default.temporaryDirectory
+        return caches.appendingPathComponent(keyboardPrefillWarmupMarkerFilename, isDirectory: false)
     }
 
     private static var sharedDefaults: UserDefaults {
@@ -847,14 +885,56 @@ public enum LocalCleanupModelStore {
         store.set(token, forKey: keyboardWarmedTokenKey)
     }
 
+    public static func isKeyboardPrefillWarmed(
+        for marker: String? = nil,
+        osVersion: String = ProcessInfo.processInfo.operatingSystemVersionString,
+        build: String = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "",
+        markerURL: URL? = nil,
+        defaults: UserDefaults? = nil
+    ) -> Bool {
+        let expected = keyboardWarmupToken(for: marker, osVersion: osVersion, build: build)
+        let store = defaults ?? sharedDefaults
+        guard store.string(forKey: keyboardPrefillWarmedTokenKey) == expected else {
+            return false
+        }
+        let url = markerURL ?? defaultKeyboardPrefillWarmupMarkerURL
+        guard let localToken = try? String(contentsOf: url, encoding: .utf8) else {
+            return false
+        }
+        return localToken.trimmingCharacters(in: .whitespacesAndNewlines) == expected
+    }
+
+    public static func markKeyboardPrefillWarmed(
+        for marker: String? = nil,
+        osVersion: String = ProcessInfo.processInfo.operatingSystemVersionString,
+        build: String = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "",
+        markerURL: URL? = nil,
+        defaults: UserDefaults? = nil
+    ) {
+        let token = keyboardWarmupToken(for: marker, osVersion: osVersion, build: build)
+        let url = markerURL ?? defaultKeyboardPrefillWarmupMarkerURL
+        let parent = url.deletingLastPathComponent()
+        try? FileManager.default.createDirectory(at: parent, withIntermediateDirectories: true)
+        try? Data(token.utf8).write(to: url, options: .atomic)
+        let store = defaults ?? sharedDefaults
+        store.set(token, forKey: keyboardPrefillWarmedTokenKey)
+    }
+
     public static func clearKeyboardRuntimeWarmup(
         markerURL: URL? = nil,
+        prefillMarkerURL: URL? = nil,
         defaults: UserDefaults? = nil
     ) {
         let url = markerURL ?? defaultKeyboardWarmupMarkerURL
         try? FileManager.default.removeItem(at: url)
+        if let prefillMarkerURL {
+            try? FileManager.default.removeItem(at: prefillMarkerURL)
+        } else if markerURL == nil {
+            try? FileManager.default.removeItem(at: defaultKeyboardPrefillWarmupMarkerURL)
+        }
         let store = defaults ?? sharedDefaults
         store.removeObject(forKey: keyboardWarmedTokenKey)
+        store.removeObject(forKey: keyboardPrefillWarmedTokenKey)
     }
 
     private static func resolveCompiledModel(

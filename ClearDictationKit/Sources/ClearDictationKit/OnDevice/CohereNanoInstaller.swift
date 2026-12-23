@@ -90,7 +90,7 @@ public enum CohereNanoInstaller {
     private static let milBlobDTypeFP16: UInt32 = 1
     private static let milBlobDTypeInt8: UInt32 = 4
     private static let blobMetadataHeaderBytes: UInt64 = 24
-    private static let dedupStreamBufferBytes = 256 * 1024
+    private static let dedupStreamBufferBytes = 1024 * 1024
 
     public static let archiveLimits = CohereNanoArchive.Limits(entries: 64, bytes: 600 << 20)
     /// Transient peak during unpack + Core ML compile is ~1.06 GB; settled on disk is ~390 MB.
@@ -114,6 +114,8 @@ public enum CohereNanoInstaller {
         fetch: (URL) async throws -> Void,
         compile: (URL) async throws -> URL = { try await MLModel.compileModel(at: $0) },
         preparing: () -> Void = {},
+        onVerified: () -> Void = {},
+        precomputedSHA256: () -> String? = { nil },
         freeDiskSpace: (URL) -> Int64? = { CohereNanoModelStore.freeDiskSpaceBytes(at: $0) }
     ) async throws -> URL {
         let fm = FileManager.default
@@ -162,11 +164,12 @@ public enum CohereNanoInstaller {
         try Task.checkCancellation()
         preparing()
         do {
-            try verify(partial, release: release)
+            try verify(partial, release: release, precomputedSHA256: precomputedSHA256())
         } catch {
             try? fm.removeItem(at: partial)
             throw error
         }
+        onVerified()
 
         try? fm.removeItem(at: staging)
         try fm.createDirectory(at: staging, withIntermediateDirectories: true)
@@ -289,12 +292,22 @@ public enum CohereNanoInstaller {
         try fm.removeItem(at: package)
     }
 
-    public static func verify(_ archive: URL, release: CohereNanoModelStore.Release) throws {
+    public static func verify(
+        _ archive: URL,
+        release: CohereNanoModelStore.Release,
+        precomputedSHA256: String? = nil
+    ) throws {
         let got = CohereNanoModelStore.fileSize(of: archive) ?? 0
         guard got == release.bytes else {
             throw InstallError.sizeMismatch(got: got, expected: release.bytes)
         }
-        guard try CohereNanoModelStore.sha256(of: archive) == release.sha256 else {
+        let actualSHA256: String
+        if let precomputedSHA256 {
+            actualSHA256 = precomputedSHA256
+        } else {
+            actualSHA256 = try CohereNanoModelStore.sha256(of: archive)
+        }
+        guard actualSHA256 == release.sha256 else {
             throw InstallError.checksumMismatch
         }
     }
@@ -645,14 +658,16 @@ public enum CohereNanoInstaller {
         release: CohereNanoModelStore.Release = CohereNanoModelStore.release,
         to partial: URL,
         session: URLSession? = nil,
-        progress: @escaping @Sendable (Int64, Int64) -> Void = { _, _ in }
+        progress: @escaping @Sendable (Int64, Int64) -> Void = { _, _ in },
+        onSHA256Computed: (@Sendable (String) -> Void)? = nil
     ) async throws {
         try await fetchArchive(
             release: release,
             to: partial,
             session: session,
             retryPolicy: .default,
-            progress: progress
+            progress: progress,
+            onSHA256Computed: onSHA256Computed
         )
     }
 
@@ -662,10 +677,11 @@ public enum CohereNanoInstaller {
         session: URLSession? = nil,
         retryPolicy: ResumableArchiveDownloader.RetryPolicy,
         progress: @escaping @Sendable (Int64, Int64) -> Void = { _, _ in },
+        onSHA256Computed: (@Sendable (String) -> Void)? = nil,
         sleep: @escaping @Sendable (UInt64) async throws -> Void = { try await Task.sleep(nanoseconds: $0) }
     ) async throws {
         do {
-            try await ResumableArchiveDownloader.download(
+            if let digest = try await ResumableArchiveDownloader.download(
                 from: release.downloadURL,
                 to: partial,
                 expectedBytes: release.bytes,
@@ -673,7 +689,9 @@ public enum CohereNanoInstaller {
                 retryPolicy: retryPolicy,
                 progress: progress,
                 sleep: sleep
-            )
+            ) {
+                onSHA256Computed?(digest)
+            }
         } catch let downloadError as ResumableArchiveDownloader.DownloadError {
             switch downloadError {
             case .badStatus(let status):

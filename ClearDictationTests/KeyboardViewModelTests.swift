@@ -2884,7 +2884,7 @@ struct AppViewModelCompatibilityTests {
         #expect(esVM.recommendedCleanupProvider == .applePrivateCloud)
     }
 
-    @Test("ModelSetupCoordinator chains Cohere Nano then Clear Local, clears queue on failure/cancel, and computes pending bytes")
+    @Test("ModelSetupCoordinator overlaps Clear Local download after Cohere verification, clears queue on failure/cancel, and formats setup duration")
     func modelSetupCoordinatorSequentialChaining() {
         @MainActor
         final class FakeCohere: CohereDownloadControlling {
@@ -2892,11 +2892,12 @@ struct AppViewModelCompatibilityTests {
             var isInstalled: Bool { if case .ready = state { return true }; return false }
             var isBusy: Bool {
                 switch state {
-                case .downloading, .preparing, .warmingNeuralEngine: true
+                case .downloading, .preparing: true
                 default: false
                 }
             }
             var isKeyboardHardwareEligible = true
+            var onReadyForNextDownload: (() -> Void)?
             var onDownloadCompleted: ((Bool) -> Void)?
             var startCalls = 0
             var cancelCalls = 0
@@ -2910,9 +2911,13 @@ struct AppViewModelCompatibilityTests {
                 state = .notInstalled
                 onDownloadCompleted?(false)
             }
+            func enterPreparingAndNotifyVerified() {
+                state = .preparing
+                onReadyForNextDownload?()
+            }
             func finish(succeeded: Bool) {
                 if succeeded {
-                    state = .ready(bytesOnDisk: CohereNanoModelStore.release.bytes, aneWarmed: true)
+                    state = .ready(bytesOnDisk: CohereNanoModelStore.release.bytes)
                 } else {
                     state = .failed("Network lost")
                 }
@@ -2923,10 +2928,10 @@ struct AppViewModelCompatibilityTests {
         @MainActor
         final class FakeLocalCleanup: LocalCleanupDownloadControlling {
             var state: LocalCleanupDownloadManager.State = .notInstalled
-            var isInstalled: Bool { if case .ready(_, let warmed) = state { return warmed }; return false }
+            var isInstalled: Bool { if case .ready = state { return true }; return false }
             var isBusy: Bool {
                 switch state {
-                case .downloading, .preparing, .warmingNeuralEngine: true
+                case .downloading, .preparing: true
                 default: false
                 }
             }
@@ -2949,6 +2954,11 @@ struct AppViewModelCompatibilityTests {
         let local = FakeLocalCleanup()
         let coordinator = ModelSetupCoordinator(cohere: cohere, localCleanup: local)
 
+        // Accurate hardware-measured keyboard setup duration copy across all combinations.
+        #expect(ModelSetupCoordinator.keyboardOptimizationDurationText(needsCohere: true, needsLocalCleanup: true) == "About 35 seconds")
+        #expect(ModelSetupCoordinator.keyboardOptimizationDurationText(needsCohere: false, needsLocalCleanup: true) == "About 20 seconds")
+        #expect(ModelSetupCoordinator.keyboardOptimizationDurationText(needsCohere: true, needsLocalCleanup: false) == "About 15 seconds")
+
         // Pending bytes include both when neither is installed.
         #expect(
             coordinator.pendingBytes(needsCohere: true, needsLocalCleanup: true)
@@ -2969,12 +2979,18 @@ struct AppViewModelCompatibilityTests {
         #expect(local.startCalls == 0)
         #expect(coordinator.isDownloadingAny == false)
 
-        // Retrying both and completing Cohere chains Clear Local automatically.
+        // Retrying both and verifying Cohere overlaps Clear Local download immediately while Cohere prepares.
         coordinator.startDownloads(needsCohere: true, needsLocalCleanup: true)
         #expect(cohere.startCalls == 2)
         #expect(coordinator.isLocalCleanupQueuedAfterCohere == true)
-        cohere.finish(succeeded: true)
+        cohere.enterPreparingAndNotifyVerified()
         #expect(coordinator.isLocalCleanupQueuedAfterCohere == false)
+        #expect(local.startCalls == 1)
+        #expect(coordinator.cohereStatus() == .preparing)
+        #expect(coordinator.isDownloadingAny == true)
+
+        // Finishing Cohere afterward does not double-start Clear Local.
+        cohere.finish(succeeded: true)
         #expect(local.startCalls == 1)
         #expect(coordinator.cohereStatus() == .installed)
         #expect(coordinator.isDownloadingAny == true)
@@ -2985,6 +3001,15 @@ struct AppViewModelCompatibilityTests {
         #expect(cohere.cancelCalls == 0)
         #expect(coordinator.cohereStatus() == .installed)
         #expect(coordinator.isDownloadingAny == false)
+
+        // Fallback sequential chaining: if Cohere finishes without firing `onReadyForNextDownload`
+        // (e.g. tight disk space), Clear Local still starts automatically on `onDownloadCompleted(true)`.
+        cohere.state = .notInstalled
+        local.state = .notInstalled
+        coordinator.startDownloads(needsCohere: true, needsLocalCleanup: true)
+        #expect(local.startCalls == 1)
+        cohere.finish(succeeded: true)
+        #expect(local.startCalls == 2)
     }
 
     @Test("AppViewModel creates, updates, deduplicates, and deletes individual voice snippets")
@@ -3808,72 +3833,19 @@ struct AppViewModelCompatibilityTests {
         #expect(AppViewModel.detectKeyboardFullAccess() == UIInputViewController().hasFullAccess)
     }
 
-    @Test("LocalCleanupDownloadManager preserves inconclusive verification message and diagnostic across status refresh")
-    func localCleanupDownloadManagerPreservesInconclusiveFailureKindAcrossRefresh() {
-        let suite = "cleardictation.test.localcleanup.verify.\(UUID().uuidString)"
-        let defaults = UserDefaults(suiteName: suite)!
-        defer { defaults.removePersistentDomain(forName: suite) }
+    @Test("LocalCleanupDownloadManager resolves installed model directly to ready unless keyboard marked ANE unsupported")
+    func localCleanupDownloadManagerResolvesInstalledModelDirectlyWithoutCompanionVerify() {
+        let ready = LocalCleanupDownloadManager.resolvedStateForInstalledModel(
+            bytesOnDisk: 1_400_000_000,
+            isPlanMarkedUnsupported: false
+        )
+        #expect(ready == .ready(bytesOnDisk: 1_400_000_000))
 
-        let marker = "test-sha-clear-local-v42"
-        let manager = LocalCleanupDownloadManager(sharedDefaults: defaults, autoRefresh: false)
-
-        // 1. Inconclusive verification stores the inconclusive message + diagnostic detail.
-        let transientReason = "decode plan load failed: E5RT [NSCocoaErrorDomain:4097]"
-        manager.applyVerificationResult(
-            .inconclusive(transientReason),
-            for: marker,
+        let unsupported = LocalCleanupDownloadManager.resolvedStateForInstalledModel(
             bytesOnDisk: 1_400_000_000,
-            clearPartialFlag: true,
-            isPlanAlreadyVerified: false
+            isPlanMarkedUnsupported: true
         )
-        #expect(manager.hasInstalledFiles == true)
-        #expect(manager.state == .failed(LocalCleanupDownloadManager.aneVerificationInconclusiveMessage))
-        #expect(manager.verificationDiagnostic == transientReason)
-
-        // 2. Subsequent status resolution (e.g. navigating to Settings or returning to foreground)
-        //    must preserve the inconclusive message rather than overwriting it with `.unsupported`.
-        let refreshedInconclusive = manager.resolvedStateForInstalledModel(
-            marker: marker,
-            bytesOnDisk: 1_400_000_000,
-            anePlanVerified: false
-        )
-        #expect(refreshedInconclusive == .failed(LocalCleanupDownloadManager.aneVerificationInconclusiveMessage))
-        #expect(manager.verificationDiagnostic == transientReason)
-
-        // 3. Affirmative `.unsupported` stores the unsupported message + diagnostic and preserves it.
-        let unsupportedReason = "decode planned 4/1608 ops off Neural Engine"
-        manager.applyVerificationResult(
-            .unsupported(unsupportedReason),
-            for: marker,
-            bytesOnDisk: 1_400_000_000,
-            clearPartialFlag: false,
-            isPlanAlreadyVerified: false
-        )
-        #expect(manager.state == .failed(LocalCleanupDownloadManager.aneVerificationFailedMessage))
-        #expect(manager.verificationDiagnostic == unsupportedReason)
-        let refreshedUnsupported = manager.resolvedStateForInstalledModel(
-            marker: marker,
-            bytesOnDisk: 1_400_000_000,
-            anePlanVerified: false
-        )
-        #expect(refreshedUnsupported == .failed(LocalCleanupDownloadManager.aneVerificationFailedMessage))
-
-        // 4. Succeeding on retry clears failure kind + diagnostic and resolves to ready.
-        manager.applyVerificationResult(
-            .supported,
-            for: marker,
-            bytesOnDisk: 1_400_000_000,
-            clearPartialFlag: false,
-            isPlanAlreadyVerified: true
-        )
-        #expect(manager.state == .ready(bytesOnDisk: 1_400_000_000, aneWarmed: true))
-        #expect(manager.verificationDiagnostic == nil)
-        let refreshedReady = manager.resolvedStateForInstalledModel(
-            marker: marker,
-            bytesOnDisk: 1_400_000_000,
-            anePlanVerified: true
-        )
-        #expect(refreshedReady == .ready(bytesOnDisk: 1_400_000_000, aneWarmed: true))
+        #expect(unsupported == .failed(LocalCleanupDownloadManager.aneVerificationFailedMessage))
     }
 
     @Test("AppViewModel restores onboarding sheet once after iOS Settings permission relaunch within TTL")

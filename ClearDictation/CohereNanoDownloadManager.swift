@@ -12,8 +12,7 @@ final class CohereNanoDownloadManager {
         case notInstalled
         case downloading(received: Int64, total: Int64)
         case preparing
-        case warmingNeuralEngine
-        case ready(bytesOnDisk: Int64, aneWarmed: Bool)
+        case ready(bytesOnDisk: Int64)
         case failed(String)
     }
 
@@ -28,7 +27,6 @@ final class CohereNanoDownloadManager {
 
     static let shared = CohereNanoDownloadManager()
     private static let logger = Logger(subsystem: "wehbellc.ClearDictation", category: "CohereNanoDownload")
-    private static let aneWarmedSHAKey = "cleardictation.cohereNano.aneWarmedSHA"
 
     private(set) var state: State = .notInstalled
     private(set) var hasResolvedStatus = false
@@ -58,10 +56,8 @@ final class CohereNanoDownloadManager {
     @ObservationIgnored private var appleSpeechPrepareTasks: [String: Task<Bool, Never>] = [:]
     @ObservationIgnored private var generation: UInt64 = 0
     @ObservationIgnored private var lastProgressSequence: UInt64 = 0
-    @ObservationIgnored private var aneWarmupFailedToken: String?
     @ObservationIgnored private let backgroundTaskLock = OSAllocatedUnfairLock<UIBackgroundTaskIdentifier>(initialState: .invalid)
-    @ObservationIgnored private let sharedDefaults: UserDefaults =
-        UserDefaults(suiteName: ClearDictationConstants.appGroupID) ?? .standard
+    @ObservationIgnored var onReadyForNextDownload: (() -> Void)?
     @ObservationIgnored var onDownloadCompleted: ((Bool) -> Void)?
 
     init() {
@@ -97,7 +93,7 @@ final class CohereNanoDownloadManager {
 
     var isBusy: Bool {
         switch state {
-        case .downloading, .preparing, .warmingNeuralEngine:
+        case .downloading, .preparing:
             true
         default:
             false
@@ -119,8 +115,6 @@ final class CohereNanoDownloadManager {
         keyboardLoadDiagnostic = guardStore.lastDiagnostic
         guard downloadTask == nil else { return }
         let activeGen = generation
-        let warmedToken = sharedDefaults.string(forKey: Self.aneWarmedSHAKey)
-        let failedToken = aneWarmupFailedToken
         let priorCleanup = pendingCleanupTask
 
         statusCheckTask?.cancel()
@@ -132,7 +126,7 @@ final class CohereNanoDownloadManager {
             let bytes = installed != nil
                 ? CohereNanoModelStore.bytesOnDisk(at: CohereNanoModelStore.directory)
                 : 0
-            let anePlanVerified = CohereNanoModelStore.isANEPlanVerified()
+            let isPlanUnsupported = installed != nil && CohereNanoModelStore.isANEPlanMarkedUnsupported()
             let partialSize = CohereNanoModelStore.fileSize(of: CohereNanoInstaller.partialURL()) ?? 0
             let legacyExists = CohereNanoModelStore.hasLegacyInstall()
             await MainActor.run { [weak self] in
@@ -146,15 +140,11 @@ final class CohereNanoDownloadManager {
                 self.partialDownloadBytes = validPartialBytes
                 self.hasPartialDownload = validPartialBytes > 0
                 self.hasLegacyInstall = (installed == nil) && legacyExists
-                if let installed {
-                    let expectedToken = CohereNanoModelStore.aneVerificationToken()
-                    if warmedToken == expectedToken && anePlanVerified {
-                        self.state = .ready(bytesOnDisk: bytes, aneWarmed: true)
-                    } else if failedToken == expectedToken {
-                        // Already attempted ANE warm-up this session; avoid infinite retry loop.
-                        self.state = .ready(bytesOnDisk: bytes, aneWarmed: false)
+                if installed != nil {
+                    if isPlanUnsupported {
+                        self.state = .failed(CohereNanoRuntimeError.neuralEngineUnavailable.localizedDescription)
                     } else {
-                        self.warmNeuralEngineInApp(installed: installed)
+                        self.state = .ready(bytesOnDisk: bytes)
                     }
                 } else if case .failed = self.state {
                     // Preserve visible failure message until user retries or dismisses.
@@ -169,7 +159,6 @@ final class CohereNanoDownloadManager {
         CohereNanoLoadGuard().reset()
         wasKeyboardLoadInterrupted = false
         keyboardLoadDiagnostic = nil
-        aneWarmupFailedToken = nil
         refreshStatus()
     }
 
@@ -204,96 +193,19 @@ final class CohereNanoDownloadManager {
         UIApplication.shared.endBackgroundTask(activeID)
     }
 
-    private func warmNeuralEngineInApp(installed: CohereNanoModelStore.Installed) {
-        guard downloadTask == nil else { return }
-        generation &+= 1
-        let activeGen = generation
-        state = .warmingNeuralEngine
-        beginBackgroundWork(name: "ClearDictation.CohereNanoWarmup")
-
-        downloadTask = Task.detached(priority: .userInitiated) { [weak self] in
-            // Verify Neural Engine eligibility via lightweight MLComputePlan (~1 s) without
-            // compiling a duplicate ~373 MB E5RT cache inside the companion app's own sandbox
-            // (which the keyboard extension's separate sandbox cannot read and which would
-            // contend on `aned` if the user opens Scratchpad immediately).
-            let planResult: NeuralEngineComputePlanResult
-            if !Task.isCancelled {
-                planResult = await NeuralEngineComputePlanInspector.verifyCohereEncoder(at: installed.encoder)
-            } else {
-                planResult = .inconclusive("cancelled")
-            }
-            guard !Task.isCancelled else {
-                await MainActor.run { [weak self] in
-                    guard let self, self.generation == activeGen else { return }
-                    self.endBackgroundWork()
-                }
-                return
-            }
-            Self.persistVerificationResult(planResult)
-            let bytes = CohereNanoModelStore.bytesOnDisk(at: CohereNanoModelStore.directory)
-            await MainActor.run { [weak self] in
-                guard let self, self.generation == activeGen else { return }
-                self.applyVerificationResult(
-                    planResult,
-                    bytesOnDisk: bytes,
-                    clearPartialFlag: false
-                )
-            }
-        }
-    }
-
-    nonisolated private static func persistVerificationResult(_ planResult: NeuralEngineComputePlanResult) {
-        switch planResult {
-        case .supported:
-            CohereNanoModelStore.markANEPlanVerified()
-        case .unsupported:
-            CohereNanoModelStore.markANEPlanUnsupported()
-        case .inconclusive:
-            // Never wipe existing valid plan or keyboard warmup markers on transient/inconclusive checks.
-            break
-        }
-    }
-
-    private func applyVerificationResult(
-        _ planResult: NeuralEngineComputePlanResult,
-        bytesOnDisk bytes: Int64,
-        clearPartialFlag: Bool
-    ) {
-        let expectedToken = CohereNanoModelStore.aneVerificationToken()
-        let isVerified: Bool
-        switch planResult {
-        case .supported:
-            Self.logger.info("Cohere Nano ANE verification succeeded")
-            sharedDefaults.set(expectedToken, forKey: Self.aneWarmedSHAKey)
-            aneWarmupFailedToken = nil
-            CohereNanoLoadGuard().reset(clearFailureDiagnostic: false)
-            wasKeyboardLoadInterrupted = false
-            keyboardLoadDiagnostic = nil
-            isVerified = true
-        case .unsupported(let reason):
-            Self.logger.error("Cohere Nano ANE verification unsupported: \(reason, privacy: .public)")
-            sharedDefaults.removeObject(forKey: Self.aneWarmedSHAKey)
-            aneWarmupFailedToken = expectedToken
-            isVerified = false
-        case .inconclusive(let reason):
-            Self.logger.error("Cohere Nano ANE verification inconclusive: \(reason, privacy: .public)")
-            if CohereNanoModelStore.isANEPlanVerified() {
-                isVerified = true
-            } else {
-                aneWarmupFailedToken = expectedToken
-                isVerified = false
-            }
-        }
-        if clearPartialFlag {
-            hasPartialDownload = false
-            partialDownloadBytes = 0
-        }
+    private func finishInstall(bytesOnDisk bytes: Int64) {
+        Self.logger.info("Cohere Nano installed (\(bytes >> 20, privacy: .public) MB)")
+        CohereNanoLoadGuard().reset(clearFailureDiagnostic: false)
+        wasKeyboardLoadInterrupted = false
+        keyboardLoadDiagnostic = nil
+        hasPartialDownload = false
+        partialDownloadBytes = 0
         hasLegacyInstall = false
         downloadTask = nil
         endBackgroundWork()
         hasResolvedStatus = true
         refreshKeyboardWarmupStatus()
-        state = .ready(bytesOnDisk: bytes, aneWarmed: isVerified)
+        state = .ready(bytesOnDisk: bytes)
         onDownloadCompleted?(true)
     }
 
@@ -301,6 +213,14 @@ final class CohereNanoDownloadManager {
         guard downloadTask == nil else { return }
         if case .ready = state {
             refreshStatus()
+            return
+        }
+        if CohereNanoModelStore.installed() != nil {
+            if CohereNanoModelStore.isANEPlanMarkedUnsupported() {
+                CohereNanoModelStore.clearANEPlanVerification()
+            }
+            refreshStatus()
+            onDownloadCompleted?(true)
             return
         }
 
@@ -341,20 +261,37 @@ final class CohereNanoDownloadManager {
                 self.state = .preparing
             }
         }
+        // Overlap Clear Local's network fetch with Cohere Nano's local unpack/compile as soon as
+        // Cohere's archive passes SHA-256 verification and free disk space comfortably covers both.
+        let overlapFreeSpaceFloor = LocalCleanupInstaller.freeSpaceNeeded + CohereNanoInstaller.freeSpaceNeeded
+        let onVerified: @Sendable () -> Void = { [weak self] in
+            let freeBytes = CohereNanoModelStore.freeDiskSpaceBytes()
+            guard freeBytes == nil || (freeBytes ?? 0) >= overlapFreeSpaceFloor else { return }
+            Task { @MainActor [weak self] in
+                guard let self, self.generation == activeGen else { return }
+                self.onReadyForNextDownload?()
+            }
+        }
 
         downloadTask = Task.detached(priority: .userInitiated) { [weak self] in
             // Wait for any in-flight cancel/remove file cleanup before starting a fresh install.
             await priorCleanup?.value
             do {
                 try Task.checkCancellation()
+                let streamedSHA256 = OSAllocatedUnfairLock<String?>(initialState: nil)
                 try await CohereNanoInstaller.install(
                     fetch: { partialURL in
                         try await CohereNanoInstaller.fetchArchive(
                             to: partialURL,
-                            progress: onProgress
+                            progress: onProgress,
+                            onSHA256Computed: { digest in
+                                streamedSHA256.withLock { $0 = digest }
+                            }
                         )
                     },
-                    preparing: onPreparing
+                    preparing: onPreparing,
+                    onVerified: onVerified,
+                    precomputedSHA256: { streamedSHA256.withLock { $0 } }
                 )
                 guard !Task.isCancelled else {
                     await MainActor.run { [weak self] in
@@ -363,36 +300,17 @@ final class CohereNanoDownloadManager {
                     }
                     return
                 }
-                guard let installed = CohereNanoModelStore.installed() else {
+                guard CohereNanoModelStore.installed() != nil else {
                     throw CohereNanoInstaller.InstallError.invalidBundle
                 }
 
-                await MainActor.run { [weak self] in
-                    guard let self, self.generation == activeGen else { return }
-                    self.state = .warmingNeuralEngine
-                }
-                let planResult: NeuralEngineComputePlanResult
-                if !Task.isCancelled {
-                    planResult = await NeuralEngineComputePlanInspector.verifyCohereEncoder(at: installed.encoder)
-                } else {
-                    planResult = .inconclusive("cancelled")
-                }
-                guard !Task.isCancelled else {
-                    await MainActor.run { [weak self] in
-                        guard let self, self.generation == activeGen else { return }
-                        self.endBackgroundWork()
-                    }
-                    return
-                }
-                Self.persistVerificationResult(planResult)
+                // Hardware ANE placement is verified lazily on first keyboard load via live
+                // `ledger_tag_neural_nofootprint` telemetry (with on-demand `MLComputePlan` fallback
+                // only if the ledger reads zero), avoiding a ~17 s duplicate ANE compile pass here.
                 let bytes = CohereNanoModelStore.bytesOnDisk(at: CohereNanoModelStore.directory)
                 await MainActor.run { [weak self] in
                     guard let self, self.generation == activeGen else { return }
-                    self.applyVerificationResult(
-                        planResult,
-                        bytesOnDisk: bytes,
-                        clearPartialFlag: true
-                    )
+                    self.finishInstall(bytesOnDisk: bytes)
                 }
             } catch {
                 guard !Task.isCancelled, !(error is CancellationError) else {
@@ -479,13 +397,11 @@ final class CohereNanoDownloadManager {
         statusCheckTask = nil
         previousTask?.cancel()
         endBackgroundWork()
-        sharedDefaults.removeObject(forKey: Self.aneWarmedSHAKey)
         CohereNanoModelStore.clearANEPlanVerification()
         CohereNanoModelStore.clearKeyboardRuntimeWarmup()
         isKeyboardRuntimeWarmed = false
         isKeyboardWarmupInProgress = false
         hasResolvedStatus = true
-        aneWarmupFailedToken = nil
         CohereNanoLoadGuard().reset()
         wasKeyboardLoadInterrupted = false
         keyboardLoadDiagnostic = nil

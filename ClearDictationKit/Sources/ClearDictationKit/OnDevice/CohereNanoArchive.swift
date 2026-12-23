@@ -320,8 +320,9 @@ public enum CohereNanoArchive {
         var remaining = compressedSize
         var written: UInt64 = 0
         var crc = UInt32(zlib.crc32(0, nil, 0))
-        let chunkSize = 64 * 1024
+        let chunkSize = 1024 * 1024
         while remaining > 0 {
+            try Task.checkCancellation()
             try autoreleasepool {
                 let ask = Int(min(UInt64(chunkSize), remaining))
                 guard let chunk = try archive.read(upToCount: ask), !chunk.isEmpty else {
@@ -366,7 +367,7 @@ public enum CohereNanoArchive {
         var remaining = compressedSize
         var written: UInt64 = 0
         var crc = UInt32(zlib.crc32(0, nil, 0))
-        let chunkSize = 64 * 1024
+        let chunkSize = 1024 * 1024
         var outBuffer = [UInt8](repeating: 0, count: chunkSize)
         var reachedEnd = false
 
@@ -381,6 +382,7 @@ public enum CohereNanoArchive {
         }
 
         while remaining > 0 && !reachedEnd {
+            try Task.checkCancellation()
             try autoreleasepool {
                 let ask = Int(min(UInt64(chunkSize), remaining))
                 guard let inputChunk = try archive.read(upToCount: ask), !inputChunk.isEmpty else {

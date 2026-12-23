@@ -1279,4 +1279,311 @@ struct OnDeviceANEVerificationTests {
         #expect(formatted.contains("com.apple.CoreML:11"))
         #expect(formatted.contains("NSCocoaErrorDomain:4097"))
     }
+
+    @Test("Clear Local accepts cold ANE ledger delta without prior companion plan, and triggers lazy MLComputePlan only on zero or unverified floor")
+    func clearLocalLazyComputePlanFallbackWithoutCompanionVerification() {
+        let minDelta = LocalCleanupModelStore.minimumNeuralEngineLedgerDelta
+        let isolatedFloor = LocalCleanupModelStore.defaultIsolatedNeuralBytes
+        let coResidentFloor = LocalCleanupModelStore.coResidentNeuralFloor(isolatedFloor: isolatedFloor)
+
+        // 1. Fresh install with no companion-app MLComputePlan: positive ANE ledger delta accepts immediately!
+        #expect(NeuralEnginePlacementVerifier.evaluate(
+            model: .localCleanup,
+            before: Self.snapshot(neuralMiB: 0),
+            after: Self.snapshot(neuralMiB: 1098),
+            minDelta: minDelta,
+            isolatedFloor: isolatedFloor,
+            coResidentFloor: coResidentFloor,
+            peerResident: false,
+            peerIsIdle: true,
+            hasTrustedPlan: false,
+            hasRuntimeVerification: false,
+            observedNonZeroLedgerOnOS: false,
+            allowOnDemandComputePlan: true,
+            enforceOnHardware: true
+        ) == .accepted(.ledgerDelta))
+
+        // 2. Hypothetical OS reporting 0 neural ledger (never observed non-zero) triggers lazy `.needsComputePlan`.
+        #expect(NeuralEnginePlacementVerifier.evaluate(
+            model: .localCleanup,
+            before: Self.snapshot(neuralMiB: 0),
+            after: Self.snapshot(neuralMiB: 0),
+            minDelta: minDelta,
+            isolatedFloor: isolatedFloor,
+            coResidentFloor: coResidentFloor,
+            peerResident: false,
+            peerIsIdle: true,
+            hasTrustedPlan: false,
+            hasRuntimeVerification: false,
+            observedNonZeroLedgerOnOS: false,
+            allowOnDemandComputePlan: true,
+            enforceOnHardware: true
+        ) == .needsComputePlan)
+
+        // 3. Isolated surface reuse without prior runtime/plan evidence triggers lazy `.needsComputePlan`.
+        #expect(NeuralEnginePlacementVerifier.evaluate(
+            model: .localCleanup,
+            before: Self.snapshot(neuralMiB: 1098),
+            after: Self.snapshot(neuralMiB: 1098),
+            minDelta: minDelta,
+            isolatedFloor: isolatedFloor,
+            coResidentFloor: coResidentFloor,
+            peerResident: false,
+            peerIsIdle: true,
+            hasTrustedPlan: false,
+            hasRuntimeVerification: false,
+            observedNonZeroLedgerOnOS: true,
+            allowOnDemandComputePlan: true,
+            enforceOnHardware: true
+        ) == .needsComputePlan)
+
+        // 4. Once runtime verification was recorded from step 1, subsequent surface reuse accepts without any plan!
+        #expect(NeuralEnginePlacementVerifier.evaluate(
+            model: .localCleanup,
+            before: Self.snapshot(neuralMiB: 1098),
+            after: Self.snapshot(neuralMiB: 1098),
+            minDelta: minDelta,
+            isolatedFloor: isolatedFloor,
+            coResidentFloor: coResidentFloor,
+            peerResident: false,
+            peerIsIdle: true,
+            hasTrustedPlan: false,
+            hasRuntimeVerification: true,
+            observedNonZeroLedgerOnOS: true,
+            allowOnDemandComputePlan: true,
+            enforceOnHardware: true
+        ) == .accepted(.isolatedFloor))
+    }
+
+    @Test("Clear Local prefill warmup marker tracks independently from decode and clears together")
+    func clearLocalPrefillWarmupMarkerLifecycle() throws {
+        let suite = "test.localcleanup.prefill.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let tmp = FileManager.default.temporaryDirectory
+            .appendingPathComponent("prefill-marker-test-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmp) }
+
+        let decodeURL = tmp.appendingPathComponent("decode.txt")
+        let prefillURL = tmp.appendingPathComponent("prefill.txt")
+        let marker = "sha-v42"
+        let os = "Version 27.3"
+        let build = "42"
+
+        #expect(LocalCleanupModelStore.isKeyboardRuntimeWarmed(
+            for: marker, osVersion: os, build: build, markerURL: decodeURL, defaults: defaults
+        ) == false)
+        #expect(LocalCleanupModelStore.isKeyboardPrefillWarmed(
+            for: marker, osVersion: os, build: build, markerURL: prefillURL, defaults: defaults
+        ) == false)
+
+        // Marking decode warmed leaves prefill unwarmed so Stage 2 and background prefill stay decoupled.
+        LocalCleanupModelStore.markKeyboardRuntimeWarmed(
+            for: marker, osVersion: os, build: build, markerURL: decodeURL, defaults: defaults
+        )
+        #expect(LocalCleanupModelStore.isKeyboardRuntimeWarmed(
+            for: marker, osVersion: os, build: build, markerURL: decodeURL, defaults: defaults
+        ) == true)
+        #expect(LocalCleanupModelStore.isKeyboardPrefillWarmed(
+            for: marker, osVersion: os, build: build, markerURL: prefillURL, defaults: defaults
+        ) == false)
+
+        // Marking prefill warmed verifies both defaults key and local marker file.
+        LocalCleanupModelStore.markKeyboardPrefillWarmed(
+            for: marker, osVersion: os, build: build, markerURL: prefillURL, defaults: defaults
+        )
+        #expect(LocalCleanupModelStore.isKeyboardPrefillWarmed(
+            for: marker, osVersion: os, build: build, markerURL: prefillURL, defaults: defaults
+        ) == true)
+        // Build or OS bump invalidates prefill marker automatically.
+        #expect(LocalCleanupModelStore.isKeyboardPrefillWarmed(
+            for: marker, osVersion: os, build: "43", markerURL: prefillURL, defaults: defaults
+        ) == false)
+        // Evicting Library/Caches marker invalidates prefill even when App Group defaults still match.
+        try FileManager.default.removeItem(at: prefillURL)
+        #expect(LocalCleanupModelStore.isKeyboardPrefillWarmed(
+            for: marker, osVersion: os, build: build, markerURL: prefillURL, defaults: defaults
+        ) == false)
+
+        // Re-mark and confirm clearKeyboardRuntimeWarmup removes both decode and prefill markers.
+        LocalCleanupModelStore.markKeyboardPrefillWarmed(
+            for: marker, osVersion: os, build: build, markerURL: prefillURL, defaults: defaults
+        )
+        LocalCleanupModelStore.clearKeyboardRuntimeWarmup(
+            markerURL: decodeURL,
+            prefillMarkerURL: prefillURL,
+            defaults: defaults
+        )
+        #expect(LocalCleanupModelStore.isKeyboardRuntimeWarmed(
+            for: marker, osVersion: os, build: build, markerURL: decodeURL, defaults: defaults
+        ) == false)
+        #expect(LocalCleanupModelStore.isKeyboardPrefillWarmed(
+            for: marker, osVersion: os, build: build, markerURL: prefillURL, defaults: defaults
+        ) == false)
+        #expect(!FileManager.default.fileExists(atPath: decodeURL.path))
+        #expect(!FileManager.default.fileExists(atPath: prefillURL.path))
+
+        // Background prefill headroom gate requires >= 72 MiB available and >= 131 MiB process limit.
+        let comfortable = CohereNanoModelStore.KeyboardMemorySnapshot(
+            footprint: 58 << 20, available: 73 << 20, neural: 0, hasTaskVMInfo: true
+        )
+        let tight = CohereNanoModelStore.KeyboardMemorySnapshot(
+            footprint: 62 << 20, available: 69 << 20, neural: 0, hasTaskVMInfo: true
+        )
+        let constrainedLimit = CohereNanoModelStore.KeyboardMemorySnapshot(
+            footprint: 20 << 20, available: 80 << 20, neural: 0, hasTaskVMInfo: true
+        )
+        #expect(LocalCleanupModelStore.allowsKeyboardBackgroundPrefillCompile(
+            snapshot: comfortable, allowUnconstrainedZeroTelemetry: false
+        ) == true)
+        #expect(LocalCleanupModelStore.allowsKeyboardBackgroundPrefillCompile(
+            snapshot: tight, allowUnconstrainedZeroTelemetry: false
+        ) == false)
+        #expect(LocalCleanupModelStore.allowsKeyboardBackgroundPrefillCompile(
+            snapshot: constrainedLimit, allowUnconstrainedZeroTelemetry: false
+        ) == false)
+    }
+
+    @Test("Clear Local loadPlan splits cold keyboard decode from background prefill and parallelizes warm reloads")
+    func clearLocalLoadPlanAndBackgroundPrefillGates() async throws {
+        // 1. Keyboard cold Stage 2: decode only, sequential.
+        #expect(LocalCleanupRuntimeCache.loadPlan(
+            isColdCompile: true,
+            isPrefillWarmed: false,
+            deferColdPrefill: true
+        ) == .init(shouldLoadPrefill: false, parallelMultiFunctionLoad: false))
+
+        // 2. Keyboard warm reload BEFORE background prefill completes: decode only (never stalls live dictation).
+        #expect(LocalCleanupRuntimeCache.loadPlan(
+            isColdCompile: false,
+            isPrefillWarmed: false,
+            deferColdPrefill: true
+        ) == .init(shouldLoadPrefill: false, parallelMultiFunctionLoad: false))
+
+        // 3. Keyboard warm reload AFTER background prefill completes: decode || prefill in parallel!
+        #expect(LocalCleanupRuntimeCache.loadPlan(
+            isColdCompile: false,
+            isPrefillWarmed: true,
+            deferColdPrefill: true
+        ) == .init(shouldLoadPrefill: true, parallelMultiFunctionLoad: true))
+
+        // 4. Non-extension cold compile (e.g. companion / CLI): load both sequentially.
+        #expect(LocalCleanupRuntimeCache.loadPlan(
+            isColdCompile: true,
+            isPrefillWarmed: false,
+            deferColdPrefill: false
+        ) == .init(shouldLoadPrefill: true, parallelMultiFunctionLoad: false))
+
+        // 5. Non-extension warm reload: load both in parallel.
+        #expect(LocalCleanupRuntimeCache.loadPlan(
+            isColdCompile: false,
+            isPrefillWarmed: true,
+            deferColdPrefill: false
+        ) == .init(shouldLoadPrefill: true, parallelMultiFunctionLoad: true))
+
+        // 6. shouldMarkRuntimeWarmed respects requirePrefill so deferred Stage 2 marks decode warmed
+        //    while non-deferred full warmups keep PR #50's strict check.
+        #expect(LocalCleanupRuntimeCache.shouldMarkRuntimeWarmed(
+            declaredPrefillChunkLen: 64,
+            supportsChunkedPrefill: false,
+            requirePrefill: false
+        ) == true)
+        #expect(LocalCleanupRuntimeCache.shouldMarkRuntimeWarmed(
+            declaredPrefillChunkLen: 64,
+            supportsChunkedPrefill: false,
+            requirePrefill: true
+        ) == false)
+
+        // 7. Background prefill gate skips cleanly when unwarmed, already warmed, single-function,
+        //    aborted, or when another Core ML load holds `withSerializedLoad` (non-blocking!).
+        let tmp = FileManager.default.temporaryDirectory
+            .appendingPathComponent("bg-prefill-gates-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        let dummyFile = tmp.appendingPathComponent("dummy")
+        try Data("x".utf8).write(to: dummyFile)
+        let multiMeta = tmp.appendingPathComponent("meta-multi.json")
+        try Data(#"{"prefill_chunk_len":64}"#.utf8).write(to: multiMeta)
+        let singleMeta = tmp.appendingPathComponent("meta-single.json")
+        try Data(#"{"prefill_chunk_len":0}"#.utf8).write(to: singleMeta)
+
+        func makeInstalled(meta: URL) -> LocalCleanupModelStore.Installed {
+            LocalCleanupModelStore.Installed(
+                directory: tmp,
+                model: tmp,
+                embedTokens: dummyFile,
+                embedDType: .int8,
+                embedScales: dummyFile,
+                ropeCosFull: dummyFile,
+                ropeSinFull: dummyFile,
+                ropeCosSliding: nil,
+                ropeSinSliding: nil,
+                tokenizer: dummyFile,
+                tokenizerCache: nil,
+                metadata: meta,
+                licenses: nil,
+                marker: "bg-prefill-marker-\(UUID().uuidString)"
+            )
+        }
+
+        let multiInstalled = makeInstalled(meta: multiMeta)
+        let singleInstalled = makeInstalled(meta: singleMeta)
+
+        // Decode not yet warmed -> skip.
+        let unwarmedCache = LocalCleanupRuntimeCache(
+            coordinator: OnDeviceModelCoordinator(),
+            isRuntimeWarmed: { _ in false },
+            isPrefillWarmed: { _ in false },
+            deferColdPrefill: true
+        )
+        #expect(await unwarmedCache.prewarmPrefillInBackgroundIfNeeded(installed: multiInstalled) == false)
+
+        // Prefill already warmed -> skip.
+        let alreadyWarmedCache = LocalCleanupRuntimeCache(
+            coordinator: OnDeviceModelCoordinator(),
+            isRuntimeWarmed: { _ in true },
+            isPrefillWarmed: { _ in true },
+            deferColdPrefill: true
+        )
+        #expect(await alreadyWarmedCache.prewarmPrefillInBackgroundIfNeeded(installed: multiInstalled) == false)
+
+        // Single-function bundle -> skip.
+        let singleFuncCache = LocalCleanupRuntimeCache(
+            coordinator: OnDeviceModelCoordinator(),
+            isRuntimeWarmed: { _ in true },
+            isPrefillWarmed: { _ in false },
+            deferColdPrefill: true
+        )
+        #expect(await singleFuncCache.prewarmPrefillInBackgroundIfNeeded(installed: singleInstalled) == false)
+
+        // Aborted before load -> skip.
+        #expect(await singleFuncCache.prewarmPrefillInBackgroundIfNeeded(
+            installed: multiInstalled,
+            shouldAbortBeforeLoad: { true }
+        ) == false)
+
+        // Peer Core ML load holding serialized load lock -> immediately returns false without blocking!
+        let busyCoordinator = OnDeviceModelCoordinator()
+        let busyCache = LocalCleanupRuntimeCache(
+            coordinator: busyCoordinator,
+            isRuntimeWarmed: { _ in true },
+            isPrefillWarmed: { _ in false },
+            deferColdPrefill: true
+        )
+        let entered = AsyncStream<Void>.makeStream()
+        let releaseGate = AsyncStream<Void>.makeStream()
+        let holder = Task {
+            try await busyCoordinator.withSerializedLoad {
+                entered.continuation.yield()
+                for await _ in releaseGate.stream { break }
+            }
+        }
+        for await _ in entered.stream { break }
+        #expect(await busyCache.prewarmPrefillInBackgroundIfNeeded(installed: multiInstalled) == false)
+        releaseGate.continuation.yield()
+        releaseGate.continuation.finish()
+        try await holder.value
+    }
 }

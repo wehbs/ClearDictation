@@ -705,7 +705,7 @@ struct SettingsPage: View {
             }
             .buttonStyle(PlainActionButtonStyle())
 
-        case .preparing, .warmingNeuralEngine:
+        case .preparing:
             ProgressView()
                 .controlSize(.small)
 
@@ -738,9 +738,7 @@ struct SettingsPage: View {
             return "Downloading \(got) of \(exp)…"
         case .preparing:
             return "Preparing…"
-        case .warmingNeuralEngine:
-            return "Verifying…"
-        case .ready(let bytesOnDisk, let aneWarmed):
+        case .ready(let bytesOnDisk):
             let size = ByteCountFormatter.string(fromByteCount: max(bytesOnDisk, CohereNanoModelStore.release.bytes), countStyle: .file)
             if !localModels.isKeyboardHardwareEligible {
                 return "Installed · requires 8 GB+ iPhone"
@@ -748,9 +746,7 @@ struct SettingsPage: View {
             if localModels.needsKeyboardOptimization {
                 return "Open the keyboard to finish setup."
             }
-            return aneWarmed
-                ? "Ready · \(size)"
-                : "Installed · \(size)"
+            return "Ready · \(size)"
         case .failed(let message):
             return message.isEmpty ? "Download failed" : nil
         }
@@ -897,17 +893,6 @@ struct SettingsPage: View {
                 Text(message)
                     .font(.footnote)
                     .foregroundStyle(AppTheme.danger)
-                if let detail = localCleanup.verificationDiagnostic, !detail.isEmpty {
-                    DisclosureGroup("Details") {
-                        Text(detail)
-                            .font(.caption)
-                            .foregroundStyle(AppTheme.textFaint)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .padding(.top, 4)
-                    }
-                    .font(.footnote)
-                    .foregroundStyle(AppTheme.textMuted)
-                }
             }
 
             if localCleanup.isInstalled && localCleanup.wasKeyboardLoadInterrupted {
@@ -1034,7 +1019,7 @@ struct SettingsPage: View {
             }
             .buttonStyle(PlainActionButtonStyle())
 
-        case .preparing, .warmingNeuralEngine:
+        case .preparing:
             ProgressView()
                 .controlSize(.small)
 
@@ -1068,9 +1053,7 @@ struct SettingsPage: View {
             return "Downloading \(got) of \(exp)…"
         case .preparing:
             return "Preparing…"
-        case .warmingNeuralEngine:
-            return "Verifying…"
-        case .ready(let bytesOnDisk, let aneWarmed):
+        case .ready(let bytesOnDisk):
             let size = ByteCountFormatter.string(
                 fromByteCount: max(bytesOnDisk, LocalCleanupModelStore.release.bytes),
                 countStyle: .file
@@ -1078,12 +1061,13 @@ struct SettingsPage: View {
             if !localCleanup.isKeyboardHardwareEligible {
                 return "Installed · requires 8 GB+ iPhone"
             }
-            return aneWarmed
-                ? "Ready · \(size)"
-                : "Installed · \(size)"
+            if localCleanup.needsKeyboardOptimization {
+                return "Open the keyboard to finish setup."
+            }
+            return "Ready · \(size)"
         case .failed(let message):
             if !message.isEmpty { return nil }
-            return localCleanup.hasInstalledFiles ? "Verification failed" : "Download failed"
+            return localCleanup.hasInstalledFiles ? "Model setup failed" : "Download failed"
         }
     }
 
@@ -2251,7 +2235,7 @@ struct CleanupFallbackPage: View {
                 } label: {
                     Text(
                         localCleanup.hasInstalledFiles
-                            ? "Retry Clear Local Verification"
+                            ? "Retry Clear Local"
                             : (localCleanup.hasPartialDownload
                                 ? "Resume Clear Local"
                                 : "Download Clear Local · \(localCleanup.downloadSizeFormatted)")
@@ -2325,14 +2309,6 @@ struct CleanupFallbackPage: View {
             HStack(spacing: 8) {
                 ProgressView().controlSize(.small)
                 Text("Preparing…")
-                    .font(.footnote)
-                    .foregroundStyle(AppTheme.textMuted)
-            }
-
-        case .warmingNeuralEngine:
-            HStack(spacing: 8) {
-                ProgressView().controlSize(.small)
-                Text("Verifying…")
                     .font(.footnote)
                     .foregroundStyle(AppTheme.textMuted)
             }

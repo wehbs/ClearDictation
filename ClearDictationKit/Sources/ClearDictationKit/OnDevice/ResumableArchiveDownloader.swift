@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import os
 
@@ -53,6 +54,7 @@ internal enum ResumableArchiveDownloader {
         return URLSession(configuration: config)
     }()
 
+    @discardableResult
     static func download(
         from url: URL,
         to partial: URL,
@@ -61,7 +63,7 @@ internal enum ResumableArchiveDownloader {
         retryPolicy: RetryPolicy = .default,
         progress: @escaping @Sendable (Int64, Int64) -> Void = { _, _ in },
         sleep: @escaping @Sendable (UInt64) async throws -> Void = { try await Task.sleep(nanoseconds: $0) }
-    ) async throws {
+    ) async throws -> String? {
         guard expectedBytes > 0 else {
             throw DownloadError.unexpectedResponse
         }
@@ -73,7 +75,7 @@ internal enum ResumableArchiveDownloader {
         let initialOffset = CohereNanoModelStore.fileSize(of: partial) ?? 0
         if initialOffset == expectedBytes {
             progress(expectedBytes, expectedBytes)
-            return
+            return nil
         }
         if initialOffset > 0 {
             progress(initialOffset, expectedBytes)
@@ -82,6 +84,9 @@ internal enum ResumableArchiveDownloader {
         var segmentsAttempted = 0
         var consecutiveZeroProgressRetries = 0
         var fullRestarts = 0
+        // Incrementally hash downloads that start from byte 0 (including multi-segment HTTP Range
+        // resumes within the same transfer) so callers skip a redundant full-file SHA-256 disk read.
+        var runningHasher: (hasher: SHA256, hashedBytes: Int64)? = initialOffset == 0 ? (SHA256(), 0) : nil
 
         while true {
             try Task.checkCancellation()
@@ -89,7 +94,10 @@ internal enum ResumableArchiveDownloader {
             let offset = CohereNanoModelStore.fileSize(of: partial) ?? 0
             if offset == expectedBytes {
                 progress(expectedBytes, expectedBytes)
-                return
+                if let finalHash = runningHasher, finalHash.hashedBytes == expectedBytes {
+                    return finalHash.hasher.finalize().map { String(format: "%02x", $0) }.joined()
+                }
+                return nil
             }
             if offset > expectedBytes {
                 try? fm.removeItem(at: partial)
@@ -103,10 +111,22 @@ internal enum ResumableArchiveDownloader {
                 request.setValue("bytes=\(offset)-", forHTTPHeaderField: "Range")
             }
 
+            let segmentInitialHasher: (SHA256, Int64)?
+            if offset == 0 {
+                segmentInitialHasher = (SHA256(), 0)
+            } else if let activeHash = runningHasher, activeHash.hashedBytes == offset {
+                segmentInitialHasher = activeHash
+            } else {
+                segmentInitialHasher = nil
+            }
+            // Hand ownership of the hasher to this attempt so any unexpected bail invalidates it cleanly.
+            runningHasher = nil
+
             let attempt = ArchiveSegmentTransfer(
                 url: partial,
                 offset: offset,
                 expected: expectedBytes,
+                initialHasher: segmentInitialHasher,
                 progress: progress
             )
 
@@ -124,20 +144,31 @@ internal enum ResumableArchiveDownloader {
             try Task.checkCancellation()
 
             let bytesAfter = CohereNanoModelStore.fileSize(of: partial) ?? 0
+            if let updatedHash = attempt.takeHasher(), updatedHash.hashedBytes == bytesAfter {
+                runningHasher = updatedHash
+            } else {
+                runningHasher = nil
+            }
             if bytesAfter > offset {
                 progress(min(bytesAfter, expectedBytes), expectedBytes)
             }
 
             if attemptError == nil && bytesAfter == expectedBytes {
                 progress(expectedBytes, expectedBytes)
-                return
+                if let finalHash = runningHasher, finalHash.hashedBytes == expectedBytes {
+                    return finalHash.hasher.finalize().map { String(format: "%02x", $0) }.joined()
+                }
+                return nil
             }
             if let attemptError,
                bytesAfter == expectedBytes,
                !(attemptError is DownloadError),
                isRetryableNetworkError(attemptError) {
                 progress(expectedBytes, expectedBytes)
-                return
+                if let finalHash = runningHasher, finalHash.hashedBytes == expectedBytes {
+                    return finalHash.hasher.finalize().map { String(format: "%02x", $0) }.joined()
+                }
+                return nil
             }
 
             if let downloadError = attemptError as? DownloadError {
@@ -323,20 +354,33 @@ private final class ArchiveSegmentTransfer: NSObject, URLSessionDataDelegate, @u
     private var continuation: CheckedContinuation<Void, Error>?
     private var isCancelled = false
     private var resetToZero = false
+    private var hasher: SHA256?
+    private var hashedBytes: Int64 = 0
 
     var didResetToZero: Bool {
         lock.withLock { resetToZero }
+    }
+
+    func takeHasher() -> (hasher: SHA256, hashedBytes: Int64)? {
+        lock.withLock {
+            guard let active = hasher else { return nil }
+            hasher = nil
+            return (active, hashedBytes)
+        }
     }
 
     init(
         url: URL,
         offset: Int64,
         expected: Int64,
+        initialHasher: (SHA256, Int64)? = nil,
         progress: @escaping @Sendable (Int64, Int64) -> Void
     ) {
         self.url = url
         self.offset = offset
         self.expected = expected
+        self.hasher = initialHasher?.0
+        self.hashedBytes = initialHasher?.1 ?? 0
         self.progress = progress
     }
 
@@ -481,10 +525,18 @@ private final class ArchiveSegmentTransfer: NSObject, URLSessionDataDelegate, @u
                 _ = try handle.seekToEnd()
                 written = start
                 lastReported = start
+                if start == 0 {
+                    hasher = SHA256()
+                    hashedBytes = 0
+                } else if hashedBytes != start {
+                    hasher = nil
+                    hashedBytes = 0
+                }
                 self.handle = handle
                 let reportOffset: Int64? = (start > 0 || didReset) ? start : nil
                 return (true, reportOffset)
             } catch {
+                hasher = nil
                 failure = error
                 return (false, nil)
             }
@@ -512,10 +564,15 @@ private final class ArchiveSegmentTransfer: NSObject, URLSessionDataDelegate, @u
             do {
                 try handle.write(contentsOf: data)
             } catch {
+                hasher = nil
                 failure = error
                 try? handle.close()
                 self.handle = nil
                 return (nil, true)
+            }
+            if hasher != nil {
+                hasher?.update(data: data)
+                hashedBytes = next
             }
             written = next
             let step = max(Int64(1), expected / 200)

@@ -124,7 +124,7 @@ struct HomeView: View {
             let cohereFailed = usesCohereNano && localModels.isFailed
             let localCleanupFailed = usesLocalCleanup && localCleanup.isFailed
             let hasFailure = cohereFailed || localCleanupFailed
-            let isVerificationFailureOnly = localCleanupFailed && localCleanup.hasInstalledFiles && !cohereFailed
+            let isInstalledSetupFailureOnly = localCleanupFailed && localCleanup.hasInstalledFiles && !cohereFailed
 
             HomeModelProgressCard(
                 showsCohere: usesCohereNano,
@@ -132,7 +132,7 @@ struct HomeView: View {
                 cohereStatus: setupCoordinator.cohereStatus(),
                 localCleanupStatus: setupCoordinator.localCleanupStatus(),
                 hasFailure: hasFailure,
-                isVerificationFailureOnly: isVerificationFailureOnly,
+                isInstalledSetupFailureOnly: isInstalledSetupFailureOnly,
                 onRetry: {
                     viewModel.persistInitialConfigIfUnset()
                     setupCoordinator.startDownloads(
@@ -188,9 +188,12 @@ struct HomeView: View {
             .frame(maxWidth: AppTheme.maxColumnWidth)
             .padding(.horizontal, AppTheme.pageMargin)
         } else if (needsCohereOpt || needsLocalCleanupOpt), viewModel.isKeyboardEnabled {
-            let seconds = (needsCohereOpt && needsLocalCleanupOpt) ? 25 : 15
+            let durationText = ModelSetupCoordinator.keyboardOptimizationDurationText(
+                needsCohere: needsCohereOpt,
+                needsLocalCleanup: needsLocalCleanupOpt
+            )
             OptimizeKeyboardBanner(
-                subtitle: "Switch to Clear Dictation in Scratchpad. About \(seconds) seconds."
+                subtitle: "Switch to Clear Dictation in Scratchpad. \(durationText)."
             ) {
                 viewModel.showScratchpad()
             }
@@ -418,7 +421,7 @@ private struct HomeModelProgressCard: View {
     let cohereStatus: ModelSetupCoordinator.ModelRowStatus
     let localCleanupStatus: ModelSetupCoordinator.ModelRowStatus
     let hasFailure: Bool
-    let isVerificationFailureOnly: Bool
+    let isInstalledSetupFailureOnly: Bool
     let onRetry: () -> Void
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
@@ -426,7 +429,7 @@ private struct HomeModelProgressCard: View {
         if !hasFailure {
             return "Downloading"
         }
-        return isVerificationFailureOnly ? "Model Verification Failed" : "Model Download Failed"
+        return isInstalledSetupFailureOnly ? "Model Setup Failed" : "Model Download Failed"
     }
 
     var body: some View {
@@ -555,13 +558,6 @@ private struct HomeModelProgressCard: View {
             HStack(spacing: 6) {
                 ProgressView().controlSize(.mini)
                 Text("Preparing…")
-                    .font(.footnote)
-                    .foregroundStyle(AppTheme.textMuted)
-            }
-        case .warming:
-            HStack(spacing: 6) {
-                ProgressView().controlSize(.mini)
-                Text("Verifying…")
                     .font(.footnote)
                     .foregroundStyle(AppTheme.textMuted)
             }
