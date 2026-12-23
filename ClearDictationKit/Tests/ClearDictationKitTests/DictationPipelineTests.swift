@@ -1491,6 +1491,87 @@ struct DictationPipelineTests {
         #expect(pccUserPrompt.hasPrefix("<transcript>\n"))
         #expect(pccUserPrompt.contains("<vocabulary_candidates>\n\(pccCandBlock)\n</vocabulary_candidates>"))
 
+        // 2c. Prewarm/cleanStreaming instruction alignment across en/es/auto + Auto-Spanish user-turn
+        //     `<vocabulary>` fallback + cursor-only candidates excluded from `dictionaryCandidates`.
+        var autoVocabCfg = DictationConfig.default
+        autoVocabCfg.language = "auto"
+        autoVocabCfg.vocabulary = ["Ximena": "abogada", "Conor": "my son"]
+        let autoEnglishPrompt = ApplePrivateCloudCleaner.buildUserPromptAndCandidates(
+            transcript: "tell connor and neve hello",
+            config: autoVocabCfg,
+            cursorContext: CursorContext(beforeCursor: "Peak season with Niamh. ", afterCursor: nil)
+        )
+        #expect(autoEnglishPrompt.prompt.hasPrefix("<transcript>\n"))
+        #expect(!autoEnglishPrompt.prompt.contains("<vocabulary>\n"))
+        #expect(autoEnglishPrompt.prompt.contains("Niamh"))
+        #expect(autoEnglishPrompt.dictionaryCandidates.contains(where: { $0.term == "Conor" }))
+        #expect(!autoEnglishPrompt.dictionaryCandidates.contains(where: { $0.term == "Niamh" }))
+        #expect(!autoEnglishPrompt.dictionaryCandidates.contains(where: { $0.term == "Peak" }))
+
+        let autoSpanishPrompt = ApplePrivateCloudCleaner.buildUserPromptAndCandidates(
+            transcript: "pregúntale a jimena si ya revisó el contrato",
+            config: autoVocabCfg
+        )
+        #expect(autoSpanishPrompt.prompt.hasPrefix("<transcript>\n"))
+        #expect(autoSpanishPrompt.prompt.contains("<vocabulary>\n"))
+        #expect(autoSpanishPrompt.prompt.contains("\"Ximena\":\"abogada\""))
+
+        // Explicit Spanish already places `<vocabulary>` in prewarmed instructions, so user turn omits duplicate.
+        var explicitEsCfg = autoVocabCfg
+        explicitEsCfg.language = "es"
+        let explicitEsPrompt = ApplePrivateCloudCleaner.buildUserPromptAndCandidates(
+            transcript: "pregúntale a jimena si ya revisó el contrato",
+            config: explicitEsCfg
+        )
+        #expect(!explicitEsPrompt.prompt.contains("<vocabulary>\n"))
+
+        // 2d. ApplePrivateCloudCleaner.postProcess preserves `veryCasual` without double-expanding
+        //     self-containing snippets or leaking trailing periods from snippet expansions.
+        var vcSnippetCfg = DictationConfig.default
+        vcSnippetCfg.style = .veryCasual
+        vcSnippetCfg.snippets = [
+            DictationSnippet(trigger: "self contained", expansion: "Self Contained: Ready"),
+            DictationSnippet(trigger: "my signoff", expansion: "Thanks, Shamir."),
+        ]
+        // Case A: model outputs mixed-case already-expanded self-containing snippet.
+        let noDoubleMixed = ApplePrivateCloudCleaner.postProcess(
+            "Share Self Contained: Ready with the team.",
+            rawTranscript: "share self contained with the team",
+            config: vcSnippetCfg,
+            dictionaryCandidates: []
+        )
+        #expect(noDoubleMixed == "share self contained: ready with the team")
+        // Case B: model outputs already-lowercase already-expanded self-containing snippet directly.
+        let noDoubleLower = ApplePrivateCloudCleaner.postProcess(
+            "share self contained: ready with the team",
+            rawTranscript: "share self contained with the team",
+            config: vcSnippetCfg,
+            dictionaryCandidates: []
+        )
+        #expect(noDoubleLower == "share self contained: ready with the team")
+        // Case C: unexpanded snippet whose expansion ends with a period drops trailing period in veryCasual.
+        let signoffNoPeriod = ApplePrivateCloudCleaner.postProcess(
+            "See you soon, my signoff",
+            rawTranscript: "see you soon my signoff",
+            config: vcSnippetCfg,
+            dictionaryCandidates: []
+        )
+        #expect(signoffNoPeriod == "see you soon, thanks, shamir")
+        // Case D: unjoined spoken email joins cleanly before postDecodeSpellSnap.
+        var emailCfg = DictationConfig.default
+        emailCfg.vocabulary = ["astridwehbe@icloud.com": "daughter's email"]
+        let emailCands = LocalCleanupSpanRetriever.retrieveCandidates(
+            vocabulary: emailCfg.vocabulary,
+            transcript: "send it to astridwebby at icloud dot com"
+        )
+        let joinedAndSnapped = ApplePrivateCloudCleaner.postProcess(
+            "Send it to astridweb at icloud dot com.",
+            rawTranscript: "send it to astridwebby at icloud dot com",
+            config: emailCfg,
+            dictionaryCandidates: emailCands
+        )
+        #expect(joinedAndSnapped == "Send it to astridwehbe@icloud.com.")
+
         // 3. CursorContext echo stripping and streaming prefix holdback.
         let cursor = CursorContext(
             beforeCursor: "I spoke with Dr. Patel and ",

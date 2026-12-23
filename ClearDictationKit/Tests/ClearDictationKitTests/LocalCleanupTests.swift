@@ -3588,16 +3588,28 @@ struct LocalCleanupTests {
         #expect(reverseCands.contains(where: { $0.term == "Xavier" && $0.span.lowercased() == "javier" && $0.reason == "spanish_xj_exact" }))
         #expect(reverseCands.contains(where: { $0.term == "Jimena" && $0.span.lowercased() == "ximena" && $0.reason == "spanish_xj_exact" }))
 
-        // Ordinary English/Spanish words with x/j must never falsely trigger X/J matching.
+        // Ordinary English/Spanish words with x/j, alphanumeric SKUs, ALL-CAPS acronyms, multi-swaps,
+        // word-final x/j, and legacy `useG2P: false` mode must never trigger `spanish_xj_exact`.
         let fpCands = LocalCleanupSpanRetriever.retrieveCandidates(
             vocabulary: [
                 "Ximena": "lawyer",
                 "Boxer": "dog breed",
                 "Jester": "comedian",
+                "X500": "printer model",
+                "DEXA": "bone density scan",
+                "Xaja": "fictional code",
+                "Jinx": "superstition",
             ],
-            transcript: "Send the next text about the jacket and jazz project before June."
+            transcript: "Send the next text about J500, deja, déjà, jaxa, jinj, and the jacket before June."
         )
-        #expect(fpCands.isEmpty)
+        #expect(!fpCands.contains(where: { $0.reason == "spanish_xj_exact" }))
+
+        let legacyNoG2P = LocalCleanupSpanRetriever.retrieveCandidates(
+            vocabulary: vocab,
+            transcript: "preguntale a jimena si ya reviso el contrato",
+            useG2P: false
+        )
+        #expect(!legacyNoG2P.contains(where: { $0.reason == "spanish_xj_exact" }))
     }
 
     private func makeMinimalByteLevelTokenizer() throws -> (LocalCleanupTokenizer, URL, [URL]) {

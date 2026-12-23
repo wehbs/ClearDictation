@@ -477,11 +477,12 @@ Output ONLY the final cleaned dictation text — never translate, never echo <su
     }
 
     /// Formats the user prompt with `<transcript>` first (preserving the `<transcript>\n` KV-cache
-    /// prefix prewarmed on Private Cloud Compute) and appends optional bounded `<surrounding_text>`
-    /// and `<vocabulary_candidates>` blocks after.
+    /// prefix prewarmed on Private Cloud Compute) and appends optional bounded `<surrounding_text>`,
+    /// fallback `<vocabulary>`, and `<vocabulary_candidates>` blocks after.
     static func formatUserPrompt(
         transcript: String,
         cursorContext: CursorContext? = nil,
+        vocabularyJSON: String? = nil,
         vocabularyCandidatesBlock: String? = nil
     ) -> String {
         let escapedTranscript = escapeDelimiterTags(
@@ -508,6 +509,12 @@ Output ONLY the final cleaned dictation text — never translate, never echo <su
             if !lines.isEmpty {
                 prompt += "\n\n<surrounding_text>\n\(lines.joined(separator: "\n"))\n</surrounding_text>"
             }
+        }
+        if let vocabJSON = vocabularyJSON?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !vocabJSON.isEmpty,
+           vocabJSON != "{}"
+        {
+            prompt += "\n\n<vocabulary>\n\(vocabJSON)\n</vocabulary>"
         }
         if let candidatesBlock = vocabularyCandidatesBlock?.trimmingCharacters(in: .whitespacesAndNewlines),
            !candidatesBlock.isEmpty
@@ -604,9 +611,14 @@ Output ONLY the final cleaned dictation text — never translate, never echo <su
             cleaned = stripEchoedCursorContext(cleaned, rawTranscript: rawTranscript, cursorContext: cursorContext)
         }
         if style == .veryCasual {
-            cleaned = stripCasualTrailingPeriod(cleaned).lowercased()
+            cleaned = applyVeryCasualStyle(cleaned)
         }
         return cleaned
+    }
+
+    /// Enforces `veryCasual` 100% lowercase and trailing-period omission (while preserving abbreviations).
+    static func applyVeryCasualStyle(_ text: String) -> String {
+        stripCasualTrailingPeriod(text).lowercased()
     }
 
     private static func stripEchoedCursorContext(

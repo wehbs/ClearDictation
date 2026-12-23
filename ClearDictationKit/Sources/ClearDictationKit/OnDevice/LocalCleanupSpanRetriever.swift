@@ -2226,17 +2226,42 @@ public enum LocalCleanupSpanRetriever {
                 }
             }
 
-            // 3b2. Spanish X <-> J exact equivalence for single words (e.g. Ximena <-> Jimena,
-            // Xavier <-> Javier, Ximénez <-> Jiménez, México <-> Méjico).
-            if bestScore < 84
+            // 3b2. Spanish X <-> J exact single-position pre-vocalic equivalence in G2P mode
+            // (e.g. Ximena <-> Jimena, Xavier <-> Javier, Ximénez <-> Jiménez, México <-> Méjico,
+            // Oaxaca <-> Oajaca, Roxas <-> Rojas), excluding digits, ALL-CAPS acronyms, and multi-swaps.
+            if useG2P && bestScore < 84
                 && nSpWords == 1 && nTermWords == 1
-                && tClean.count >= 4 && sp.clean.count >= 4
+                && tClean.count >= 4 && tClean.count == sp.clean.count
                 && tClean != sp.clean
-                && ((tClean.contains("x") && sp.clean.contains("j"))
-                    || (tClean.contains("j") && sp.clean.contains("x")))
-                && tClean.replacingOccurrences(of: "x", with: "j") == sp.clean.replacingOccurrences(of: "x", with: "j") {
-                bestScore = 84
-                reason = "spanish_xj_exact"
+                && !(term.count >= 2 && term == term.uppercased())
+                && isASCIIAlpha(tClean) && isASCIIAlpha(sp.clean) {
+                let tBytes = Array(tClean.utf8)
+                let sBytes = Array(sp.clean.utf8)
+                var diffIdx: Int?
+                var validXJ = true
+                for i in 0..<tBytes.count where tBytes[i] != sBytes[i] {
+                    let a = tBytes[i]
+                    let b = sBytes[i]
+                    let isXJ = (a == UInt8(ascii: "x") && b == UInt8(ascii: "j"))
+                        || (a == UInt8(ascii: "j") && b == UInt8(ascii: "x"))
+                    if !isXJ || diffIdx != nil {
+                        validXJ = false
+                        break
+                    }
+                    diffIdx = i
+                }
+                if validXJ, let idx = diffIdx, idx + 1 < tBytes.count {
+                    let next = tBytes[idx + 1]
+                    let isVowel = next == UInt8(ascii: "a")
+                        || next == UInt8(ascii: "e")
+                        || next == UInt8(ascii: "i")
+                        || next == UInt8(ascii: "o")
+                        || next == UInt8(ascii: "u")
+                    if isVowel {
+                        bestScore = 84
+                        reason = "spanish_xj_exact"
+                    }
+                }
             }
 
             // 3c. Vowel-preserving phonetic match for short vowel-heavy names (Leah <-> Lia).

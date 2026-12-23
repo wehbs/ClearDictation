@@ -834,6 +834,87 @@ public enum ApplePrivateCloudCleaner {
         return sections.joined(separator: "\n\n")
     }
 
+    /// Builds the user prompt (preserving `<transcript>\n` first for KV-cache prewarm hits) and
+    /// separates user-saved dictionary candidates (safe for `postDecodeSpellSnap` and `protectedTerms`)
+    /// from cursor-derived candidates. In `auto` language mode, appends fallback `<vocabulary>` JSON
+    /// to the user turn only when non-English speech is detected so prewarmed instructions still hit.
+    static func buildUserPromptAndCandidates(
+        transcript: String,
+        config: DictationConfig,
+        cursorContext: CursorContext? = nil
+    ) -> (prompt: String, dictionaryCandidates: [LocalCleanupSpanRetriever.Candidate]) {
+        let effectiveVocab = config.effectiveVocabulary
+        let promptCandidates = LocalCleanupSpanRetriever.retrieveCandidatesWithCursorContext(
+            vocabulary: effectiveVocab,
+            transcript: transcript,
+            cursorContext: cursorContext
+        )
+        let dictionaryCandidates = promptCandidates.filter { effectiveVocab[$0.term] != nil }
+        let candidatesBlock = ClearDictationConstants.formatOccurrenceIndexedCandidates(
+            promptCandidates,
+            in: transcript,
+            referentialClueLabel: true
+        )
+        let userFallbackVocabJSON: String? = {
+            guard config.resolvedLanguage == .auto,
+                  !effectiveVocab.isEmpty,
+                  LocalCleanupPromptBuilder.shouldBypassForNonEnglish(
+                      transcript: transcript,
+                      languageCode: config.language
+                  )
+            else {
+                return nil
+            }
+            return ClearDictationConstants.encodeVocabularyJSON(effectiveVocab)
+        }()
+        let prompt = ClearDictationConstants.formatUserPrompt(
+            transcript: transcript,
+            cursorContext: cursorContext,
+            vocabularyJSON: userFallbackVocabJSON,
+            vocabularyCandidatesBlock: candidatesBlock.isEmpty ? nil : candidatesBlock
+        )
+        return (prompt, dictionaryCandidates)
+    }
+
+    /// Runs deterministic post-decode normalization, spoken-email joining, dictionary-only spell-snapping,
+    /// non-cascading snippet expansion, and final `veryCasual` styling (last, so snippets never
+    /// double-expand or leak trailing periods).
+    static func postProcess(
+        _ rawContent: String,
+        rawTranscript: String,
+        config: DictationConfig,
+        cursorContext: CursorContext? = nil,
+        dictionaryCandidates: [LocalCleanupSpanRetriever.Candidate]
+    ) -> String {
+        let normalized = ClearDictationConstants.normalizeAppleCleanupOutput(
+            rawContent,
+            rawTranscript: rawTranscript,
+            cursorContext: cursorContext,
+            style: nil
+        )
+        guard !normalized.isEmpty else { return "" }
+        let emailsJoined = ClearDictationConstants.normalizeUnjoinedSpokenEmails(
+            normalized,
+            rawTranscript: rawTranscript
+        )
+        let snapped = dictionaryCandidates.isEmpty
+            ? emailsJoined
+            : LocalCleanupSpanRetriever.postDecodeSpellSnap(
+                output: emailsJoined,
+                rawTranscript: rawTranscript,
+                candidates: dictionaryCandidates
+            )
+        let expanded = LocalCleanupPromptBuilder.expandUnexpandedSnippets(
+            in: snapped,
+            snippets: config.effectiveSnippets,
+            rawTranscript: rawTranscript,
+            protectedTerms: Set(dictionaryCandidates.map(\.term))
+        )
+        return config.style == .veryCasual
+            ? ClearDictationConstants.applyVeryCasualStyle(expanded)
+            : expanded
+    }
+
     public static func clean(
         _ rawTranscript: String,
         config: DictationConfig,
@@ -953,29 +1034,11 @@ public enum ApplePrivateCloudCleaner {
                     store.clear()
                 },
                 operation: { isVerificationProbe in
-                    let includeRawVocab = config.resolvedLanguage == .spanish
-                        || LocalCleanupPromptBuilder.shouldBypassForNonEnglish(
-                            transcript: trimmed,
-                            languageCode: config.language
-                        )
-                    let instructions = buildInstructions(
+                    let instructions = buildInstructions(config: config)
+                    let (prompt, dictionaryCandidates) = buildUserPromptAndCandidates(
+                        transcript: trimmed,
                         config: config,
-                        includeRawVocabulary: includeRawVocab
-                    )
-                    let candidates = LocalCleanupSpanRetriever.retrieveCandidatesWithCursorContext(
-                        vocabulary: config.effectiveVocabulary,
-                        transcript: trimmed,
                         cursorContext: cursorContext
-                    )
-                    let candidatesBlock = ClearDictationConstants.formatOccurrenceIndexedCandidates(
-                        candidates,
-                        in: trimmed,
-                        referentialClueLabel: true
-                    )
-                    let prompt = ClearDictationConstants.formatUserPrompt(
-                        transcript: trimmed,
-                        cursorContext: cursorContext,
-                        vocabularyCandidatesBlock: candidatesBlock.isEmpty ? nil : candidatesBlock
                     )
                     let maxResponseTokens = max(1024, trimmed.count * 2 + 256)
                     let timeoutPolicy = CleanupStreamTimeoutPolicy.privateCloud(transcriptLength: trimmed.count)
@@ -1062,33 +1125,16 @@ public enum ApplePrivateCloudCleaner {
                             }
                         )
 
-                        let normalized = ClearDictationConstants.normalizeAppleCleanupOutput(
+                        let cleaned = postProcess(
                             rawContent,
                             rawTranscript: trimmed,
+                            config: config,
                             cursorContext: cursorContext,
-                            style: config.style
+                            dictionaryCandidates: dictionaryCandidates
                         )
-                        guard !normalized.isEmpty else {
+                        guard !cleaned.isEmpty else {
                             throw ApplePrivateCloudCleanupError.recoverableFallback("Private Cloud returned empty text.")
                         }
-                        let emailsJoined = ClearDictationConstants.normalizeUnjoinedSpokenEmails(
-                            normalized,
-                            rawTranscript: trimmed
-                        )
-                        let snapped = candidates.isEmpty
-                            ? emailsJoined
-                            : LocalCleanupSpanRetriever.postDecodeSpellSnap(
-                                output: emailsJoined,
-                                rawTranscript: trimmed,
-                                candidates: candidates
-                            )
-                        let expanded = LocalCleanupPromptBuilder.expandUnexpandedSnippets(
-                            in: snapped,
-                            snippets: config.effectiveSnippets,
-                            rawTranscript: trimmed,
-                            protectedTerms: Set(candidates.map(\.term))
-                        )
-                        let cleaned = config.style == .veryCasual ? expanded.lowercased() : expanded
                         return (text: cleaned, cachedTokens: cachedCount > 0 ? cachedCount : nil)
                     } catch is CancellationError {
                         throw CancellationError()
