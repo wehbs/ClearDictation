@@ -418,6 +418,7 @@ final class LocalCleanupDownloadManager {
         refreshKeyboardWarmupStatus()
         state = .ready(bytesOnDisk: bytes)
         onDownloadCompleted?(true)
+        CompanionPronunciationWarmup.shared.recheckPendingPrewarmIfNeeded()
     }
 
     private func beginBackgroundWork(name: String) {

@@ -305,7 +305,7 @@ final class CompanionPronunciationWarmupTests {
                 resolveInstalled: { installed },
                 isAppWarmed: { warmedBox.withLock { $0 } },
                 markAppWarmed: { warmedBox.withLock { $0 = true } },
-                acquireColdLease: { nil },
+                acquireColdLease: { OnDeviceANECompileLease.Token(owner: .companionSpeech) },
                 releaseColdLease: { _ in },
                 setCompanionWarmupActive: { _ in },
                 onLoadingStateChanged: { isLoading, _ in
@@ -375,7 +375,7 @@ final class CompanionPronunciationWarmupTests {
                 resolveInstalled: { installed },
                 isAppWarmed: { false },
                 markAppWarmed: {},
-                acquireColdLease: { nil },
+                acquireColdLease: { OnDeviceANECompileLease.Token(owner: .companionSpeech) },
                 releaseColdLease: { _ in },
                 setCompanionWarmupActive: { _ in },
                 onLoadingStateChanged: { _, _ in },
@@ -518,5 +518,133 @@ final class CompanionPronunciationWarmupTests {
         let secondID = try await cache.withLoadedRuntime { $0.id }
         #expect(secondID == 2)
         #expect(loadObservedLeaseOwner.withLock { $0 } == .keyboardPrefill)
+    }
+
+    @Test("Cold compilation fails cleanly instead of bypassing an active keyboard compile lease")
+    func coldCompileNeverBypassesHeldKeyboardLease() async throws {
+        let installed = makeDummyInstalled()
+        let leaseDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("companion-no-bypass-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: leaseDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: leaseDir) }
+
+        let kbLease = try #require(
+            OnDeviceANECompileLease.tryAcquire(owner: .keyboardPrefill, directory: leaseDir)
+        )
+        defer { OnDeviceANECompileLease.release(kbLease) }
+
+        let loadCount = OSAllocatedUnfairLock<Int>(initialState: 0)
+        let cache = CompanionPronunciationRuntimeCache<FakeRuntime>(
+            idleTTL: .seconds(60),
+            resolveInstalled: { installed },
+            isAppWarmed: { false },
+            markAppWarmed: {},
+            acquireColdLease: {
+                try await CompanionPronunciationTranscriber.acquireCompanionLease(
+                    tryAcquire: { OnDeviceANECompileLease.tryAcquire(owner: .companionSpeech, directory: leaseDir) },
+                    release: { OnDeviceANECompileLease.release($0) },
+                    isKeyboardWarmupInProgress: { false },
+                    isKeyboardPrefillInProgress: { false },
+                    pollInterval: .milliseconds(5),
+                    maxWaitAttempts: 3
+                )
+            },
+            releaseColdLease: { OnDeviceANECompileLease.release($0) },
+            setCompanionWarmupActive: { _ in },
+            onLoadingStateChanged: { _, _ in },
+            onLoadedStateChanged: { _ in },
+            loadRuntime: { _, _ in
+                loadCount.withLock { $0 += 1 }
+                return FakeRuntime(id: 99)
+            }
+        )
+
+        do {
+            _ = try await cache.withLoadedRuntime { $0.id }
+            Issue.record("Expected cold transcription to fail when keyboard lease remains held")
+        } catch let error as DictionaryPronunciationError {
+            #expect(error == .speechSetupBusy)
+        }
+        #expect(loadCount.withLock { $0 } == 0)
+        #expect(OnDeviceANECompileLease.activeOwner(directory: leaseDir) == .keyboardPrefill)
+    }
+
+    @Test("Cancellation right after lease acquisition releases the lease immediately with zero leak")
+    func cancellationDuringLeaseAcquisitionReleasesLease() async throws {
+        let installed = makeDummyInstalled()
+        let leaseDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("companion-cancel-lease-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: leaseDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: leaseDir) }
+
+        let enteredAcquire = AsyncStream<Void>.makeStream()
+        let allowReturn = AsyncStream<Void>.makeStream()
+        let releasedCount = OSAllocatedUnfairLock<Int>(initialState: 0)
+
+        let cache = CompanionPronunciationRuntimeCache<FakeRuntime>(
+            idleTTL: .seconds(60),
+            resolveInstalled: { installed },
+            isAppWarmed: { false },
+            markAppWarmed: {},
+            acquireColdLease: {
+                let token = try #require(
+                    OnDeviceANECompileLease.tryAcquire(owner: .companionSpeech, directory: leaseDir)
+                )
+                enteredAcquire.continuation.yield()
+                for await _ in allowReturn.stream { break }
+                // Return the already-acquired token even though the task is now cancelled;
+                // `runSharedLoad`'s pre-registered `defer` must release it before throwing.
+                return token
+            },
+            releaseColdLease: { token in
+                releasedCount.withLock { $0 += 1 }
+                OnDeviceANECompileLease.release(token)
+            },
+            setCompanionWarmupActive: { _ in },
+            onLoadingStateChanged: { _, _ in },
+            onLoadedStateChanged: { _ in },
+            loadRuntime: { _, _ in FakeRuntime(id: 1) }
+        )
+
+        let loadTask = Task.detached {
+            try await cache.ensureLoaded()
+        }
+        for await _ in enteredAcquire.stream { break }
+        #expect(OnDeviceANECompileLease.activeOwner(directory: leaseDir) == .companionSpeech)
+
+        await cache.evict()
+        allowReturn.continuation.yield()
+        allowReturn.continuation.finish()
+
+        switch await loadTask.result {
+        case .success:
+            Issue.record("Expected evicted load to fail with CancellationError")
+        case .failure(let error):
+            #expect(error is CancellationError)
+        }
+        #expect(releasedCount.withLock { $0 } == 1)
+        #expect(OnDeviceANECompileLease.activeOwner(directory: leaseDir) == nil)
+    }
+
+    @Test("Long download exceeding maxDeferPolls does not strand pending foreground Dictionary prewarm")
+    func longDownloadExceedingMaxPollsStillResumesDictionaryPrewarm() async {
+        let harness = Harness()
+        harness.isLocalCleanupDownloadBusy = true
+        // Use a small maxPolls (3) and keep the download busy well past 3 polls.
+        let warmup = CompanionPronunciationWarmup(
+            dependencies: harness.makeDependencies(pollInterval: .milliseconds(5), maxPolls: 3)
+        )
+
+        warmup.prewarmForDictionary()
+        #expect(warmup.isDeferringPrewarmForTesting == true)
+        try? await Task.sleep(for: .milliseconds(50))
+        #expect(harness.prewarmPriorities.isEmpty)
+        #expect(warmup.isDeferringPrewarmForTesting == true)
+
+        // Download finally finishes while Dictionary is still open in foreground -> prewarm starts!
+        harness.isLocalCleanupDownloadBusy = false
+        let started = await waitUntil { harness.prewarmPriorities.count == 1 }
+        #expect(started == true)
+        #expect(harness.prewarmPriorities == [.userInitiated])
     }
 }

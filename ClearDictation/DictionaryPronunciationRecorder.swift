@@ -201,13 +201,16 @@ final class CompanionPronunciationWarmup {
             cancelDeferredPrewarm(clearPending: true)
             return
         }
-        if let pendingTrigger = pendingDeferredTrigger, deferredPrewarmTask == nil {
-            switch pendingTrigger {
-            case .dictionary:
-                prewarmForDictionary()
-            case .appLaunch:
-                prewarmOnAppLaunchIfNeeded()
-            }
+        recheckPendingPrewarmIfNeeded()
+    }
+
+    func recheckPendingPrewarmIfNeeded() {
+        guard isAppActive, let pendingTrigger = pendingDeferredTrigger else { return }
+        switch pendingTrigger {
+        case .dictionary:
+            prewarmForDictionary()
+        case .appLaunch:
+            prewarmOnAppLaunchIfNeeded()
         }
     }
 
@@ -324,7 +327,8 @@ final class CompanionPronunciationWarmup {
                     self.deferredPrewarmTask = nil
                 }
             }
-            for _ in 0..<maxPolls {
+            var nonDownloadPolls = 0
+            while nonDownloadPolls < maxPolls {
                 try? await Task.sleep(for: pollInterval)
                 guard let self, !Task.isCancelled, self.deferredGeneration == activeGen, self.isAppActive else { return }
                 guard !self.isRuntimeLoaded, self.warmupTask == nil else {
@@ -333,6 +337,10 @@ final class CompanionPronunciationWarmup {
                 }
                 let currentTrigger = self.pendingDeferredTrigger ?? trigger
                 let currentPriority = self.pendingDeferredPriority
+                let isDownloadBusy = self.deps.isCohereDownloadBusy() || self.deps.isLocalCleanupDownloadBusy()
+                if !isDownloadBusy {
+                    nonDownloadPolls += 1
+                }
                 if currentTrigger == .appLaunch {
                     if self.deps.isAppRuntimeWarmed() {
                         self.pendingDeferredTrigger = nil
@@ -370,8 +378,8 @@ final class CompanionPronunciationWarmup {
                     }
                 }
             }
-            // If we reached the poll ceiling while no downloads/warmups are active, clear the
-            // pending trigger; if a long download is still running, keep it for foreground return.
+            // If we reached the non-download poll ceiling while nothing is contended, clear the
+            // pending trigger so we don't retain stale state.
             if let self, self.deferredGeneration == activeGen, !self.isANEContendedForColdPrewarm() {
                 self.pendingDeferredTrigger = nil
             }
@@ -464,7 +472,7 @@ actor CompanionPronunciationRuntimeCache<Runtime: Sendable> {
     private let resolveInstalled: @Sendable () -> CohereNanoModelStore.Installed?
     private let isAppWarmed: @Sendable () -> Bool
     private let markAppWarmed: @Sendable () -> Void
-    private let acquireColdLease: @Sendable () async throws -> OnDeviceANECompileLease.Token?
+    private let acquireColdLease: @Sendable () async throws -> OnDeviceANECompileLease.Token
     private let releaseColdLease: @Sendable (OnDeviceANECompileLease.Token) -> Void
     private let setCompanionWarmupActive: @Sendable (Bool) -> Void
     private let onLoadingStateChanged: @MainActor @Sendable (Bool, Bool) -> Void
@@ -476,7 +484,7 @@ actor CompanionPronunciationRuntimeCache<Runtime: Sendable> {
         resolveInstalled: @escaping @Sendable () -> CohereNanoModelStore.Installed? = { CohereNanoModelStore.installed() },
         isAppWarmed: @escaping @Sendable () -> Bool = { CompanionPronunciationWarmup.isAppRuntimeWarmed() },
         markAppWarmed: @escaping @Sendable () -> Void = { CompanionPronunciationWarmup.markAppRuntimeWarmed() },
-        acquireColdLease: @escaping @Sendable () async throws -> OnDeviceANECompileLease.Token? = {
+        acquireColdLease: @escaping @Sendable () async throws -> OnDeviceANECompileLease.Token = {
             try await CompanionPronunciationTranscriber.acquireCompanionLease()
         },
         releaseColdLease: @escaping @Sendable (OnDeviceANECompileLease.Token) -> Void = {
@@ -660,20 +668,24 @@ actor CompanionPronunciationRuntimeCache<Runtime: Sendable> {
         let isColdCapture = isCold
 
         let workTask = Task.detached(priority: .userInitiated) { () throws -> Runtime in
-            try Task.checkCancellation()
             var leaseToken: OnDeviceANECompileLease.Token?
+            var didMarkCompanionActive = false
+            // Register cleanup BEFORE acquiring the lease or checking cancellation so any
+            // cancellation right after acquisition immediately releases the lease (zero leak).
+            defer {
+                if didMarkCompanionActive {
+                    setActive(false)
+                }
+                if let leaseToken {
+                    releaseLease(leaseToken)
+                }
+            }
+            try Task.checkCancellation()
             if isColdCapture {
                 leaseToken = try await acquireLease()
                 try Task.checkCancellation()
                 setActive(true)
-            }
-            defer {
-                if isColdCapture {
-                    setActive(false)
-                    if let leaseToken {
-                        releaseLease(leaseToken)
-                    }
-                }
+                didMarkCompanionActive = true
             }
             try Task.checkCancellation()
             return try await loadFn(installed, isColdCapture)
@@ -751,7 +763,9 @@ enum CompanionPronunciationTranscriber {
 
     private static let transientXPCRetryDelay: Duration = .milliseconds(1500)
     private static let leasePollInterval: Duration = .milliseconds(250)
-    private static let maxLeaseWaitAttempts = 180
+    /// Exceeds `OnDeviceANECompileLease.defaultTTL` (90 s) so a live keyboard compile either
+    /// finishes cleanly or expires naturally before companion cold compilation gives up.
+    private static let maxLeaseWaitAttempts = 400
     private static let loadQueue = DispatchQueue(
         label: "wehbellc.ClearDictation.companionPronunciation.load",
         qos: .userInitiated
@@ -794,6 +808,9 @@ enum CompanionPronunciationTranscriber {
         tryAcquire: @Sendable () -> OnDeviceANECompileLease.Token? = {
             OnDeviceANECompileLease.tryAcquire(owner: .companionSpeech)
         },
+        release: @Sendable (OnDeviceANECompileLease.Token) -> Void = {
+            OnDeviceANECompileLease.release($0)
+        },
         isKeyboardWarmupInProgress: @Sendable () -> Bool = {
             CohereNanoModelStore.isKeyboardWarmupInProgress()
         },
@@ -802,17 +819,21 @@ enum CompanionPronunciationTranscriber {
         },
         pollInterval: Duration = leasePollInterval,
         maxWaitAttempts: Int = maxLeaseWaitAttempts
-    ) async throws -> OnDeviceANECompileLease.Token? {
-        for _ in 0..<maxWaitAttempts {
+    ) async throws -> OnDeviceANECompileLease.Token {
+        for attempt in 0...maxWaitAttempts {
             try Task.checkCancellation()
             if !isKeyboardWarmupInProgress() && !isKeyboardPrefillInProgress(),
                let token = tryAcquire() {
+                if Task.isCancelled {
+                    release(token)
+                    throw CancellationError()
+                }
                 return token
             }
+            guard attempt < maxWaitAttempts else { break }
             try await Task.sleep(for: pollInterval)
         }
-        try Task.checkCancellation()
-        return tryAcquire()
+        throw DictionaryPronunciationError.speechSetupBusy
     }
 
     private static func isTransientANECompilerXPCError(_ error: Error) -> Bool {
@@ -867,6 +888,7 @@ enum CompanionPronunciationTranscriber {
 enum DictionaryPronunciationError: LocalizedError {
     case microphoneDenied
     case cohereNotInstalled
+    case speechSetupBusy
     case recorderFailed
     case noSpeechDetected
 
@@ -876,6 +898,8 @@ enum DictionaryPronunciationError: LocalizedError {
             "Allow microphone access in iOS Settings to record pronunciation."
         case .cohereNotInstalled:
             "Download Clear Speech in Settings to capture how speech hears this word."
+        case .speechSetupBusy:
+            "Clear Speech is finishing setup — try again in a moment."
         case .recorderFailed:
             "Couldn’t start the microphone. Try again."
         case .noSpeechDetected:
