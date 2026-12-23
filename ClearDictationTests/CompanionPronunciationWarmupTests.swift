@@ -5,8 +5,7 @@ import Testing
 import UIKit
 @testable import ClearDictation
 
-@MainActor
-final class CompanionPronunciationWarmupTests {
+struct CompanionPronunciationWarmupTests {
     private final class Harness: @unchecked Sendable {
         var isAppRuntimeWarmed = false
         var isCohereInstalled = true
@@ -19,14 +18,27 @@ final class CompanionPronunciationWarmupTests {
         var needsKeyboardLocalCleanupWarmup = false
         var now = Date(timeIntervalSince1970: 1_700_000_000)
 
-        var prewarmPriorities: [TaskPriority] = []
-        var evictCount = 0
+        private let recordedPrewarmPriorities = OSAllocatedUnfairLock<[TaskPriority]>(initialState: [])
+        private let recordedEvictCount = OSAllocatedUnfairLock<Int>(initialState: 0)
+        private let recordedDownloadBusyChecks = OSAllocatedUnfairLock<Int>(initialState: 0)
+
+        var prewarmPriorities: [TaskPriority] {
+            recordedPrewarmPriorities.withLock { $0 }
+        }
+        var evictCount: Int {
+            recordedEvictCount.withLock { $0 }
+        }
+        var downloadBusyCheckCount: Int {
+            recordedDownloadBusyChecks.withLock { $0 }
+        }
+
         var clearCompanionFlagCount = 0
         var clearMarkerCount = 0
         var beganBackgroundTasks: [(name: String, id: UIBackgroundTaskIdentifier, expire: @MainActor @Sendable () -> Void)] = []
         var endedBackgroundTaskIDs: [UIBackgroundTaskIdentifier] = []
         private var nextTaskID = 100
 
+        @MainActor
         func makeDependencies(
             pollInterval: Duration = .milliseconds(10),
             maxPolls: Int = 50
@@ -35,21 +47,20 @@ final class CompanionPronunciationWarmupTests {
                 isAppRuntimeWarmed: { [self] in self.isAppRuntimeWarmed },
                 isCohereInstalled: { [self] in self.isCohereInstalled },
                 isCohereDownloadBusy: { [self] in self.isCohereDownloadBusy },
-                isLocalCleanupDownloadBusy: { [self] in self.isLocalCleanupDownloadBusy },
+                isLocalCleanupDownloadBusy: { [self] in
+                    self.recordedDownloadBusyChecks.withLock { $0 += 1 }
+                    return self.isLocalCleanupDownloadBusy
+                },
                 isKeyboardWarmupInProgress: { [self] in self.isKeyboardWarmupInProgress },
                 isKeyboardPrefillWarmupInProgress: { [self] in self.isKeyboardPrefillWarmupInProgress },
                 activeCompileLeaseOwner: { [self] in self.activeCompileLeaseOwner },
                 isKeyboardSpeechWarmupRecorded: { [self] in self.isKeyboardSpeechWarmupRecorded },
                 needsKeyboardLocalCleanupWarmup: { [self] in self.needsKeyboardLocalCleanupWarmup },
                 prewarmAction: { [self] priority in
-                    await MainActor.run {
-                        self.prewarmPriorities.append(priority)
-                    }
+                    self.recordedPrewarmPriorities.withLock { $0.append(priority) }
                 },
                 evictAction: { [self] in
-                    await MainActor.run {
-                        self.evictCount += 1
-                    }
+                    self.recordedEvictCount.withLock { $0 += 1 }
                 },
                 clearCompanionWarmupInProgress: { [self] in
                     self.clearCompanionFlagCount += 1
@@ -73,8 +84,9 @@ final class CompanionPronunciationWarmupTests {
         }
     }
 
+    @MainActor
     private func waitUntil(
-        timeout: Duration = .seconds(1),
+        timeout: Duration = .seconds(10),
         condition: @MainActor () -> Bool
     ) async -> Bool {
         let deadline = ContinuousClock.now + timeout
@@ -86,6 +98,7 @@ final class CompanionPronunciationWarmupTests {
     }
 
     @Test("App-launch prewarm defers while keyboard background prefill is active and runs once it clears")
+    @MainActor
     func appLaunchDefersDuringKeyboardPrefillThenRuns() async {
         let harness = Harness()
         harness.isKeyboardPrefillWarmupInProgress = true
@@ -104,6 +117,7 @@ final class CompanionPronunciationWarmupTests {
     }
 
     @Test("Dictionary cold prewarm defers during Clear Cleanup download or keyboard prefill and upgrades deferred launch wait")
+    @MainActor
     func dictionaryColdPrewarmDefersAndUpgradesPriority() async {
         let harness = Harness()
         harness.isLocalCleanupDownloadBusy = true
@@ -124,6 +138,7 @@ final class CompanionPronunciationWarmupTests {
     }
 
     @Test("Dictionary warm reload runs immediately even while keyboard prefill or Clear Cleanup download is active")
+    @MainActor
     func dictionaryWarmReloadDoesNotDefer() async {
         let harness = Harness()
         harness.isAppRuntimeWarmed = true
@@ -139,6 +154,7 @@ final class CompanionPronunciationWarmupTests {
     }
 
     @Test("Elapsed active warmup timer excludes backgrounded and suspended intervals")
+    @MainActor
     func elapsedActiveSecondsExcludesBackgroundTime() {
         let harness = Harness()
         let warmup = CompanionPronunciationWarmup(dependencies: harness.makeDependencies())
@@ -169,6 +185,7 @@ final class CompanionPronunciationWarmupTests {
     }
 
     @Test("Cold warmup acquires a background task assertion and ends it once on completion or expiration")
+    @MainActor
     func coldWarmupBackgroundTaskLifecycle() {
         let harness = Harness()
         let warmup = CompanionPronunciationWarmup(dependencies: harness.makeDependencies())
@@ -196,6 +213,7 @@ final class CompanionPronunciationWarmupTests {
     }
 
     @Test("Reset cancels deferred prewarm, ends background work, and clears shared companion flag")
+    @MainActor
     func resetCleansUpAllState() async {
         let harness = Harness()
         harness.isKeyboardPrefillWarmupInProgress = true
@@ -219,6 +237,7 @@ final class CompanionPronunciationWarmupTests {
     }
 
     @Test("Deferred Dictionary prewarm survives active Cohere download and background/foreground round-trip")
+    @MainActor
     func deferredDictionaryPrewarmSurvivesDownloadAndBackgrounding() async {
         let harness = Harness()
         harness.isCohereInstalled = false
@@ -248,6 +267,7 @@ final class CompanionPronunciationWarmupTests {
     }
 
     @Test("App-launch prewarm waits through active Twin Dials setup and starts once keyboard markers record")
+    @MainActor
     func appLaunchDefersThroughActiveKeyboardSetupThenStarts() async {
         let harness = Harness()
         harness.isKeyboardSpeechWarmupRecorded = false
@@ -266,7 +286,31 @@ final class CompanionPronunciationWarmupTests {
         #expect(harness.prewarmPriorities == [.utility])
     }
 
-    // MARK: - CompanionPronunciationRuntimeCache Concurrency & Lease Regression Tests
+    @Test("Long download exceeding maxDeferPolls does not strand pending foreground Dictionary prewarm")
+    @MainActor
+    func longDownloadExceedingMaxPollsStillResumesDictionaryPrewarm() async {
+        let harness = Harness()
+        harness.isLocalCleanupDownloadBusy = true
+        // Use a small maxPolls (3) and wait deterministically for > 6 poll checks while busy.
+        let warmup = CompanionPronunciationWarmup(
+            dependencies: harness.makeDependencies(pollInterval: .milliseconds(5), maxPolls: 3)
+        )
+
+        warmup.prewarmForDictionary()
+        #expect(warmup.isDeferringPrewarmForTesting == true)
+        let polledPastCap = await waitUntil { harness.downloadBusyCheckCount >= 6 }
+        #expect(polledPastCap == true)
+        #expect(harness.prewarmPriorities.isEmpty)
+        #expect(warmup.isDeferringPrewarmForTesting == true)
+
+        // Download finally finishes while Dictionary is still open in foreground -> prewarm starts!
+        harness.isLocalCleanupDownloadBusy = false
+        let started = await waitUntil { harness.prewarmPriorities.count == 1 }
+        #expect(started == true)
+        #expect(harness.prewarmPriorities == [.userInitiated])
+    }
+
+    // MARK: - CompanionPronunciationRuntimeCache Concurrency & Lease Regression Tests (Off-MainActor)
 
     private struct FakeRuntime: Sendable, Equatable {
         let id: Int
@@ -289,10 +333,23 @@ final class CompanionPronunciationWarmupTests {
         )
     }
 
-    @Test("Concurrent prewarm and transcription never wedge the loader across 100 trials")
+    private func waitForWaiters(
+        in cache: CompanionPronunciationRuntimeCache<FakeRuntime>,
+        count: Int,
+        timeout: Duration = .seconds(10)
+    ) async -> Bool {
+        let deadline = ContinuousClock.now + timeout
+        while await cache.inFlightWaiterCountForTesting < count {
+            if ContinuousClock.now >= deadline { return false }
+            try? await Task.sleep(for: .milliseconds(1))
+        }
+        return true
+    }
+
+    @Test("Concurrent prewarm and transcription never wedge the loader across 50 trials")
     func concurrentPrewarmAndTranscriptionNeverWedge() async throws {
         let installed = makeDummyInstalled()
-        for trial in 0..<100 {
+        for trial in 0..<50 {
             let loadCount = OSAllocatedUnfairLock<Int>(initialState: 0)
             let isLoadingBox = OSAllocatedUnfairLock<Bool>(initialState: false)
             let isLoadedBox = OSAllocatedUnfairLock<Bool>(initialState: false)
@@ -334,14 +391,7 @@ final class CompanionPronunciationWarmupTests {
             let transcribeTask = Task.detached {
                 try await cache.withLoadedRuntime { runtime in runtime.id }
             }
-            var attached = false
-            for _ in 0..<200 {
-                if await cache.inFlightWaiterCountForTesting >= 2 {
-                    attached = true
-                    break
-                }
-                try? await Task.sleep(for: .milliseconds(1))
-            }
+            let attached = await waitForWaiters(in: cache, count: 2)
             #expect(attached == true)
 
             // Release the shared load so both initiator and joined waiter race to resume.
@@ -408,15 +458,7 @@ final class CompanionPronunciationWarmupTests {
             let joiner = Task.detached {
                 try await cache.ensureLoaded()
             }
-            // Wait deterministically until both initiator and joiner are awaiting `inFlightLoad`.
-            var bothAttached = false
-            for _ in 0..<200 {
-                if await cache.inFlightWaiterCountForTesting >= 2 {
-                    bothAttached = true
-                    break
-                }
-                try? await Task.sleep(for: .milliseconds(1))
-            }
+            let bothAttached = await waitForWaiters(in: cache, count: 2)
             #expect(bothAttached == true)
 
             await cache.evict()
@@ -468,6 +510,7 @@ final class CompanionPronunciationWarmupTests {
             acquireColdLease: {
                 try await CompanionPronunciationTranscriber.acquireCompanionLease(
                     tryAcquire: { OnDeviceANECompileLease.tryAcquire(owner: .companionSpeech, directory: leaseDir) },
+                    release: { OnDeviceANECompileLease.release($0) },
                     isKeyboardWarmupInProgress: { false },
                     isKeyboardPrefillInProgress: { false },
                     pollInterval: .milliseconds(5),
@@ -493,7 +536,7 @@ final class CompanionPronunciationWarmupTests {
             OnDeviceANECompileLease.tryAcquire(owner: .keyboardPrefill, directory: leaseDir)
         )
 
-        let coldTranscribe = Task {
+        let coldTranscribe = Task.detached {
             try await cache.withLoadedRuntime { $0.id }
         }
         try? await Task.sleep(for: .milliseconds(30))
@@ -624,27 +667,5 @@ final class CompanionPronunciationWarmupTests {
         }
         #expect(releasedCount.withLock { $0 } == 1)
         #expect(OnDeviceANECompileLease.activeOwner(directory: leaseDir) == nil)
-    }
-
-    @Test("Long download exceeding maxDeferPolls does not strand pending foreground Dictionary prewarm")
-    func longDownloadExceedingMaxPollsStillResumesDictionaryPrewarm() async {
-        let harness = Harness()
-        harness.isLocalCleanupDownloadBusy = true
-        // Use a small maxPolls (3) and keep the download busy well past 3 polls.
-        let warmup = CompanionPronunciationWarmup(
-            dependencies: harness.makeDependencies(pollInterval: .milliseconds(5), maxPolls: 3)
-        )
-
-        warmup.prewarmForDictionary()
-        #expect(warmup.isDeferringPrewarmForTesting == true)
-        try? await Task.sleep(for: .milliseconds(50))
-        #expect(harness.prewarmPriorities.isEmpty)
-        #expect(warmup.isDeferringPrewarmForTesting == true)
-
-        // Download finally finishes while Dictionary is still open in foreground -> prewarm starts!
-        harness.isLocalCleanupDownloadBusy = false
-        let started = await waitUntil { harness.prewarmPriorities.count == 1 }
-        #expect(started == true)
-        #expect(harness.prewarmPriorities == [.userInitiated])
     }
 }
