@@ -3566,6 +3566,52 @@ struct LocalCleanupTests {
         #expect(longerHintInflection.contains(where: { $0.term == "Astrid" && $0.span.lowercased() == "asterisks" }))
     }
 
+    @Test("Spanish X/J exact equivalence retrieves competing Ximena/Jimena and Xavier/Javier without English false positives")
+    func spanishXJExactRetrievalAndNoFalsePositives() {
+        let vocab: [String: String] = [
+            "Ximena": "abogada de bienes raíces",
+            "Jimena": "instructora de yoga",
+            "Xavier": "architect",
+            "Javier": "accountant",
+        ]
+        let esCands = LocalCleanupSpanRetriever.retrieveCandidates(
+            vocabulary: vocab,
+            transcript: "preguntale a jimena si ya reviso el contrato de la bodega"
+        )
+        #expect(esCands.contains(where: { $0.term == "Ximena" && $0.span.lowercased() == "jimena" && $0.reason == "spanish_xj_exact" }))
+        #expect(esCands.contains(where: { $0.term == "Jimena" && $0.span.lowercased() == "jimena" }))
+
+        let reverseCands = LocalCleanupSpanRetriever.retrieveCandidates(
+            vocabulary: vocab,
+            transcript: "Ask javier to send the floor plan and call ximena about the lease."
+        )
+        #expect(reverseCands.contains(where: { $0.term == "Xavier" && $0.span.lowercased() == "javier" && $0.reason == "spanish_xj_exact" }))
+        #expect(reverseCands.contains(where: { $0.term == "Jimena" && $0.span.lowercased() == "ximena" && $0.reason == "spanish_xj_exact" }))
+
+        // Ordinary English/Spanish words with x/j, alphanumeric SKUs, ALL-CAPS acronyms, multi-swaps,
+        // word-final x/j, and legacy `useG2P: false` mode must never trigger `spanish_xj_exact`.
+        let fpCands = LocalCleanupSpanRetriever.retrieveCandidates(
+            vocabulary: [
+                "Ximena": "lawyer",
+                "Boxer": "dog breed",
+                "Jester": "comedian",
+                "X500": "printer model",
+                "DEXA": "bone density scan",
+                "Xaja": "fictional code",
+                "Jinx": "superstition",
+            ],
+            transcript: "Send the next text about J500, deja, déjà, jaxa, jinj, and the jacket before June."
+        )
+        #expect(!fpCands.contains(where: { $0.reason == "spanish_xj_exact" }))
+
+        let legacyNoG2P = LocalCleanupSpanRetriever.retrieveCandidates(
+            vocabulary: vocab,
+            transcript: "preguntale a jimena si ya reviso el contrato",
+            useG2P: false
+        )
+        #expect(!legacyNoG2P.contains(where: { $0.reason == "spanish_xj_exact" }))
+    }
+
     private func makeMinimalByteLevelTokenizer() throws -> (LocalCleanupTokenizer, URL, [URL]) {
         var bs: [Int] = []
         bs.append(contentsOf: 33...126)
