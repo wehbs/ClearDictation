@@ -492,7 +492,7 @@ struct OnboardingSheetView: View {
                 Text(
                     progress.isPausedForBackground
                         ? "Resuming from where you left off…"
-                        : "Keep Clear Dictation open while downloading."
+                        : "Downloads continue in the background — you can switch apps or lock your screen."
                 )
                 .font(.footnote)
                 .foregroundStyle(AppTheme.textFaint)

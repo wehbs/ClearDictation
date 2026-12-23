@@ -136,7 +136,9 @@ final class CohereNanoDownloadManager {
                 ? CohereNanoModelStore.bytesOnDisk(at: CohereNanoModelStore.directory)
                 : 0
             let anePlanVerified = CohereNanoModelStore.isANEPlanVerified()
-            let partialSize = CohereNanoModelStore.fileSize(of: CohereNanoInstaller.partialURL()) ?? 0
+            let partialSize = BackgroundModelDownloadService.shared.savedPartialBytes(for: .cohereNano)
+            let hasResumable = BackgroundModelDownloadService.shared.hasResumableDownload(for: .cohereNano)
+            let hasCompletedArchive = BackgroundModelDownloadService.shared.hasCompletedArchiveReadyToInstall(for: .cohereNano)
             let legacyExists = CohereNanoModelStore.hasLegacyInstall()
             await MainActor.run { [weak self] in
                 guard let self, self.generation == activeGen, self.downloadTask == nil else { return }
@@ -147,7 +149,7 @@ final class CohereNanoDownloadManager {
                     ? partialSize
                     : 0
                 self.partialDownloadBytes = validPartialBytes
-                self.hasPartialDownload = validPartialBytes > 0
+                self.hasPartialDownload = (installed == nil) && (validPartialBytes > 0 || hasResumable)
                 self.hasLegacyInstall = (installed == nil) && legacyExists
                 if let installed {
                     let expectedToken = CohereNanoModelStore.aneVerificationToken()
@@ -159,6 +161,8 @@ final class CohereNanoDownloadManager {
                     } else {
                         self.warmNeuralEngineInApp(installed: installed)
                     }
+                } else if hasCompletedArchive && UIApplication.shared.applicationState == .active {
+                    self.startDownload()
                 } else if case .failed = self.state {
                     // Preserve visible failure message until user retries or dismisses.
                 } else {
@@ -182,9 +186,10 @@ final class CohereNanoDownloadManager {
         UIApplication.shared.isIdleTimerDisabled = true
         let lock = backgroundTaskLock
         let expiredFlag = backgroundExpiredLock
-        let newID = UIApplication.shared.beginBackgroundTask(withName: name) { [weak self] in
+        let newID = UIApplication.shared.beginBackgroundTask(withName: name) {
             expiredFlag.withLock { $0 = true }
-            // End the background assertion synchronously inside the expiration handler before returning.
+            // End the background assertion synchronously. Background URLSession downloads
+            // continue natively inside nsurlsessiond after the app suspends.
             let expiredID = lock.withLock { current -> UIBackgroundTaskIdentifier in
                 let id = current
                 current = .invalid
@@ -193,33 +198,20 @@ final class CohereNanoDownloadManager {
             if expiredID != .invalid {
                 UIApplication.shared.endBackgroundTask(expiredID)
             }
-            Task { @MainActor [weak self] in
-                self?.pauseDownloadForBackgroundExpiration()
-            }
         }
         lock.withLock { $0 = newID }
     }
 
-    private func pauseDownloadForBackgroundExpiration() {
-        guard case .downloading = state, let activeTask = downloadTask else { return }
-        generation &+= 1
-        downloadTask = nil
-        activeTask.cancel()
-        endBackgroundWork()
-        let partialSize = CohereNanoModelStore.fileSize(of: CohereNanoInstaller.partialURL()) ?? partialDownloadBytes
-        let totalExpected = CohereNanoModelStore.release.bytes
-        let validPartialBytes = (partialSize > 0 && partialSize <= totalExpected) ? partialSize : partialDownloadBytes
-        partialDownloadBytes = validPartialBytes
-        hasPartialDownload = validPartialBytes > 0
-        isPausedForBackground = true
-        state = .notInstalled
-        onDownloadPausedForBackground?()
-    }
-
     func resumeIfPausedForBackground() {
-        guard isPausedForBackground, downloadTask == nil, !isInstalled else { return }
-        isPausedForBackground = false
-        startDownload()
+        if isPausedForBackground, downloadTask == nil, !isInstalled {
+            isPausedForBackground = false
+            startDownload()
+            return
+        }
+        if downloadTask == nil, !isInstalled,
+           BackgroundModelDownloadService.shared.hasCompletedArchiveReadyToInstall(for: .cohereNano) {
+            startDownload()
+        }
     }
 
     private func endBackgroundWork() {
@@ -382,10 +374,28 @@ final class CohereNanoDownloadManager {
                 try Task.checkCancellation()
                 try await CohereNanoInstaller.install(
                     fetch: { partialURL in
-                        try await CohereNanoInstaller.fetchArchive(
-                            to: partialURL,
-                            progress: onProgress
-                        )
+                        do {
+                            try await BackgroundModelDownloadService.shared.download(
+                                kind: .cohereNano,
+                                from: CohereNanoModelStore.release.downloadURL,
+                                to: partialURL,
+                                expectedBytes: CohereNanoModelStore.release.bytes,
+                                progress: onProgress
+                            )
+                        } catch let bgError as BackgroundDownloadError {
+                            switch bgError {
+                            case .badStatus(let status):
+                                throw CohereNanoInstaller.InstallError.badStatus(status)
+                            case .sizeMismatch(let got, let expected):
+                                throw CohereNanoInstaller.InstallError.sizeMismatch(got: got, expected: expected)
+                            case .interrupted(let received, let expected):
+                                throw CohereNanoInstaller.InstallError.downloadInterrupted(received: received, expected: expected)
+                            case .unexpectedResponse:
+                                throw CohereNanoInstaller.InstallError.unexpectedResponse
+                            case .cancelled:
+                                throw CancellationError()
+                            }
+                        }
                     },
                     preparing: onPreparing
                 )
@@ -436,7 +446,8 @@ final class CohereNanoDownloadManager {
                     return
                 }
                 let message = error.localizedDescription
-                let partialSize = CohereNanoModelStore.fileSize(of: CohereNanoInstaller.partialURL()) ?? 0
+                let partialSize = BackgroundModelDownloadService.shared.savedPartialBytes(for: .cohereNano)
+                let hasResumable = BackgroundModelDownloadService.shared.hasResumableDownload(for: .cohereNano)
                 let validPartialBytes = (partialSize > 0 && partialSize <= totalExpected) ? partialSize : 0
                 let legacyExists = CohereNanoModelStore.hasLegacyInstall()
                 let wasBackgroundExpired = self?.backgroundExpiredLock.withLock { $0 } ?? false
@@ -451,7 +462,7 @@ final class CohereNanoDownloadManager {
                         return error is URLError
                     }()
                     self.partialDownloadBytes = validPartialBytes
-                    self.hasPartialDownload = validPartialBytes > 0
+                    self.hasPartialDownload = validPartialBytes > 0 || hasResumable
                     self.hasLegacyInstall = legacyExists
                     self.downloadTask = nil
                     self.endBackgroundWork()
@@ -478,6 +489,7 @@ final class CohereNanoDownloadManager {
         statusCheckTask?.cancel()
         statusCheckTask = nil
         previousTask?.cancel()
+        BackgroundModelDownloadService.shared.cancel(kind: .cohereNano, discardPartial: true)
         endBackgroundWork()
         isPausedForBackground = false
         hasPartialDownload = false
@@ -511,6 +523,7 @@ final class CohereNanoDownloadManager {
         let previousCleanup = pendingCleanupTask
         pendingCleanupTask = Task.detached(priority: .utility) { [weak self] in
             await previousCleanup?.value
+            BackgroundModelDownloadService.shared.discardResumeData(for: .cohereNano)
             CohereNanoInstaller.removePartial()
             await MainActor.run { [weak self] in
                 guard let self, self.generation == activeGen else { return }
@@ -528,6 +541,7 @@ final class CohereNanoDownloadManager {
         statusCheckTask?.cancel()
         statusCheckTask = nil
         previousTask?.cancel()
+        BackgroundModelDownloadService.shared.cancel(kind: .cohereNano, discardPartial: true)
         endBackgroundWork()
         sharedDefaults.removeObject(forKey: Self.aneWarmedSHAKey)
         CohereNanoModelStore.clearANEPlanVerification()

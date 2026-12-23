@@ -13,10 +13,12 @@ public final class DictationSettingsStore: @unchecked Sendable {
         static let cleanedLegacyGeminiKeychain = "clearDictation.cleanedLegacyGeminiKeychain.v1"
         static let hasConfirmedSetupChoice = "clearDictation.hasConfirmedSetupChoice.v1"
         static let activeModelDownloadUpdatedAt = "clearDictation.activeModelDownloadUpdatedAt.v1"
+        static let backgroundModelDownloadStartedAt = "clearDictation.backgroundModelDownloadStartedAt.v1"
     }
 
     private static let maxHistoryItems = 100
     public static let defaultActiveModelDownloadTTL: TimeInterval = 20
+    public static let defaultBackgroundModelDownloadTTL: TimeInterval = 2 * 60 * 60
 
     private let defaults: UserDefaults
     private let hardwareProfile: DeviceHardwareProfile
@@ -261,15 +263,41 @@ public final class DictationSettingsStore: @unchecked Sendable {
         }
     }
 
+    /// Marks that `nsurlsessiond` is actively running a background model download so the keyboard
+    /// extension continues showing `.modelsDownloading` even while the companion app is suspended.
+    public func recordBackgroundModelDownloadActive(at date: Date = Date()) {
+        lock.withLock {
+            defaults.set(date.timeIntervalSince1970, forKey: StorageKey.backgroundModelDownloadStartedAt)
+        }
+    }
+
+    public func clearBackgroundModelDownloadActive() {
+        lock.withLock {
+            defaults.removeObject(forKey: StorageKey.backgroundModelDownloadStartedAt)
+        }
+    }
+
     public func isModelDownloadActive(
         now: Date = Date(),
-        ttl: TimeInterval = defaultActiveModelDownloadTTL
+        ttl: TimeInterval = defaultActiveModelDownloadTTL,
+        backgroundTTL: TimeInterval = defaultBackgroundModelDownloadTTL
     ) -> Bool {
         lock.withLock {
-            let timestamp = defaults.double(forKey: StorageKey.activeModelDownloadUpdatedAt)
-            guard timestamp > 0 else { return false }
-            let elapsed = now.timeIntervalSince1970 - timestamp
-            return elapsed >= -5 && elapsed <= ttl
+            let fgTimestamp = defaults.double(forKey: StorageKey.activeModelDownloadUpdatedAt)
+            if fgTimestamp > 0 {
+                let elapsed = now.timeIntervalSince1970 - fgTimestamp
+                if elapsed >= -5 && elapsed <= ttl {
+                    return true
+                }
+            }
+            let bgTimestamp = defaults.double(forKey: StorageKey.backgroundModelDownloadStartedAt)
+            if bgTimestamp > 0 {
+                let elapsed = now.timeIntervalSince1970 - bgTimestamp
+                if elapsed >= -5 && elapsed <= backgroundTTL {
+                    return true
+                }
+            }
+            return false
         }
     }
 
