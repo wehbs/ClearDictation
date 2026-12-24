@@ -79,8 +79,9 @@ final class KeyboardWebCapture: NSObject, KeyboardAudioCapturing {
         }
     }
 
-    enum CaptureError: LocalizedError {
+    enum CaptureError: LocalizedError, Equatable {
         case notAttached
+        case lockdownModeBlocked
         case pageLoadFailed(String)
         case startFailed(String)
         case startTimedOut
@@ -92,6 +93,8 @@ final class KeyboardWebCapture: NSObject, KeyboardAudioCapturing {
             switch self {
             case .notAttached:
                 return "Audio capture view is not attached."
+            case .lockdownModeBlocked:
+                return "Lockdown Mode blocks keyboard dictation on iOS."
             case .pageLoadFailed(let detail):
                 return "Audio engine failed to load: \(detail)"
             case .startFailed(let detail):
@@ -111,6 +114,24 @@ final class KeyboardWebCapture: NSObject, KeyboardAudioCapturing {
     private static let logger = Logger(subsystem: "wehbellc.ClearDictation", category: "WebCapture")
     private static let messageHandlerName = "capture"
     private static let captureBaseURL = URL(string: "https://keyboard.cleardictation.local/")!
+
+    private let isLockdownModeEnabledProvider: @MainActor () -> Bool
+
+    override convenience init() {
+        self.init(isLockdownModeEnabled: { WKWebpagePreferences().isLockdownModeEnabled })
+    }
+
+    init(isLockdownModeEnabled: @escaping @MainActor () -> Bool) {
+        self.isLockdownModeEnabledProvider = isLockdownModeEnabled
+        super.init()
+    }
+
+    private var isLockdownModeActive: Bool {
+        if let webView {
+            return webView.configuration.defaultWebpagePreferences.isLockdownModeEnabled
+        }
+        return isLockdownModeEnabledProvider()
+    }
 
     private weak var hostView: UIView?
     private var webView: WKWebView?
@@ -174,6 +195,10 @@ final class KeyboardWebCapture: NSObject, KeyboardAudioCapturing {
     /// Invokes `onReady` once the page is ready so downstream warmups can sequence cleanly.
     func prewarmIfPermitted(hasFullAccess: Bool, onReady: (@MainActor () -> Void)? = nil) {
         guard hasFullAccess else { return }
+        guard !isLockdownModeActive else {
+            onReady?()
+            return
+        }
         if isPageLoaded {
             onReady?()
             return
@@ -198,6 +223,10 @@ final class KeyboardWebCapture: NSObject, KeyboardAudioCapturing {
     ) async throws {
         guard hostView != nil else {
             throw CaptureError.notAttached
+        }
+        guard !isLockdownModeActive else {
+            Self.logger.notice("startCapture blocked by iOS Lockdown Mode")
+            throw CaptureError.lockdownModeBlocked
         }
 
         // Clean up any leftover capture state first.
@@ -798,7 +827,10 @@ extension KeyboardWebCapture: WKScriptMessageHandler {
         case "error":
             let messageText = (payload["message"] as? String) ?? "Microphone capture error."
             if startContinuation != nil {
-                abortStart(with: CaptureError.startFailed(messageText), stopJS: false)
+                let error: CaptureError = isLockdownModeActive
+                    ? .lockdownModeBlocked
+                    : .startFailed(messageText)
+                abortStart(with: error, stopJS: false)
             } else if isCapturing {
                 isCapturing = false
                 let errorCallback = onErrorCallback
@@ -807,7 +839,10 @@ extension KeyboardWebCapture: WKScriptMessageHandler {
                 if let writer {
                     Task.detached(priority: .utility) { writer.discard() }
                 }
-                errorCallback?(messageText)
+                let resolvedMessage = isLockdownModeActive
+                    ? (CaptureError.lockdownModeBlocked.errorDescription ?? messageText)
+                    : messageText
+                errorCallback?(resolvedMessage)
             }
 
         default:
@@ -1174,6 +1209,9 @@ private extension KeyboardWebCapture {
 
       function ensureAudioContextInstance() {
         const AudioCtx = window.AudioContext || window.webkitAudioContext;
+        if (!AudioCtx) {
+          throw new Error('Microphone capture is unavailable in this keyboard.');
+        }
         if (!audioCtx || audioCtx.state === 'closed') {
           workletModuleLoaded = false;
           audioCtxInitPromise = null;

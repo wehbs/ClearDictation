@@ -2423,12 +2423,20 @@ final class KeyboardViewModel {
                     KeyboardLocalSTTRunner.shared.cancelLiveTranscription()
                 }
 
-                if let captureError = error as? KeyboardWebCapture.CaptureError,
-                   case .cancelled = captureError {
-                    if self.state.isActiveCapture {
-                        self.state = .idle
+                if let captureError = error as? KeyboardWebCapture.CaptureError {
+                    switch captureError {
+                    case .cancelled:
+                        if self.state.isActiveCapture {
+                            self.state = .idle
+                        }
+                        return
+                    case .lockdownModeBlocked:
+                        self.triggerNotification(.error)
+                        self.showTransientError(captureError.localizedDescription, duration: 5.5)
+                        return
+                    default:
+                        break
                     }
-                    return
                 }
                 self.triggerNotification(.error)
                 self.showTransientError(error.localizedDescription, duration: 4.0)

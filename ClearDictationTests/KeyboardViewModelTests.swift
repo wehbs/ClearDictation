@@ -328,6 +328,28 @@ struct KeyboardViewModelTests {
         })
     }
 
+    @Test("Lockdown Mode capture error surfaces specific message instead of generic mic error")
+    func lockdownModeSurfacesSpecificError() async {
+        let (store, suite) = makeIsolatedStore()
+        defer { UserDefaults.standard.removePersistentDomain(forName: suite) }
+
+        let capture = MockAudioCapture()
+        capture.startError = KeyboardWebCapture.CaptureError.lockdownModeBlocked
+
+        let vm = KeyboardViewModel(
+            settingsStore: store,
+            webCapture: capture,
+            localTranscriber: { _, _ in "" }
+        )
+        vm.bind(proxyProvider: { nil }, advanceInputMode: {}, handleInputModeList: { _, _ in }, openURL: { _ in })
+        vm.handleAppear(hostView: UIView(), hasFullAccess: true, needsInputModeSwitchKey: true)
+
+        vm.toggleHandsFreeLock()
+        #expect(await waitUntil {
+            vm.state == .error("Lockdown Mode blocks keyboard dictation on iOS.")
+        })
+    }
+
     @Test("Auto-start on keyboard open starts locked recording and skips when held dictation exists")
     func autoStartBehavior() async {
         let (store, suite) = makeIsolatedStore()
