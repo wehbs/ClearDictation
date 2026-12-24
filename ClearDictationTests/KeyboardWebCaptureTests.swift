@@ -1554,4 +1554,33 @@ struct KeyboardWebCaptureTests {
         let energy = try AudioWAVWriter.analyzeEnergy(at: result2.wavURL)
         #expect(energy.hasAudibleAudio == true)
     }
+
+    @Test("Lockdown Mode skips WebView prewarm and fails capture with specific message")
+    func lockdownModeBlocksCaptureWithSpecificError() async {
+        let host = makeHostContainer()
+        defer { host.removeFromSuperview() }
+
+        let capture = KeyboardWebCapture(isLockdownModeEnabled: { true })
+        defer { capture.teardown() }
+
+        capture.attach(to: host)
+
+        var prewarmReadyCalled = false
+        capture.prewarmIfPermitted(hasFullAccess: true) {
+            prewarmReadyCalled = true
+        }
+        #expect(prewarmReadyCalled == true)
+        #expect(capture.debugWebView == nil)
+
+        do {
+            try await capture.startCapture(onLive: {}, onLevel: { _ in }, onError: { _ in })
+            Issue.record("Expected lockdownModeBlocked error when Lockdown Mode is enabled")
+        } catch let error as KeyboardWebCapture.CaptureError {
+            #expect(error == .lockdownModeBlocked)
+            #expect(error.localizedDescription == "Lockdown Mode blocks keyboard dictation on iOS.")
+        } catch {
+            Issue.record("Unexpected error: \(error)")
+        }
+        #expect(capture.isBusy == false)
+    }
 }
