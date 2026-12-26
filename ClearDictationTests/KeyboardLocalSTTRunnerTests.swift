@@ -864,6 +864,21 @@ struct KeyboardLocalSTTRunnerTests {
         }
         #expect(failed == false)
         #expect(c2.attempts == 2)
+
+        // 3. compileLeaseBusy ends warmup immediately after its single wait without headroom retries.
+        let runner3 = KeyboardLocalCleanupWarmupRunner()
+        let c3 = Counter()
+        let leaseBusy = await runner3.runAndAwait(
+            followedSpeechWarmup: true,
+            settleDelay: .zero,
+            retryDelay: .zero,
+            maxHeadroomRetries: 10
+        ) {
+            c3.attempts += 1
+            throw LocalCleanupRuntimeError.compileLeaseBusy
+        }
+        #expect(leaseBusy == false)
+        #expect(c3.attempts == 1)
     }
 
     @Test("Transient handleDisappear followed by handleAppear during Stage 1 or Stage 2 still runs Clear Local setup to completion")

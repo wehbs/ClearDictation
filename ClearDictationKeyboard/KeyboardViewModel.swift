@@ -2751,7 +2751,7 @@ final class KeyboardViewModel {
             switch localCleanupError {
             case .modelNotInstalled, .hardwareUnsupported, .keyboardLoadPaused, .neuralEngineUnavailable:
                 return false
-            case .lowMemoryHeadroom, .prefillUnavailable, .verificationInconclusive, .invalidResourceSize, .invalidTokenizer, .invalidModelShape, .nonFiniteLogits, .missingOutput:
+            case .lowMemoryHeadroom, .prefillUnavailable, .compileLeaseBusy, .verificationInconclusive, .invalidResourceSize, .invalidTokenizer, .invalidModelShape, .nonFiniteLogits, .missingOutput:
                 return true
             }
         }

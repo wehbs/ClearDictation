@@ -9,6 +9,7 @@ public enum LocalCleanupRuntimeError: Error, LocalizedError, Equatable {
     case keyboardLoadPaused
     case lowMemoryHeadroom
     case prefillUnavailable
+    case compileLeaseBusy
     case neuralEngineUnavailable
     case verificationInconclusive
     case invalidResourceSize(String)
@@ -29,6 +30,8 @@ public enum LocalCleanupRuntimeError: Error, LocalizedError, Equatable {
             "Keyboard memory is tight for local cleanup."
         case .prefillUnavailable:
             "Clear Cleanup couldn't prepare fast prefill — try again."
+        case .compileLeaseBusy:
+            "Another model optimization is in progress — try again shortly."
         case .neuralEngineUnavailable:
             "Clear Cleanup requires the Neural Engine."
         case .verificationInconclusive:
@@ -3457,7 +3460,7 @@ public actor LocalCleanupRuntimeCache {
                                 }
                                 if ContinuousClock.now >= deadline {
                                     loadGuard.recordDiagnostic("Deferred cold compile while companion holds ANE lease")
-                                    throw LocalCleanupRuntimeError.lowMemoryHeadroom
+                                    throw LocalCleanupRuntimeError.compileLeaseBusy
                                 }
                                 try await Task.sleep(for: .milliseconds(250))
                             }

@@ -473,7 +473,7 @@ public struct DictationPipeline: Sendable {
                 }
                 let reason: CleanupFallbackReason
                 switch error {
-                case .modelNotInstalled, .hardwareUnsupported, .keyboardLoadPaused, .lowMemoryHeadroom, .prefillUnavailable, .neuralEngineUnavailable, .verificationInconclusive:
+                case .modelNotInstalled, .hardwareUnsupported, .keyboardLoadPaused, .lowMemoryHeadroom, .prefillUnavailable, .compileLeaseBusy, .neuralEngineUnavailable, .verificationInconclusive:
                     reason = .unavailable
                 case .invalidResourceSize, .invalidTokenizer, .invalidModelShape, .nonFiniteLogits, .missingOutput:
                     reason = .error
