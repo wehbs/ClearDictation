@@ -75,7 +75,7 @@ final class LocalCleanupDownloadManager {
     }
 
     func refreshKeyboardWarmupStatus() {
-        let warmed = LocalCleanupModelStore.isKeyboardWarmupRecorded()
+        let warmed = LocalCleanupModelStore.isKeyboardFullWarmupRecorded()
         if isKeyboardRuntimeWarmed != warmed {
             isKeyboardRuntimeWarmed = warmed
         }

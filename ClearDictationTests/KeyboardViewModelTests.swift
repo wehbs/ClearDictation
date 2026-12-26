@@ -3203,8 +3203,8 @@ struct AppViewModelCompatibilityTests {
         let coordinator = ModelSetupCoordinator(cohere: cohere, localCleanup: local, settingsStore: store)
 
         // Accurate hardware-measured keyboard setup duration copy across all combinations.
-        #expect(ModelSetupCoordinator.keyboardOptimizationDurationText(needsCohere: true, needsLocalCleanup: true) == "About 35 seconds")
-        #expect(ModelSetupCoordinator.keyboardOptimizationDurationText(needsCohere: false, needsLocalCleanup: true) == "About 20 seconds")
+        #expect(ModelSetupCoordinator.keyboardOptimizationDurationText(needsCohere: true, needsLocalCleanup: true) == "About 55 seconds")
+        #expect(ModelSetupCoordinator.keyboardOptimizationDurationText(needsCohere: false, needsLocalCleanup: true) == "About 40 seconds")
         #expect(ModelSetupCoordinator.keyboardOptimizationDurationText(needsCohere: true, needsLocalCleanup: false) == "About 15 seconds")
 
         // Pending bytes include both when neither is installed.

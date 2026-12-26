@@ -577,7 +577,7 @@ public final class OnDeviceModelCoordinator: Sendable {
             var anyResident = false
             var allIdle = true
             for (peerID, peer) in state.peers where peerID != id {
-                if peer.isResident {
+                if peer.isResident || peer.activeInferenceCount > 0 {
                     anyResident = true
                     if peer.activeInferenceCount > 0 {
                         allIdle = false

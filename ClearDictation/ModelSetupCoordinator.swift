@@ -82,17 +82,17 @@ final class ModelSetupCoordinator {
     static let shared = ModelSetupCoordinator()
 
     /// Realistic one-time keyboard Neural Engine setup duration in seconds matching physical iPhone
-    /// timings (`~12–15 s` Clear Speech parallel load, `~18–20 s` Clear Cleanup `decode`
-    /// with `prefill` compiling silently in the background, `~32–35 s` combined).
+    /// timings (`~12–15 s` Clear Speech parallel load, `~35–40 s` Clear Cleanup `decode` + `prefill`
+    /// sequential compile, `~50–55 s` combined).
     static func keyboardOptimizationSeconds(
         needsCohere: Bool,
         needsLocalCleanup: Bool
     ) -> Int {
         if needsCohere && needsLocalCleanup {
-            return 35
+            return 55
         }
         if needsLocalCleanup {
-            return 20
+            return 40
         }
         return 15
     }

@@ -473,7 +473,7 @@ public struct DictationPipeline: Sendable {
                 }
                 let reason: CleanupFallbackReason
                 switch error {
-                case .modelNotInstalled, .hardwareUnsupported, .keyboardLoadPaused, .lowMemoryHeadroom, .neuralEngineUnavailable, .verificationInconclusive:
+                case .modelNotInstalled, .hardwareUnsupported, .keyboardLoadPaused, .lowMemoryHeadroom, .prefillUnavailable, .compileLeaseBusy, .neuralEngineUnavailable, .verificationInconclusive:
                     reason = .unavailable
                 case .invalidResourceSize, .invalidTokenizer, .invalidModelShape, .nonFiniteLogits, .missingOutput:
                     reason = .error
@@ -836,7 +836,8 @@ public struct DictationPipeline: Sendable {
                 clearLocalClosure = nil
                 clearLocalAppliesSnippetFallback = false
                 secondaryFailureNotes.append("Clear Cleanup fallback unavailable (\(LocalCleanupRuntimeError.keyboardLoadPaused.localizedDescription)).")
-            } else if let installed = LocalCleanupModelStore.installed() {
+            } else if let installed = LocalCleanupModelStore.installed(),
+                      LocalCleanupModelStore.allowsKeyboardCloudFallback() {
                 clearLocalClosure = { transcript, cfg in
                     let output = try await LocalCleanupRuntimeCache.shared.cleanWithMetrics(
                         rawTranscript: transcript,
