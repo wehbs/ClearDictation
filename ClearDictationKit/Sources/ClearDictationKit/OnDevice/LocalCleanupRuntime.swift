@@ -2831,6 +2831,9 @@ public actor LocalCleanupRuntimeCache {
         if cachedRuntime != nil, cachedInstalled == resolvedInstalled {
             return true
         }
+        guard activeCleanCount == 0 else {
+            return false
+        }
         let requiresPrefillWarmup = !deferColdPrefill
             && LocalCleanupModelStore.metadataDeclaresPrefillChunk(at: resolvedInstalled.metadata)
         guard isRuntimeWarmed(resolvedInstalled.marker),
@@ -3087,12 +3090,6 @@ public actor LocalCleanupRuntimeCache {
         try Task.checkCancellation()
 
         let resolvedInstalled = try resolveInstalled(installed)
-        // If an earlier live cleanup used an ephemeral (uncached) runtime that is still executing,
-        // wait for it to finish and release its weights before loading another runtime.
-        if cachedRuntime == nil, let inflightWork = lastCleanWorkTask {
-            await inflightWork.value
-            try Task.checkCancellation()
-        }
         let runtime: LocalCleanupRuntime
         let cacheHit: Bool
         let loadMs: Int
@@ -3227,6 +3224,14 @@ public actor LocalCleanupRuntimeCache {
         allowPeerEviction: Bool = true
     ) async throws -> LoadResultValue {
         let resolvedInstalled = try resolveInstalled(installed)
+
+        // If an earlier live cleanup used an ephemeral (uncached) runtime that is still executing,
+        // wait for it to finish and release its weights before loading another runtime from any
+        // entry point (`cleanWithMetrics`, `prewarm`, or `prewarmWarmIfCoResident`).
+        if cachedRuntime == nil, let inflightWork = lastCleanWorkTask {
+            await inflightWork.value
+            try Task.checkCancellation()
+        }
 
         if let existing = cachedRuntime, cachedInstalled == resolvedInstalled {
             let allRequiredLoaded = Self.shouldMarkRuntimeWarmed(
@@ -3440,7 +3445,7 @@ public actor LocalCleanupRuntimeCache {
                         // runs two heavy compiles simultaneously.
                         var coldLeaseToken: OnDeviceANECompileLease.Token?
                         if isColdCompile {
-                            let deadline = ContinuousClock.now + .seconds(30)
+                            let deadline = ContinuousClock.now + .seconds(35)
                             while true {
                                 try Task.checkCancellation()
                                 guard !(abortGate.withLock { $0 } && shouldAbortBeforeLoad?() == true) else {
@@ -3451,7 +3456,8 @@ public actor LocalCleanupRuntimeCache {
                                     break
                                 }
                                 if ContinuousClock.now >= deadline {
-                                    break
+                                    loadGuard.recordDiagnostic("Deferred cold compile while companion holds ANE lease")
+                                    throw LocalCleanupRuntimeError.lowMemoryHeadroom
                                 }
                                 try await Task.sleep(for: .milliseconds(250))
                             }
@@ -3470,6 +3476,15 @@ public actor LocalCleanupRuntimeCache {
                                 attemptPre.neural,
                                 hasTaskVMInfo: attemptPre.hasTaskVMInfo
                             )
+                            // Revalidate headroom right before arming LoadGuard so a cold prewarm
+                            // that waited on the compile lease or survived a memory warning never
+                            // starts compiling below the keyboard Jetsam floor.
+                            guard LocalCleanupModelStore.allowsKeyboardModelLoad(snapshot: attemptPre) else {
+                                loadGuard.recordDiagnostic(
+                                    "Low headroom (\(attemptPre.available >> 20) MB free / \(attemptPre.limit >> 20) MB limit)"
+                                )
+                                throw LocalCleanupRuntimeError.lowMemoryHeadroom
+                            }
                             let armed = loadLock.withLock { state -> Bool in
                                 if (abortGate.withLock { $0 } && shouldAbortBeforeLoad?() == true) || Task.isCancelled {
                                     return false

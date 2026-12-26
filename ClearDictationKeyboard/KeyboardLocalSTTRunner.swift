@@ -1440,10 +1440,34 @@ final class KeyboardWarmupSequenceCoordinator {
         }
     }
 
+    struct CompletedCleanupFingerprint: Equatable, Sendable {
+        let marker: String
+        let completeMarkerModifiedAt: Date?
+
+        static func current(in directory: URL = LocalCleanupModelStore.directory) -> CompletedCleanupFingerprint? {
+            guard let installed = LocalCleanupModelStore.installed(in: directory) else {
+                return nil
+            }
+            let markerFile = installed.directory.appendingPathComponent(LocalCleanupModelStore.completeMarker)
+            let mtime = (try? markerFile.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate
+            return CompletedCleanupFingerprint(marker: installed.marker, completeMarkerModifiedAt: mtime)
+        }
+    }
+
     private(set) var phase: Phase = .idle
     private(set) var didCompleteSequenceInProcess: Bool = false
-    private(set) var didCompleteCleanupInProcess: Bool = false
+    private(set) var completedCleanupFingerprint: CompletedCleanupFingerprint?
     var isActive: Bool { phase.isActive }
+
+    func hasCompletedCleanupInProcessForCurrentInstall(
+        in directory: URL = LocalCleanupModelStore.directory
+    ) -> Bool {
+        guard let completed = completedCleanupFingerprint,
+              let current = CompletedCleanupFingerprint.current(in: directory) else {
+            return false
+        }
+        return completed == current
+    }
 
     private var sequenceTask: Task<Void, Never>?
     private var sequenceGeneration: UInt64 = 0
@@ -1529,7 +1553,7 @@ final class KeyboardWarmupSequenceCoordinator {
                 if completedAllRequiredStages {
                     self.didCompleteSequenceInProcess = true
                     if needsCleanup {
-                        self.didCompleteCleanupInProcess = true
+                        self.completedCleanupFingerprint = CompletedCleanupFingerprint.current()
                     }
                 }
                 updateSharedInProgress(false)

@@ -1415,7 +1415,7 @@ final class KeyboardViewModel {
               config.needsLocalCleanupModel,
               LocalCleanupModelStore.isInstalled(),
               LocalCleanupModelStore.isKeyboardEligible(),
-              !KeyboardWarmupSequenceCoordinator.shared.didCompleteCleanupInProcess,
+              !KeyboardWarmupSequenceCoordinator.shared.hasCompletedCleanupInProcessForCurrentInstall(),
               !LocalCleanupModelStore.isKeyboardFullyWarmed(),
               !LocalCleanupModelStore.makeLoadGuard().lastLoadWasInterrupted else {
             return false
