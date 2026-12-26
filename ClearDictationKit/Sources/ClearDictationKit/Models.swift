@@ -698,6 +698,12 @@ public struct LocalCleanupMetrics: Codable, Equatable, Sendable {
     public let preLoadAvailableMB: Int?
     public let postLoadAvailableMB: Int?
     public let postLoadNeuralMB: Int?
+    public let usedChunkedPrefill: Bool?
+    public let prefillMs: Int?
+    public let decodeMs: Int?
+    public let promptTokens: Int?
+    public let outputTokens: Int?
+    public let chunkCount: Int?
 
     public init(
         loadMs: Int,
@@ -708,7 +714,13 @@ public struct LocalCleanupMetrics: Codable, Equatable, Sendable {
         retriedAfterPeerEviction: Bool = false,
         preLoadAvailableMB: Int? = nil,
         postLoadAvailableMB: Int? = nil,
-        postLoadNeuralMB: Int? = nil
+        postLoadNeuralMB: Int? = nil,
+        usedChunkedPrefill: Bool? = nil,
+        prefillMs: Int? = nil,
+        decodeMs: Int? = nil,
+        promptTokens: Int? = nil,
+        outputTokens: Int? = nil,
+        chunkCount: Int? = nil
     ) {
         self.loadMs = max(0, loadMs)
         self.inferMs = max(0, inferMs)
@@ -719,6 +731,12 @@ public struct LocalCleanupMetrics: Codable, Equatable, Sendable {
         self.preLoadAvailableMB = preLoadAvailableMB
         self.postLoadAvailableMB = postLoadAvailableMB
         self.postLoadNeuralMB = postLoadNeuralMB
+        self.usedChunkedPrefill = usedChunkedPrefill
+        self.prefillMs = prefillMs.map { max(0, $0) }
+        self.decodeMs = decodeMs.map { max(0, $0) }
+        self.promptTokens = promptTokens.map { max(0, $0) }
+        self.outputTokens = outputTokens.map { max(0, $0) }
+        self.chunkCount = chunkCount.map { max(0, $0) }
     }
 }
 

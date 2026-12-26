@@ -1726,4 +1726,192 @@ struct OnDeviceANEVerificationTests {
         CohereNanoModelStore.setCompanionWarmupInProgress(false, defaults: defaults)
         #expect(CohereNanoModelStore.isCompanionWarmupInProgress(now: t0.addingTimeInterval(5), defaults: defaults) == false)
     }
+
+    @Test("resolvePrefillCandidate retries sequentially on parallel contention or transient sequential miss and honors cancellation")
+    func resolvePrefillCandidateRetryAndCachePolicy() {
+        // 1. Parallel load succeeds and validates -> never triggers sequential fallback.
+        var seqCalls = 0
+        let r1 = LocalCleanupRuntime.resolvePrefillCandidate(
+            parallelCandidate: "ok",
+            usedParallelLoad: true,
+            isCancelled: { false },
+            loadSequentially: {
+                seqCalls += 1
+                return "retry"
+            },
+            validate: { $0 == "ok" }
+        )
+        #expect(r1 == "ok")
+        #expect(seqCalls == 0)
+
+        // 2. Parallel load returns nil (transient contention with decode) -> retries sequentially once and recovers.
+        seqCalls = 0
+        let r2 = LocalCleanupRuntime.resolvePrefillCandidate(
+            parallelCandidate: Optional<String>.none,
+            usedParallelLoad: true,
+            isCancelled: { false },
+            loadSequentially: {
+                seqCalls += 1
+                return "recovered"
+            },
+            validate: { $0 == "recovered" }
+        )
+        #expect(r2 == "recovered")
+        #expect(seqCalls == 1)
+
+        // 3. Parallel load returns invalid shape -> retries sequentially once.
+        seqCalls = 0
+        let r3 = LocalCleanupRuntime.resolvePrefillCandidate(
+            parallelCandidate: "bad",
+            usedParallelLoad: true,
+            isCancelled: { false },
+            loadSequentially: {
+                seqCalls += 1
+                return "good"
+            },
+            validate: { $0 == "good" }
+        )
+        #expect(r3 == "good")
+        #expect(seqCalls == 1)
+
+        // 4. Sequential load hits transient failure on attempt 1 -> retries once and recovers on attempt 2.
+        seqCalls = 0
+        let r4 = LocalCleanupRuntime.resolvePrefillCandidate(
+            parallelCandidate: Optional<String>.none,
+            usedParallelLoad: false,
+            isCancelled: { false },
+            loadSequentially: {
+                seqCalls += 1
+                return seqCalls == 1 ? nil : "second-try"
+            },
+            validate: { $0 == "second-try" }
+        )
+        #expect(r4 == "second-try")
+        #expect(seqCalls == 2)
+
+        // 5. Cancellation skips retry immediately.
+        seqCalls = 0
+        let r5 = LocalCleanupRuntime.resolvePrefillCandidate(
+            parallelCandidate: Optional<String>.none,
+            usedParallelLoad: true,
+            isCancelled: { true },
+            loadSequentially: {
+                seqCalls += 1
+                return "should-not-run"
+            },
+            validate: { _ in true }
+        )
+        #expect(r5 == nil)
+        #expect(seqCalls == 0)
+
+        // 6. Never caches a decode-only runtime when prefill was required.
+        #expect(LocalCleanupRuntimeCache.shouldCacheLoadedRuntime(
+            declaredPrefillChunkLen: 64,
+            supportsChunkedPrefill: false,
+            requirePrefill: true
+        ) == false)
+        #expect(LocalCleanupRuntimeCache.shouldCacheLoadedRuntime(
+            declaredPrefillChunkLen: 64,
+            supportsChunkedPrefill: true,
+            requirePrefill: true
+        ) == true)
+        #expect(LocalCleanupRuntimeCache.shouldCacheLoadedRuntime(
+            declaredPrefillChunkLen: 0,
+            supportsChunkedPrefill: false,
+            requirePrefill: true
+        ) == true)
+    }
+
+    @Test("isKeyboardFullyWarmed requires both decode and prefill markers for multi-function bundles and gates speculative warm prewarm")
+    func keyboardFullyWarmedAndSpeculativePrefillGate() async throws {
+        let suite = "test.localcleanup.fullyWarmed.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let tmp = FileManager.default.temporaryDirectory
+            .appendingPathComponent("fully-warmed-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmp) }
+
+        let modelDir = tmp.appendingPathComponent("ClearLocalCleanup.mlmodelc", isDirectory: true)
+        try FileManager.default.createDirectory(at: modelDir, withIntermediateDirectories: true)
+        for name in [
+            LocalCleanupModelStore.embedTokensName,
+            LocalCleanupModelStore.embedScalesName,
+            LocalCleanupModelStore.ropeCosFullName,
+            LocalCleanupModelStore.ropeSinFullName,
+            LocalCleanupModelStore.ropeCosSlidingName,
+            LocalCleanupModelStore.ropeSinSlidingName,
+            LocalCleanupModelStore.tokenizerName,
+        ] {
+            try Data("x".utf8).write(to: tmp.appendingPathComponent(name))
+        }
+        let metaURL = tmp.appendingPathComponent(LocalCleanupModelStore.metadataName)
+        try Data(#"{"prefill_chunk_len":64}"#.utf8).write(to: metaURL)
+        let marker = "local:fully-warmed-test"
+        try Data(marker.utf8).write(to: tmp.appendingPathComponent(LocalCleanupModelStore.completeMarker))
+
+        let decodeMarkerURL = tmp.appendingPathComponent("decode.txt")
+        let prefillMarkerURL = tmp.appendingPathComponent("prefill.txt")
+        let os = "Version 27.3"
+        let build = "211"
+
+        // Decode-only warmed is NOT fully warmed for a prefill-capable model.
+        LocalCleanupModelStore.markKeyboardRuntimeWarmed(
+            for: marker, osVersion: os, build: build, markerURL: decodeMarkerURL, defaults: defaults
+        )
+        #expect(LocalCleanupModelStore.isKeyboardFullyWarmed(
+            in: tmp,
+            osVersion: os,
+            build: build,
+            markerURL: decodeMarkerURL,
+            prefillMarkerURL: prefillMarkerURL,
+            defaults: defaults
+        ) == false)
+
+        // Marking prefill warmed makes it fully warmed.
+        LocalCleanupModelStore.markKeyboardPrefillWarmed(
+            for: marker, osVersion: os, build: build, markerURL: prefillMarkerURL, defaults: defaults
+        )
+        #expect(LocalCleanupModelStore.isKeyboardFullyWarmed(
+            in: tmp,
+            osVersion: os,
+            build: build,
+            markerURL: decodeMarkerURL,
+            prefillMarkerURL: prefillMarkerURL,
+            defaults: defaults
+        ) == true)
+
+        // Removing the prefill marker reverts isKeyboardFullyWarmed to false and blocks speculative
+        // recording-time prewarmWarmIfCoResident so live recording never triggers a cold prefill compile.
+        try FileManager.default.removeItem(at: prefillMarkerURL)
+        #expect(LocalCleanupModelStore.isKeyboardFullyWarmed(
+            in: tmp,
+            osVersion: os,
+            build: build,
+            markerURL: decodeMarkerURL,
+            prefillMarkerURL: prefillMarkerURL,
+            defaults: defaults
+        ) == false)
+
+        let installed = try #require(LocalCleanupModelStore.installed(in: tmp))
+        let cache = LocalCleanupRuntimeCache(
+            coordinator: OnDeviceModelCoordinator(),
+            isRuntimeWarmed: { _ in true },
+            isPrefillWarmed: { _ in false },
+            deferColdPrefill: false
+        )
+        #expect(await cache.prewarmWarmIfCoResident(installed: installed) == false)
+
+        // Single-function bundle (prefill_chunk_len == 0) only needs the decode marker.
+        try Data(#"{"prefill_chunk_len":0}"#.utf8).write(to: metaURL)
+        #expect(LocalCleanupModelStore.isKeyboardFullyWarmed(
+            in: tmp,
+            osVersion: os,
+            build: build,
+            markerURL: decodeMarkerURL,
+            prefillMarkerURL: prefillMarkerURL,
+            defaults: defaults
+        ) == true)
+    }
 }

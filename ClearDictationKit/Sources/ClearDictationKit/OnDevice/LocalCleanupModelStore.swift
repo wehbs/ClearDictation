@@ -906,6 +906,46 @@ public enum LocalCleanupModelStore {
         return localToken.trimmingCharacters(in: .whitespacesAndNewlines) == expected
     }
 
+    /// True when every required Core ML function for the installed model (`decode`, plus `prefill`
+    /// when declared in `meta.json`) is warmed in this keyboard extension sandbox.
+    public static func isKeyboardFullyWarmed(
+        in directory: URL = directory,
+        release: Release = release,
+        requiresMarker: Bool = true,
+        osVersion: String = ProcessInfo.processInfo.operatingSystemVersionString,
+        build: String = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "",
+        markerURL: URL? = nil,
+        prefillMarkerURL: URL? = nil,
+        defaults: UserDefaults? = nil
+    ) -> Bool {
+        guard let installed = installed(
+            in: directory,
+            release: release,
+            requiresMarker: requiresMarker
+        ) else {
+            return false
+        }
+        guard isKeyboardRuntimeWarmed(
+            for: installed.marker,
+            osVersion: osVersion,
+            build: build,
+            markerURL: markerURL,
+            defaults: defaults
+        ) else {
+            return false
+        }
+        if metadataDeclaresPrefillChunk(at: installed.metadata) {
+            return isKeyboardPrefillWarmed(
+                for: installed.marker,
+                osVersion: osVersion,
+                build: build,
+                markerURL: prefillMarkerURL,
+                defaults: defaults
+            )
+        }
+        return true
+    }
+
     /// Shared App Group check used by the companion app to know whether the keyboard extension
     /// has already finished its deferred background `prefill` compilation for this model, OS, and build.
     public static func isKeyboardPrefillWarmupRecorded(
