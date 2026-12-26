@@ -1759,7 +1759,7 @@ struct OnDeviceANEVerificationTests {
         #expect(r2 == "recovered")
         #expect(seqCalls == 1)
 
-        // 3. Parallel load returns invalid shape -> retries sequentially once.
+        // 3. Parallel load returns invalid shape (deterministic) -> returns nil immediately without retrying.
         seqCalls = 0
         let r3 = LocalCleanupRuntime.resolvePrefillCandidate(
             parallelCandidate: "bad",
@@ -1771,7 +1771,22 @@ struct OnDeviceANEVerificationTests {
             },
             validate: { $0 == "good" }
         )
-        #expect(r3 == "good")
+        #expect(r3 == nil)
+        #expect(seqCalls == 0)
+
+        // 3b. Sequential load returns invalid shape (deterministic) -> returns nil immediately without retrying.
+        seqCalls = 0
+        let r3b = LocalCleanupRuntime.resolvePrefillCandidate(
+            parallelCandidate: Optional<String>.none,
+            usedParallelLoad: false,
+            isCancelled: { false },
+            loadSequentially: {
+                seqCalls += 1
+                return "bad"
+            },
+            validate: { $0 == "good" }
+        )
+        #expect(r3b == nil)
         #expect(seqCalls == 1)
 
         // 4. Sequential load hits transient failure on attempt 1 -> retries once and recovers on attempt 2.
@@ -1913,5 +1928,41 @@ struct OnDeviceANEVerificationTests {
             prefillMarkerURL: prefillMarkerURL,
             defaults: defaults
         ) == true)
+
+        // Companion shared-defaults check (isKeyboardFullWarmupRecorded) mirrors keyboard requirement:
+        // multi-function requires both decode and prefill recorded tokens, single-function only decode.
+        try Data(#"{"prefill_chunk_len":64}"#.utf8).write(to: metaURL)
+        LocalCleanupModelStore.clearKeyboardRuntimeWarmup(
+            markerURL: decodeMarkerURL,
+            prefillMarkerURL: prefillMarkerURL,
+            defaults: defaults
+        )
+        LocalCleanupModelStore.markKeyboardRuntimeWarmed(
+            for: marker, osVersion: os, build: build, markerURL: decodeMarkerURL, defaults: defaults
+        )
+        #expect(LocalCleanupModelStore.isKeyboardFullWarmupRecorded(
+            in: tmp, osVersion: os, build: build, defaults: defaults
+        ) == false)
+        LocalCleanupModelStore.markKeyboardPrefillWarmed(
+            for: marker, osVersion: os, build: build, markerURL: prefillMarkerURL, defaults: defaults
+        )
+        #expect(LocalCleanupModelStore.isKeyboardFullWarmupRecorded(
+            in: tmp, osVersion: os, build: build, defaults: defaults
+        ) == true)
+
+        // Cloud fallback gate blocks cold Clear Cleanup inside the keyboard extension while allowing
+        // warmed keyboard runtimes and non-extension callers.
+        #expect(LocalCleanupModelStore.allowsKeyboardCloudFallback(isAppExtension: true, isFullyWarmed: false) == false)
+        #expect(LocalCleanupModelStore.allowsKeyboardCloudFallback(isAppExtension: true, isFullyWarmed: true) == true)
+        #expect(LocalCleanupModelStore.allowsKeyboardCloudFallback(isAppExtension: false, isFullyWarmed: false) == true)
+
+        // Ephemeral (uncached) active inference remains visible to OnDeviceModelCoordinator peer checks.
+        let coord = OnDeviceModelCoordinator()
+        coord.setResident(false, for: .localCleanup)
+        #expect(coord.peerStatus(excluding: .cohereKeyboard) == .init(resident: false, allIdle: true))
+        coord.beginInference(for: .localCleanup)
+        #expect(coord.peerStatus(excluding: .cohereKeyboard) == .init(resident: true, allIdle: false))
+        coord.endInference(for: .localCleanup)
+        #expect(coord.peerStatus(excluding: .cohereKeyboard) == .init(resident: false, allIdle: true))
     }
 }

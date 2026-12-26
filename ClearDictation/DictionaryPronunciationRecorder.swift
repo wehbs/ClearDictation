@@ -44,7 +44,7 @@ final class CompanionPronunciationWarmup {
             needsKeyboardLocalCleanupWarmup: {
                 LocalCleanupModelStore.isInstalled()
                     && LocalCleanupModelStore.isKeyboardEligible()
-                    && !LocalCleanupModelStore.isKeyboardWarmupRecorded()
+                    && !LocalCleanupModelStore.isKeyboardFullWarmupRecorded()
             },
             prewarmAction: { priority in
                 try await Task.detached(priority: priority) {

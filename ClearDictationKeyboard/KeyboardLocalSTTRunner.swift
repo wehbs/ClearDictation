@@ -1310,6 +1310,8 @@ final class KeyboardLocalCleanupWarmupRunner {
             let totalAttempts = max(1, maxHeadroomRetries + 1)
             var inconclusiveRetries = 0
             let maxInconclusiveRetries = 2
+            var prefillRetries = 0
+            let maxPrefillRetries = 1
             for attempt in 1...totalAttempts {
                 guard !Task.isCancelled, !isDismissed() else { return false }
                 do {
@@ -1322,6 +1324,19 @@ final class KeyboardLocalCleanupWarmupRunner {
                     return true
                 } catch is CancellationError {
                     return false
+                } catch LocalCleanupRuntimeError.prefillUnavailable where prefillRetries < maxPrefillRetries && attempt < totalAttempts {
+                    prefillRetries += 1
+                    guard !Task.isCancelled, !isDismissed() else { return false }
+                    let mem = CohereNanoModelStore.KeyboardMemorySnapshot.current()
+                    Self.logger.notice(
+                        "clear-local: prefill unavailable on attempt \(attempt, privacy: .public); retrying \(prefillRetries, privacy: .public)/\(maxPrefillRetries, privacy: .public) (footprint=\(mem.footprint >> 20, privacy: .public)MB avail=\(mem.available >> 20, privacy: .public)MB)"
+                    )
+                    if usesDefaultPrewarm {
+                        KeyboardLocalSTTRunner.shared.releaseCachedRuntimeForLocalCleanupIfNeeded()
+                    }
+                    if retryDelay > .zero {
+                        try? await Task.sleep(for: retryDelay)
+                    }
                 } catch LocalCleanupRuntimeError.lowMemoryHeadroom where attempt < totalAttempts {
                     guard !Task.isCancelled, !isDismissed() else { return false }
                     let mem = CohereNanoModelStore.KeyboardMemorySnapshot.current()
@@ -1427,6 +1442,7 @@ final class KeyboardWarmupSequenceCoordinator {
 
     private(set) var phase: Phase = .idle
     private(set) var didCompleteSequenceInProcess: Bool = false
+    private(set) var didCompleteCleanupInProcess: Bool = false
     var isActive: Bool { phase.isActive }
 
     private var sequenceTask: Task<Void, Never>?
@@ -1512,6 +1528,9 @@ final class KeyboardWarmupSequenceCoordinator {
                 self.sequenceTask = nil
                 if completedAllRequiredStages {
                     self.didCompleteSequenceInProcess = true
+                    if needsCleanup {
+                        self.didCompleteCleanupInProcess = true
+                    }
                 }
                 updateSharedInProgress(false)
                 self.updatePhase(.idle)

@@ -8,6 +8,7 @@ public enum LocalCleanupRuntimeError: Error, LocalizedError, Equatable {
     case hardwareUnsupported
     case keyboardLoadPaused
     case lowMemoryHeadroom
+    case prefillUnavailable
     case neuralEngineUnavailable
     case verificationInconclusive
     case invalidResourceSize(String)
@@ -26,6 +27,8 @@ public enum LocalCleanupRuntimeError: Error, LocalizedError, Equatable {
             "Clear Cleanup paused after a memory limit — tap Retry in Settings."
         case .lowMemoryHeadroom:
             "Keyboard memory is tight for local cleanup."
+        case .prefillUnavailable:
+            "Clear Cleanup couldn't prepare fast prefill — try again."
         case .neuralEngineUnavailable:
             "Clear Cleanup requires the Neural Engine."
         case .verificationInconclusive:
@@ -347,7 +350,7 @@ public final class LocalCleanupRuntime: @unchecked Sendable {
     private static let logger = Logger(subsystem: "wehbellc.ClearDictation", category: "LocalCleanup")
 
     internal struct InferenceTelemetry: Equatable, Sendable {
-        var usedChunkedPrefill: Bool
+        var usedChunkedPrefill: Bool?
         var prefillMs: Int
         var decodeMs: Int
         var promptTokens: Int
@@ -411,9 +414,9 @@ public final class LocalCleanupRuntime: @unchecked Sendable {
         }
     }
 
-    /// Resolves and validates the `prefill` model, retrying sequentially once if a parallel
-    /// multi-function load contended with `decode` or if a sequential load hit a transient Core ML
-    /// / `ANECompilerService` error.
+    /// Resolves and validates the `prefill` model, retrying sequentially once ONLY when loading
+    /// returned `nil` (transient contention with parallel `decode` or `ANECompilerService` XPC
+    /// hiccup). Deterministic shape validation failures return `nil` immediately without retrying.
     internal static func resolvePrefillCandidate<Model>(
         parallelCandidate: Model?,
         usedParallelLoad: Bool,
@@ -422,24 +425,24 @@ public final class LocalCleanupRuntime: @unchecked Sendable {
         validate: (Model) -> Bool
     ) -> Model? {
         if usedParallelLoad {
-            if let parallelCandidate, validate(parallelCandidate) {
-                return parallelCandidate
+            if let parallelCandidate {
+                return validate(parallelCandidate) ? parallelCandidate : nil
             }
             guard !isCancelled() else { return nil }
             logger.notice("clear-local: parallel prefill load missed; retrying sequentially after decode")
-            if let retryCandidate = loadSequentially(), validate(retryCandidate) {
-                return retryCandidate
+            if let retryCandidate = loadSequentially() {
+                return validate(retryCandidate) ? retryCandidate : nil
             }
             return nil
         }
 
-        if let first = loadSequentially(), validate(first) {
-            return first
+        if let first = loadSequentially() {
+            return validate(first) ? first : nil
         }
         guard !isCancelled() else { return nil }
         logger.notice("clear-local: sequential prefill load missed; retrying once")
-        if let retry = loadSequentially(), validate(retry) {
-            return retry
+        if let retry = loadSequentially() {
+            return validate(retry) ? retry : nil
         }
         return nil
     }
@@ -700,7 +703,7 @@ public final class LocalCleanupRuntime: @unchecked Sendable {
             return (
                 "",
                 InferenceTelemetry(
-                    usedChunkedPrefill: supportsChunkedPrefill,
+                    usedChunkedPrefill: nil,
                     prefillMs: 0,
                     decodeMs: 0,
                     promptTokens: 0,
@@ -771,7 +774,7 @@ public final class LocalCleanupRuntime: @unchecked Sendable {
         var cleanedParts: [String] = []
         cleanedParts.reserveCapacity(chunks.count)
         var aggregated = InferenceTelemetry(
-            usedChunkedPrefill: true,
+            usedChunkedPrefill: nil,
             prefillMs: 0,
             decodeMs: 0,
             promptTokens: 0,
@@ -806,7 +809,9 @@ public final class LocalCleanupRuntime: @unchecked Sendable {
                 prefill: prefillSnapshot,
                 onPartialText: chunkPartial
             )
-            aggregated.usedChunkedPrefill = aggregated.usedChunkedPrefill && partResult.telemetry.usedChunkedPrefill
+            if let chunkUsedPrefill = partResult.telemetry.usedChunkedPrefill {
+                aggregated.usedChunkedPrefill = (aggregated.usedChunkedPrefill ?? true) && chunkUsedPrefill
+            }
             aggregated.prefillMs += partResult.telemetry.prefillMs
             aggregated.decodeMs += partResult.telemetry.decodeMs
             aggregated.promptTokens += partResult.telemetry.promptTokens
@@ -872,7 +877,7 @@ public final class LocalCleanupRuntime: @unchecked Sendable {
             return (
                 rawTranscript,
                 InferenceTelemetry(
-                    usedChunkedPrefill: prefill.supportsChunkedPrefill,
+                    usedChunkedPrefill: nil,
                     prefillMs: 0,
                     decodeMs: 0,
                     promptTokens: promptIDs.count,
@@ -2601,6 +2606,7 @@ public actor LocalCleanupRuntimeCache {
     nonisolated private let coordinator: OnDeviceModelCoordinator
     nonisolated private let idleTTL: Duration
     nonisolated private let isRuntimeWarmed: @Sendable (String) -> Bool
+    nonisolated private let markRuntimeWarmed: @Sendable (String) -> Void
     nonisolated private let isPrefillWarmed: @Sendable (String) -> Bool
     nonisolated private let markPrefillWarmed: @Sendable (String) -> Void
     nonisolated private let setPrefillWarmupInProgress: @Sendable (Bool) -> Void
@@ -2620,6 +2626,7 @@ public actor LocalCleanupRuntimeCache {
             coordinator: coordinator,
             idleTTL: idleTTL,
             isRuntimeWarmed: { LocalCleanupModelStore.isKeyboardRuntimeWarmed(for: $0) },
+            markRuntimeWarmed: { LocalCleanupModelStore.markKeyboardRuntimeWarmed(for: $0) },
             isPrefillWarmed: { LocalCleanupModelStore.isKeyboardPrefillWarmed(for: $0) },
             markPrefillWarmed: { LocalCleanupModelStore.markKeyboardPrefillWarmed(for: $0) },
             setPrefillWarmupInProgress: { LocalCleanupModelStore.setKeyboardPrefillWarmupInProgress($0) },
@@ -2634,6 +2641,7 @@ public actor LocalCleanupRuntimeCache {
         coordinator: OnDeviceModelCoordinator,
         idleTTL: Duration = defaultIdleTTL,
         isRuntimeWarmed: @escaping @Sendable (String) -> Bool,
+        markRuntimeWarmed: @escaping @Sendable (String) -> Void = { LocalCleanupModelStore.markKeyboardRuntimeWarmed(for: $0) },
         isPrefillWarmed: @escaping @Sendable (String) -> Bool = { LocalCleanupModelStore.isKeyboardPrefillWarmed(for: $0) },
         markPrefillWarmed: @escaping @Sendable (String) -> Void = { LocalCleanupModelStore.markKeyboardPrefillWarmed(for: $0) },
         setPrefillWarmupInProgress: @escaping @Sendable (Bool) -> Void = { LocalCleanupModelStore.setKeyboardPrefillWarmupInProgress($0) },
@@ -2649,6 +2657,7 @@ public actor LocalCleanupRuntimeCache {
         self.coordinator = coordinator
         self.idleTTL = idleTTL
         self.isRuntimeWarmed = isRuntimeWarmed
+        self.markRuntimeWarmed = markRuntimeWarmed
         self.isPrefillWarmed = isPrefillWarmed
         self.markPrefillWarmed = markPrefillWarmed
         self.setPrefillWarmupInProgress = setPrefillWarmupInProgress
@@ -3078,6 +3087,12 @@ public actor LocalCleanupRuntimeCache {
         try Task.checkCancellation()
 
         let resolvedInstalled = try resolveInstalled(installed)
+        // If an earlier live cleanup used an ephemeral (uncached) runtime that is still executing,
+        // wait for it to finish and release its weights before loading another runtime.
+        if cachedRuntime == nil, let inflightWork = lastCleanWorkTask {
+            await inflightWork.value
+            try Task.checkCancellation()
+        }
         let runtime: LocalCleanupRuntime
         let cacheHit: Bool
         let loadMs: Int
@@ -3131,14 +3146,21 @@ public actor LocalCleanupRuntimeCache {
         // control methods like `evictNow()` and `evictIfOwnerMatches()` never block behind clean().
         let priorWork = lastCleanWorkTask
         let work = Task.detached(priority: .userInitiated) { () async throws -> (text: String, inferMs: Int, telemetry: LocalCleanupRuntime.InferenceTelemetry) in
+            var activeRuntime: LocalCleanupRuntime? = runtime
+            defer {
+                autoreleasepool { activeRuntime = nil }
+            }
             await priorWork?.value
             try Task.checkCancellation()
             let execMem = CohereNanoModelStore.KeyboardMemorySnapshot.current()
             guard LocalCleanupModelStore.allowsKeyboardCleanup(snapshot: execMem) else {
                 throw LocalCleanupRuntimeError.lowMemoryHeadroom
             }
+            guard let runner = activeRuntime else {
+                throw LocalCleanupRuntimeError.lowMemoryHeadroom
+            }
             let inferStart = ContinuousClock.now
-            let result = try runtime.cleanWithTelemetry(
+            let result = try runner.cleanWithTelemetry(
                 rawTranscript: rawTranscript,
                 config: config,
                 cursorContext: cursorContext,
@@ -3207,7 +3229,25 @@ public actor LocalCleanupRuntimeCache {
         let resolvedInstalled = try resolveInstalled(installed)
 
         if let existing = cachedRuntime, cachedInstalled == resolvedInstalled {
-            return LoadResultValue(runtime: existing, telemetry: LoadTelemetry())
+            let allRequiredLoaded = Self.shouldMarkRuntimeWarmed(
+                declaredPrefillChunkLen: existing.architecture.prefillChunkLen,
+                supportsChunkedPrefill: existing.supportsChunkedPrefill,
+                requirePrefill: !deferColdPrefill
+            )
+            if allRequiredLoaded {
+                // Heal purged Library/Caches warmup markers when the full runtime is already resident.
+                if !isRuntimeWarmed(resolvedInstalled.marker) {
+                    markRuntimeWarmed(resolvedInstalled.marker)
+                }
+                if existing.supportsChunkedPrefill && !isPrefillWarmed(resolvedInstalled.marker) {
+                    markPrefillWarmed(resolvedInstalled.marker)
+                }
+                return LoadResultValue(runtime: existing, telemetry: LoadTelemetry())
+            }
+            cachedRuntime = nil
+            cachedInstalled = nil
+            coordinator.setResident(false, for: .localCleanup)
+            Task.detached(priority: .utility) { _ = existing }
         }
         if let old = cachedRuntime {
             // Evict a superseded model version BEFORE measuring memory headroom or loading the replacement.
@@ -3266,7 +3306,11 @@ public actor LocalCleanupRuntimeCache {
             isPrefillWarmed: prefillAlreadyWarmed,
             deferColdPrefill: deferColdPrefill
         )
+        let markRuntime = markRuntimeWarmed
         let markPrefill = markPrefillWarmed
+        let isCompanionActive = isCompanionWarmupInProgress
+        let acquireColdLease = tryAcquirePrefillLease
+        let releaseColdLease = releasePrefillLease
         if !allowPeerEviction && isColdCompile {
             throw CancellationError()
         }
@@ -3391,6 +3435,33 @@ public actor LocalCleanupRuntimeCache {
                     var evictedPeer = false
                     for attempt in 1...3 {
                         telemetry.attempts = attempt
+                        // Serialize cold ANE compilation against any companion-app pronunciation
+                        // compile holding the cross-process lease so `ANECompilerService` never
+                        // runs two heavy compiles simultaneously.
+                        var coldLeaseToken: OnDeviceANECompileLease.Token?
+                        if isColdCompile {
+                            let deadline = ContinuousClock.now + .seconds(30)
+                            while true {
+                                try Task.checkCancellation()
+                                guard !(abortGate.withLock { $0 } && shouldAbortBeforeLoad?() == true) else {
+                                    throw CancellationError()
+                                }
+                                if !isCompanionActive(), let token = acquireColdLease() {
+                                    coldLeaseToken = token
+                                    break
+                                }
+                                if ContinuousClock.now >= deadline {
+                                    break
+                                }
+                                try await Task.sleep(for: .milliseconds(250))
+                            }
+                        }
+                        defer {
+                            if let token = coldLeaseToken {
+                                releaseColdLease(token)
+                                coldLeaseToken = nil
+                            }
+                        }
                         let outcome: AttemptOutcome = try autoreleasepool {
                             // Atomically verify dismissal has not intervened before arming `beginLoad()` so
                             // `handleDisappear()` can never interleave `markCleanDismissal()` ahead of `beginLoad()`.
@@ -3477,7 +3548,7 @@ public actor LocalCleanupRuntimeCache {
                                         loadGuard.recordFailureDiagnostic(
                                             "Prefill function unavailable during cold warmup (footprint=\(postMem.footprint >> 20) MB, avail=\(postMem.available >> 20) MB)"
                                         )
-                                        throw LocalCleanupRuntimeError.lowMemoryHeadroom
+                                        throw LocalCleanupRuntimeError.prefillUnavailable
                                     }
                                     // Never commit a degraded decode-only runtime from a warm or
                                     // speculative prewarm: abort cleanly so live dictation loads full prefill.
@@ -3490,7 +3561,7 @@ public actor LocalCleanupRuntimeCache {
                                 )
                                 succeeded = true
                                 if allRequiredFunctionsLoaded {
-                                    LocalCleanupModelStore.markKeyboardRuntimeWarmed(for: resolvedInstalled.marker)
+                                    markRuntime(resolvedInstalled.marker)
                                 }
                                 if loadedRuntime.supportsChunkedPrefill {
                                     markPrefill(resolvedInstalled.marker)
@@ -3540,6 +3611,10 @@ public actor LocalCleanupRuntimeCache {
                             }
                         }
 
+                        if let token = coldLeaseToken {
+                            releaseColdLease(token)
+                            coldLeaseToken = nil
+                        }
                         switch outcome {
                         case .ready(let readyRuntime, let postMem, let allowCaching):
                             // Commit cachedRuntime + setResident(true) atomically on the actor BEFORE

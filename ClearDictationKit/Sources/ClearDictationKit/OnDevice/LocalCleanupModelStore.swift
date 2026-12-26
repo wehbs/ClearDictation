@@ -947,6 +947,53 @@ public enum LocalCleanupModelStore {
     }
 
     /// Shared App Group check used by the companion app to know whether the keyboard extension
+    /// has already warmed every required Core ML function (`decode`, plus `prefill` when declared
+    /// in `meta.json`) for the currently installed bundle, OS, and build.
+    public static func isKeyboardFullWarmupRecorded(
+        in directory: URL = directory,
+        release: Release = release,
+        requiresMarker: Bool = true,
+        osVersion: String = ProcessInfo.processInfo.operatingSystemVersionString,
+        build: String = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "",
+        defaults: UserDefaults? = nil
+    ) -> Bool {
+        guard let installed = installed(
+            in: directory,
+            release: release,
+            requiresMarker: requiresMarker
+        ) else {
+            return false
+        }
+        guard isKeyboardWarmupRecorded(
+            for: installed.marker,
+            osVersion: osVersion,
+            build: build,
+            defaults: defaults
+        ) else {
+            return false
+        }
+        if metadataDeclaresPrefillChunk(at: installed.metadata) {
+            return isKeyboardPrefillWarmupRecorded(
+                for: installed.marker,
+                osVersion: osVersion,
+                build: build,
+                defaults: defaults
+            )
+        }
+        return true
+    }
+
+    /// True when an automatic cloud-provider fallback (offline or PCC guardrail) may invoke Clear
+    /// Cleanup without triggering a surprise cold E5RT compilation mid-dictation.
+    public static func allowsKeyboardCloudFallback(
+        isAppExtension: Bool = LocalCleanupRuntime.isAppExtension,
+        isFullyWarmed: @autoclosure () -> Bool = isKeyboardFullyWarmed()
+    ) -> Bool {
+        guard isAppExtension else { return true }
+        return isFullyWarmed()
+    }
+
+    /// Shared App Group check used by the companion app to know whether the keyboard extension
     /// has already finished its deferred background `prefill` compilation for this model, OS, and build.
     public static func isKeyboardPrefillWarmupRecorded(
         for marker: String? = nil,

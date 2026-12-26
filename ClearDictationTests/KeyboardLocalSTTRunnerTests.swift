@@ -826,6 +826,46 @@ struct KeyboardLocalSTTRunnerTests {
         #expect(c3.attempts == 1)
     }
 
+    @Test("KeyboardLocalCleanupWarmupRunner caps prefillUnavailable retries at 1 instead of exhausting headroom retries")
+    @MainActor
+    func clearLocalWarmupCapsPrefillUnavailableRetries() async {
+        final class Counter: @unchecked Sendable {
+            var attempts = 0
+        }
+
+        // 1. Transient prefillUnavailable recovers on attempt 2.
+        let runner1 = KeyboardLocalCleanupWarmupRunner()
+        let c1 = Counter()
+        let ok = await runner1.runAndAwait(
+            followedSpeechWarmup: true,
+            settleDelay: .zero,
+            retryDelay: .zero,
+            maxHeadroomRetries: 10
+        ) {
+            c1.attempts += 1
+            if c1.attempts == 1 {
+                throw LocalCleanupRuntimeError.prefillUnavailable
+            }
+        }
+        #expect(ok == true)
+        #expect(c1.attempts == 2)
+
+        // 2. Persistent prefillUnavailable stops after 1 retry (2 total attempts), never running 11 attempts.
+        let runner2 = KeyboardLocalCleanupWarmupRunner()
+        let c2 = Counter()
+        let failed = await runner2.runAndAwait(
+            followedSpeechWarmup: true,
+            settleDelay: .zero,
+            retryDelay: .zero,
+            maxHeadroomRetries: 10
+        ) {
+            c2.attempts += 1
+            throw LocalCleanupRuntimeError.prefillUnavailable
+        }
+        #expect(failed == false)
+        #expect(c2.attempts == 2)
+    }
+
     @Test("Transient handleDisappear followed by handleAppear during Stage 1 or Stage 2 still runs Clear Local setup to completion")
     @MainActor
     func transientDisappearThenAppearCompletesBothStagesAndRetries() async {

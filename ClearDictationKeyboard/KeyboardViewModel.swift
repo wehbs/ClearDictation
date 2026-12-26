@@ -1415,6 +1415,7 @@ final class KeyboardViewModel {
               config.needsLocalCleanupModel,
               LocalCleanupModelStore.isInstalled(),
               LocalCleanupModelStore.isKeyboardEligible(),
+              !KeyboardWarmupSequenceCoordinator.shared.didCompleteCleanupInProcess,
               !LocalCleanupModelStore.isKeyboardFullyWarmed(),
               !LocalCleanupModelStore.makeLoadGuard().lastLoadWasInterrupted else {
             return false
@@ -2750,7 +2751,7 @@ final class KeyboardViewModel {
             switch localCleanupError {
             case .modelNotInstalled, .hardwareUnsupported, .keyboardLoadPaused, .neuralEngineUnavailable:
                 return false
-            case .lowMemoryHeadroom, .verificationInconclusive, .invalidResourceSize, .invalidTokenizer, .invalidModelShape, .nonFiniteLogits, .missingOutput:
+            case .lowMemoryHeadroom, .prefillUnavailable, .verificationInconclusive, .invalidResourceSize, .invalidTokenizer, .invalidModelShape, .nonFiniteLogits, .missingOutput:
                 return true
             }
         }
