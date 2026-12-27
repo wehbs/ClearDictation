@@ -4639,10 +4639,10 @@ extension KeyboardViewModelTests {
         capture.isMicInStandby = true
         let start = ContinuousClock.now
         vm.beginHoldToTalk()
-        vm.endHoldToTalk()
+        vm.endHoldToTalk(at: Date.now.addingTimeInterval(0.1))
         #expect(vm.state == .connecting(locked: true))
         #expect(vm.isInWarmStartGrace && vm.showsListeningWaveform)
-        try #require(await waitUntil(timeout: .seconds(1)) { !vm.isInWarmStartGrace })
+        try #require(await waitUntil { !vm.isInWarmStartGrace })
         #expect(start.duration(to: .now) >= .milliseconds(150))
         #expect(vm.state == .connecting(locked: true))
         #expect(!vm.showsListeningWaveform)
