@@ -885,9 +885,10 @@ struct KeyboardWebCaptureTests {
         #expect(await waitUntil(timeout: .seconds(6)) { loaded && capture.debugIsPageLoaded })
 
         var didGoLive = false
+        var firstPeak: Float?
         try await capture.startCapture(
             onLive: { didGoLive = true },
-            onLevel: { _ in },
+            onLevel: { if firstPeak == nil { firstPeak = $0 } },
             onError: { _ in }
         )
 
@@ -912,6 +913,7 @@ struct KeyboardWebCaptureTests {
         #expect(gumCalls == 1)
         let leadingZeros = try countLeadingZeroPCM16Frames(at: result.wavURL)
         #expect(leadingZeros >= 2_200)
+        #expect(try #require(firstPeak) > 0)
         #expect(result.durationSeconds >= 0.28)
         #expect(result.maxPeak > 0.1)
         let energy = try AudioWAVWriter.analyzeEnergy(at: result.wavURL)

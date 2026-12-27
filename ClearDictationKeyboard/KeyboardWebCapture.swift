@@ -909,7 +909,9 @@ extension KeyboardWebCapture: WKScriptMessageHandler {
             if clampedPeak > maxObservedPeak {
                 maxObservedPeak = clampedPeak
             }
-            guard isCapturing else { return }
+            // Both processors flush digital-zero pre-roll through the normal PCM path.
+            // Keep those frames in the WAV, but start the meter at the first real peak.
+            guard isCapturing, maxObservedPeak > 0 else { return }
             onLevelCallback?(clampedPeak)
 
         case "stopped":

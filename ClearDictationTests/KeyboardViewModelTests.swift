@@ -665,6 +665,29 @@ struct KeyboardViewModelTests {
         #expect(VoiceTrace.energy(next, age: 0, fraction: 1) == 0)
     }
 
+    @Test("The first audible peak snaps to full height, then levels interpolate even after silence")
+    func voiceTraceFirstPeak() {
+        var timing = VoiceTrace.LevelTiming()
+        let now = Date.now
+        timing.receive(0, at: now)
+        timing.receive(0.4, at: now)
+        #expect(timing.fraction(at: now) == 1)
+        timing.receive(0, at: now)
+        #expect(timing.fraction(at: now) == 0)
+        #expect(abs(timing.fraction(at: now.addingTimeInterval(0.025)) - 0.5) < 0.001)
+        timing.receive(0.8, at: now)
+        #expect(timing.fraction(at: now) == 0)
+        #expect(timing.fraction(at: now.addingTimeInterval(0.051)) == 1)
+    }
+
+    @Test("Listening has a subtle idle wave and keeps the original peak height")
+    func voiceTraceListeningBaseline() {
+        let halfHeight = 39.0 / 2 - 1
+        let idle = VoiceTrace.listeningAmplitude(for: 0) * halfHeight
+        #expect((1...1.5).contains(idle))
+        #expect(abs(VoiceTrace.listeningAmplitude(for: 1) - 0.975) < 0.001)
+    }
+
     @Test("The waveform stays monochrome and visible in both keyboard appearances",
           arguments: [ColorScheme.dark, .light], [VoiceTrace.Phase.resting, .listening, .processing])
     func waveformAppearance(scheme: ColorScheme, phase: VoiceTrace.Phase) throws {
@@ -4602,6 +4625,144 @@ extension KeyboardViewModelTests {
         delayed.rollbackOnDisappear(on: proxy)
         #expect(delayed.finalize(with: "Late result", on: proxy) == nil)
         #expect(proxy.deletedCount == 0 && proxy.insertedTexts == ["Hello", "!"])
+    }
+
+    @Test("Warm start shows listening geometry for 150 ms, then loading until real audio arrives")
+    func warmStartGraceTimeout() async throws {
+        let (store, suite) = makeIsolatedStore()
+        defer { UserDefaults.standard.removePersistentDomain(forName: suite) }
+        let capture = MockAudioCapture()
+        capture.autoFireLive = false
+        let vm = KeyboardViewModel(settingsStore: store, webCapture: capture,
+                                   localTranscriber: { _, _ in "" }, privateCloudPrewarmer: { _ in })
+        vm.handleAppear(hostView: UIView(), hasFullAccess: true, needsInputModeSwitchKey: true)
+        capture.isMicInStandby = true
+        let start = ContinuousClock.now
+        vm.beginHoldToTalk()
+        vm.endHoldToTalk()
+        #expect(vm.state == .connecting(locked: true))
+        #expect(vm.isInWarmStartGrace && vm.showsListeningWaveform)
+        try #require(await waitUntil(timeout: .seconds(1)) { !vm.isInWarmStartGrace })
+        #expect(start.duration(to: .now) >= .milliseconds(150))
+        #expect(vm.state == .connecting(locked: true))
+        #expect(!vm.showsListeningWaveform)
+        capture.triggerLive()
+        #expect(vm.state.isRecording && vm.showsListeningWaveform)
+        vm.cancelActiveOperation()
+    }
+
+    @Test("Warm taps confirm only on live, cold taps retain touch and lock feedback",
+          arguments: [false, true], [false, true])
+    func tapFeedback(warm: Bool, releaseBeforeLive: Bool) async throws {
+        let (store, suite) = makeIsolatedStore()
+        defer { UserDefaults.standard.removePersistentDomain(forName: suite) }
+        var config = store.loadConfig()
+        config.keepMicReady = .whileOpen
+        config.hapticsEnabled = true
+        config.provider = .off
+        store.saveConfig(config)
+        let capture = MockAudioCapture()
+        capture.autoFireLive = false
+        var impacts: [UIImpactFeedbackGenerator.FeedbackStyle] = []
+        let vm = KeyboardViewModel(settingsStore: store, webCapture: capture,
+                                   localTranscriber: { _, _ in "" }, impactHandler: { impacts.append($0) })
+        vm.handleAppear(hostView: UIView(), hasFullAccess: true, needsInputModeSwitchKey: true)
+        capture.isMicInStandby = warm
+        vm.beginHoldToTalk()
+        capture.isMicInStandby = false
+        // Keep the simulated tap short even when other tests occupy the main actor.
+        let releasedAt = Date.now.addingTimeInterval(0.1)
+        #expect(vm.isInWarmStartGrace == warm)
+        #expect(vm.showsListeningWaveform == warm)
+        #expect(impacts == (warm ? [] : [.soft]))
+        if releaseBeforeLive { vm.endHoldToTalk(at: releasedAt) }
+        try #require(await waitUntil { capture.startCalls == 1 })
+        #expect(vm.state == .connecting(locked: releaseBeforeLive))
+        if warm { #expect(impacts.isEmpty) }
+        capture.triggerLive()
+        #expect(!vm.isInWarmStartGrace && vm.state.isRecording)
+        if !releaseBeforeLive { vm.endHoldToTalk(at: releasedAt) }
+        let cold: [UIImpactFeedbackGenerator.FeedbackStyle] = releaseBeforeLive
+            ? [.soft, .medium, .rigid] : [.soft, .rigid, .medium]
+        #expect(impacts == (warm ? [.rigid] : cold))
+        vm.cancelActiveOperation()
+    }
+
+    @Test("Cancelled, dismissed, failed and torn-down starts clear the warm grace window")
+    func warmStartGraceReset() async throws {
+        let (store, suite) = makeIsolatedStore()
+        defer { UserDefaults.standard.removePersistentDomain(forName: suite) }
+        let capture = MockAudioCapture()
+        capture.autoFireLive = false
+        let vm = KeyboardViewModel(settingsStore: store, webCapture: capture,
+                                   localTranscriber: { _, _ in "" }, privateCloudPrewarmer: { _ in })
+        func start() {
+            vm.handleAppear(hostView: UIView(), hasFullAccess: true, needsInputModeSwitchKey: true)
+            capture.isMicInStandby = true
+            vm.beginHoldToTalk()
+            #expect(vm.isInWarmStartGrace)
+        }
+        start()
+        vm.cancelActiveOperation()
+        #expect(!vm.isInWarmStartGrace)
+        start()
+        vm.handleDisappear()
+        #expect(!vm.isInWarmStartGrace)
+        capture.startError = KeyboardWebCapture.CaptureError.startTimedOut
+        start()
+        try #require(await waitUntil { !vm.state.isConnecting })
+        #expect(!vm.isInWarmStartGrace)
+        capture.startError = nil
+        start()
+        vm.teardown()
+        #expect(!vm.isInWarmStartGrace)
+    }
+
+    @Test("Each press checks installations once and catches removals since appearance")
+    func readinessSnapshotPerPress() async throws {
+        let (store, suite) = makeIsolatedStore()
+        defer { UserDefaults.standard.removePersistentDomain(forName: suite) }
+        var config = store.loadConfig()
+        config.transcriptionEngine = .cohereNano
+        config.provider = .localCleanup
+        config.language = "en"
+        store.saveConfig(config)
+        let checks = OSAllocatedUnfairLock(initialState: (speech: 0, cleanup: 0, installed: true))
+        let capture = MockAudioCapture()
+        let vm = KeyboardViewModel(
+            settingsStore: store,
+            hardwareProfile: DeviceHardwareProfile(
+                physicalMemory: 8_000_000_000,
+                supportsApple9NeuralEngine: true,
+                isAppleIntelligenceHardwareEligible: true,
+                freeDiskSpaceBytes: nil,
+                preferredLanguages: ["en-US"]
+            ),
+            webCapture: capture,
+            localTranscriber: { _, _ in "" },
+            cohereModelInstalledChecker: {
+                checks.withLock { $0.speech += 1 }
+                return true
+            },
+            localCleanupModelInstalledChecker: {
+                checks.withLock {
+                    $0.cleanup += 1
+                    return $0.installed
+                }
+            }
+        )
+        vm.handleAppear(hostView: UIView(), hasFullAccess: true, needsInputModeSwitchKey: true)
+        checks.withLock { $0 = (0, 0, true) }
+        vm.beginHoldToTalk()
+        try #require(await waitUntil { vm.state.isRecording })
+        #expect(checks.withLock { $0.speech == 1 && $0.cleanup == 1 })
+        vm.cancelActiveOperation()
+        checks.withLock { $0.installed = false }
+        vm.toggleHandsFreeLock()
+        #expect(checks.withLock { $0.speech == 2 && $0.cleanup == 2 })
+        #expect(vm.setupIssue == .modelSetupRequired)
+        #expect(!vm.state.isActiveCapture)
+        #expect(capture.startCalls == 1)
     }
 
     @Test("Keep Mic Ready holds standby after dictation, cools down on timeout, and immediately drops on disappear")

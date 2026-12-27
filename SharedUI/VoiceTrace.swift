@@ -8,11 +8,29 @@ struct VoiceTrace: View {
 
     var phase: Phase = .resting
     var levels: [Float] = []
-    // The keyboard sends two independent peak readings per 100 ms PCM chunk.
-    private static let levelInterval: TimeInterval = 0.05
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.colorScheme) private var colorScheme
-    @State private var sampleTime = Date.now
+    @State private var timing = LevelTiming()
+
+    // The first audible level is already a full peak. Interpolate only subsequent
+    // readings at the keyboard's two independent peaks per 100 ms PCM chunk.
+    struct LevelTiming {
+        private var hasPeak = false
+        private var sampleTime: Date?
+
+        mutating func receive(_ level: Float, at date: Date) {
+            if hasPeak {
+                sampleTime = date
+            } else if level > 0 {
+                hasPeak = true
+            }
+        }
+
+        func fraction(at date: Date) -> Double {
+            guard let sampleTime else { return 1 }
+            return min(1, max(0, date.timeIntervalSince(sampleTime) / 0.05))
+        }
+    }
 
     var body: some View {
         Group {
@@ -22,10 +40,15 @@ struct VoiceTrace: View {
                 TimelineView(.animation(minimumInterval: 1.0 / 30)) { tick in
                     trace(
                         time: tick.date.timeIntervalSinceReferenceDate,
-                        fraction: min(1, max(0, tick.date.timeIntervalSince(sampleTime) / Self.levelInterval))
+                        fraction: timing.fraction(at: tick.date)
                     )
                 }
-                .onChange(of: levels) { sampleTime = .now }
+                .onChange(of: levels, initial: true) {
+                    timing.receive(levels.last ?? 0, at: .now)
+                }
+                .onChange(of: phase) {
+                    if phase != .listening { timing = LevelTiming() }
+                }
             }
         }
         .accessibilityHidden(true)
@@ -165,7 +188,7 @@ struct VoiceTrace: View {
                 sin(4.6 * angle - 3.8 * time + sin(2 * angle + time)) * 0.76,
                 cos(3.2 * angle - 2.6 * time) * 0.87
             )
-            return wave * (fade * (0.035 + 0.94 * sqrt(level)))
+            return wave * (fade * Self.listeningAmplitude(for: level))
 
         case .processing:
             let delta = x - (0.5 + 0.33 * sin(time * 3.2))
@@ -173,6 +196,12 @@ struct VoiceTrace: View {
             return SIMD3(sin(angle - 1), sin(angle), sin(angle + 1))
                 * (fade * 0.42 * exp(-delta * delta * 38))
         }
+    }
+
+    // Just over a point of movement at idle in the 39 pt trace, with the same full-scale crest.
+    static func listeningAmplitude(for level: Double) -> Double {
+        let baseline = 0.06
+        return baseline + (0.975 - baseline) * sqrt(level)
     }
 
     // Interpolate normalized levels, oldest first. Keep the leading edge moving
