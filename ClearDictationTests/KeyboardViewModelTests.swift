@@ -48,10 +48,15 @@ struct KeyboardViewModelTests {
     @MainActor
     private final class MockAudioCapture: KeyboardAudioCapturing {
         var isBusy: Bool = false
+        var isMicInStandby: Bool = false
+        var onStandbyEnded: (@MainActor () -> Void)?
         var attachedView: UIView?
         var prewarmCalls = 0
         var startCalls = 0
         var stopCalls = 0
+        var lastStopKeepMicReady: Bool?
+        var releaseStandbyCalls = 0
+        var suppressStandbyDuringStop = false
         var cancelCalls = 0
         var teardownCalls = 0
 
@@ -119,9 +124,17 @@ struct KeyboardViewModelTests {
         }
 
         func stopCapture() async -> KeyboardWebCapture.CaptureResult? {
+            await stopCapture(keepMicReady: false)
+        }
+
+        func stopCapture(keepMicReady: Bool) async -> KeyboardWebCapture.CaptureResult? {
             stopCalls += 1
+            lastStopKeepMicReady = keepMicReady
+            suppressStandbyDuringStop = !keepMicReady
             if let drain { for await _ in drain {} }
             isBusy = false
+            isMicInStandby = keepMicReady && !suppressStandbyDuringStop
+            suppressStandbyDuringStop = false
             let url = FileManager.default.temporaryDirectory
                 .appendingPathComponent("mock-capture-\(UUID().uuidString).wav")
             guard let writer = try? AudioWAVWriter(url: url, sampleRate: 16_000) else {
@@ -149,16 +162,27 @@ struct KeyboardViewModelTests {
         func cancelCapture() {
             cancelCalls += 1
             isBusy = false
+            isMicInStandby = false
             resumePendingStart(with: .failure(KeyboardWebCapture.CaptureError.cancelled))
+        }
+
+        func releaseStandbyMic() {
+            releaseStandbyCalls += 1
+            isMicInStandby = false
+            if isBusy {
+                suppressStandbyDuringStop = true
+            }
         }
 
         func resetAudioContextIfIdle() {
             resetAudioContextCalls += 1
+            isMicInStandby = false
         }
 
         func teardown() {
             teardownCalls += 1
             isBusy = false
+            isMicInStandby = false
         }
     }
 
@@ -639,6 +663,29 @@ struct KeyboardViewModelTests {
         #expect(crest == VoiceTrace.energy(next, age: 0, fraction: 0))
         #expect(crest == VoiceTrace.energy(next, age: 1, fraction: 1))
         #expect(VoiceTrace.energy(next, age: 0, fraction: 1) == 0)
+    }
+
+    @Test("The first audible peak snaps to full height, then levels interpolate even after silence")
+    func voiceTraceFirstPeak() {
+        var timing = VoiceTrace.LevelTiming()
+        let now = Date.now
+        timing.receive(0, at: now)
+        timing.receive(0.4, at: now)
+        #expect(timing.fraction(at: now) == 1)
+        timing.receive(0, at: now)
+        #expect(timing.fraction(at: now) == 0)
+        #expect(abs(timing.fraction(at: now.addingTimeInterval(0.025)) - 0.5) < 0.001)
+        timing.receive(0.8, at: now)
+        #expect(timing.fraction(at: now) == 0)
+        #expect(timing.fraction(at: now.addingTimeInterval(0.051)) == 1)
+    }
+
+    @Test("Listening has a subtle idle wave and keeps the original peak height")
+    func voiceTraceListeningBaseline() {
+        let halfHeight = 39.0 / 2 - 1
+        let idle = VoiceTrace.listeningAmplitude(for: 0) * halfHeight
+        #expect((1...1.5).contains(idle))
+        #expect(abs(VoiceTrace.listeningAmplitude(for: 1) - 0.975) < 0.001)
     }
 
     @Test("The waveform stays monochrome and visible in both keyboard appearances",
@@ -4578,5 +4625,348 @@ extension KeyboardViewModelTests {
         delayed.rollbackOnDisappear(on: proxy)
         #expect(delayed.finalize(with: "Late result", on: proxy) == nil)
         #expect(proxy.deletedCount == 0 && proxy.insertedTexts == ["Hello", "!"])
+    }
+
+    @Test("Warm start shows listening geometry for 150 ms, then loading until real audio arrives")
+    func warmStartGraceTimeout() async throws {
+        let (store, suite) = makeIsolatedStore()
+        defer { UserDefaults.standard.removePersistentDomain(forName: suite) }
+        let capture = MockAudioCapture()
+        capture.autoFireLive = false
+        let vm = KeyboardViewModel(settingsStore: store, webCapture: capture,
+                                   localTranscriber: { _, _ in "" }, privateCloudPrewarmer: { _ in })
+        vm.handleAppear(hostView: UIView(), hasFullAccess: true, needsInputModeSwitchKey: true)
+        capture.isMicInStandby = true
+        let start = ContinuousClock.now
+        vm.beginHoldToTalk()
+        vm.endHoldToTalk(at: Date.now.addingTimeInterval(0.1))
+        #expect(vm.state == .connecting(locked: true))
+        #expect(vm.isInWarmStartGrace && vm.showsListeningWaveform)
+        try #require(await waitUntil { !vm.isInWarmStartGrace })
+        #expect(start.duration(to: .now) >= .milliseconds(150))
+        #expect(vm.state == .connecting(locked: true))
+        #expect(!vm.showsListeningWaveform)
+        capture.triggerLive()
+        #expect(vm.state.isRecording && vm.showsListeningWaveform)
+        vm.cancelActiveOperation()
+    }
+
+    @Test("Warm taps confirm only on live, cold taps retain touch and lock feedback",
+          arguments: [false, true], [false, true])
+    func tapFeedback(warm: Bool, releaseBeforeLive: Bool) async throws {
+        let (store, suite) = makeIsolatedStore()
+        defer { UserDefaults.standard.removePersistentDomain(forName: suite) }
+        var config = store.loadConfig()
+        config.keepMicReady = .whileOpen
+        config.hapticsEnabled = true
+        config.provider = .off
+        store.saveConfig(config)
+        let capture = MockAudioCapture()
+        capture.autoFireLive = false
+        var impacts: [UIImpactFeedbackGenerator.FeedbackStyle] = []
+        let vm = KeyboardViewModel(settingsStore: store, webCapture: capture,
+                                   localTranscriber: { _, _ in "" }, impactHandler: { impacts.append($0) })
+        vm.handleAppear(hostView: UIView(), hasFullAccess: true, needsInputModeSwitchKey: true)
+        capture.isMicInStandby = warm
+        vm.beginHoldToTalk()
+        capture.isMicInStandby = false
+        // Keep the simulated tap short even when other tests occupy the main actor.
+        let releasedAt = Date.now.addingTimeInterval(0.1)
+        #expect(vm.isInWarmStartGrace == warm)
+        #expect(vm.showsListeningWaveform == warm)
+        #expect(impacts == (warm ? [] : [.soft]))
+        if releaseBeforeLive { vm.endHoldToTalk(at: releasedAt) }
+        try #require(await waitUntil { capture.startCalls == 1 })
+        #expect(vm.state == .connecting(locked: releaseBeforeLive))
+        if warm { #expect(impacts.isEmpty) }
+        capture.triggerLive()
+        #expect(!vm.isInWarmStartGrace && vm.state.isRecording)
+        if !releaseBeforeLive { vm.endHoldToTalk(at: releasedAt) }
+        let cold: [UIImpactFeedbackGenerator.FeedbackStyle] = releaseBeforeLive
+            ? [.soft, .medium, .rigid] : [.soft, .rigid, .medium]
+        #expect(impacts == (warm ? [.rigid] : cold))
+        vm.cancelActiveOperation()
+    }
+
+    @Test("Cancelled, dismissed, failed and torn-down starts clear the warm grace window")
+    func warmStartGraceReset() async throws {
+        let (store, suite) = makeIsolatedStore()
+        defer { UserDefaults.standard.removePersistentDomain(forName: suite) }
+        let capture = MockAudioCapture()
+        capture.autoFireLive = false
+        let vm = KeyboardViewModel(settingsStore: store, webCapture: capture,
+                                   localTranscriber: { _, _ in "" }, privateCloudPrewarmer: { _ in })
+        func start() {
+            vm.handleAppear(hostView: UIView(), hasFullAccess: true, needsInputModeSwitchKey: true)
+            capture.isMicInStandby = true
+            vm.beginHoldToTalk()
+            #expect(vm.isInWarmStartGrace)
+        }
+        start()
+        vm.cancelActiveOperation()
+        #expect(!vm.isInWarmStartGrace)
+        start()
+        vm.handleDisappear()
+        #expect(!vm.isInWarmStartGrace)
+        capture.startError = KeyboardWebCapture.CaptureError.startTimedOut
+        start()
+        try #require(await waitUntil { !vm.state.isConnecting })
+        #expect(!vm.isInWarmStartGrace)
+        capture.startError = nil
+        start()
+        vm.teardown()
+        #expect(!vm.isInWarmStartGrace)
+    }
+
+    @Test("Each press checks installations once and catches removals since appearance")
+    func readinessSnapshotPerPress() async throws {
+        let (store, suite) = makeIsolatedStore()
+        defer { UserDefaults.standard.removePersistentDomain(forName: suite) }
+        var config = store.loadConfig()
+        config.transcriptionEngine = .cohereNano
+        config.provider = .localCleanup
+        config.language = "en"
+        store.saveConfig(config)
+        let checks = OSAllocatedUnfairLock(initialState: (speech: 0, cleanup: 0, installed: true))
+        let capture = MockAudioCapture()
+        let vm = KeyboardViewModel(
+            settingsStore: store,
+            hardwareProfile: DeviceHardwareProfile(
+                physicalMemory: 8_000_000_000,
+                supportsApple9NeuralEngine: true,
+                isAppleIntelligenceHardwareEligible: true,
+                freeDiskSpaceBytes: nil,
+                preferredLanguages: ["en-US"]
+            ),
+            webCapture: capture,
+            localTranscriber: { _, _ in "" },
+            cohereModelInstalledChecker: {
+                checks.withLock { $0.speech += 1 }
+                return true
+            },
+            localCleanupModelInstalledChecker: {
+                checks.withLock {
+                    $0.cleanup += 1
+                    return $0.installed
+                }
+            }
+        )
+        vm.handleAppear(hostView: UIView(), hasFullAccess: true, needsInputModeSwitchKey: true)
+        checks.withLock { $0 = (0, 0, true) }
+        vm.beginHoldToTalk()
+        try #require(await waitUntil { vm.state.isRecording })
+        #expect(checks.withLock { $0.speech == 1 && $0.cleanup == 1 })
+        vm.cancelActiveOperation()
+        checks.withLock { $0.installed = false }
+        vm.toggleHandsFreeLock()
+        #expect(checks.withLock { $0.speech == 2 && $0.cleanup == 2 })
+        #expect(vm.setupIssue == .modelSetupRequired)
+        #expect(!vm.state.isActiveCapture)
+        #expect(capture.startCalls == 1)
+    }
+
+    @Test("Keep Mic Ready holds standby after dictation, cools down on timeout, and immediately drops on disappear")
+    func keepMicReadyTimeoutAndDisappearLifecycle() async throws {
+        let (store, suite) = makeIsolatedStore()
+        defer { UserDefaults.standard.removePersistentDomain(forName: suite) }
+
+        var cfg = store.loadConfig()
+        cfg.keepMicReady = .twoMinutes
+        store.saveConfig(cfg)
+
+        let capture = MockAudioCapture()
+        let proxy = MockTextProxy()
+        let vm = KeyboardViewModel(
+            settingsStore: store,
+            webCapture: capture,
+            localTranscriber: { _, _ in "testing hot mic" },
+            privateCloudCleaner: { _, _ in "Testing hot mic." },
+            privateCloudPrewarmer: { _ in },
+            micStandbyTimeoutProvider: { duration in
+                duration == .whileOpen ? nil : .milliseconds(120)
+            }
+        )
+        vm.bind(proxyProvider: { proxy }, advanceInputMode: {}, handleInputModeList: { _, _ in })
+        let host = UIView()
+        vm.handleAppear(hostView: host, hasFullAccess: true, needsInputModeSwitchKey: false)
+
+        // 1. Timed duration (2m -> 120 ms in test) keeps mic hot after dictation, then auto-cools.
+        vm.toggleHandsFreeLock()
+        try #require(await waitUntil { vm.state.isRecording })
+        vm.finishRecording()
+        try #require(await waitUntil {
+            if case .inserted(.cleaned) = vm.state { return true }
+            return false
+        })
+        #expect(capture.lastStopKeepMicReady == true)
+        #expect(vm.isMicReadyHot == true)
+        #expect(capture.isMicInStandby == true)
+
+        try #require(await waitUntil(timeout: .seconds(2)) { !vm.isMicReadyHot && !capture.isMicInStandby })
+        #expect(capture.releaseStandbyCalls >= 1)
+
+        // 2. `.whileOpen` stays hot without timing out, then drops immediately on handleDisappear().
+        cfg.keepMicReady = .whileOpen
+        store.saveConfig(cfg)
+        vm.handleAppear(hostView: host, hasFullAccess: true, needsInputModeSwitchKey: false)
+
+        let releaseCountBefore = capture.releaseStandbyCalls
+        vm.toggleHandsFreeLock()
+        try #require(await waitUntil { vm.state.isRecording })
+        vm.finishRecording()
+        try #require(await waitUntil {
+            if case .inserted(.cleaned) = vm.state { return true }
+            return false
+        })
+        #expect(vm.isMicReadyHot == true)
+        #expect(capture.isMicInStandby == true)
+        try? await Task.sleep(for: .milliseconds(200))
+        #expect(vm.isMicReadyHot == true)
+        #expect(capture.releaseStandbyCalls == releaseCountBefore)
+
+        vm.handleDisappear()
+        #expect(vm.isMicReadyHot == false)
+        #expect(capture.isMicInStandby == false)
+        #expect(capture.releaseStandbyCalls > releaseCountBefore)
+
+        // 3. `.off` never asks stopCapture to keep the mic hot.
+        cfg.keepMicReady = .off
+        store.saveConfig(cfg)
+        vm.handleAppear(hostView: host, hasFullAccess: true, needsInputModeSwitchKey: false)
+        vm.toggleHandsFreeLock()
+        try #require(await waitUntil { vm.state.isRecording })
+        vm.finishRecording()
+        try #require(await waitUntil {
+            if case .inserted(.cleaned) = vm.state { return true }
+            return false
+        })
+        #expect(capture.lastStopKeepMicReady == false)
+        #expect(vm.isMicReadyHot == false)
+        #expect(capture.isMicInStandby == false)
+    }
+
+    @Test("Keep Mic Ready cools down immediately on memory warning or external standby end")
+    func keepMicReadyMemoryWarningAndExternalEnd() async throws {
+        let (store, suite) = makeIsolatedStore()
+        defer { UserDefaults.standard.removePersistentDomain(forName: suite) }
+
+        var cfg = store.loadConfig()
+        cfg.keepMicReady = .whileOpen
+        store.saveConfig(cfg)
+
+        let capture = MockAudioCapture()
+        let proxy = MockTextProxy()
+        let vm = KeyboardViewModel(
+            settingsStore: store,
+            webCapture: capture,
+            localTranscriber: { _, _ in "hello" },
+            privateCloudCleaner: { _, _ in "Hello." },
+            privateCloudPrewarmer: { _ in }
+        )
+        vm.bind(proxyProvider: { proxy }, advanceInputMode: {}, handleInputModeList: { _, _ in })
+        let host = UIView()
+        vm.handleAppear(hostView: host, hasFullAccess: true, needsInputModeSwitchKey: false)
+
+        // Memory warning releases standby immediately.
+        vm.toggleHandsFreeLock()
+        try #require(await waitUntil { vm.state.isRecording })
+        vm.finishRecording()
+        try #require(await waitUntil {
+            if case .inserted(.cleaned) = vm.state { return true }
+            return false
+        })
+        #expect(vm.isMicReadyHot == true)
+        vm.handleMemoryWarning()
+        #expect(vm.isMicReadyHot == false)
+        #expect(capture.isMicInStandby == false)
+
+        // External track end updates isMicReadyHot cleanly.
+        vm.toggleHandsFreeLock()
+        try #require(await waitUntil { vm.state.isRecording })
+        vm.finishRecording()
+        try #require(await waitUntil {
+            if case .inserted(.cleaned) = vm.state { return true }
+            return false
+        })
+        #expect(vm.isMicReadyHot == true)
+        capture.isMicInStandby = false
+        capture.onStandbyEnded?()
+        #expect(vm.isMicReadyHot == false)
+    }
+
+    @Test("Cancelling during processing, memory warning mid-drain, or overlapping controller handoff releases standby mic")
+    func keepMicReadyCancelMidProcessingDrainWarningAndHandoff() async throws {
+        let (store, suite) = makeIsolatedStore()
+        defer { UserDefaults.standard.removePersistentDomain(forName: suite) }
+
+        var cfg = store.loadConfig()
+        cfg.keepMicReady = .whileOpen
+        store.saveConfig(cfg)
+
+        let ownership = KeyboardViewModel.SharedCacheOwnership()
+        let capture = MockAudioCapture()
+        let proxy = MockTextProxy()
+        let pipelineGate = AsyncStream<Void>.makeStream()
+        let vmA = KeyboardViewModel(
+            settingsStore: store,
+            webCapture: capture,
+            localTranscriber: { _, _ in
+                for await _ in pipelineGate.stream {}
+                return "hello"
+            },
+            privateCloudCleaner: { _, _ in "Hello." },
+            privateCloudPrewarmer: { _ in },
+            sharedCacheOwnership: ownership
+        )
+        vmA.bind(proxyProvider: { proxy }, advanceInputMode: {}, handleInputModeList: { _, _ in })
+        let hostA = UIView()
+        vmA.handleAppear(hostView: hostA, hasFullAccess: true, needsInputModeSwitchKey: false)
+
+        // 1. Cancel during processing releases the standby mic.
+        vmA.toggleHandsFreeLock()
+        try #require(await waitUntil { vmA.state.isRecording })
+        vmA.finishRecording()
+        try #require(await waitUntil { vmA.state == .transcribing && capture.isMicInStandby })
+        vmA.cancelActiveOperation()
+        #expect(vmA.state == .idle)
+        #expect(vmA.isMicReadyHot == false)
+        #expect(capture.isMicInStandby == false)
+        pipelineGate.continuation.finish()
+
+        // 2. Memory warning during stop drain prevents entering standby.
+        let drainGate = AsyncStream<Void>.makeStream()
+        capture.drain = drainGate.stream
+        vmA.toggleHandsFreeLock()
+        try #require(await waitUntil { vmA.state.isRecording })
+        vmA.finishRecording()
+        try #require(await waitUntil { capture.stopCalls == 2 })
+        vmA.handleMemoryWarning()
+        drainGate.continuation.finish()
+        capture.drain = nil
+        try #require(await waitUntil {
+            if case .inserted(.cleaned) = vmA.state { return true }
+            return false
+        })
+        #expect(vmA.isMicReadyHot == false)
+        #expect(capture.isMicInStandby == false)
+
+        // 3. Overlapping controller B appearing releases orphaned standby from controller A.
+        vmA.toggleHandsFreeLock()
+        try #require(await waitUntil { vmA.state.isRecording })
+        vmA.finishRecording()
+        try #require(await waitUntil { vmA.isMicReadyHot && capture.isMicInStandby })
+
+        let vmB = KeyboardViewModel(
+            settingsStore: store,
+            webCapture: capture,
+            localTranscriber: { _, _ in "hello" },
+            privateCloudCleaner: { _, _ in "Hello." },
+            privateCloudPrewarmer: { _ in },
+            sharedCacheOwnership: ownership
+        )
+        vmB.bind(proxyProvider: { proxy }, advanceInputMode: {}, handleInputModeList: { _, _ in })
+        vmB.handleAppear(hostView: UIView(), hasFullAccess: true, needsInputModeSwitchKey: false)
+        #expect(capture.isMicInStandby == false)
+        #expect(vmB.isMicReadyHot == false)
     }
 }

@@ -885,9 +885,10 @@ struct KeyboardWebCaptureTests {
         #expect(await waitUntil(timeout: .seconds(6)) { loaded && capture.debugIsPageLoaded })
 
         var didGoLive = false
+        var firstPeak: Float?
         try await capture.startCapture(
             onLive: { didGoLive = true },
-            onLevel: { _ in },
+            onLevel: { if firstPeak == nil { firstPeak = $0 } },
             onError: { _ in }
         )
 
@@ -912,6 +913,7 @@ struct KeyboardWebCaptureTests {
         #expect(gumCalls == 1)
         let leadingZeros = try countLeadingZeroPCM16Frames(at: result.wavURL)
         #expect(leadingZeros >= 2_200)
+        #expect(try #require(firstPeak) > 0)
         #expect(result.durationSeconds >= 0.28)
         #expect(result.maxPeak > 0.1)
         let energy = try AudioWAVWriter.analyzeEnergy(at: result.wavURL)
@@ -1582,5 +1584,132 @@ struct KeyboardWebCaptureTests {
             Issue.record("Unexpected error: \(error)")
         }
         #expect(capture.isBusy == false)
+    }
+
+    @Test("Keep Mic Ready reuses warm MediaStream without re-calling getUserMedia and releases cleanly on cooldown or hide")
+    func keepMicReadyReusesStandbyStreamAndReleasesCleanly() async throws {
+        let host = makeHostContainer()
+        defer { host.removeFromSuperview() }
+
+        let standbyMicScript = """
+        (function () {
+          window.__gumCalls = 0;
+          window.__trackStopCalls = 0;
+          window.__lastTrack = null;
+        \(installMockGetUserMediaJS(body: """
+            window.__gumCalls += 1;
+            const Ctx = window.AudioContext || window.webkitAudioContext;
+            const srcCtx = new Ctx();
+            srcCtx.__isSyntheticMicCtx = true;
+            if (srcCtx.state === 'suspended') {
+              try { await srcCtx.resume(); } catch (_) {}
+            }
+            const osc = srcCtx.createOscillator();
+            osc.type = 'sine';
+            osc.frequency.value = 440;
+            const gain = srcCtx.createGain();
+            gain.gain.value = 0.25;
+            const dest = srcCtx.createMediaStreamDestination();
+            osc.connect(gain);
+            gain.connect(dest);
+            osc.start();
+            const stream = dest.stream;
+            stream.getTracks().forEach((t) => {
+              window.__lastTrack = t;
+              const origStop = t.stop.bind(t);
+              t.stop = function () {
+                window.__trackStopCalls += 1;
+                try { osc.stop(); } catch (_) {}
+                try { srcCtx.close(); } catch (_) {}
+                origStop();
+              };
+            });
+            return stream;
+        """))
+        })();
+        """
+
+        let capture = KeyboardWebCapture()
+        capture.debugAtDocumentStartScript = standbyMicScript
+        defer { capture.teardown() }
+
+        capture.attach(to: host)
+        var loaded = false
+        capture.prewarmIfPermitted(hasFullAccess: true) { loaded = true }
+        #expect(await waitUntil(timeout: .seconds(6)) { loaded && capture.debugIsPageLoaded })
+        let webView = try #require(capture.debugWebView)
+
+        // 1. First capture stops with keepMicReady: true -> enters standby without stopping the track.
+        var live1 = false
+        try await capture.startCapture(onLive: { live1 = true }, onLevel: { _ in }, onError: { _ in })
+        #expect(await waitUntil(timeout: .seconds(4)) { live1 })
+        try? await Task.sleep(for: .milliseconds(250))
+        let result1 = try #require(await capture.stopCapture(keepMicReady: true))
+        defer { try? FileManager.default.removeItem(at: result1.wavURL) }
+        #expect(capture.isMicInStandby == true)
+        #expect(capture.isBusy == false)
+        #expect((try await webView.evaluateJavaScript("window.__gumCalls") as? Int) == 1)
+        #expect((try await webView.evaluateJavaScript("window.__trackStopCalls") as? Int) == 0)
+
+        // 2. Second capture reuses the standby MediaStream -> getUserMedia is NOT called again.
+        var live2 = false
+        try await capture.startCapture(onLive: { live2 = true }, onLevel: { _ in }, onError: { _ in })
+        #expect(await waitUntil(timeout: .seconds(4)) { live2 })
+        try? await Task.sleep(for: .milliseconds(250))
+        let result2 = try #require(await capture.stopCapture(keepMicReady: true))
+        defer { try? FileManager.default.removeItem(at: result2.wavURL) }
+        let metrics2 = try #require(result2.startupMetrics)
+        #expect(metrics2.reusedMicStream == true)
+        #expect(metrics2.getUserMediaMs == 0)
+        #expect(metrics2.reusedAudioContext == true)
+        #expect((try await webView.evaluateJavaScript("window.__gumCalls") as? Int) == 1)
+        #expect((try await webView.evaluateJavaScript("window.__trackStopCalls") as? Int) == 0)
+        #expect((try AudioWAVWriter.analyzeEnergy(at: result2.wavURL)).hasAudibleAudio == true)
+        #expect(capture.isMicInStandby == true)
+
+        // 3. Explicit releaseStandbyMic stops the track immediately and next capture acquires fresh stream.
+        capture.releaseStandbyMic()
+        #expect(capture.isMicInStandby == false)
+        var stopCountAfterRelease = 0
+        let releaseDeadline = ContinuousClock.now + .seconds(3)
+        while ContinuousClock.now < releaseDeadline {
+            if let count = try? await webView.evaluateJavaScript("window.__trackStopCalls") as? Int, count == 1 {
+                stopCountAfterRelease = count
+                break
+            }
+            try? await Task.sleep(for: .milliseconds(25))
+        }
+        #expect(stopCountAfterRelease == 1)
+
+        var live3 = false
+        try await capture.startCapture(onLive: { live3 = true }, onLevel: { _ in }, onError: { _ in })
+        #expect(await waitUntil(timeout: .seconds(4)) { live3 })
+        try? await Task.sleep(for: .milliseconds(250))
+        let result3 = try #require(await capture.stopCapture(keepMicReady: true))
+        defer { try? FileManager.default.removeItem(at: result3.wavURL) }
+        #expect(result3.startupMetrics?.reusedMicStream == false)
+        #expect((try await webView.evaluateJavaScript("window.__gumCalls") as? Int) == 2)
+        #expect(capture.isMicInStandby == true)
+
+        // 4. External track end during standby fires onStandbyEnded and next capture recovers cleanly.
+        var standbyEndedCalled = false
+        capture.onStandbyEnded = { standbyEndedCalled = true }
+        _ = try await webView.evaluateJavaScript("if (window.__lastTrack && window.__lastTrack.onended) { window.__lastTrack.onended(); } true;")
+        #expect(await waitUntil(timeout: .seconds(3)) { standbyEndedCalled && !capture.isMicInStandby })
+
+        // 5. Resetting audio context while in standby (e.g. keyboard disappear) stops the standby track too.
+        var live4 = false
+        try await capture.startCapture(onLive: { live4 = true }, onLevel: { _ in }, onError: { _ in })
+        #expect(await waitUntil(timeout: .seconds(4)) { live4 })
+        try? await Task.sleep(for: .milliseconds(250))
+        let result4 = try #require(await capture.stopCapture(keepMicReady: true))
+        defer { try? FileManager.default.removeItem(at: result4.wavURL) }
+        #expect(capture.isMicInStandby == true)
+        let stopCountBeforeReset = (try await webView.evaluateJavaScript("window.__trackStopCalls") as? Int) ?? 0
+        capture.resetAudioContextIfIdle()
+        #expect(capture.isMicInStandby == false)
+        try? await Task.sleep(for: .milliseconds(100))
+        let stopCountAfterReset = (try await webView.evaluateJavaScript("window.__trackStopCalls") as? Int) ?? 0
+        #expect(stopCountAfterReset == stopCountBeforeReset + 1)
     }
 }

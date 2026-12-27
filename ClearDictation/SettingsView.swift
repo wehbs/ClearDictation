@@ -308,6 +308,28 @@ struct SettingsPage: View {
                 PlainDivider()
 
                 settingsToggle("Haptics", isOn: $viewModel.config.hapticsEnabled)
+
+                PlainDivider()
+
+                adaptivePickerRow(title: "Keep Mic Ready") {
+                    Menu {
+                        ForEach(KeepMicReadyDuration.allCases) { duration in
+                            Toggle(isOn: Binding(
+                                get: { viewModel.config.keepMicReady == duration },
+                                set: { _ in viewModel.config.keepMicReady = duration }
+                            )) {
+                                Text(duration.displayName)
+                            }
+                        }
+                    } label: {
+                        menuPickerLabel(viewModel.config.keepMicReady.displayName)
+                    }
+                    .accessibilityLabel("Keep Mic Ready")
+                    .accessibilityValue(viewModel.config.keepMicReady.displayName)
+                }
+            }
+            if viewModel.config.keepMicReady.isEnabled {
+                PlainSectionFooter(text: "Keeps the mic warm after dictating while the keyboard stays open. Closes immediately when you hide the keyboard.")
             }
 
             PlainCard {

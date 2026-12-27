@@ -9,6 +9,8 @@ import WebKit
 @MainActor
 protocol KeyboardAudioCapturing: AnyObject {
     var isBusy: Bool { get }
+    var isMicInStandby: Bool { get }
+    var onStandbyEnded: (@MainActor () -> Void)? { get set }
     func attach(to view: UIView)
     func prewarmIfPermitted(hasFullAccess: Bool, onReady: (@MainActor () -> Void)?)
     func startCapture(
@@ -18,7 +20,9 @@ protocol KeyboardAudioCapturing: AnyObject {
         onPCMChunk: (@MainActor (Data, Double) -> Void)?
     ) async throws
     func stopCapture() async -> KeyboardWebCapture.CaptureResult?
+    func stopCapture(keepMicReady: Bool) async -> KeyboardWebCapture.CaptureResult?
     func cancelCapture()
+    func releaseStandbyMic()
     func resetAudioContextIfIdle()
     func resetAudioContextIfIdle(ifAttachedTo view: UIView?)
     func detach(from view: UIView?)
@@ -26,6 +30,15 @@ protocol KeyboardAudioCapturing: AnyObject {
 }
 
 extension KeyboardAudioCapturing {
+    var isMicInStandby: Bool { false }
+    var onStandbyEnded: (@MainActor () -> Void)? {
+        get { nil }
+        set {}
+    }
+    func stopCapture(keepMicReady: Bool) async -> KeyboardWebCapture.CaptureResult? {
+        await stopCapture()
+    }
+    func releaseStandbyMic() {}
     func resetAudioContextIfIdle() {}
     func resetAudioContextIfIdle(ifAttachedTo view: UIView?) {
         resetAudioContextIfIdle()
@@ -143,6 +156,9 @@ final class KeyboardWebCapture: NSObject, KeyboardAudioCapturing {
     private var onPrewarmReady: (@MainActor () -> Void)?
 
     private var isCapturing = false
+    private(set) var isMicInStandby = false
+    private var suppressStandbyForCurrentStop = false
+    var onStandbyEnded: (@MainActor () -> Void)?
     private var didNotifyLive = false
     private var maxObservedPeak: Float = 0
     private var consecutiveZeroAudioCaptures = 0
@@ -153,6 +169,7 @@ final class KeyboardWebCapture: NSObject, KeyboardAudioCapturing {
     private var captureGetUserMediaMs: Int?
     private var captureAudioGraphMs: Int?
     private var captureReusedAudioContext: Bool = false
+    private var captureReusedMicStream: Bool = false
     private var captureStartupMetrics: CaptureStartupMetrics?
     private var pendingWavURL: URL?
     private var wavWriter: AudioWAVWriter?
@@ -182,9 +199,16 @@ final class KeyboardWebCapture: NSObject, KeyboardAudioCapturing {
 
     /// Attaches the invisible `2x2 px` `WKWebView` to the keyboard's root view.
     func attach(to view: UIView) {
+        let isSwitchingHost = hostView != nil && hostView !== view
         hostView = view
+        if isSwitchingHost && isMicInStandby {
+            releaseStandbyMic()
+        }
         guard let existing = webView else { return }
         if existing.superview !== view {
+            if isMicInStandby {
+                releaseStandbyMic()
+            }
             existing.removeFromSuperview()
             installWebView(existing, in: view)
         }
@@ -271,6 +295,7 @@ final class KeyboardWebCapture: NSObject, KeyboardAudioCapturing {
         captureGetUserMediaMs = nil
         captureAudioGraphMs = nil
         captureReusedAudioContext = false
+        captureReusedMicStream = false
         captureStartupMetrics = nil
         onLiveCallback = onLive
         onLevelCallback = onLevel
@@ -307,14 +332,24 @@ final class KeyboardWebCapture: NSObject, KeyboardAudioCapturing {
 
     /// Flushes remaining audio inside JS, stops the microphone track, and finalizes the `.wav` file.
     func stopCapture() async -> CaptureResult? {
+        await stopCapture(keepMicReady: false)
+    }
+
+    /// Flushes remaining audio inside JS and finalizes the `.wav` file. When `keepMicReady` is
+    /// `true`, keeps the underlying `MediaStream` and `AudioContext` in a zero-processing standby
+    /// state so the next dictation starts without re-running `getUserMedia`.
+    func stopCapture(keepMicReady: Bool) async -> CaptureResult? {
         guard isCapturing || wavWriter != nil else { return nil }
         let generation = captureGeneration
         isCapturing = false
+        isMicInStandby = false
+        suppressStandbyForCurrentStop = !keepMicReady
 
         // Fail any still-pending start handshake cleanly.
         finishStart(with: .failure(CaptureError.cancelled))
 
         if let webView, isPageLoaded {
+            let keepFlag = keepMicReady ? "true" : "false"
             await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
                 stopContinuation = continuation
 
@@ -325,13 +360,18 @@ final class KeyboardWebCapture: NSObject, KeyboardAudioCapturing {
                           !Task.isCancelled,
                           self.captureGeneration == generation,
                           self.stopContinuation != nil else { return }
+                    self.suppressStandbyForCurrentStop = true
+                    self.isMicInStandby = false
+                    self.forceStopInJS(generation: generation)
                     self.finishStop()
                 }
 
-                webView.evaluateJavaScript("void window.clearDictationStop(false, \(generation)); true;") { [weak self] _, error in
+                webView.evaluateJavaScript("void window.clearDictationStop(false, \(generation), \(keepFlag)); true;") { [weak self] _, error in
                     if error != nil {
                         Task { @MainActor [weak self] in
                             guard let self, self.captureGeneration == generation else { return }
+                            self.suppressStandbyForCurrentStop = true
+                            self.isMicInStandby = false
                             self.finishStop()
                         }
                     }
@@ -348,7 +388,13 @@ final class KeyboardWebCapture: NSObject, KeyboardAudioCapturing {
         let pendingURL = pendingWavURL
         let observedPeak = maxObservedPeak
         let startupMetrics = captureStartupMetrics
+        let shouldSuppressStandby = suppressStandbyForCurrentStop
+        suppressStandbyForCurrentStop = false
         clearSessionReferences()
+
+        if shouldSuppressStandby && isMicInStandby {
+            releaseStandbyMic()
+        }
 
         if let writer {
             // Offload WAV header flush off @MainActor so keyboard UI stays responsive.
@@ -361,6 +407,9 @@ final class KeyboardWebCapture: NSObject, KeyboardAudioCapturing {
                 if observedPeak > 0 {
                     consecutiveZeroAudioCaptures = 0
                 } else {
+                    if isMicInStandby {
+                        releaseStandbyMic()
+                    }
                     consecutiveZeroAudioCaptures += 1
                     Self.logger.error(
                         "stopCapture observed all-zero digital silence gen=\(generation, privacy: .public) frames=\(stats.frames, privacy: .public) consecutive=\(self.consecutiveZeroAudioCaptures, privacy: .public)"
@@ -383,6 +432,9 @@ final class KeyboardWebCapture: NSObject, KeyboardAudioCapturing {
                 startupMetrics: startupMetrics
             )
         } else {
+            if isMicInStandby {
+                releaseStandbyMic()
+            }
             if let pendingURL {
                 try? FileManager.default.removeItem(at: pendingURL)
             }
@@ -390,10 +442,32 @@ final class KeyboardWebCapture: NSObject, KeyboardAudioCapturing {
         }
     }
 
+    private func forceStopInJS(generation: UInt64) {
+        guard let webView, isPageLoaded else { return }
+        webView.evaluateJavaScript("void window.clearDictationStop(true, \(generation), false); true;", completionHandler: nil)
+    }
+
+    /// Releases a warm standby microphone stream without touching an active capture.
+    /// If called while a stop drain is still in flight, suppresses standby as soon as the drain finishes.
+    func releaseStandbyMic() {
+        let wasStandby = isMicInStandby
+        isMicInStandby = false
+        if stopContinuation != nil {
+            suppressStandbyForCurrentStop = true
+            return
+        }
+        guard !isBusy, let webView, isPageLoaded else { return }
+        if wasStandby {
+            Self.logger.notice("releaseStandbyMic")
+        }
+        webView.evaluateJavaScript("void window.clearDictationReleaseStandby(); true;", completionHandler: nil)
+    }
+
     /// Closes any suspended JS `AudioContext` while idle (e.g. on keyboard dismissal or after a
     /// zero-audio capture) while keeping the `WKWebView` loaded so the next dictation starts fresh
     /// without reusing a stale post-background CoreAudio graph.
     func resetAudioContextIfIdle() {
+        isMicInStandby = false
         guard !isBusy, let webView, isPageLoaded else { return }
         webView.evaluateJavaScript("void window.clearDictationResetAudioContext(); true;", completionHandler: nil)
     }
@@ -414,6 +488,8 @@ final class KeyboardWebCapture: NSObject, KeyboardAudioCapturing {
         }
         if isBusy {
             cancelCapture()
+        } else if isMicInStandby {
+            releaseStandbyMic()
         }
         if let webView, view == nil || webView.superview === view {
             webView.removeFromSuperview()
@@ -439,6 +515,7 @@ final class KeyboardWebCapture: NSObject, KeyboardAudioCapturing {
         Self.logger.notice("cancelCapture gen=\(self.captureGeneration, privacy: .public) capturing=\(self.isCapturing, privacy: .public) hasStart=\(self.startContinuation != nil, privacy: .public)")
         captureGeneration &+= 1
         isCapturing = false
+        isMicInStandby = false
         didNotifyLive = false
         startTimeoutTask?.cancel()
         startTimeoutTask = nil
@@ -489,6 +566,7 @@ final class KeyboardWebCapture: NSObject, KeyboardAudioCapturing {
         webView = nil
         isPageLoaded = false
         isLoadingPage = false
+        isMicInStandby = false
         consecutiveZeroAudioCaptures = 0
     }
 
@@ -653,6 +731,7 @@ final class KeyboardWebCapture: NSObject, KeyboardAudioCapturing {
         captureGetUserMediaMs = nil
         captureAudioGraphMs = nil
         captureReusedAudioContext = false
+        captureReusedMicStream = false
         captureStartupMetrics = nil
         wavWriter = nil
         pendingWavURL = nil
@@ -686,11 +765,12 @@ final class KeyboardWebCapture: NSObject, KeyboardAudioCapturing {
                 firstAudioMs: firstAudioMs,
                 reusedWebView: captureReusedWebView,
                 reusedAudioContext: captureReusedAudioContext,
+                reusedMicStream: captureReusedMicStream,
                 watchdogRecovered: watchdogRecovered
             )
             captureStartupMetrics = metrics
             Self.logger.notice(
-                "captureLive gen=\(self.captureGeneration, privacy: .public) totalMs=\(metrics.totalMs, privacy: .public) pageWaitMs=\(metrics.pageWaitMs, privacy: .public) gumMs=\(metrics.getUserMediaMs ?? -1, privacy: .public) graphMs=\(metrics.audioGraphMs ?? -1, privacy: .public) firstAudioMs=\(metrics.firstAudioMs ?? -1, privacy: .public) reusedWebView=\(metrics.reusedWebView, privacy: .public) reusedCtx=\(metrics.reusedAudioContext, privacy: .public) recovered=\(metrics.watchdogRecovered, privacy: .public)"
+                "captureLive gen=\(self.captureGeneration, privacy: .public) totalMs=\(metrics.totalMs, privacy: .public) pageWaitMs=\(metrics.pageWaitMs, privacy: .public) gumMs=\(metrics.getUserMediaMs ?? -1, privacy: .public) graphMs=\(metrics.audioGraphMs ?? -1, privacy: .public) firstAudioMs=\(metrics.firstAudioMs ?? -1, privacy: .public) reusedWebView=\(metrics.reusedWebView, privacy: .public) reusedCtx=\(metrics.reusedAudioContext, privacy: .public) reusedMic=\(metrics.reusedMicStream, privacy: .public) recovered=\(metrics.watchdogRecovered, privacy: .public)"
             )
         }
         onLiveCallback?()
@@ -704,6 +784,15 @@ extension KeyboardWebCapture: WKScriptMessageHandler {
         guard message.name == Self.messageHandlerName,
               let payload = message.body as? [String: Any],
               let type = payload["type"] as? String else {
+            return
+        }
+
+        if type == "standbyEnded" {
+            Self.logger.notice("didReceive standbyEnded")
+            if !isCapturing {
+                isMicInStandby = false
+                onStandbyEnded?()
+            }
             return
         }
 
@@ -729,9 +818,11 @@ extension KeyboardWebCapture: WKScriptMessageHandler {
             }
             let rawRate = (payload["rate"] as? Double) ?? Double(payload["rate"] as? Int ?? 16000)
             let sampleRate = (rawRate.isFinite && rawRate > 0) ? rawRate : 16000
+            isMicInStandby = false
             captureGetUserMediaMs = (payload["gumMs"] as? NSNumber)?.intValue
             captureAudioGraphMs = (payload["audioGraphMs"] as? NSNumber)?.intValue
             captureReusedAudioContext = (payload["reusedAudioContext"] as? Bool) ?? false
+            captureReusedMicStream = (payload["reusedMicStream"] as? Bool) ?? false
             do {
                 wavWriter = try AudioWAVWriter(url: url, sampleRate: sampleRate)
                 let generation = captureGeneration
@@ -818,11 +909,23 @@ extension KeyboardWebCapture: WKScriptMessageHandler {
             if clampedPeak > maxObservedPeak {
                 maxObservedPeak = clampedPeak
             }
-            guard isCapturing else { return }
+            // Both processors flush digital-zero pre-roll through the normal PCM path.
+            // Keep those frames in the WAV, but start the meter at the first real peak.
+            guard isCapturing, maxObservedPeak > 0 else { return }
             onLevelCallback?(clampedPeak)
 
         case "stopped":
-            finishStop()
+            let micHot = (payload["micHot"] as? Bool) ?? false
+            if stopContinuation != nil {
+                isMicInStandby = micHot
+                finishStop()
+            } else if micHot {
+                // Late acknowledgement after stop already timed out: never leave an untimed mic open.
+                isMicInStandby = false
+                if !isCapturing, let webView, isPageLoaded {
+                    webView.evaluateJavaScript("void window.clearDictationReleaseStandby(); true;", completionHandler: nil)
+                }
+            }
 
         case "error":
             let messageText = (payload["message"] as? String) ?? "Microphone capture error."
@@ -896,8 +999,10 @@ extension KeyboardWebCapture: WKNavigationDelegate {
     }
 
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        let wasStandby = isMicInStandby
         isPageLoaded = false
         isLoadingPage = false
+        isMicInStandby = false
         completePrewarmReady()
         failPageReadyWaiters(with: CaptureError.webContentTerminated)
 
@@ -913,6 +1018,8 @@ extension KeyboardWebCapture: WKNavigationDelegate {
                 Task.detached(priority: .utility) { writer.discard() }
             }
             callback?(CaptureError.webContentTerminated.localizedDescription)
+        } else if wasStandby {
+            onStandbyEnded?()
         }
 
         finishStop()
@@ -1442,16 +1549,28 @@ private extension KeyboardWebCapture {
         return Boolean(track && track.enabled !== false && !track.muted && track.readyState === 'live');
       }
 
+      window.clearDictationReleaseStandby = function () {
+        if (capturePhase !== 'standby') {
+          return false;
+        }
+        const sid = ++activeSessionId;
+        capturePhase = 'idle';
+        disconnectAndStopTracks();
+        suspendAudioContextAsync(sid);
+        return true;
+      };
+
       window.clearDictationResetAudioContext = function () {
         if (capturePhase === 'draining') {
           pendingIdleReset = true;
           return false;
         }
-        if (capturePhase !== 'idle') {
+        if (capturePhase !== 'idle' && capturePhase !== 'standby') {
           return false;
         }
         pendingIdleReset = false;
         activeSessionId += 1;
+        capturePhase = 'idle';
         disconnectAndStopTracks();
         discardAudioContext(audioCtx);
         return true;
@@ -1460,33 +1579,66 @@ private extension KeyboardWebCapture {
       async function startCaptureAsync(options) {
         const sessionId = ++activeSessionId;
         const generation = Number(options && options.generation) || 0;
+        const wasStandby = (capturePhase === 'standby');
         activeGeneration = generation;
         capturePhase = 'starting';
         pendingIdleReset = false;
-        // Synchronously detach any prior nodes/tracks, discard any stalled AudioContext init from a
-        // superseded session, then let any in-flight suspend() settle before getUserMedia activates audio.
-        disconnectAndStopTracks();
+
+        let reusedStandbyStream = null;
+        if (wasStandby && mediaStream) {
+          const existingTrack = mediaStream.getAudioTracks()[0];
+          if (trackCanFlow(existingTrack)) {
+            reusedStandbyStream = mediaStream;
+          }
+        }
+
+        if (reusedStandbyStream) {
+          // Keep the warm standby microphone stream alive; only detach any lingering graph nodes.
+          disconnectAudioNodes();
+        } else {
+          // Synchronously detach any prior nodes/tracks, discard any stalled AudioContext init from a
+          // superseded session, then let any in-flight suspend() settle before getUserMedia activates audio.
+          disconnectAndStopTracks();
+        }
         if (audioCtxInitPromise) {
           discardAudioContext(audioCtx);
         }
         await settleOrResetPendingSuspend(sessionId);
 
-        if (sessionId !== activeSessionId) return;
+        if (sessionId !== activeSessionId) {
+          if (reusedStandbyStream && mediaStream === reusedStandbyStream) {
+            cleanupStaleStream(reusedStandbyStream);
+          }
+          return;
+        }
 
-        let acquiredStream = null;
+        let acquiredStream = reusedStandbyStream;
 
         try {
           if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
             throw new Error('Microphone capture is unavailable in this keyboard.');
           }
 
-          // Obtain microphone stream FIRST so iOS activates the recording audio session before
-          // creating/resuming AudioContext (prevents WebKit from parking AudioContext in 'suspended').
-          const tGumStart = (typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now();
-          const stream = await acquireMicStream();
-          const tGumEnd = (typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now();
-          const gumMs = Math.max(0, Math.round(tGumEnd - tGumStart));
-          acquiredStream = stream;
+          let stream = null;
+          let gumMs = 0;
+          let reusedMicStream = false;
+          let tGumEnd = (typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now();
+          if (reusedStandbyStream && trackCanFlow(reusedStandbyStream.getAudioTracks()[0])) {
+            stream = reusedStandbyStream;
+            reusedMicStream = true;
+          } else {
+            if (reusedStandbyStream) {
+              cleanupStaleStream(reusedStandbyStream);
+              acquiredStream = null;
+            }
+            // Obtain microphone stream FIRST so iOS activates the recording audio session before
+            // creating/resuming AudioContext (prevents WebKit from parking AudioContext in 'suspended').
+            const tGumStart = (typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now();
+            stream = await acquireMicStream();
+            tGumEnd = (typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now();
+            gumMs = Math.max(0, Math.round(tGumEnd - tGumStart));
+            acquiredStream = stream;
+          }
 
           if (sessionId !== activeSessionId) {
             cleanupStaleStream(acquiredStream);
@@ -1990,7 +2142,8 @@ private extension KeyboardWebCapture {
             rate: outputRate,
             gumMs,
             audioGraphMs,
-            reusedAudioContext
+            reusedAudioContext,
+            reusedMicStream
           }, generation);
         } catch (err) {
           if (sessionId !== activeSessionId) {
@@ -2015,7 +2168,7 @@ private extension KeyboardWebCapture {
         return true;
       };
 
-      async function stopCaptureAsync(immediate, generation) {
+      async function stopCaptureAsync(immediate, generation, keepMicReady) {
         const effectiveGen = generation !== undefined ? generation : activeGeneration;
         const wasRecording = (capturePhase === 'recording');
         if (immediate || !wasRecording) {
@@ -2063,17 +2216,39 @@ private extension KeyboardWebCapture {
           }
         }
 
+        const isHidden = (typeof document !== 'undefined' && document.hidden);
         if (sessionId === activeSessionId) {
+          const liveTrack = mediaStream && mediaStream.getAudioTracks()[0];
+          const canEnterStandby = Boolean(keepMicReady) && wasRecording && !immediate && !pendingIdleReset && !isHidden && trackCanFlow(liveTrack);
+          if (canEnterStandby) {
+            // Disconnect all audio processor nodes so zero audio is read or buffered while idle,
+            // while keeping mediaStream and AudioContext warm for near-instant back-to-back starts.
+            disconnectAudioNodes();
+            capturePhase = 'standby';
+            const standbyStream = mediaStream;
+            liveTrack.onmute = null;
+            liveTrack.onunmute = null;
+            liveTrack.onended = () => {
+              if (capturePhase === 'standby' && sessionId === activeSessionId && mediaStream === standbyStream) {
+                capturePhase = 'idle';
+                disconnectAndStopTracks();
+                suspendAudioContextAsync(sessionId);
+                post({ type: 'standbyEnded' }, 0);
+              }
+            };
+            post({ type: 'stopped', micHot: true }, effectiveGen);
+            return;
+          }
           // Synchronously disconnect audio nodes and release mic tracks before notifying Swift,
           // then suspend (or close if an idle reset was deferred) asynchronously so STT starts immediately.
           disconnectAndStopTracks();
           capturePhase = 'idle';
         }
         if (!immediate) {
-          post({ type: 'stopped' }, effectiveGen);
+          post({ type: 'stopped', micHot: false }, effectiveGen);
         }
         if (sessionId === activeSessionId) {
-          if (pendingIdleReset || (immediate && audioCtxInitPromise) || (typeof document !== 'undefined' && document.hidden)) {
+          if (pendingIdleReset || (immediate && audioCtxInitPromise) || isHidden) {
             pendingIdleReset = false;
             discardAudioContext(audioCtx);
           } else {
@@ -2082,11 +2257,11 @@ private extension KeyboardWebCapture {
         }
       }
 
-      window.clearDictationStop = function (immediate, generation) {
+      window.clearDictationStop = function (immediate, generation, keepMicReady) {
         const effectiveGen = generation !== undefined ? generation : activeGeneration;
-        stopCaptureAsync(immediate, effectiveGen).catch(() => {
+        stopCaptureAsync(immediate, effectiveGen, keepMicReady).catch(() => {
           if (!immediate) {
-            post({ type: 'stopped' }, effectiveGen);
+            post({ type: 'stopped', micHot: false }, effectiveGen);
           }
         });
         return true;

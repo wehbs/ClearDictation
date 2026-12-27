@@ -301,6 +301,43 @@ public enum EffectiveCleanupState: Equatable, Sendable {
     }
 }
 
+/// How long the keyboard keeps the microphone stream hot after a dictation finishes while
+/// the keyboard remains visible on screen. Always releases immediately on keyboard dismiss.
+public enum KeepMicReadyDuration: String, Codable, CaseIterable, Sendable, Identifiable {
+    case off
+    case oneMinute
+    case twoMinutes
+    case fiveMinutes
+    case whileOpen
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .off: "Off"
+        case .oneMinute: "1 Minute"
+        case .twoMinutes: "2 Minutes"
+        case .fiveMinutes: "5 Minutes"
+        case .whileOpen: "While Open"
+        }
+    }
+
+    public var isEnabled: Bool {
+        self != .off
+    }
+
+    /// Idle timeout in seconds after a dictation finishes before cooling down the mic,
+    /// or `nil` when disabled (`.off`) or untimed until keyboard dismiss (`.whileOpen`).
+    public var idleTimeoutSeconds: TimeInterval? {
+        switch self {
+        case .off, .whileOpen: nil
+        case .oneMinute: 60
+        case .twoMinutes: 120
+        case .fiveMinutes: 300
+        }
+    }
+}
+
 public struct DictationConfig: Codable, Equatable, Sendable {
     public var transcriptionEngine: TranscriptionEngine
     public var provider: CleanupProvider {
@@ -339,6 +376,7 @@ public struct DictationConfig: Codable, Equatable, Sendable {
     public var hapticsEnabled: Bool
     public var saveHistory: Bool
     public var autoStartOnOpen: Bool
+    public var keepMicReady: KeepMicReadyDuration
     public var fallbackToAppleOnDeviceCleanup: Bool
 
     public init(
@@ -358,6 +396,7 @@ public struct DictationConfig: Codable, Equatable, Sendable {
         hapticsEnabled: Bool = true,
         saveHistory: Bool = true,
         autoStartOnOpen: Bool = false,
+        keepMicReady: KeepMicReadyDuration = .off,
         fallbackToAppleOnDeviceCleanup: Bool = false
     ) {
         self.transcriptionEngine = transcriptionEngine
@@ -383,6 +422,7 @@ public struct DictationConfig: Codable, Equatable, Sendable {
         self.hapticsEnabled = hapticsEnabled
         self.saveHistory = saveHistory
         self.autoStartOnOpen = autoStartOnOpen
+        self.keepMicReady = keepMicReady
         self.fallbackToAppleOnDeviceCleanup = fallbackToAppleOnDeviceCleanup
     }
 
@@ -565,6 +605,7 @@ public struct DictationConfig: Codable, Equatable, Sendable {
         self.hapticsEnabled = (try? container.decodeIfPresent(Bool.self, forKey: .hapticsEnabled)) ?? defaults.hapticsEnabled
         self.saveHistory = (try? container.decodeIfPresent(Bool.self, forKey: .saveHistory)) ?? defaults.saveHistory
         self.autoStartOnOpen = (try? container.decodeIfPresent(Bool.self, forKey: .autoStartOnOpen)) ?? defaults.autoStartOnOpen
+        self.keepMicReady = (try? container.decodeIfPresent(KeepMicReadyDuration.self, forKey: .keepMicReady)) ?? defaults.keepMicReady
         self.fallbackToAppleOnDeviceCleanup = (try? container.decodeIfPresent(Bool.self, forKey: .fallbackToAppleOnDeviceCleanup)) ?? defaults.fallbackToAppleOnDeviceCleanup
     }
 
@@ -662,6 +703,7 @@ public struct CaptureStartupMetrics: Codable, Equatable, Sendable {
     public let firstAudioMs: Int?
     public let reusedWebView: Bool
     public let reusedAudioContext: Bool
+    public let reusedMicStream: Bool
     public let watchdogRecovered: Bool
 
     public init(
@@ -672,6 +714,7 @@ public struct CaptureStartupMetrics: Codable, Equatable, Sendable {
         firstAudioMs: Int? = nil,
         reusedWebView: Bool = false,
         reusedAudioContext: Bool = false,
+        reusedMicStream: Bool = false,
         watchdogRecovered: Bool = false
     ) {
         self.totalMs = max(0, totalMs)
@@ -681,7 +724,21 @@ public struct CaptureStartupMetrics: Codable, Equatable, Sendable {
         self.firstAudioMs = firstAudioMs.map { max(0, $0) }
         self.reusedWebView = reusedWebView
         self.reusedAudioContext = reusedAudioContext
+        self.reusedMicStream = reusedMicStream
         self.watchdogRecovered = watchdogRecovered
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.totalMs = max(0, (try? container.decode(Int.self, forKey: .totalMs)) ?? 0)
+        self.pageWaitMs = max(0, (try? container.decodeIfPresent(Int.self, forKey: .pageWaitMs)) ?? 0)
+        self.getUserMediaMs = (try? container.decodeIfPresent(Int.self, forKey: .getUserMediaMs)).map { max(0, $0) }
+        self.audioGraphMs = (try? container.decodeIfPresent(Int.self, forKey: .audioGraphMs)).map { max(0, $0) }
+        self.firstAudioMs = (try? container.decodeIfPresent(Int.self, forKey: .firstAudioMs)).map { max(0, $0) }
+        self.reusedWebView = (try? container.decodeIfPresent(Bool.self, forKey: .reusedWebView)) ?? false
+        self.reusedAudioContext = (try? container.decodeIfPresent(Bool.self, forKey: .reusedAudioContext)) ?? false
+        self.reusedMicStream = (try? container.decodeIfPresent(Bool.self, forKey: .reusedMicStream)) ?? false
+        self.watchdogRecovered = (try? container.decodeIfPresent(Bool.self, forKey: .watchdogRecovered)) ?? false
     }
 }
 

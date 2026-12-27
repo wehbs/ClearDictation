@@ -161,7 +161,13 @@ final class KeyboardViewModel {
     private static let emptyWaveform = [Float](repeating: 0, count: 24)
     private static let staleTempAudioAge: TimeInterval = 300
 
-    private(set) var state: DictationState = .idle
+    private(set) var state: DictationState = .idle {
+        didSet {
+            if oldValue.isConnecting && !state.isConnecting {
+                cancelWarmStartGrace()
+            }
+        }
+    }
     private(set) var config: DictationConfig
     private(set) var hasFullAccess: Bool = false
     private(set) var heldDictation: HeldDictation?
@@ -171,6 +177,11 @@ final class KeyboardViewModel {
     private(set) var isPadIdiom: Bool = UIDevice.current.userInterfaceIdiom == .pad
     private(set) var lastInsertedText: String?
     private(set) var isTrackpadActive: Bool = false
+    private(set) var isMicReadyHot: Bool = false
+    // The task's lifetime controls presentation only. Capture stays connecting until onLive.
+    private var warmStartGraceTask: Task<Void, Never>?
+    var isInWarmStartGrace: Bool { warmStartGraceTask != nil }
+    var showsListeningWaveform: Bool { state.isRecording || isInWarmStartGrace }
     private(set) var recentAudioLevels = emptyWaveform
     private(set) var canRetryLastCapture: Bool = false
     private(set) var hasStreamedPartialText: Bool = false
@@ -422,11 +433,12 @@ final class KeyboardViewModel {
         setCleanupEnabled(!config.isCleanupEnabled)
     }
 
-    private func providerReady(_ provider: CleanupProvider) -> Bool {
+    private func providerReady(_ provider: CleanupProvider, localCleanupInstalled: Bool? = nil) -> Bool {
         let message: String
         if !hardwareProfile.isCleanupProviderSupported(provider) {
             message = "Choose a cloud cleanup provider in Clear Dictation Settings"
-        } else if provider == .localCleanup && config.needsLocalCleanupModel && shouldCheckLocalCleanupModelInstalled && !localCleanupModelInstalledChecker() {
+        } else if provider == .localCleanup && config.needsLocalCleanupModel && shouldCheckLocalCleanupModelInstalled
+                    && !(localCleanupInstalled ?? localCleanupModelInstalledChecker()) {
             message = "Download Clear Cleanup in Clear Dictation"
         } else if provider == .chatGPT, openAICleaner == nil, let issue = ChatGPTSessionStore.shared.status.issue {
             message = issue.message
@@ -613,7 +625,6 @@ final class KeyboardViewModel {
     private let openAIKeyChecker: @Sendable () -> Bool
     private let shouldCheckOpenAIKey: Bool
     private let cohereModelInstalledChecker: @Sendable () -> Bool
-    private let usesDefaultCohereInstalledChecker: Bool
     private let shouldCheckLocalSpeechModelInstalled: Bool
     private let localCleanupModelInstalledChecker: @Sendable () -> Bool
     private let shouldCheckLocalCleanupModelInstalled: Bool
@@ -631,13 +642,13 @@ final class KeyboardViewModel {
     @ObservationIgnored private var handleInputModeListHandler: ((UIView, UIEvent) -> Void)?
     @ObservationIgnored private var openURLHandler: ((URL) -> Void)?
     @ObservationIgnored private weak var attachedHostView: UIView?
-    @ObservationIgnored private var cachedCohereInstalled: Bool?
 
     @ObservationIgnored private var isKeyboardVisible = false
     @ObservationIgnored private var hasAutoStartedThisAppearance = false
     @ObservationIgnored private var didSweepOrphanedAudio = false
     @ObservationIgnored private var sessionID: UInt64 = 0
     @ObservationIgnored private var isStartingCapture = false
+    @ObservationIgnored private var startedFromStandby = false
     @ObservationIgnored private var pendingReleaseWhileStarting = false
     @ObservationIgnored private var activeRecordingStartedAt: Date?
     @ObservationIgnored private var retryableWavURL: URL?
@@ -912,9 +923,12 @@ final class KeyboardViewModel {
     @ObservationIgnored private var speechLoadObserverID: UUID?
     @ObservationIgnored private var localCleanupWarmupObserverID: UUID?
     @ObservationIgnored private var warmupSequenceObserverID: UUID?
+    @ObservationIgnored private var micStandbyTimerTask: Task<Void, Never>?
+    @ObservationIgnored private let micStandbyTimeoutProvider: @Sendable (KeepMicReadyDuration) -> Duration?
     @ObservationIgnored private let retryableAudioTTL: Duration
     @ObservationIgnored private let idleWarmupHintDelay: Duration
 
+    private let impactHandler: (@MainActor (UIImpactFeedbackGenerator.FeedbackStyle) -> Void)?
     @ObservationIgnored private var impactGenerators: [UIImpactFeedbackGenerator.FeedbackStyle: UIImpactFeedbackGenerator] = [:]
     @ObservationIgnored private lazy var selectionGenerator = UISelectionFeedbackGenerator()
     @ObservationIgnored private var lastTrackpadSelectionHapticAt: ContinuousClock.Instant?
@@ -947,15 +961,21 @@ final class KeyboardViewModel {
         autoStartDelay: Duration = .zero,
         retryableAudioTTL: Duration = .seconds(30),
         idleWarmupHintDelay: Duration = .milliseconds(3500),
+        micStandbyTimeoutProvider: (@Sendable (KeepMicReadyDuration) -> Duration?)? = nil,
+        impactHandler: (@MainActor (UIImpactFeedbackGenerator.FeedbackStyle) -> Void)? = nil,
         sharedCacheOwnership: SharedCacheOwnership? = nil
     ) {
         self.settingsStore = settingsStore
         self.hardwareProfile = hardwareProfile
         self.pipeline = pipeline
         self.webCapture = webCapture
+        self.impactHandler = impactHandler
         self.localTranscriber = localTranscriber
         self.retryableAudioTTL = retryableAudioTTL
         self.idleWarmupHintDelay = idleWarmupHintDelay
+        self.micStandbyTimeoutProvider = micStandbyTimeoutProvider ?? { duration in
+            duration.idleTimeoutSeconds.map { .seconds($0) }
+        }
         let usesDefaultSTT: Bool
         if let localTranscriberWithEngine {
             self.localTranscriberWithEngine = localTranscriberWithEngine
@@ -982,7 +1002,6 @@ final class KeyboardViewModel {
         self.openAIKeyChecker = openAIKeyChecker ?? { SharedKeychain.shared.hasOpenAIAPIKey() }
         self.shouldCheckOpenAIKey = openAIKeyChecker != nil || openAICleaner == nil
         self.cohereModelInstalledChecker = cohereModelInstalledChecker ?? { CohereNanoModelStore.installed() != nil }
-        self.usesDefaultCohereInstalledChecker = cohereModelInstalledChecker == nil
         self.shouldCheckLocalSpeechModelInstalled = cohereModelInstalledChecker != nil || self.usesDefaultLocalSTTRunner
         self.localCleanupModelInstalledChecker = localCleanupModelInstalledChecker ?? { LocalCleanupModelStore.isInstalled() }
         self.shouldCheckLocalCleanupModelInstalled = localCleanupModelInstalledChecker != nil
@@ -992,6 +1011,9 @@ final class KeyboardViewModel {
         self.autoStartDelay = autoStartDelay
         self.config = settingsStore.loadConfig()
         self.heldDictation = settingsStore.loadHeldDictation()
+        self.webCapture.onStandbyEnded = { [weak self] in
+            self?.handleStandbyMicEndedExternally()
+        }
         self.refreshReadinessCaches()
         if self.usesDefaultLocalSTTRunner {
             let sequenceCoordinator = KeyboardWarmupSequenceCoordinator.shared
@@ -1307,7 +1329,14 @@ final class KeyboardViewModel {
             self.needsInputModeSwitchKey = needsInputModeSwitchKey
         }
         refreshEnvironment()
-        refreshCohereInstalledCacheIfNeeded()
+        webCapture.onStandbyEnded = { [weak self] in
+            self?.handleStandbyMicEndedExternally()
+        }
+        // Release any standby mic left behind by a prior controller or when the setting is off.
+        if (!config.keepMicReady.isEnabled && (isMicReadyHot || webCapture.isMicInStandby))
+            || (webCapture.isMicInStandby && !isMicReadyHot) {
+            coolDownStandbyMic()
+        }
         syncRunnerWarmupStates()
         prepareDictationHaptics()
         webCapture.attach(to: hostView)
@@ -1344,7 +1373,14 @@ final class KeyboardViewModel {
             self.needsInputModeSwitchKey = needsInputModeSwitchKey
         }
         refreshEnvironment()
-        refreshCohereInstalledCacheIfNeeded()
+        webCapture.onStandbyEnded = { [weak self] in
+            self?.handleStandbyMicEndedExternally()
+        }
+        // Release any standby mic left behind by a prior controller or when the setting is off.
+        if (!config.keepMicReady.isEnabled && (isMicReadyHot || webCapture.isMicInStandby))
+            || (webCapture.isMicInStandby && !isMicReadyHot) {
+            coolDownStandbyMic()
+        }
         syncRunnerWarmupStates()
         prepareDictationHaptics()
         webCapture.attach(to: hostView)
@@ -1374,8 +1410,7 @@ final class KeyboardViewModel {
             return
         }
         let engine = config.transcriptionEngine
-        let shouldWarmLocalSTT = (usesDefaultLocalSTTRunner || localSTTWarmupHandler != nil)
-            && (engine != .cohereNano || !shouldCheckLocalSpeechModelInstalled || cohereModelInstalledChecker())
+        let shouldWarmLocalSTT = usesDefaultLocalSTTRunner || localSTTWarmupHandler != nil
 
         if localSTTWarmupHandler == nil,
            usesDefaultLocalSTTRunner,
@@ -1560,7 +1595,7 @@ final class KeyboardViewModel {
             switch self.state {
             case .idle, .inserted:
                 self.hasAutoStartedThisAppearance = true
-                guard self.ensureReadyForDictation() else { return }
+                guard self.ensureReadyForDictation(), self.config.autoStartOnOpen, self.heldDictation == nil else { return }
                 self.startRecording(locked: true)
             default:
                 break
@@ -1636,6 +1671,8 @@ final class KeyboardViewModel {
         if state.isActiveCapture {
             cancelActiveRecording()
         }
+        // Always release any warm standby mic immediately when the keyboard leaves the screen.
+        coolDownStandbyMic()
         // Close any suspended JS AudioContext while idle so app switches / screen locks never leave
         // a stale CoreAudio graph that feeds digital zeros on the next appearance.
         if !state.isActiveCapture && !webCapture.isBusy {
@@ -1668,6 +1705,7 @@ final class KeyboardViewModel {
         syncSharedWarmupInProgress()
         DictationPipeline.handleMemoryWarning()
         privateCloudCacheClearer()
+        coolDownStandbyMic()
         if !state.isActiveCapture && !webCapture.isBusy {
             webCapture.teardown()
         }
@@ -1676,6 +1714,8 @@ final class KeyboardViewModel {
     func teardown() {
         let wasVisible = isKeyboardVisible
         let wasBusy = state.isActiveCapture || state.isProcessing
+        sessionID &+= 1
+        cancelWarmStartGrace()
         isKeyboardVisible = false
         warmLocalCleanupDismissed.withLock { $0 = true }
         warmLocalCleanupPrewarmTask?.cancel()
@@ -1684,6 +1724,12 @@ final class KeyboardViewModel {
         endTrackpadCursorMode()
         autoStartTask?.cancel()
         autoStartTask = nil
+        micStandbyTimerTask?.cancel()
+        micStandbyTimerTask = nil
+        isMicReadyHot = false
+        if ownerToken == sharedCacheOwnership.activeOwnerToken {
+            webCapture.releaseStandbyMic()
+        }
         startTask?.cancel()
         startTask = nil
         activeStreamingSession?.rollback(on: nil)
@@ -1760,9 +1806,6 @@ final class KeyboardViewModel {
         }
         if shouldCheckLocalSpeechModelInstalled {
             let cohereInstalled = cohereModelInstalledChecker()
-            if usesDefaultCohereInstalledChecker {
-                cachedCohereInstalled = cohereInstalled
-            }
             if isCohereModelInstalled != cohereInstalled {
                 isCohereModelInstalled = cohereInstalled
             }
@@ -1818,7 +1861,6 @@ final class KeyboardViewModel {
         // Direct user interaction on the keyboard confirms it is visible even if a transient
         // resign-active notification (e.g. mic permission sheet) arrived without re-running viewWillAppear.
         isKeyboardVisible = true
-        refreshEnvironment()
         guard ensureReadyForDictation(), !isBlockingForModelWarmup else { return }
 
         switch state {
@@ -1829,8 +1871,8 @@ final class KeyboardViewModel {
         }
     }
 
-    func endHoldToTalk(isCancelled: Bool = false) {
-        let elapsed = activeRecordingStartedAt.map { Date().timeIntervalSince($0) } ?? 0
+    func endHoldToTalk(isCancelled: Bool = false, at releaseTime: Date = .now) {
+        let elapsed = activeRecordingStartedAt.map { releaseTime.timeIntervalSince($0) } ?? 0
 
         switch state {
         case .connecting(let locked):
@@ -1841,9 +1883,7 @@ final class KeyboardViewModel {
             }
             if elapsed < Self.quickTapLockThreshold {
                 // Quick tap seamlessly transitions into Hands-Free mode while mic warms up.
-                pendingReleaseWhileStarting = false
-                state = .connecting(locked: true)
-                triggerImpact(.medium)
+                lockHandsFree(.connecting(locked: true))
             } else {
                 // User held and released before hardware mic went live; cancel cleanly instead of sending silence.
                 cancelActiveRecording()
@@ -1861,9 +1901,7 @@ final class KeyboardViewModel {
             }
             if elapsed < Self.quickTapLockThreshold {
                 // Quick tap seamlessly transitions into Hands-Free recording instead of erroring.
-                pendingReleaseWhileStarting = false
-                state = .recording(startedAt: startedAt, locked: true)
-                triggerImpact(.medium)
+                lockHandsFree(.recording(startedAt: startedAt, locked: true))
                 return
             }
 
@@ -1877,6 +1915,12 @@ final class KeyboardViewModel {
         default:
             break
         }
+    }
+
+    private func lockHandsFree(_ lockedState: DictationState) {
+        pendingReleaseWhileStarting = false
+        state = lockedState
+        if !startedFromStandby { triggerImpact(.medium) }
     }
 
     /// Explicitly stops an active recording (whether locked or unlocked) and starts transcription.
@@ -1906,9 +1950,7 @@ final class KeyboardViewModel {
                 cancelActiveRecording()
                 triggerImpact(.light)
             } else {
-                pendingReleaseWhileStarting = false
-                state = .connecting(locked: true)
-                triggerImpact(.medium)
+                lockHandsFree(.connecting(locked: true))
             }
 
         case .recording(let startedAt, let locked):
@@ -1919,13 +1961,10 @@ final class KeyboardViewModel {
                     stopAndTranscribe()
                 }
             } else {
-                pendingReleaseWhileStarting = false
-                state = .recording(startedAt: startedAt, locked: true)
-                triggerImpact(.medium)
+                lockHandsFree(.recording(startedAt: startedAt, locked: true))
             }
 
         case .idle, .inserted, .error:
-            refreshEnvironment()
             guard ensureReadyForDictation(), !isBlockingForModelWarmup else { return }
             startRecording(locked: true)
 
@@ -1961,6 +2000,7 @@ final class KeyboardViewModel {
             if webCapture.isBusy {
                 webCapture.cancelCapture()
             }
+            coolDownStandbyMic()
             state = .idle
             triggerImpact(.light)
         }
@@ -1988,7 +2028,6 @@ final class KeyboardViewModel {
             return
         }
 
-        refreshEnvironment()
         guard ensureReadyForDictation() else { return }
 
         statusResetTask?.cancel()
@@ -2249,39 +2288,16 @@ final class KeyboardViewModel {
 
     // MARK: - Private Recording & Pipeline Flow
 
-    private func refreshCohereInstalledCacheIfNeeded() {
-        guard usesDefaultCohereInstalledChecker, shouldCheckLocalSpeechModelInstalled else { return }
-        cachedCohereInstalled = cohereModelInstalledChecker()
-    }
-
-    private func isCohereModelInstalledForDictation() -> Bool {
-        if usesDefaultCohereInstalledChecker, cachedCohereInstalled == true {
-            return true
-        }
-        let installed = cohereModelInstalledChecker()
-        if usesDefaultCohereInstalledChecker {
-            cachedCohereInstalled = installed
-        }
-        return installed
-    }
-
     private func ensureReadyForDictation() -> Bool {
-        refreshReadinessCaches()
+        // Take one fresh snapshot per attempt. setupIssue already gates both local models.
+        refreshEnvironment()
         if let issue = setupIssue {
             triggerNotification(.warning)
             let message = issue == .fullAccessRequired ? issue.badgeText : issue.guidanceText
             showTransientError(message, duration: issue == .fullAccessRequired ? 3.0 : 4.5)
             return false
         }
-        guard providerReady(config.provider) else { return false }
-        if config.transcriptionEngine == .cohereNano,
-           shouldCheckLocalSpeechModelInstalled,
-           !isCohereModelInstalledForDictation() {
-            triggerNotification(.warning)
-            showTransientError("Download Clear Speech in Clear Dictation", duration: 4.5)
-            return false
-        }
-        return true
+        return providerReady(config.provider, localCleanupInstalled: isLocalCleanupModelInstalled)
     }
 
     // Display only. Expand soft syllables above 0.5% of full scale while keeping
@@ -2293,12 +2309,23 @@ final class KeyboardViewModel {
         return min(1, (sqrt(peak) - sqrt(floor)) / (sqrt(ceiling) - sqrt(floor)))
     }
 
+    private func cancelWarmStartGrace() {
+        warmStartGraceTask?.cancel()
+        warmStartGraceTask = nil
+    }
+
     private func startRecording(locked: Bool) {
         statusResetTask?.cancel()
         statusResetTask = nil
         startTask?.cancel()
         clearRetryableAudio()
         recentAudioLevels = Self.emptyWaveform
+
+        // Cancel any pending standby cooldown timer while reusing the warm mic stream inside startCapture().
+        startedFromStandby = isMicReadyHot || webCapture.isMicInStandby
+        micStandbyTimerTask?.cancel()
+        micStandbyTimerTask = nil
+        isMicReadyHot = false
 
         sessionID &+= 1
         let currentSession = sessionID
@@ -2309,7 +2336,16 @@ final class KeyboardViewModel {
 
         state = .connecting(locked: locked)
         endTrackpadCursorMode()
-        triggerImpact(.soft)
+        if startedFromStandby {
+            let deadline = ContinuousClock.now + .milliseconds(150)
+            warmStartGraceTask = Task { @MainActor [weak self] in
+                try? await Task.sleep(until: deadline, clock: .continuous)
+                guard let self, !Task.isCancelled, self.sessionID == currentSession else { return }
+                self.warmStartGraceTask = nil
+            }
+        } else {
+            triggerImpact(.soft)
+        }
 
         let activeConfig = config
         if activeConfig.provider == .applePrivateCloud {
@@ -2334,7 +2370,7 @@ final class KeyboardViewModel {
         }
 
         startTask = Task { @MainActor [weak self] in
-            guard let self else { return }
+            guard let self, !Task.isCancelled, self.sessionID == currentSession else { return }
             do {
                 try await self.webCapture.startCapture(
                     onLive: { [weak self] in
@@ -2410,6 +2446,9 @@ final class KeyboardViewModel {
     }
 
     private func cancelActiveRecording() {
+        micStandbyTimerTask?.cancel()
+        micStandbyTimerTask = nil
+        isMicReadyHot = false
         activeStreamingSession = nil
         sessionID &+= 1
         startTask?.cancel()
@@ -2422,6 +2461,45 @@ final class KeyboardViewModel {
         }
         webCapture.cancelCapture()
         state = .idle
+    }
+
+    private func handleStandbyMicEndedExternally() {
+        guard ownerToken == sharedCacheOwnership.activeOwnerToken else { return }
+        micStandbyTimerTask?.cancel()
+        micStandbyTimerTask = nil
+        isMicReadyHot = false
+    }
+
+    func coolDownStandbyMic() {
+        micStandbyTimerTask?.cancel()
+        micStandbyTimerTask = nil
+        isMicReadyHot = false
+        if ownerToken == sharedCacheOwnership.activeOwnerToken {
+            webCapture.releaseStandbyMic()
+        }
+    }
+
+    private func scheduleMicStandbyTimer(for duration: KeepMicReadyDuration) {
+        micStandbyTimerTask?.cancel()
+        micStandbyTimerTask = nil
+        guard duration.isEnabled,
+              isKeyboardVisible,
+              ownerToken == sharedCacheOwnership.activeOwnerToken,
+              webCapture.isMicInStandby else {
+            coolDownStandbyMic()
+            return
+        }
+        isMicReadyHot = true
+        guard let timeout = micStandbyTimeoutProvider(duration) else {
+            // `.whileOpen`: stays ready until keyboard dismiss, memory warning, or external track end.
+            return
+        }
+        micStandbyTimerTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: timeout)
+            guard let self, !Task.isCancelled else { return }
+            guard !self.state.isActiveCapture else { return }
+            self.coolDownStandbyMic()
+        }
     }
 
     private func stopAndTranscribe() {
@@ -2438,13 +2516,15 @@ final class KeyboardViewModel {
         triggerImpact(.light)
 
         let activeConfig = config
+        let shouldKeepMicReady = activeConfig.keepMicReady.isEnabled && isKeyboardVisible && visibleProxy != nil
 
         pipelineTask?.cancel()
         pipelineTask = Task { @MainActor [weak self] in
             guard let self else { return }
 
-            guard let captureResult = await self.webCapture.stopCapture() else {
+            guard let captureResult = await self.webCapture.stopCapture(keepMicReady: shouldKeepMicReady) else {
                 guard self.sessionID == currentSession else { return }
+                self.coolDownStandbyMic()
                 self.activeStreamingSession = nil
                 if self.usesDefaultLocalSTTRunner {
                     KeyboardLocalSTTRunner.shared.cancelLiveTranscription()
@@ -2455,10 +2535,14 @@ final class KeyboardViewModel {
 
             guard self.sessionID == currentSession, !Task.isCancelled else {
                 try? FileManager.default.removeItem(at: captureResult.wavURL)
+                if !self.state.isActiveCapture {
+                    self.coolDownStandbyMic()
+                }
                 return
             }
 
             guard captureResult.frames > 0, captureResult.durationSeconds >= 0.2 else {
+                self.coolDownStandbyMic()
                 self.activeStreamingSession = nil
                 if self.usesDefaultLocalSTTRunner {
                     KeyboardLocalSTTRunner.shared.cancelLiveTranscription()
@@ -2466,6 +2550,14 @@ final class KeyboardViewModel {
                 try? FileManager.default.removeItem(at: captureResult.wavURL)
                 self.showTransientError("Hold a little longer", duration: 2.2)
                 return
+            }
+
+            if self.webCapture.isMicInStandby {
+                if self.isKeyboardVisible && self.config.keepMicReady.isEnabled {
+                    self.scheduleMicStandbyTimer(for: activeConfig.keepMicReady)
+                } else {
+                    self.coolDownStandbyMic()
+                }
             }
 
             self.retryableWavURL = captureResult.wavURL
@@ -2607,6 +2699,7 @@ final class KeyboardViewModel {
                 let cleaned = result.cleanedText.trimmingCharacters(in: .whitespacesAndNewlines)
                 guard !cleaned.isEmpty else {
                     streamSession.rollback(on: self.visibleProxy)
+                    self.coolDownStandbyMic()
                     self.clearRetryableAudio()
                     self.showTransientError("No speech detected", duration: 2.5)
                     return
@@ -2637,11 +2730,16 @@ final class KeyboardViewModel {
                         }
                         self.showInsertedStatus(status)
                     }
+                    // Refresh the standby timer from dictation completion while visible on screen.
+                    if self.webCapture.isMicInStandby && self.config.keepMicReady.isEnabled {
+                        self.scheduleMicStandbyTimer(for: self.config.keepMicReady)
+                    }
                     // Now that capture & pipeline are idle, warm Cohere Nano if deferred during auto-start.
                     KeyboardLocalSTTRunner.shared.warmUpIfNeeded(for: activeConfig.transcriptionEngine)
                 } else {
                     // A new field may have no part of the original prefix. Always recover the full text.
                     streamSession.rollback(on: nil)
+                    self.coolDownStandbyMic()
                     self.lastInsertedText = nil
                     self.heldDictation = self.settingsStore.saveHeldDictation(cleaned)
                     self.state = .idle
@@ -2674,6 +2772,7 @@ final class KeyboardViewModel {
             } catch is CancellationError {
                 if self.sessionID == currentSession, self.activeStreamingSession === streamSession {
                     streamSession.rollback(on: self.visibleProxy)
+                    self.coolDownStandbyMic()
                     self.clearRetryableAudio()
                     self.activeStreamingSession = nil
                     self.hasStreamedPartialText = false
@@ -2691,6 +2790,7 @@ final class KeyboardViewModel {
                       self.activeStreamingSession === streamSession else { return }
                 let original = streamSession.verifiedProxy(self.visibleProxy)
                 streamSession.rollback(on: original)
+                self.coolDownStandbyMic()
                 self.activeStreamingSession = nil
                 self.hasStreamedPartialText = false
                 if self.usesDefaultLocalSTTRunner {
@@ -2902,6 +3002,10 @@ final class KeyboardViewModel {
 
     private func triggerImpact(_ style: UIImpactFeedbackGenerator.FeedbackStyle) {
         guard config.hapticsEnabled else { return }
+        if let impactHandler {
+            impactHandler(style)
+            return
+        }
         let generator: UIImpactFeedbackGenerator
         if let cached = impactGenerators[style] {
             generator = cached

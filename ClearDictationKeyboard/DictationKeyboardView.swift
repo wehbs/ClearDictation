@@ -26,6 +26,7 @@ struct DictationKeyboardView: View {
     private static let standardTopBarHeight: CGFloat = 40
     private static let accessibilityTopBarHeight: CGFloat = 56
     private static let stageHeight: CGFloat = 44
+    private static let doneWidth: CGFloat = 52
 
     private var isAccessibilityText: Bool {
         dynamicTypeSize.isAccessibilitySize
@@ -199,10 +200,12 @@ struct DictationKeyboardView: View {
             }
 
         case .connecting:
-            Text("Starting…")
-                .font(.footnote.weight(.medium))
-                .foregroundStyle(p.textMuted)
-                .lineLimit(1)
+            if !viewModel.isInWarmStartGrace {
+                Text("Starting…")
+                    .font(.footnote.weight(.medium))
+                    .foregroundStyle(p.textMuted)
+                    .lineLimit(1)
+            }
 
         case .recording(let startedAt, let locked):
             TimelineView(.periodic(from: startedAt, by: 1.0)) { context in
@@ -842,10 +845,15 @@ struct DictationKeyboardView: View {
                                 .foregroundStyle(p.stageFill)
                                 .frame(width: 44, height: 36)
                                 .background(p.accent, in: RoundedRectangle(cornerRadius: 10))
-                                .frame(width: 52, height: 44)
+                                .frame(width: Self.doneWidth, height: Self.stageHeight)
                                 .contentShape(Rectangle())
                         }
                         .accessibilityLabel("Done")
+                    } else if viewModel.isInWarmStartGrace {
+                        Color.clear
+                            .frame(width: Self.doneWidth, height: Self.stageHeight)
+                            .allowsHitTesting(false)
+                            .accessibilityHidden(true)
                     } else {
                         ProgressView()
                             .controlSize(.small)
@@ -1682,7 +1690,7 @@ private struct LiveTrace: View {
 
     var body: some View {
         VoiceTrace(
-            phase: viewModel.state.isRecording ? .listening : .processing,
+            phase: viewModel.showsListeningWaveform ? .listening : .processing,
             levels: viewModel.recentAudioLevels
         )
     }

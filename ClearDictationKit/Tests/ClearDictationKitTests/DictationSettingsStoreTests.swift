@@ -1328,4 +1328,46 @@ struct DictationSettingsStoreTests {
         #expect(case6.options[1].cleanupProvider == .off)
         #expect(case6.footerNote?.contains("iPhone 15 Pro") == true)
     }
+
+    @Test("KeepMicReadyDuration exposes all five options, timeouts, and backward-compatible decoding")
+    func keepMicReadyDurationAndStartupMetricsDecoding() throws {
+        #expect(KeepMicReadyDuration.allCases == [.off, .oneMinute, .twoMinutes, .fiveMinutes, .whileOpen])
+        #expect(KeepMicReadyDuration.allCases.map(\.displayName) == [
+            "Off", "1 Minute", "2 Minutes", "5 Minutes", "While Open"
+        ])
+        #expect(KeepMicReadyDuration.off.isEnabled == false)
+        #expect(KeepMicReadyDuration.off.idleTimeoutSeconds == nil)
+        #expect(KeepMicReadyDuration.oneMinute.idleTimeoutSeconds == 60)
+        #expect(KeepMicReadyDuration.twoMinutes.idleTimeoutSeconds == 120)
+        #expect(KeepMicReadyDuration.fiveMinutes.idleTimeoutSeconds == 300)
+        #expect(KeepMicReadyDuration.whileOpen.isEnabled == true)
+        #expect(KeepMicReadyDuration.whileOpen.idleTimeoutSeconds == nil)
+
+        // Default config starts with Keep Mic Ready off.
+        #expect(DictationConfig.default.keepMicReady == .off)
+
+        // Legacy saved config JSON without `keepMicReady` decodes cleanly to `.off`.
+        let legacyConfigJSON = Data(#"{"provider":"applePrivateCloud","language":"en"}"#.utf8)
+        let decodedLegacy = try JSONDecoder().decode(DictationConfig.self, from: legacyConfigJSON)
+        #expect(decodedLegacy.keepMicReady == .off)
+
+        // Round-trip persistence for each option.
+        for duration in KeepMicReadyDuration.allCases {
+            var cfg = DictationConfig.default
+            cfg.keepMicReady = duration
+            let encoded = try JSONEncoder().encode(cfg)
+            let roundTripped = try JSONDecoder().decode(DictationConfig.self, from: encoded)
+            #expect(roundTripped.keepMicReady == duration)
+        }
+
+        // Legacy CaptureStartupMetrics JSON without `reusedMicStream` defaults to false.
+        let legacyMetricsJSON = Data(#"{"totalMs":450,"pageWaitMs":0,"reusedWebView":true,"reusedAudioContext":false,"watchdogRecovered":false}"#.utf8)
+        let decodedMetrics = try JSONDecoder().decode(CaptureStartupMetrics.self, from: legacyMetricsJSON)
+        #expect(decodedMetrics.reusedMicStream == false)
+
+        let hotMetrics = CaptureStartupMetrics(totalMs: 18, getUserMediaMs: 0, reusedWebView: true, reusedAudioContext: true, reusedMicStream: true)
+        let roundTrippedMetrics = try JSONDecoder().decode(CaptureStartupMetrics.self, from: JSONEncoder().encode(hotMetrics))
+        #expect(roundTrippedMetrics.reusedMicStream == true)
+        #expect(roundTrippedMetrics.getUserMediaMs == 0)
+    }
 }
