@@ -407,7 +407,7 @@ public enum OpenAIResponsesClient {
         }
     }
 
-    private static func streamResponses(
+    static func streamResponses(
         body: Data,
         bearer: String,
         plan: Bool,
@@ -477,7 +477,8 @@ public enum OpenAIResponsesClient {
                 let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
                 guard line.hasPrefix("data:") else { continue }
                 let payloadStr = line.dropFirst(5).trimmingCharacters(in: .whitespaces)
-                if payloadStr.isEmpty || payloadStr == "[DONE]" { continue }
+                if payloadStr.isEmpty { continue }
+                if payloadStr == "[DONE]" { break }
 
                 let parsed = parseSSEEventData(payloadStr, plan: plan)
                 if let sseError = parsed.error {
@@ -510,7 +511,9 @@ public enum OpenAIResponsesClient {
                 if parsed.completed { didComplete = true; break }
             }
 
-            if plan && !didComplete { throw OpenAIClientError.streamError("ChatGPT stream interrupted.") }
+            guard didComplete else {
+                throw OpenAIClientError.streamError(plan ? "ChatGPT stream interrupted." : "OpenAI stream interrupted.")
+            }
             let rawFinal = accumulated.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                 ? (completedFallbackText ?? "")
                 : accumulated

@@ -641,9 +641,33 @@ final class KeyboardViewModel {
     @ObservationIgnored private var pendingReleaseWhileStarting = false
     @ObservationIgnored private var activeRecordingStartedAt: Date?
     @ObservationIgnored private var retryableWavURL: URL?
+    @ObservationIgnored private var retryableDocumentID: UUID?
+    @ObservationIgnored private var lastInsertedDocumentID: UUID?
+
+    private var visibleProxy: UITextDocumentProxy? {
+        guard isKeyboardVisible, ownerToken == sharedCacheOwnership.activeOwnerToken else { return nil }
+        return proxyProvider?()
+    }
 
     @MainActor
     final class StreamingInsertionSession {
+        let documentIdentifier: UUID?
+
+        init(documentIdentifier: UUID?) {
+            self.documentIdentifier = documentIdentifier
+        }
+
+        // Loss of the original document is permanent for this recording, even if the same
+        // proxy object later points back at it. Never use a matching text suffix as identity.
+        func verifiedProxy(_ proxy: UITextDocumentProxy?) -> UITextDocumentProxy? {
+            guard !isFinished, !isDetached else { return nil }
+            guard let proxy, proxy.documentIdentifier == documentIdentifier else {
+                detachWithoutRollback()
+                return nil
+            }
+            return proxy
+        }
+
         private(set) var isFinished = false
         private(set) var isDetached = false
         private(set) var acceptsPartials = true
@@ -653,8 +677,8 @@ final class KeyboardViewModel {
         private(set) var emittedInsertedSnapshots: [String] = []
         private(set) var didFailDivergentReconciliation = false
 
-        func applyPartial(_ partial: String, to proxy: UITextDocumentProxy) {
-            guard !isFinished, !isDetached, acceptsPartials, !partial.isEmpty else { return }
+        func applyPartial(_ partial: String, to proxy: UITextDocumentProxy?) {
+            guard acceptsPartials, !partial.isEmpty, let proxy = verifiedProxy(proxy) else { return }
             // Never stream live partials into password/secure fields where context cannot be verified.
             if proxy.isSecureTextEntry == true { return }
             if !hasInserted {
@@ -662,7 +686,7 @@ final class KeyboardViewModel {
                     for: partial,
                     contextBeforeInput: proxy.documentContextBeforeInput
                 )
-                guard !formatted.isEmpty else { return }
+                guard !formatted.isEmpty, verifiedProxy(proxy) != nil else { return }
                 // Mutate session state before calling `proxy.insertText` so synchronous `textDidChange`
                 // callbacks see the updated tail instead of falsely detaching the stream.
                 hasInserted = true
@@ -702,23 +726,19 @@ final class KeyboardViewModel {
         /// entering an offline/on-device fallback, keeping the session ready to insert the final text.
         func resetForFallback(on proxy: UITextDocumentProxy?) {
             acceptsPartials = false
-            guard !isFinished, hasInserted else { return }
-            if let proxy {
-                _ = rollbackUnlocked(on: proxy)
-            } else {
-                isDetached = true
-            }
+            guard let proxy = verifiedProxy(proxy), hasInserted else { return }
+            if !rollbackUnlocked(on: proxy) { detachWithoutRollback() }
         }
 
         /// Attempts to roll back live partials when the keyboard dismisses mid-stream so completion
         /// can save the full result to `HeldDictation` without duplicating partial text in the field.
         @discardableResult
         func rollbackOnDisappear(on proxy: UITextDocumentProxy?) -> Bool {
-            acceptsPartials = false
-            isDetached = true
+            let original = verifiedProxy(proxy)
+            detachWithoutRollback()
             guard hasInserted else { return true }
-            guard let proxy else { return false }
-            return rollbackUnlocked(on: proxy)
+            guard let original else { return false }
+            return rollbackUnlocked(on: original)
         }
 
         /// Marks the session detached (e.g. external cursor/text edit mid-stream) without deleting user edits.
@@ -738,6 +758,10 @@ final class KeyboardViewModel {
 
         @discardableResult
         func finalize(with finalCleaned: String, on proxy: UITextDocumentProxy) -> String? {
+            guard let proxy = verifiedProxy(proxy) else {
+                didFailDivergentReconciliation = true
+                return nil
+            }
             isFinished = true
             didFailDivergentReconciliation = false
             let trimmed = finalCleaned.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -750,18 +774,15 @@ final class KeyboardViewModel {
                     for: trimmed,
                     contextBeforeInput: proxy.documentContextBeforeInput
                 )
-                guard !formatted.isEmpty else { return nil }
+                guard !formatted.isEmpty, proxy.documentIdentifier == documentIdentifier else {
+                    didFailDivergentReconciliation = true
+                    return nil
+                }
                 proxy.insertText(formatted)
                 hasInserted = true
                 emittedCleanText = trimmed
                 insertedTotal = formatted
                 return formatted
-            }
-            if isDetached {
-                // Partial text remained in a prior field or cursor moved externally; avoid corrupting
-                // the current field with trailing deltas and let the caller preserve via HeldDictation.
-                didFailDivergentReconciliation = true
-                return nil
             }
             if trimmed == emittedCleanText {
                 return insertedTotal
@@ -782,7 +803,15 @@ final class KeyboardViewModel {
                let before = proxy.documentContextBeforeInput,
                KeyboardViewModel.contextMatchesInsertedTail(before: before, inserted: insertedTotal) {
                 for _ in 0..<deleteCount {
+                    guard proxy.documentIdentifier == documentIdentifier else {
+                        didFailDivergentReconciliation = true
+                        return nil
+                    }
                     proxy.deleteBackward()
+                }
+                guard proxy.documentIdentifier == documentIdentifier else {
+                    didFailDivergentReconciliation = true
+                    return nil
                 }
                 let leadingPrefixCount = insertedTotal.count - emittedCleanText.count
                 let leadingPrefix = leadingPrefixCount > 0 ? String(insertedTotal.prefix(leadingPrefixCount)) : ""
@@ -800,9 +829,9 @@ final class KeyboardViewModel {
         }
 
         func rollback(on proxy: UITextDocumentProxy?) {
+            let original = verifiedProxy(proxy)
             isFinished = true
-            guard let proxy else { return }
-            _ = rollbackUnlocked(on: proxy)
+            if let original { _ = rollbackUnlocked(on: original) }
         }
 
         @discardableResult
@@ -820,6 +849,7 @@ final class KeyboardViewModel {
             insertedTotal = ""
             emittedInsertedSnapshots.removeAll()
             for _ in 0..<target.count {
+                guard proxy.documentIdentifier == documentIdentifier else { return false }
                 proxy.deleteBackward()
             }
             return true
@@ -1554,24 +1584,33 @@ final class KeyboardViewModel {
     }
 
     func handleTextDidChange() {
-        guard let proxy = proxyProvider?() else { return }
-        let before = proxy.documentContextBeforeInput ?? ""
-
+        let proxy = visibleProxy
         if let expected = lastInsertedText,
-           !Self.contextMatchesInsertedTail(before: before, inserted: expected) {
+           proxy?.documentIdentifier != lastInsertedDocumentID ||
+           !Self.contextMatchesInsertedTail(before: proxy?.documentContextBeforeInput ?? "", inserted: expected) {
             lastInsertedText = nil
         }
-
-        if let streamSession = activeStreamingSession,
-           streamSession.hasInserted,
-           !streamSession.isDetached,
-           !streamSession.matchesActiveStreamContext(before: before) {
-            streamSession.detachWithoutRollback()
+        if let retryableDocumentID, proxy?.documentIdentifier != retryableDocumentID {
+            dismissError()
+        }
+        guard let session = activeStreamingSession, !session.isFinished else { return }
+        guard let original = session.verifiedProxy(proxy) else {
+            hasStreamedPartialText = false
+            return
+        }
+        if session.hasInserted,
+           !session.matchesActiveStreamContext(before: original.documentContextBeforeInput ?? "") {
+            session.detachWithoutRollback()
             hasStreamedPartialText = false
         }
     }
 
     func handleDisappear() {
+        // Detach before yielding the proxy, including while stopCapture is draining the WAV.
+        if state.isProcessing {
+            activeStreamingSession?.rollbackOnDisappear(on: visibleProxy)
+            hasStreamedPartialText = false
+        }
         isKeyboardVisible = false
         warmLocalCleanupDismissed.withLock { $0 = true }
         warmLocalCleanupPrewarmTask?.cancel()
@@ -1594,13 +1633,8 @@ final class KeyboardViewModel {
             LocalCleanupRuntimeCache.shared.markCleanDismissal()
         }
         // If actively connecting or recording when keyboard dismisses, release the mic cleanly.
-        // If already transcribing/cleaning up, roll back any partial streamed text while the host
-        // proxy is still attached so completion saves a clean, non-duplicated HeldDictation.
         if state.isActiveCapture {
             cancelActiveRecording()
-        } else if let streamSession = activeStreamingSession, streamSession.hasInserted {
-            _ = streamSession.rollbackOnDisappear(on: proxyProvider?())
-            hasStreamedPartialText = false
         }
         // Close any suspended JS AudioContext while idle so app switches / screen locks never leave
         // a stale CoreAudio graph that feeds digital zeros on the next appearance.
@@ -1910,8 +1944,8 @@ final class KeyboardViewModel {
             cancelActiveRecording()
             triggerImpact(.light)
         } else if state.isProcessing {
+            activeStreamingSession?.rollback(on: visibleProxy)
             sessionID &+= 1
-            activeStreamingSession?.rollback(on: proxyProvider?())
             activeStreamingSession = nil
             hasStreamedPartialText = false
             pipelineTask?.cancel()
@@ -1943,8 +1977,11 @@ final class KeyboardViewModel {
 
     func retryLastDictation() {
         guard case .error = state else { return }
-        isKeyboardVisible = true
         guard let wavURL = retryableWavURL else { return }
+        guard let proxy = visibleProxy, proxy.documentIdentifier == retryableDocumentID else {
+            dismissError()
+            return
+        }
         guard FileManager.default.fileExists(atPath: wavURL.path) else {
             clearRetryableAudio()
             showTransientError("Recording expired. Try again.", duration: 2.5)
@@ -1960,6 +1997,8 @@ final class KeyboardViewModel {
         retryableAudioExpiryTask = nil
         sessionID &+= 1
         let currentSession = sessionID
+        activeStreamingSession = StreamingInsertionSession(documentIdentifier: retryableDocumentID)
+        retryableDocumentID = nil
         state = .transcribing
         triggerImpact(.light)
 
@@ -1988,7 +2027,12 @@ final class KeyboardViewModel {
             heldDictation = nil
             return
         }
-        guard let inserted = insertFormattedText(trimmed) else { return }
+        guard let proxy = visibleProxy else { return }
+        let documentID = proxy.documentIdentifier
+        let inserted = Self.formattedInsertion(for: trimmed, contextBeforeInput: proxy.documentContextBeforeInput)
+        guard !inserted.isEmpty, proxy.documentIdentifier == documentID else { return }
+        proxy.insertText(inserted)
+        lastInsertedDocumentID = documentID
         settingsStore.clearHeldDictation()
         heldDictation = nil
         lastInsertedText = inserted
@@ -2007,8 +2051,9 @@ final class KeyboardViewModel {
 
     func undoLastDictation() {
         cancelAutoStart()
-        guard let inserted = lastInsertedText, !inserted.isEmpty, let proxy = proxyProvider?() else { return }
+        guard let inserted = lastInsertedText, !inserted.isEmpty else { return }
         lastInsertedText = nil
+        guard let proxy = visibleProxy, proxy.documentIdentifier == lastInsertedDocumentID else { return }
 
         // Match against trailing line/suffix because iOS `documentContextBeforeInput` stops at `\n`
         // and truncates long contexts.
@@ -2018,6 +2063,7 @@ final class KeyboardViewModel {
         }
 
         for _ in 0..<inserted.count {
+            guard proxy.documentIdentifier == lastInsertedDocumentID else { return }
             proxy.deleteBackward()
         }
         if case .inserted = state {
@@ -2256,6 +2302,7 @@ final class KeyboardViewModel {
 
         sessionID &+= 1
         let currentSession = sessionID
+        activeStreamingSession = StreamingInsertionSession(documentIdentifier: visibleProxy?.documentIdentifier)
         activeRecordingStartedAt = Date()
         isStartingCapture = true
         pendingReleaseWhileStarting = false
@@ -2363,6 +2410,7 @@ final class KeyboardViewModel {
     }
 
     private func cancelActiveRecording() {
+        activeStreamingSession = nil
         sessionID &+= 1
         startTask?.cancel()
         startTask = nil
@@ -2379,6 +2427,8 @@ final class KeyboardViewModel {
     private func stopAndTranscribe() {
         guard state.isRecording else { return }
 
+        // Observe a focus change even if the host switches back while audio is draining.
+        _ = activeStreamingSession?.verifiedProxy(visibleProxy)
         let currentSession = sessionID
         activeRecordingStartedAt = nil
         isStartingCapture = false
@@ -2395,6 +2445,7 @@ final class KeyboardViewModel {
 
             guard let captureResult = await self.webCapture.stopCapture() else {
                 guard self.sessionID == currentSession else { return }
+                self.activeStreamingSession = nil
                 if self.usesDefaultLocalSTTRunner {
                     KeyboardLocalSTTRunner.shared.cancelLiveTranscription()
                 }
@@ -2408,6 +2459,7 @@ final class KeyboardViewModel {
             }
 
             guard captureResult.frames > 0, captureResult.durationSeconds >= 0.2 else {
+                self.activeStreamingSession = nil
                 if self.usesDefaultLocalSTTRunner {
                     KeyboardLocalSTTRunner.shared.cancelLiveTranscription()
                 }
@@ -2435,15 +2487,17 @@ final class KeyboardViewModel {
         captureMaxPeak: Float = 1,
         captureStartupMetrics: CaptureStartupMetrics? = nil
     ) {
+        guard sessionID == currentSession, let streamSession = activeStreamingSession else {
+            try? FileManager.default.removeItem(at: wavURL)
+            return
+        }
         pipelineTask?.cancel()
-        activeStreamingSession?.rollback(on: proxyProvider?())
-        let streamSession = StreamingInsertionSession()
-        activeStreamingSession = streamSession
         hasStreamedPartialText = false
 
+        let originalProxy = streamSession.verifiedProxy(visibleProxy)
         let cursorContext = activeConfig.provider == .off
             ? nil
-            : Self.captureCursorContext(from: proxyProvider?())
+            : Self.captureCursorContext(from: originalProxy)
         let beforeLocalCleanupLoad: (@Sendable () async -> Void)?
         if usesDefaultLocalSTTRunner {
             beforeLocalCleanupLoad = {
@@ -2456,12 +2510,14 @@ final class KeyboardViewModel {
         }
 
         pipelineTask = Task { @MainActor [weak self] in
-            guard let self else { return }
+            guard let self, self.sessionID == currentSession, self.activeStreamingSession === streamSession else { return }
             defer {
-                self.isLoadingLocalCleanupModel = false
-                self.isLocalCleanupLoadingColdCompile = false
-                if !self.isLocalCleanupColdCompiling {
-                    self.localCleanupWarmupStartedAt = nil
+                if self.sessionID == currentSession {
+                    self.isLoadingLocalCleanupModel = false
+                    self.isLocalCleanupLoadingColdCompile = false
+                    if !self.isLocalCleanupColdCompiling {
+                        self.localCleanupWarmupStartedAt = nil
+                    }
                 }
             }
 
@@ -2474,6 +2530,7 @@ final class KeyboardViewModel {
                         Task { @MainActor [weak self] in
                             guard let self,
                                   self.sessionID == currentSession,
+                                  self.activeStreamingSession === streamSession,
                                   self.state.isProcessing else { return }
                             switch stage {
                             case .transcribing:
@@ -2496,22 +2553,20 @@ final class KeyboardViewModel {
                         Task { @MainActor [weak self] in
                             guard let self,
                                   self.sessionID == currentSession,
-                                  self.isKeyboardVisible,
-                                  self.state.isProcessing,
-                                  let proxy = self.proxyProvider?() else { return }
-                            streamSession.applyPartial(partialText, to: proxy)
-                            if streamSession.hasInserted && !self.hasStreamedPartialText {
-                                self.hasStreamedPartialText = true
-                            }
+                                  self.activeStreamingSession === streamSession,
+                                  self.state.isProcessing else { return }
+                            streamSession.applyPartial(partialText, to: self.visibleProxy)
+                            self.hasStreamedPartialText = streamSession.hasInserted && !streamSession.isDetached
                         }
                     },
                     onStreamingReset: { [weak self] in
                         Task { @MainActor [weak self] in
                             guard let self,
                                   self.sessionID == currentSession,
+                                  self.activeStreamingSession === streamSession,
                                   self.state.isProcessing else { return }
-                            streamSession.resetForFallback(on: self.proxyProvider?())
-                            self.hasStreamedPartialText = streamSession.hasInserted
+                            streamSession.resetForFallback(on: self.visibleProxy)
+                            self.hasStreamedPartialText = streamSession.hasInserted && !streamSession.isDetached
                         }
                     },
                     localTranscriber: self.localTranscriber,
@@ -2523,6 +2578,7 @@ final class KeyboardViewModel {
                         Task { @MainActor [weak self] in
                             guard let self,
                                   self.sessionID == currentSession,
+                                  self.activeStreamingSession === streamSession,
                                   self.state.isProcessing else { return }
                             self.isLoadingLocalCleanupModel = isLoading
                             if isLoading {
@@ -2542,18 +2598,15 @@ final class KeyboardViewModel {
                     openAICleaner: self.openAICleaner
                 )
 
-                guard self.sessionID == currentSession, !Task.isCancelled else {
-                    streamSession.rollback(on: self.proxyProvider?())
-                    self.hasStreamedPartialText = false
-                    return
-                }
+                guard self.sessionID == currentSession, !Task.isCancelled,
+                      self.activeStreamingSession === streamSession else { return }
                 self.pipelineTask = nil
                 self.activeStreamingSession = nil
                 self.hasStreamedPartialText = false
 
                 let cleaned = result.cleanedText.trimmingCharacters(in: .whitespacesAndNewlines)
                 guard !cleaned.isEmpty else {
-                    streamSession.rollback(on: self.proxyProvider?())
+                    streamSession.rollback(on: self.visibleProxy)
                     self.clearRetryableAudio()
                     self.showTransientError("No speech detected", duration: 2.5)
                     return
@@ -2561,8 +2614,9 @@ final class KeyboardViewModel {
 
                 // Insert/finalize into the host text field FIRST so the user sees text immediately,
                 // before persisting history or deleting the temporary WAV file.
-                if self.isKeyboardVisible, let proxy = self.proxyProvider?() {
+                if let proxy = streamSession.verifiedProxy(self.visibleProxy) {
                     let inserted = streamSession.finalize(with: cleaned, on: proxy)
+                    self.lastInsertedDocumentID = streamSession.documentIdentifier
                     if streamSession.didFailDivergentReconciliation {
                         // Divergence couldn't safely delete prior partial in the host field:
                         // preserve the full cleaned text via HeldDictation so nothing is silently lost.
@@ -2586,17 +2640,10 @@ final class KeyboardViewModel {
                     // Now that capture & pipeline are idle, warm Cohere Nano if deferred during auto-start.
                     KeyboardLocalSTTRunner.shared.warmUpIfNeeded(for: activeConfig.transcriptionEngine)
                 } else {
-                    // Keyboard dismissed mid-flight: preserve cleaned text for one-tap recovery next time.
-                    let textToHold: String
-                    if streamSession.hasInserted, cleaned.hasPrefix(streamSession.emittedCleanText) {
-                        let remaining = String(cleaned.dropFirst(streamSession.emittedCleanText.count))
-                            .trimmingCharacters(in: .whitespacesAndNewlines)
-                        textToHold = remaining.isEmpty ? cleaned : remaining
-                    } else {
-                        textToHold = cleaned
-                    }
+                    // A new field may have no part of the original prefix. Always recover the full text.
                     streamSession.rollback(on: nil)
-                    self.heldDictation = self.settingsStore.saveHeldDictation(textToHold)
+                    self.lastInsertedText = nil
+                    self.heldDictation = self.settingsStore.saveHeldDictation(cleaned)
                     self.state = .idle
                 }
 
@@ -2625,8 +2672,9 @@ final class KeyboardViewModel {
                     self.settingsStore.appendHistory(historyItem)
                 }
             } catch is CancellationError {
-                if self.sessionID == currentSession {
-                    streamSession.rollback(on: self.proxyProvider?())
+                if self.sessionID == currentSession, self.activeStreamingSession === streamSession {
+                    streamSession.rollback(on: self.visibleProxy)
+                    self.clearRetryableAudio()
                     self.activeStreamingSession = nil
                     self.hasStreamedPartialText = false
                     if self.usesDefaultLocalSTTRunner {
@@ -2639,19 +2687,27 @@ final class KeyboardViewModel {
                     }
                 }
             } catch {
-                guard self.sessionID == currentSession, !Task.isCancelled else { return }
-                streamSession.rollback(on: self.proxyProvider?())
+                guard self.sessionID == currentSession, !Task.isCancelled,
+                      self.activeStreamingSession === streamSession else { return }
+                let original = streamSession.verifiedProxy(self.visibleProxy)
+                streamSession.rollback(on: original)
                 self.activeStreamingSession = nil
                 self.hasStreamedPartialText = false
                 if self.usesDefaultLocalSTTRunner {
                     KeyboardLocalSTTRunner.shared.cancelLiveTranscription()
                 }
                 self.pipelineTask = nil
+                guard let original, original.documentIdentifier == streamSession.documentIdentifier else {
+                    self.clearRetryableAudio()
+                    self.state = .idle
+                    return
+                }
                 self.triggerNotification(.error)
                 // Keep retryableWavURL briefly on network/API errors so user can tap Retry without
                 // re-speaking, while expiring the temporary WAV independently of error readability.
                 let isRetryable = Self.isRetryableError(error)
                 if isRetryable {
+                    self.retryableDocumentID = streamSession.documentIdentifier
                     self.scheduleRetryableAudioExpiry(for: currentSession)
                 } else {
                     self.clearRetryableAudio()
@@ -2684,6 +2740,7 @@ final class KeyboardViewModel {
     }
 
     private func clearRetryableAudio() {
+        retryableDocumentID = nil
         retryableAudioExpiryTask?.cancel()
         retryableAudioExpiryTask = nil
         if let url = retryableWavURL {
@@ -2693,15 +2750,6 @@ final class KeyboardViewModel {
         if canRetryLastCapture {
             canRetryLastCapture = false
         }
-    }
-
-    @discardableResult
-    private func insertFormattedText(_ text: String) -> String? {
-        guard let proxy = proxyProvider?() else { return nil }
-        let formatted = Self.formattedInsertion(for: text, contextBeforeInput: proxy.documentContextBeforeInput)
-        guard !formatted.isEmpty else { return nil }
-        proxy.insertText(formatted)
-        return formatted
     }
 
     private func showInsertedStatus(_ status: InsertionStatus) {

@@ -1,5 +1,5 @@
 import AVFAudio
-import ClearDictationKit
+@testable import ClearDictationKit
 import Foundation
 import os
 import SwiftUI
@@ -61,6 +61,7 @@ struct KeyboardViewModelTests {
         var stopSampleAmplitude: Double = 12_000.0
         var stopMaxPeak: Float = 0.36
         var holdStartUntilResumed = false
+        var drain: AsyncStream<Void>?
         var lastWavURL: URL?
         var resetAudioContextCalls = 0
 
@@ -119,6 +120,7 @@ struct KeyboardViewModelTests {
 
         func stopCapture() async -> KeyboardWebCapture.CaptureResult? {
             stopCalls += 1
+            if let drain { for await _ in drain {} }
             isBusy = false
             let url = FileManager.default.temporaryDirectory
                 .appendingPathComponent("mock-capture-\(UUID().uuidString).wav")
@@ -798,7 +800,7 @@ struct KeyboardViewModelTests {
         // 1. Happy path: smart spacing at chunk 1, monotonic deltas, exact finalize, late partials ignored.
         let proxy = MockTextProxy()
         proxy.documentContextBeforeInput = "Hey"
-        let session = KeyboardViewModel.StreamingInsertionSession()
+        let session = KeyboardViewModel.StreamingInsertionSession(documentIdentifier: proxy.documentIdentifier)
 
         session.applyPartial("Alex, please", to: proxy)
         #expect(proxy.documentContextBeforeInput == "Hey Alex, please")
@@ -816,7 +818,7 @@ struct KeyboardViewModelTests {
         // 2. Mid-stream divergence / fallback reconciliation replaces differing tail minimally.
         let fallbackProxy = MockTextProxy()
         fallbackProxy.documentContextBeforeInput = "Note:"
-        let fallbackSession = KeyboardViewModel.StreamingInsertionSession()
+        let fallbackSession = KeyboardViewModel.StreamingInsertionSession(documentIdentifier: fallbackProxy.documentIdentifier)
         fallbackSession.applyPartial("Partial cloud text", to: fallbackProxy)
         #expect(fallbackProxy.documentContextBeforeInput == "Note: Partial cloud text")
         let reconciled = fallbackSession.finalize(with: "Raw fallback text", on: fallbackProxy)
@@ -826,7 +828,7 @@ struct KeyboardViewModelTests {
         // 3. Cancellation rollback deletes everything streamed so far.
         let cancelProxy = MockTextProxy()
         cancelProxy.documentContextBeforeInput = "Start"
-        let cancelSession = KeyboardViewModel.StreamingInsertionSession()
+        let cancelSession = KeyboardViewModel.StreamingInsertionSession(documentIdentifier: cancelProxy.documentIdentifier)
         cancelSession.applyPartial("halfway streamed", to: cancelProxy)
         #expect(cancelProxy.documentContextBeforeInput == "Start halfway streamed")
         cancelSession.rollback(on: cancelProxy)
@@ -1282,7 +1284,7 @@ struct KeyboardViewModelTests {
     @Test("StreamingInsertionSession handles NBSP/smart-quote reconciliation, secure field skip, fallback reset, and disappear rollback")
     func streamingSessionAndUndoHardening() {
         let proxy = MockTextProxy()
-        let session = KeyboardViewModel.StreamingInsertionSession()
+        let session = KeyboardViewModel.StreamingInsertionSession(documentIdentifier: proxy.documentIdentifier)
 
         // Secure fields must never receive live streaming partials.
         proxy.isSecureTextEntry = true
@@ -1307,7 +1309,7 @@ struct KeyboardViewModelTests {
 
         // Mid-stream disappear rollback deletes partial while proxy is attached so HeldDictation never duplicates.
         let dismissProxy = MockTextProxy()
-        let dismissSession = KeyboardViewModel.StreamingInsertionSession()
+        let dismissSession = KeyboardViewModel.StreamingInsertionSession(documentIdentifier: dismissProxy.documentIdentifier)
         dismissSession.applyPartial("Let's meet", to: dismissProxy)
         dismissProxy.documentContextBeforeInput = "Let's meet"
         #expect(dismissSession.rollbackOnDisappear(on: dismissProxy) == true)
@@ -1391,7 +1393,7 @@ struct KeyboardViewModelTests {
     @Test("StreamingInsertionSession tolerates lagged XPC textDidChange snapshots and blocks late partials after resetForFallback")
     func streamingSessionLaggedEchoAndFallbackGate() {
         let proxy = MockTextProxy()
-        let session = KeyboardViewModel.StreamingInsertionSession()
+        let session = KeyboardViewModel.StreamingInsertionSession(documentIdentifier: proxy.documentIdentifier)
 
         session.applyPartial("Hello", to: proxy)
         session.applyPartial("Hello world", to: proxy)
@@ -2574,7 +2576,7 @@ struct KeyboardViewModelTests {
         // 1. Mid-sentence expansion with leading smart spacing reconciles minimally without leaving stale trigger text.
         let proxy = MockTextProxy()
         proxy.documentContextBeforeInput = "Hey"
-        let session = KeyboardViewModel.StreamingInsertionSession()
+        let session = KeyboardViewModel.StreamingInsertionSession(documentIdentifier: proxy.documentIdentifier)
 
         session.applyPartial("Meet me at", to: proxy)
         session.applyPartial("Meet me at dinner spot", to: proxy)
@@ -2589,7 +2591,7 @@ struct KeyboardViewModelTests {
 
         // 2. Shorter expansion replaces longer trigger cleanly.
         let shortProxy = MockTextProxy()
-        let shortSession = KeyboardViewModel.StreamingInsertionSession()
+        let shortSession = KeyboardViewModel.StreamingInsertionSession(documentIdentifier: shortProxy.documentIdentifier)
         shortSession.applyPartial("Meet me at my spot.", to: shortProxy)
         let shortFinal = shortSession.finalize(with: "Meet me at HQ.", on: shortProxy)
         #expect(shortSession.didFailDivergentReconciliation == false)
@@ -2598,7 +2600,7 @@ struct KeyboardViewModelTests {
 
         // 3. Multiline streamed text with trigger on an earlier line reconciles cleanly across the newline.
         let multiProxy = MockTextProxy()
-        let multiSession = KeyboardViewModel.StreamingInsertionSession()
+        let multiSession = KeyboardViewModel.StreamingInsertionSession(documentIdentifier: multiProxy.documentIdentifier)
         multiSession.applyPartial("Meet me at dinner spot.\nSee you soon.", to: multiProxy)
         let multiFinal = multiSession.finalize(with: "Meet me at Carbone, 181 Thompson St.\nSee you soon.", on: multiProxy)
         #expect(multiSession.didFailDivergentReconciliation == false)
@@ -2607,7 +2609,7 @@ struct KeyboardViewModelTests {
 
         // 4. Host smart-quote / NBSP normalization before the trigger still reconciles cleanly.
         let smartProxy = MockTextProxy()
-        let smartSession = KeyboardViewModel.StreamingInsertionSession()
+        let smartSession = KeyboardViewModel.StreamingInsertionSession(documentIdentifier: smartProxy.documentIdentifier)
         smartSession.applyPartial("Let's meet at dinner spot around 7.", to: smartProxy)
         smartProxy.documentContextBeforeInput = "Let\u{2019}s\u{00A0}meet at dinner spot around 7."
         let smartFinal = smartSession.finalize(with: "Let's meet at Carbone, 181 Thompson St around 7.", on: smartProxy)
@@ -4346,5 +4348,235 @@ struct AppViewModelCompatibilityTests {
         #expect(relaunchedService.isLocalCleanupQueuedAfterCohere == true)
         relaunchedService.isLocalCleanupQueuedAfterCohere = false
         #expect(service.isLocalCleanupQueuedAfterCohere == false)
+    }
+}
+
+extension KeyboardViewModelTests {
+    @Test("Dismissal or a document change during WAV drain prevents cursor capture and automatic insertion",
+          arguments: [false, true])
+    func interruptionDuringWAVDrain(changeDocument: Bool) async throws {
+        let (store, suite) = makeIsolatedStore()
+        defer { UserDefaults.standard.removePersistentDomain(forName: suite) }
+        let capture = MockAudioCapture()
+        let drain = AsyncStream<Void>.makeStream()
+        defer { drain.continuation.finish() }
+        capture.drain = drain.stream
+        let proxy = MockTextProxy()
+        proxy.documentContextBeforeInput = "Do not read"
+        let pipeline = DictationPipeline { _, _, context, partial in
+            #expect(context == nil)
+            partial?("Recovered")
+            return ("Recovered text.", nil)
+        }
+        let vm = KeyboardViewModel(
+            settingsStore: store, pipeline: pipeline, webCapture: capture,
+            localTranscriber: { _, _ in "recovered text" }, privateCloudPrewarmer: { _ in }
+        )
+        vm.bind(proxyProvider: { proxy }, advanceInputMode: {}, handleInputModeList: { _, _ in })
+        let host = UIView()
+        vm.handleAppear(hostView: host, hasFullAccess: true, needsInputModeSwitchKey: false)
+        vm.toggleHandsFreeLock()
+        try #require(await waitUntil { vm.state.isRecording })
+        vm.finishRecording()
+        try #require(await waitUntil { capture.stopCalls == 1 })
+        if changeDocument {
+            proxy.documentIdentifier = UUID()
+        } else {
+            vm.handleDisappear()
+            vm.handleAppear(hostView: host, hasFullAccess: true, needsInputModeSwitchKey: false)
+        }
+        drain.continuation.finish()
+        try #require(await waitUntil { vm.heldDictation?.text == "Recovered text." })
+        #expect(proxy.insertedTexts.isEmpty && proxy.deletedCount == 0)
+        #expect(store.loadHeldDictation()?.text == "Recovered text.")
+        #expect(!vm.canRetryLastCapture)
+        let file = try #require(capture.lastWavURL)
+        #expect(!FileManager.default.fileExists(atPath: file.path))
+
+        // Recovery is explicit. Paste may intentionally target a different document.
+        proxy.documentIdentifier = UUID()
+        proxy.documentContextBeforeInput = "Note:"
+        vm.insertHeldDictation()
+        #expect(proxy.documentContextBeforeInput == "Note: Recovered text.")
+        #expect(store.loadHeldDictation() == nil && vm.heldDictation == nil)
+        #expect(vm.canUndoLastDictation)
+        if changeDocument { proxy.documentIdentifier = UUID() }
+        vm.undoLastDictation()
+        #expect(proxy.documentContextBeforeInput == (changeDocument ? "Note: Recovered text." : "Note:"))
+        #expect(!vm.canUndoLastDictation)
+    }
+
+    enum Interruption: Sendable, CaseIterable {
+        case dismissed, changedThenDismissed, changedWithoutNotification, changedThenReturned, ownerReplaced
+    }
+
+    @Test("Stream rollback uses only the original field and an interrupted session always holds the full result",
+          arguments: Interruption.allCases)
+    func interruptedStreaming(_ interruption: Interruption) async throws {
+        let (store, suite) = makeIsolatedStore()
+        defer { UserDefaults.standard.removePersistentDomain(forName: suite) }
+        let capture = MockAudioCapture()
+        let proxy = MockTextProxy()
+        let owner = KeyboardViewModel.SharedCacheOwnership()
+        let release = AsyncStream<Void>.makeStream()
+        defer { release.continuation.finish() }
+        let pipeline = DictationPipeline { _, _, _, partial in
+            partial?("Meet me")
+            for await _ in release.stream {}
+            partial?("Meet me there")
+            return ("Meet me there tonight.", nil)
+        }
+        let vm = KeyboardViewModel(
+            settingsStore: store, pipeline: pipeline, webCapture: capture,
+            localTranscriber: { _, _ in "meet me there tonight" }, privateCloudPrewarmer: { _ in },
+            sharedCacheOwnership: owner
+        )
+        vm.bind(proxyProvider: { proxy }, advanceInputMode: {}, handleInputModeList: { _, _ in })
+        let host = UIView()
+        vm.handleAppear(hostView: host, hasFullAccess: true, needsInputModeSwitchKey: false)
+        vm.toggleHandsFreeLock()
+        try #require(await waitUntil { vm.state.isRecording })
+        vm.finishRecording()
+        try #require(await waitUntil { vm.hasStreamedPartialText })
+        let original = proxy.documentIdentifier
+        switch interruption {
+        case .dismissed, .changedThenDismissed:
+            if interruption == .changedThenDismissed { proxy.documentIdentifier = UUID() }
+            vm.handleDisappear()
+            vm.handleHostDidBecomeActive(hostView: host, hasFullAccess: true, needsInputModeSwitchKey: false)
+        case .changedWithoutNotification:
+            proxy.documentIdentifier = UUID()
+        case .changedThenReturned:
+            proxy.documentIdentifier = UUID()
+            vm.handleTextDidChange()
+            proxy.documentIdentifier = original
+        case .ownerReplaced:
+            _ = owner.claimNextToken()
+        }
+        release.continuation.finish()
+        try #require(await waitUntil { vm.heldDictation != nil })
+        #expect(vm.heldDictation?.text == "Meet me there tonight.")
+        #expect(vm.state == .idle)
+        #expect(!vm.hasStreamedPartialText && !vm.canUndoLastDictation)
+        #expect(proxy.insertedTexts == ["Meet me"])
+        #expect(proxy.deletedCount == (interruption == .dismissed ? "Meet me".count : 0))
+        #expect(proxy.documentContextBeforeInput == (interruption == .dismissed ? "" : "Meet me"))
+    }
+
+    @Test("An invalid streaming result rolls back only on the original document", arguments: [false, true])
+    func invalidStreamReset(changeDocument: Bool) async throws {
+        let (store, suite) = makeIsolatedStore()
+        defer { UserDefaults.standard.removePersistentDomain(forName: suite) }
+        let proxy = MockTextProxy()
+        let release = AsyncStream<Void>.makeStream()
+        defer { release.continuation.finish() }
+        let pipeline = DictationPipeline { _, _, _, partial in
+            partial?("Unrelated prefix")
+            for await _ in release.stream {}
+            return ("Here's the cleaned transcript: Original text.", nil)
+        }
+        let vm = KeyboardViewModel(
+            settingsStore: store, pipeline: pipeline, webCapture: MockAudioCapture(),
+            localTranscriber: { _, _ in " original text " }, privateCloudPrewarmer: { _ in }
+        )
+        vm.bind(proxyProvider: { proxy }, advanceInputMode: {}, handleInputModeList: { _, _ in })
+        vm.handleAppear(hostView: UIView(), hasFullAccess: true, needsInputModeSwitchKey: false)
+        vm.toggleHandsFreeLock()
+        try #require(await waitUntil { vm.state.isRecording })
+        vm.finishRecording()
+        try #require(await waitUntil { vm.hasStreamedPartialText })
+        if changeDocument { proxy.documentIdentifier = UUID() }
+        release.continuation.finish()
+        try #require(await waitUntil { !vm.state.isProcessing })
+        if changeDocument {
+            #expect(vm.heldDictation?.text == "original text")
+            #expect(proxy.deletedCount == 0 && proxy.documentContextBeforeInput == "Unrelated prefix")
+        } else {
+            #expect(vm.state == .inserted(.rawFallback))
+            #expect(proxy.documentContextBeforeInput == "original text")
+            vm.undoLastDictation()
+            #expect(proxy.documentContextBeforeInput == "")
+        }
+    }
+
+    @Test("Retryable failures after visibility or document loss immediately delete audio",
+          arguments: [Interruption.dismissed, .changedThenDismissed, .changedWithoutNotification])
+    func retryableFailureAfterInterruption(_ interruption: Interruption) async throws {
+        let (store, suite) = makeIsolatedStore()
+        defer { UserDefaults.standard.removePersistentDomain(forName: suite) }
+        let capture = MockAudioCapture()
+        let proxy = MockTextProxy()
+        let release = AsyncStream<Void>.makeStream()
+        defer { release.continuation.finish() }
+        let vm = KeyboardViewModel(
+            settingsStore: store, webCapture: capture,
+            localTranscriber: { _, _ in
+                for await _ in release.stream {}
+                throw CohereNanoRuntimeError.lowMemoryHeadroom
+            },
+            privateCloudPrewarmer: { _ in }
+        )
+        vm.bind(proxyProvider: { proxy }, advanceInputMode: {}, handleInputModeList: { _, _ in })
+        let host = UIView()
+        vm.handleAppear(hostView: host, hasFullAccess: true, needsInputModeSwitchKey: false)
+        vm.toggleHandsFreeLock()
+        try #require(await waitUntil { vm.state.isRecording })
+        vm.finishRecording()
+        try #require(await waitUntil { capture.lastWavURL != nil })
+        let wav = try #require(capture.lastWavURL)
+        #expect(FileManager.default.fileExists(atPath: wav.path))
+        if interruption != .dismissed { proxy.documentIdentifier = UUID() }
+        if interruption != .changedWithoutNotification { vm.handleDisappear() }
+        if interruption == .changedThenDismissed {
+            vm.handleAppear(hostView: host, hasFullAccess: true, needsInputModeSwitchKey: false)
+        }
+        release.continuation.finish()
+        try #require(await waitUntil { vm.state == .idle })
+        #expect(!vm.canRetryLastCapture)
+        #expect(!FileManager.default.fileExists(atPath: wav.path))
+        vm.retryLastDictation()
+        #expect(vm.state == .idle)
+        #expect(proxy.insertedTexts.isEmpty)
+    }
+
+    @Test("A visible Retry cannot reuse the WAV after a field switch", arguments: [false, true])
+    func retryInAnotherDocument(notify: Bool) async throws {
+        let (store, suite) = makeIsolatedStore()
+        defer { UserDefaults.standard.removePersistentDomain(forName: suite) }
+        let capture = MockAudioCapture()
+        let proxy = MockTextProxy()
+        let vm = KeyboardViewModel(
+            settingsStore: store, webCapture: capture,
+            localTranscriber: { _, _ in throw CohereNanoRuntimeError.lowMemoryHeadroom },
+            privateCloudPrewarmer: { _ in }
+        )
+        vm.bind(proxyProvider: { proxy }, advanceInputMode: {}, handleInputModeList: { _, _ in })
+        vm.handleAppear(hostView: UIView(), hasFullAccess: true, needsInputModeSwitchKey: false)
+        vm.toggleHandsFreeLock()
+        try #require(await waitUntil { vm.state.isRecording })
+        vm.finishRecording()
+        try #require(await waitUntil { vm.canRetryLastCapture && !vm.state.isProcessing })
+        let wav = try #require(capture.lastWavURL)
+        proxy.documentIdentifier = UUID()
+        if notify { vm.handleTextDidChange() } else { vm.retryLastDictation() }
+        #expect(!vm.canRetryLastCapture)
+        #expect(vm.state == .idle)
+        #expect(!FileManager.default.fileExists(atPath: wav.path))
+    }
+
+    @Test("Finished or detached streams ignore late partials, finalization and rollback")
+    func lateStreamCallbacks() {
+        let proxy = MockTextProxy()
+        let session = KeyboardViewModel.StreamingInsertionSession(documentIdentifier: proxy.documentIdentifier)
+        session.applyPartial("Hello", to: proxy)
+        #expect(session.finalize(with: "Hello!", on: proxy) == "Hello!")
+        session.resetForFallback(on: proxy)
+        session.rollback(on: proxy)
+        session.applyPartial("Hello! Extra", to: proxy)
+        #expect(proxy.documentContextBeforeInput == "Hello!")
+        let delayed = KeyboardViewModel.StreamingInsertionSession(documentIdentifier: proxy.documentIdentifier)
+        delayed.rollbackOnDisappear(on: proxy)
+        #expect(delayed.finalize(with: "Late result", on: proxy) == nil)
+        #expect(proxy.deletedCount == 0 && proxy.insertedTexts == ["Hello", "!"])
     }
 }

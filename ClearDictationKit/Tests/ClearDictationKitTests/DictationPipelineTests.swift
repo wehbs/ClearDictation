@@ -2554,3 +2554,144 @@ struct DictationPipelineTests {
         #expect(spanishDirect.text == "Envíalo a mi correo por favor.")
     }
 }
+
+extension DictationPipelineTests {
+    @Test("Every active provider rejects generated preambles and keeps original STT and metrics",
+          arguments: CleanupProvider.allCases.filter { $0 != .off })
+    func invalidCleanupAcrossProviders(_ provider: CleanupProvider) async throws {
+        let url = try makeAudibleWAV(name: "invalid-cleanup")
+        defer { try? FileManager.default.removeItem(at: url) }
+        let config = DictationConfig(
+            transcriptionEngine: .cohereNano, provider: provider,
+            snippets: [.init(trigger: "dinner spot", expansion: "The restaurant")],
+            fallbackToAppleOnDeviceCleanup: true
+        )
+        let raw = "um  dinner spot\ntomorrow"
+        let candidate = "Here’s the cleaned transcript: Dinner spot tomorrow."
+        let resets = OSAllocatedUnfairLock(initialState: 0)
+        let cleaner: DictationPipeline.LocalCleaner = { _, _ in
+            try await Task.sleep(for: .milliseconds(5))
+            return candidate
+        }
+        let result = try await DictationPipeline().run(
+            wavURL: url, config: config,
+            onStreamingReset: { resets.withLock { $0 += 1 } },
+            localTranscriberWithEngine: { _, _ in
+                try await Task.sleep(for: .milliseconds(5))
+                return .init(text: " \n" + raw + "  ", engine: .appleSpeech)
+            },
+            localCleaner: cleaner, localCleanupCleaner: cleaner, privateCloudCleaner: cleaner,
+            openAICleaner: { text, config in (try await cleaner(text, config), 1024) }
+        )
+        #expect(result.rawTranscript == raw)
+        #expect(result.cleanedText == raw)
+        #expect(result.transcriptionEngine == .appleSpeech)
+        #expect(result.transcriptionMs > 0 && result.cleanupMs > 0)
+        #expect(result.usedOfflineFallback)
+        #expect(result.cleanupOutcome == .rawFallback)
+        #expect(result.fallbackReason == .invalidOutput)
+        #expect(result.fallbackDetail == CleanupFallbackReason.invalidOutput.defaultSummary)
+        #expect(result.fallbackProvider == nil)
+        #expect(result.cachedInputTokens == (provider.isOpenAI ? 1024 : nil))
+        #expect(result.attemptedCloudMs == (provider.supportsOfflineFallback ? result.cleanupMs : nil))
+        #expect(resets.withLock { $0 } == 1)
+    }
+
+    @Test("Invalid secondary cleanup preserves cloud attempt, local duration and engine",
+          arguments: [CleanupProvider.appleIntelligence, .localCleanup])
+    func invalidSecondaryCleanup(_ secondary: CleanupProvider) async throws {
+        let url = try makeAudibleWAV(name: "invalid-secondary")
+        defer { try? FileManager.default.removeItem(at: url) }
+        let raw = "Please call the project manager about the revised schedule tomorrow"
+        let cleaner: DictationPipeline.LocalCleaner = { _, _ in
+            try await Task.sleep(for: .milliseconds(5))
+            return "OK"
+        }
+        let resets = OSAllocatedUnfairLock(initialState: 0)
+        let result = try await DictationPipeline().run(
+            wavURL: url, config: .init(provider: .openAIFast, fallbackToAppleOnDeviceCleanup: true),
+            onPartialCleanup: { _ in Issue.record("Unexpected partial") },
+            onStreamingReset: { resets.withLock { $0 += 1 } },
+            localTranscriber: { _, _ in raw },
+            localCleaner: secondary == .appleIntelligence ? cleaner : nil,
+            localCleanupCleaner: secondary == .localCleanup ? cleaner : nil,
+            openAICleaner: { _, _ in throw OpenAIClientError.timedOut }
+        )
+        #expect(result.cleanedText == raw && result.rawTranscript == raw)
+        #expect(result.cleanupOutcome == .rawFallback)
+        #expect(result.usedOfflineFallback)
+        #expect(result.attemptedCloudMs != nil && result.cleanupMs > 0)
+        #expect(result.transcriptionEngine == .cohereNano)
+        #expect(result.fallbackReason == .invalidOutput)
+        #expect(result.fallbackProvider == nil)
+        #expect(resets.withLock { $0 } == 1)
+    }
+
+    @Test("Streaming buffers a split heading, resets once and ignores late callbacks")
+    func guardedStreaming() async throws {
+        let url = try makeAudibleWAV(name: "stream-validation")
+        defer { try? FileManager.default.removeItem(at: url) }
+        let events = OSAllocatedUnfairLock(initialState: [String]())
+        let late = OSAllocatedUnfairLock<(@Sendable (String) -> Void)?>(initialState: nil)
+        let pipeline = DictationPipeline { _, _, _, partial in
+            let candidate = "Here's the cleaned transcript: Meet me there."
+            if let partial {
+                late.withLock { $0 = partial }
+                for prefix in ["H", "Here", "Here's the", "Here's the cleaned trans", candidate] {
+                    partial(prefix)
+                }
+            }
+            return (candidate, 1216)
+        }
+        let result = try await pipeline.run(
+            wavURL: url, config: .default,
+            onPartialCleanup: { text in events.withLock { $0.append(text) } },
+            onStreamingReset: { events.withLock { $0.append("reset") } },
+            localTranscriber: { _, _ in "  meet me there\n" }
+        )
+        let callback = try #require(late.withLock { $0 })
+        callback("Late provider callback")
+        #expect(events.withLock { $0 } == ["reset"])
+        #expect(result.cleanedText == "meet me there")
+        #expect(result.fallbackReason == .invalidOutput)
+        #expect(result.cachedInputTokens == 1216)
+        let direct = try await pipeline.cleanupTranscript("  meet me there\n", config: .default)
+        #expect(direct.text == "meet me there")
+        #expect(direct.cachedTokens == 1216)
+    }
+
+    @Test("Ordinary cumulative snapshots resume as soon as a suspect prefix resolves")
+    func safeStreamingResumes() async throws {
+        let url = try makeAudibleWAV(name: "stream-safe")
+        defer { try? FileManager.default.removeItem(at: url) }
+        let partials = OSAllocatedUnfairLock(initialState: [String]())
+        let pipeline = DictationPipeline { _, _, _, partial in
+            for prefix in ["S", "Su", "Sur", "Surf", "Surf tomorrow"] { partial?(prefix) }
+            return ("Surf tomorrow.", nil)
+        }
+        let result = try await pipeline.run(
+            wavURL: url, config: .default,
+            onPartialCleanup: { text in partials.withLock { $0.append(text) } },
+            onStreamingReset: { Issue.record("No reset expected") },
+            localTranscriber: { _, _ in "surf tomorrow" }
+        )
+        #expect(partials.withLock { $0 } == ["Surf", "Surf tomorrow"])
+        #expect(result.cleanupOutcome == .cleaned)
+        #expect(result.cleanedText == "Surf tomorrow.")
+    }
+
+    @Test("History shows an invalid cleanup reason and skips future reasons without losing the item")
+    func historyInvalidOutput() throws {
+        let item = DictationHistoryItem(
+            rawTranscript: "hello", cleanedText: "hello", provider: .applePrivateCloud, model: "Raw (On-Device)",
+            transcriptionMs: 3, cleanupMs: 2, fallbackReason: .invalidOutput
+        )
+        let data = try JSONEncoder().encode(item)
+        let decoded = try JSONDecoder().decode(DictationHistoryItem.self, from: data)
+        #expect(decoded.fallbackReason?.displayName == "Unexpected cleanup")
+        let future = String(decoding: data, as: UTF8.self).replacingOccurrences(of: "invalidOutput", with: "futureCase")
+        let retained = try JSONDecoder().decode(DictationHistoryItem.self, from: Data(future.utf8))
+        #expect(retained.id == item.id)
+        #expect(retained.fallbackReason == nil)
+    }
+}
