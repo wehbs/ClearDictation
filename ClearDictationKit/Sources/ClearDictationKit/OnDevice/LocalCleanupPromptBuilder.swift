@@ -687,7 +687,7 @@ public enum LocalCleanupPromptBuilder {
         return mutable as String
     }
 
-    private static func boundaryAlignedOccurrences(
+    static func boundaryAlignedOccurrences(
         of substring: String,
         in text: String,
         caseInsensitive: Bool = false

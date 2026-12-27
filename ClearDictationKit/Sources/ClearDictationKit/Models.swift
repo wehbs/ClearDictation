@@ -1185,6 +1185,7 @@ public enum CleanupFallbackReason: String, Codable, Equatable, Sendable {
     case guardrailRefusal
     case timeout
     case emptyResponse
+    case invalidOutput
     case error
 
     public var displayName: String {
@@ -1201,6 +1202,8 @@ public enum CleanupFallbackReason: String, Codable, Equatable, Sendable {
             "Timed out"
         case .emptyResponse:
             "Empty response"
+        case .invalidOutput:
+            "Unexpected cleanup"
         case .error:
             "Cleanup error"
         }
@@ -1220,6 +1223,8 @@ public enum CleanupFallbackReason: String, Codable, Equatable, Sendable {
             "Cleanup timed out before responding."
         case .emptyResponse:
             "Cleanup returned empty text."
+        case .invalidOutput:
+            "Cleanup changed too much of the dictation. The original transcript was kept."
         case .error:
             "Cleanup encountered an unexpected error."
         }

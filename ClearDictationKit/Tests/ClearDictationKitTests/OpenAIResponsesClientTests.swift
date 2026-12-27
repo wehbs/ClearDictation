@@ -380,3 +380,42 @@ struct OpenAIResponsesClientTests {
         #expect(chatGPTUser.contains("=> \"Klara\""))
     }
 }
+
+extension OpenAIResponsesClientTests {
+    @Test("Only response.completed finishes a cleanup and carries cache usage",
+          arguments: [CleanupProvider.openAIFast, .chatGPT])
+    func requireCompletedEvent(_ provider: CleanupProvider) async throws {
+        let id = UUID().uuidString
+        let delta = #"data: {"type":"response.output_text.delta","delta":"Hello world."}"# + "\n\n"
+        let done = "data: [DONE]\n\n"
+        let completed = #"data: {"type":"response.completed","response":{"usage":{"input_tokens_details":{"cached_tokens":1152}},"output":[{"type":"message","content":[{"type":"output_text","text":"Hello world."}]}]}}"# + "\n\n"
+
+        func clean(_ body: String) async throws -> OpenAIResponsesClient.ResponseResult {
+            let session = makeMockSession(id: id) { request in
+                let response = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil,
+                                               headerFields: ["Content-Type": "text/event-stream"])!
+                return (response, Data(body.utf8))
+            }
+            defer {
+                session.invalidateAndCancel()
+                MockOpenAIURLProtocol.unregister(id: id)
+            }
+            // Exercise the transport directly. The unhosted iOS package tests have no Keychain entitlement.
+            return try await OpenAIResponsesClient.streamResponses(
+                body: Data(), bearer: "test", plan: provider == .chatGPT, rawTranscript: "hello world",
+                snippets: [:], cursorContext: nil, style: .naturalClean,
+                firstTokenTimeout: .seconds(6), stallTimeout: .seconds(4), totalTimeout: .seconds(15),
+                session: session, onPartialText: nil
+            )
+        }
+        let error = OpenAIClientError.streamError(provider == .chatGPT ? "ChatGPT stream interrupted." : "OpenAI stream interrupted.")
+        for body in [delta, delta + done, done, delta + done + completed] {
+            await #expect(throws: error) { try await clean(body) }
+        }
+        for body in [delta + completed, completed + done] {
+            let result = try await clean(body)
+            #expect(result.text == "Hello world.")
+            #expect(result.cachedTokens == 1152)
+        }
+    }
+}

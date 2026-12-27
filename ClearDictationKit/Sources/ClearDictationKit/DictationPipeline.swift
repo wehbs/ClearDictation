@@ -25,7 +25,53 @@ public struct DictationPipeline: Sendable {
 
     private static let logger = Logger(subsystem: "wehbellc.ClearDictation", category: "Pipeline")
 
-    public init() {}
+    typealias StreamingPrivateCloudCleaner = @Sendable (
+        String, DictationConfig, CursorContext?, (@Sendable (String) -> Void)?
+    ) async throws -> (text: String, cachedTokens: Int?)
+    private let streamingPrivateCloudCleaner: StreamingPrivateCloudCleaner?
+
+    public init() { streamingPrivateCloudCleaner = nil }
+
+    init(streamingPrivateCloudCleaner: @escaping StreamingPrivateCloudCleaner) {
+        self.streamingPrivateCloudCleaner = streamingPrivateCloudCleaner
+    }
+
+    private func cleanPrivateCloud(
+        _ text: String, config: DictationConfig, cursorContext: CursorContext?,
+        onPartialText: (@Sendable (String) -> Void)?
+    ) async throws -> (text: String, cachedTokens: Int?) {
+        if let streamingPrivateCloudCleaner {
+            return try await streamingPrivateCloudCleaner(text, config, cursorContext, onPartialText)
+        }
+        return try await ApplePrivateCloudCleaner.cleanStreaming(
+            text, config: config, cursorContext: cursorContext, onPartialText: onPartialText
+        )
+    }
+
+    /// Serialize delivery with closure of the gate. A timed-out provider may still call back
+    /// after a secondary cleaner has started or after the pipeline has already returned.
+    private struct PartialStream: Sendable {
+        let onPartial: (@Sendable (String) -> Void)?
+        let onReset: (@Sendable () -> Void)?
+        private let closed = OSAllocatedUnfairLock(initialState: false)
+
+        var forwarder: (@Sendable (String) -> Void)? {
+            guard let onPartial else { return nil }
+            return { snapshot in
+                guard !TranscriptCleanupGuard.shouldBuffer(snapshot) else { return }
+                closed.withLock { if !$0 { onPartial(snapshot) } }
+            }
+        }
+
+        func close(reset: Bool = false) {
+            let wasOpen = closed.withLock { closed in
+                let wasOpen = !closed
+                closed = true
+                return wasOpen
+            }
+            if wasOpen && reset { onReset?() }
+        }
+    }
 
     public func cleanupTranscript(
         _ rawTranscript: String,
@@ -37,12 +83,11 @@ public struct DictationPipeline: Sendable {
             throw DictationPipelineError.emptyTranscript
         }
 
+        let candidate: (text: String, cachedTokens: Int?)
         switch config.provider {
         case .applePrivateCloud:
-            return try await ApplePrivateCloudCleaner.cleanWithUsage(
-                trimmedTranscript,
-                config: config,
-                cursorContext: cursorContext
+            candidate = try await cleanPrivateCloud(
+                trimmedTranscript, config: config, cursorContext: cursorContext, onPartialText: nil
             )
         case .localCleanup:
             if LocalCleanupPromptBuilder.shouldBypassForNonEnglish(
@@ -56,24 +101,29 @@ public struct DictationPipeline: Sendable {
                 config: config,
                 cursorContext: cursorContext
             )
-            return (text: cleaned, cachedTokens: nil)
+            candidate = (text: cleaned, cachedTokens: nil)
         case .appleIntelligence:
             let cleaned = try await AppleOnDeviceCleaner.clean(
                 trimmedTranscript,
                 config: config,
                 cursorContext: cursorContext
             )
-            return (text: cleaned, cachedTokens: nil)
+            candidate = (text: cleaned, cachedTokens: nil)
         case .chatGPT, .openAIFast:
             let result = try await OpenAIResponsesClient.cleanTextStreaming(
                 trimmedTranscript,
                 config: config,
                 cursorContext: cursorContext
             )
-            return (text: result.text, cachedTokens: result.cachedTokens)
+            candidate = (text: result.text, cachedTokens: result.cachedTokens)
         case .off:
             return (text: trimmedTranscript, cachedTokens: nil)
         }
+        if TranscriptCleanupGuard.rejects(rawTranscript: trimmedTranscript, candidate: candidate.text, config: config) {
+            Self.logger.notice("Cleanup output rejected. Keeping original transcript.")
+            return (trimmedTranscript, candidate.cachedTokens)
+        }
+        return candidate
     }
 
     public func run(
@@ -113,9 +163,56 @@ public struct DictationPipeline: Sendable {
         }
         let transcriptionMs = millisecondsElapsed(since: transcriptionStart)
 
+        let stream = PartialStream(onPartial: onPartialCleanup, onReset: onStreamingReset)
+        defer { stream.close() }
+        let result = try await cleanTranscription(
+            trimmedRaw, engine: actualEngine, transcriptionMs: transcriptionMs,
+            config: config, cursorContext: cursorContext, onStage: onStage, stream: stream,
+            localCleaner: localCleaner, localCleanupCleaner: localCleanupCleaner,
+            beforeLocalCleanupLoad: beforeLocalCleanupLoad,
+            onLocalCleanupLoadingChanged: onLocalCleanupLoadingChanged,
+            privateCloudCleaner: privateCloudCleaner, openAICleaner: openAICleaner
+        )
+        guard result.cleanupOutcome == .cleaned || result.cleanupOutcome == .onDeviceFallback,
+              TranscriptCleanupGuard.rejects(rawTranscript: trimmedRaw, candidate: result.cleanedText, config: config)
+        else { return result }
+
+        stream.close(reset: true)
+        Self.logger.notice("Cleanup output rejected. Keeping original transcript.")
+        return DictationResult(
+            rawTranscript: trimmedRaw,
+            cleanedText: trimmedRaw,
+            transcriptionEngine: actualEngine,
+            transcriptionMs: transcriptionMs,
+            cleanupMs: result.cleanupMs,
+            cachedInputTokens: result.cachedInputTokens,
+            usedOfflineFallback: true,
+            cleanupOutcome: .rawFallback,
+            fallbackReason: .invalidOutput,
+            fallbackDetail: CleanupFallbackReason.invalidOutput.defaultSummary,
+            attemptedCloudMs: result.attemptedCloudMs,
+            localCleanupMetrics: result.localCleanupMetrics
+        )
+    }
+
+    private func cleanTranscription(
+        _ trimmedRaw: String,
+        engine actualEngine: TranscriptionEngine,
+        transcriptionMs: Int,
+        config: DictationConfig,
+        cursorContext: CursorContext?,
+        onStage: (@Sendable (PipelineStage) -> Void)?,
+        stream: PartialStream,
+        localCleaner: LocalCleaner?,
+        localCleanupCleaner: LocalCleanupCleaner?,
+        beforeLocalCleanupLoad: (@Sendable () async -> Void)?,
+        onLocalCleanupLoadingChanged: (@Sendable (Bool) -> Void)?,
+        privateCloudCleaner: PrivateCloudCleaner?,
+        openAICleaner: OpenAICleaner?
+    ) async throws -> DictationResult {
         switch config.provider {
         case .applePrivateCloud:
-            if privateCloudCleaner == nil {
+            if privateCloudCleaner == nil && streamingPrivateCloudCleaner == nil {
                 if ApplePrivateCloudCleaner.isDefinitelyOffline {
                     return try await offlineCleanupFallback(
                         rawTranscript: trimmedRaw,
@@ -199,11 +296,6 @@ public struct DictationPipeline: Sendable {
             }
             onStage?(.cleaningUp)
             let cleanupStart = ContinuousClock.now
-            struct PartialStreamGate: Sendable {
-                var closed = false
-                var emitted = false
-            }
-            let partialGate = OSAllocatedUnfairLock(initialState: PartialStreamGate())
             do {
                 let cleanedText: String
                 let cachedTokens: Int?
@@ -212,30 +304,9 @@ public struct DictationPipeline: Sendable {
                     cleanedText = try await privateCloudCleaner(trimmedRaw, config)
                     cachedTokens = nil
                     appliedClientSnippetFallback = false
-                } else if let onPartialCleanup {
-                    let pccResult = try await ApplePrivateCloudCleaner.cleanStreaming(
-                        trimmedRaw,
-                        config: config,
-                        cursorContext: cursorContext,
-                        onPartialText: { partial in
-                            let shouldForward = partialGate.withLock { state -> Bool in
-                                guard !state.closed else { return false }
-                                state.emitted = true
-                                return true
-                            }
-                            if shouldForward {
-                                onPartialCleanup(partial)
-                            }
-                        }
-                    )
-                    cleanedText = pccResult.text
-                    cachedTokens = pccResult.cachedTokens
-                    appliedClientSnippetFallback = true
                 } else {
-                    let pccResult = try await ApplePrivateCloudCleaner.cleanWithUsage(
-                        trimmedRaw,
-                        config: config,
-                        cursorContext: cursorContext
+                    let pccResult = try await cleanPrivateCloud(
+                        trimmedRaw, config: config, cursorContext: cursorContext, onPartialText: stream.forwarder
                     )
                     cleanedText = pccResult.text
                     cachedTokens = pccResult.cachedTokens
@@ -244,13 +315,7 @@ public struct DictationPipeline: Sendable {
                 let trimmedCleaned = cleanedText.trimmingCharacters(in: .whitespacesAndNewlines)
                 let cloudElapsedMs = millisecondsElapsed(since: cleanupStart)
                 guard !trimmedCleaned.isEmpty else {
-                    let shouldReset = partialGate.withLock { state -> Bool in
-                        state.closed = true
-                        return state.emitted || onPartialCleanup != nil
-                    }
-                    if shouldReset {
-                        onStreamingReset?()
-                    }
+                    stream.close(reset: true)
                     return try await offlineCleanupFallback(
                         rawTranscript: trimmedRaw,
                         config: config,
@@ -288,13 +353,7 @@ public struct DictationPipeline: Sendable {
                 // instead of discarding the user's dictated speech. When PCC's server-side guardrail
                 // refuses benign dictation, automatically retry with Clear Local when installed.
                 let cloudElapsedMs = millisecondsElapsed(since: cleanupStart)
-                let shouldReset = partialGate.withLock { state -> Bool in
-                    state.closed = true
-                    return state.emitted || onPartialCleanup != nil
-                }
-                if shouldReset {
-                    onStreamingReset?()
-                }
+                stream.close(reset: true)
                 return try await offlineCleanupFallback(
                     rawTranscript: trimmedRaw,
                     config: config,
@@ -380,11 +439,6 @@ public struct DictationPipeline: Sendable {
             }
             onStage?(.cleaningUp)
             let cleanupStart = ContinuousClock.now
-            struct LocalCleanupStreamGate: Sendable {
-                var closed = false
-                var emitted = false
-            }
-            let partialGate = OSAllocatedUnfairLock(initialState: LocalCleanupStreamGate())
             do {
                 let cleanedText: String
                 let appliedClientSnippetFallback: Bool
@@ -394,20 +448,6 @@ public struct DictationPipeline: Sendable {
                     appliedClientSnippetFallback = false
                     localCleanupMetrics = nil
                 } else {
-                    let partialForwarder: (@Sendable (String) -> Void)? = if let onPartialCleanup {
-                        { partial in
-                            let shouldForward = partialGate.withLock { state -> Bool in
-                                guard !state.closed else { return false }
-                                state.emitted = true
-                                return true
-                            }
-                            if shouldForward {
-                                onPartialCleanup(partial)
-                            }
-                        }
-                    } else {
-                        nil
-                    }
                     let work = Task.detached(priority: .userInitiated) {
                         try await LocalCleanupRuntimeCache.shared.cleanWithMetrics(
                             rawTranscript: trimmedRaw,
@@ -417,7 +457,7 @@ public struct DictationPipeline: Sendable {
                                 _ = await CohereNanoBatchRuntimeCache.shared.evictIfIdleForPeer()
                                 await beforeLocalCleanupLoad?()
                             },
-                            onPartialText: partialForwarder,
+                            onPartialText: stream.forwarder,
                             onModelLoadStateChanged: onLocalCleanupLoadingChanged
                         )
                     }
@@ -434,13 +474,7 @@ public struct DictationPipeline: Sendable {
                 let cleanupMs = millisecondsElapsed(since: cleanupStart)
                 let isEmpty = trimmedCleaned.isEmpty
                 if isEmpty {
-                    let shouldReset = partialGate.withLock { state -> Bool in
-                        state.closed = true
-                        return state.emitted || onPartialCleanup != nil
-                    }
-                    if shouldReset {
-                        onStreamingReset?()
-                    }
+                    stream.close(reset: true)
                 }
                 let finalCleaned = isEmpty
                     ? trimmedRaw
@@ -464,13 +498,7 @@ public struct DictationPipeline: Sendable {
             } catch is CancellationError {
                 throw CancellationError()
             } catch let error as LocalCleanupRuntimeError {
-                let shouldReset = partialGate.withLock { state -> Bool in
-                    state.closed = true
-                    return state.emitted || onPartialCleanup != nil
-                }
-                if shouldReset {
-                    onStreamingReset?()
-                }
+                stream.close(reset: true)
                 let reason: CleanupFallbackReason
                 switch error {
                 case .modelNotInstalled, .hardwareUnsupported, .keyboardLoadPaused, .lowMemoryHeadroom, .prefillUnavailable, .compileLeaseBusy, .neuralEngineUnavailable, .verificationInconclusive:
@@ -492,13 +520,7 @@ public struct DictationPipeline: Sendable {
                     attemptedCloudMs: nil
                 )
             } catch {
-                let shouldReset = partialGate.withLock { state -> Bool in
-                    state.closed = true
-                    return state.emitted || onPartialCleanup != nil
-                }
-                if shouldReset {
-                    onStreamingReset?()
-                }
+                stream.close(reset: true)
                 Self.logger.error("local-cleanup failed: \(error.localizedDescription, privacy: .public)")
                 return DictationResult(
                     rawTranscript: trimmedRaw,
@@ -632,11 +654,6 @@ public struct DictationPipeline: Sendable {
             }
             onStage?(.cleaningUp)
             let cleanupStart = ContinuousClock.now
-            struct OpenAIPartialGate: Sendable {
-                var closed = false
-                var emitted = false
-            }
-            let partialGate = OSAllocatedUnfairLock(initialState: OpenAIPartialGate())
             do {
                 let cleanedText: String
                 let cachedTokens: Int?
@@ -647,25 +664,11 @@ public struct DictationPipeline: Sendable {
                     cachedTokens = res.cachedTokens
                     appliedClientSnippetFallback = false
                 } else {
-                    let partialForwarder: (@Sendable (String) -> Void)? = if let onPartialCleanup {
-                        { partial in
-                            let shouldForward = partialGate.withLock { state -> Bool in
-                                guard !state.closed else { return false }
-                                state.emitted = true
-                                return true
-                            }
-                            if shouldForward {
-                                onPartialCleanup(partial)
-                            }
-                        }
-                    } else {
-                        nil
-                    }
                     let res = try await OpenAIResponsesClient.cleanTextStreaming(
                         trimmedRaw,
                         config: config,
                         cursorContext: cursorContext,
-                        onPartialText: partialForwarder
+                        onPartialText: stream.forwarder
                     )
                     cleanedText = res.text
                     cachedTokens = res.cachedTokens
@@ -674,13 +677,7 @@ public struct DictationPipeline: Sendable {
                 let trimmedCleaned = cleanedText.trimmingCharacters(in: .whitespacesAndNewlines)
                 let cloudElapsedMs = millisecondsElapsed(since: cleanupStart)
                 guard !trimmedCleaned.isEmpty else {
-                    let shouldReset = partialGate.withLock { state -> Bool in
-                        state.closed = true
-                        return state.emitted || onPartialCleanup != nil
-                    }
-                    if shouldReset {
-                        onStreamingReset?()
-                    }
+                    stream.close(reset: true)
                     return try await offlineCleanupFallback(
                         rawTranscript: trimmedRaw,
                         config: config,
@@ -715,23 +712,11 @@ public struct DictationPipeline: Sendable {
             } catch is CancellationError {
                 throw CancellationError()
             } catch let openAIError as OpenAIClientError where openAIError.isConfigurationError {
-                let shouldReset = partialGate.withLock { state -> Bool in
-                    state.closed = true
-                    return state.emitted || onPartialCleanup != nil
-                }
-                if shouldReset {
-                    onStreamingReset?()
-                }
+                stream.close(reset: true)
                 throw openAIError
             } catch let openAIError as OpenAIClientError {
                 let cloudElapsedMs = millisecondsElapsed(since: cleanupStart)
-                let shouldReset = partialGate.withLock { state -> Bool in
-                    state.closed = true
-                    return state.emitted || onPartialCleanup != nil
-                }
-                if shouldReset {
-                    onStreamingReset?()
-                }
+                stream.close(reset: true)
                 return try await offlineCleanupFallback(
                     rawTranscript: trimmedRaw,
                     config: config,
@@ -749,13 +734,7 @@ public struct DictationPipeline: Sendable {
                 )
             } catch {
                 let cloudElapsedMs = millisecondsElapsed(since: cleanupStart)
-                let shouldReset = partialGate.withLock { state -> Bool in
-                    state.closed = true
-                    return state.emitted || onPartialCleanup != nil
-                }
-                if shouldReset {
-                    onStreamingReset?()
-                }
+                stream.close(reset: true)
                 return try await offlineCleanupFallback(
                     rawTranscript: trimmedRaw,
                     config: config,
