@@ -56,6 +56,7 @@ struct KeyboardViewModelTests {
         var stopCalls = 0
         var lastStopKeepMicReady: Bool?
         var releaseStandbyCalls = 0
+        var suppressStandbyDuringStop = false
         var cancelCalls = 0
         var teardownCalls = 0
 
@@ -129,9 +130,11 @@ struct KeyboardViewModelTests {
         func stopCapture(keepMicReady: Bool) async -> KeyboardWebCapture.CaptureResult? {
             stopCalls += 1
             lastStopKeepMicReady = keepMicReady
+            suppressStandbyDuringStop = !keepMicReady
             if let drain { for await _ in drain {} }
             isBusy = false
-            isMicInStandby = keepMicReady
+            isMicInStandby = keepMicReady && !suppressStandbyDuringStop
+            suppressStandbyDuringStop = false
             let url = FileManager.default.temporaryDirectory
                 .appendingPathComponent("mock-capture-\(UUID().uuidString).wav")
             guard let writer = try? AudioWAVWriter(url: url, sampleRate: 16_000) else {
@@ -166,6 +169,9 @@ struct KeyboardViewModelTests {
         func releaseStandbyMic() {
             releaseStandbyCalls += 1
             isMicInStandby = false
+            if isBusy {
+                suppressStandbyDuringStop = true
+            }
         }
 
         func resetAudioContextIfIdle() {
@@ -4725,5 +4731,81 @@ extension KeyboardViewModelTests {
         capture.isMicInStandby = false
         capture.onStandbyEnded?()
         #expect(vm.isMicReadyHot == false)
+    }
+
+    @Test("Cancelling during processing, memory warning mid-drain, or overlapping controller handoff releases standby mic")
+    func keepMicReadyCancelMidProcessingDrainWarningAndHandoff() async throws {
+        let (store, suite) = makeIsolatedStore()
+        defer { UserDefaults.standard.removePersistentDomain(forName: suite) }
+
+        var cfg = store.loadConfig()
+        cfg.keepMicReady = .whileOpen
+        store.saveConfig(cfg)
+
+        let ownership = KeyboardViewModel.SharedCacheOwnership()
+        let capture = MockAudioCapture()
+        let proxy = MockTextProxy()
+        let pipelineGate = AsyncStream<Void>.makeStream()
+        let vmA = KeyboardViewModel(
+            settingsStore: store,
+            webCapture: capture,
+            localTranscriber: { _, _ in
+                for await _ in pipelineGate.stream {}
+                return "hello"
+            },
+            privateCloudCleaner: { _, _ in "Hello." },
+            privateCloudPrewarmer: { _ in },
+            sharedCacheOwnership: ownership
+        )
+        vmA.bind(proxyProvider: { proxy }, advanceInputMode: {}, handleInputModeList: { _, _ in })
+        let hostA = UIView()
+        vmA.handleAppear(hostView: hostA, hasFullAccess: true, needsInputModeSwitchKey: false)
+
+        // 1. Cancel during processing releases the standby mic.
+        vmA.toggleHandsFreeLock()
+        try #require(await waitUntil { vmA.state.isRecording })
+        vmA.finishRecording()
+        try #require(await waitUntil { vmA.state == .transcribing && capture.isMicInStandby })
+        vmA.cancelActiveOperation()
+        #expect(vmA.state == .idle)
+        #expect(vmA.isMicReadyHot == false)
+        #expect(capture.isMicInStandby == false)
+        pipelineGate.continuation.finish()
+
+        // 2. Memory warning during stop drain prevents entering standby.
+        let drainGate = AsyncStream<Void>.makeStream()
+        capture.drain = drainGate.stream
+        vmA.toggleHandsFreeLock()
+        try #require(await waitUntil { vmA.state.isRecording })
+        vmA.finishRecording()
+        try #require(await waitUntil { capture.stopCalls == 2 })
+        vmA.handleMemoryWarning()
+        drainGate.continuation.finish()
+        capture.drain = nil
+        try #require(await waitUntil {
+            if case .inserted(.cleaned) = vmA.state { return true }
+            return false
+        })
+        #expect(vmA.isMicReadyHot == false)
+        #expect(capture.isMicInStandby == false)
+
+        // 3. Overlapping controller B appearing releases orphaned standby from controller A.
+        vmA.toggleHandsFreeLock()
+        try #require(await waitUntil { vmA.state.isRecording })
+        vmA.finishRecording()
+        try #require(await waitUntil { vmA.isMicReadyHot && capture.isMicInStandby })
+
+        let vmB = KeyboardViewModel(
+            settingsStore: store,
+            webCapture: capture,
+            localTranscriber: { _, _ in "hello" },
+            privateCloudCleaner: { _, _ in "Hello." },
+            privateCloudPrewarmer: { _ in },
+            sharedCacheOwnership: ownership
+        )
+        vmB.bind(proxyProvider: { proxy }, advanceInputMode: {}, handleInputModeList: { _, _ in })
+        vmB.handleAppear(hostView: UIView(), hasFullAccess: true, needsInputModeSwitchKey: false)
+        #expect(capture.isMicInStandby == false)
+        #expect(vmB.isMicReadyHot == false)
     }
 }

@@ -157,6 +157,7 @@ final class KeyboardWebCapture: NSObject, KeyboardAudioCapturing {
 
     private var isCapturing = false
     private(set) var isMicInStandby = false
+    private var suppressStandbyForCurrentStop = false
     var onStandbyEnded: (@MainActor () -> Void)?
     private var didNotifyLive = false
     private var maxObservedPeak: Float = 0
@@ -198,9 +199,16 @@ final class KeyboardWebCapture: NSObject, KeyboardAudioCapturing {
 
     /// Attaches the invisible `2x2 px` `WKWebView` to the keyboard's root view.
     func attach(to view: UIView) {
+        let isSwitchingHost = hostView != nil && hostView !== view
         hostView = view
+        if isSwitchingHost && isMicInStandby {
+            releaseStandbyMic()
+        }
         guard let existing = webView else { return }
         if existing.superview !== view {
+            if isMicInStandby {
+                releaseStandbyMic()
+            }
             existing.removeFromSuperview()
             installWebView(existing, in: view)
         }
@@ -335,6 +343,7 @@ final class KeyboardWebCapture: NSObject, KeyboardAudioCapturing {
         let generation = captureGeneration
         isCapturing = false
         isMicInStandby = false
+        suppressStandbyForCurrentStop = !keepMicReady
 
         // Fail any still-pending start handshake cleanly.
         finishStart(with: .failure(CaptureError.cancelled))
@@ -351,7 +360,9 @@ final class KeyboardWebCapture: NSObject, KeyboardAudioCapturing {
                           !Task.isCancelled,
                           self.captureGeneration == generation,
                           self.stopContinuation != nil else { return }
+                    self.suppressStandbyForCurrentStop = true
                     self.isMicInStandby = false
+                    self.forceStopInJS(generation: generation)
                     self.finishStop()
                 }
 
@@ -359,6 +370,7 @@ final class KeyboardWebCapture: NSObject, KeyboardAudioCapturing {
                     if error != nil {
                         Task { @MainActor [weak self] in
                             guard let self, self.captureGeneration == generation else { return }
+                            self.suppressStandbyForCurrentStop = true
                             self.isMicInStandby = false
                             self.finishStop()
                         }
@@ -376,7 +388,13 @@ final class KeyboardWebCapture: NSObject, KeyboardAudioCapturing {
         let pendingURL = pendingWavURL
         let observedPeak = maxObservedPeak
         let startupMetrics = captureStartupMetrics
+        let shouldSuppressStandby = suppressStandbyForCurrentStop
+        suppressStandbyForCurrentStop = false
         clearSessionReferences()
+
+        if shouldSuppressStandby && isMicInStandby {
+            releaseStandbyMic()
+        }
 
         if let writer {
             // Offload WAV header flush off @MainActor so keyboard UI stays responsive.
@@ -424,10 +442,20 @@ final class KeyboardWebCapture: NSObject, KeyboardAudioCapturing {
         }
     }
 
+    private func forceStopInJS(generation: UInt64) {
+        guard let webView, isPageLoaded else { return }
+        webView.evaluateJavaScript("void window.clearDictationStop(true, \(generation), false); true;", completionHandler: nil)
+    }
+
     /// Releases a warm standby microphone stream without touching an active capture.
+    /// If called while a stop drain is still in flight, suppresses standby as soon as the drain finishes.
     func releaseStandbyMic() {
         let wasStandby = isMicInStandby
         isMicInStandby = false
+        if stopContinuation != nil {
+            suppressStandbyForCurrentStop = true
+            return
+        }
         guard !isBusy, let webView, isPageLoaded else { return }
         if wasStandby {
             Self.logger.notice("releaseStandbyMic")
@@ -885,8 +913,17 @@ extension KeyboardWebCapture: WKScriptMessageHandler {
             onLevelCallback?(clampedPeak)
 
         case "stopped":
-            isMicInStandby = (payload["micHot"] as? Bool) ?? false
-            finishStop()
+            let micHot = (payload["micHot"] as? Bool) ?? false
+            if stopContinuation != nil {
+                isMicInStandby = micHot
+                finishStop()
+            } else if micHot {
+                // Late acknowledgement after stop already timed out: never leave an untimed mic open.
+                isMicInStandby = false
+                if !isCapturing, let webView, isPageLoaded {
+                    webView.evaluateJavaScript("void window.clearDictationReleaseStandby(); true;", completionHandler: nil)
+                }
+            }
 
         case "error":
             let messageText = (payload["message"] as? String) ?? "Microphone capture error."

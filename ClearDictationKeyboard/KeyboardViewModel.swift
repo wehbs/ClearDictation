@@ -1320,7 +1320,9 @@ final class KeyboardViewModel {
         webCapture.onStandbyEnded = { [weak self] in
             self?.handleStandbyMicEndedExternally()
         }
-        if !config.keepMicReady.isEnabled && (isMicReadyHot || webCapture.isMicInStandby) {
+        // Release any standby mic left behind by a prior controller or when the setting is off.
+        if (!config.keepMicReady.isEnabled && (isMicReadyHot || webCapture.isMicInStandby))
+            || (webCapture.isMicInStandby && !isMicReadyHot) {
             coolDownStandbyMic()
         }
         refreshCohereInstalledCacheIfNeeded()
@@ -1363,7 +1365,9 @@ final class KeyboardViewModel {
         webCapture.onStandbyEnded = { [weak self] in
             self?.handleStandbyMicEndedExternally()
         }
-        if !config.keepMicReady.isEnabled && (isMicReadyHot || webCapture.isMicInStandby) {
+        // Release any standby mic left behind by a prior controller or when the setting is off.
+        if (!config.keepMicReady.isEnabled && (isMicReadyHot || webCapture.isMicInStandby))
+            || (webCapture.isMicInStandby && !isMicReadyHot) {
             coolDownStandbyMic()
         }
         refreshCohereInstalledCacheIfNeeded()
@@ -1992,6 +1996,7 @@ final class KeyboardViewModel {
             if webCapture.isBusy {
                 webCapture.cancelCapture()
             }
+            coolDownStandbyMic()
             state = .idle
             triggerImpact(.light)
         }
