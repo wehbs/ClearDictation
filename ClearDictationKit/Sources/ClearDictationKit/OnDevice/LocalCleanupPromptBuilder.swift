@@ -314,6 +314,11 @@ public enum LocalCleanupPromptBuilder {
         return scored.prefix(maxEntries).map { (term: $0.term, clue: $0.clue) }
     }
 
+    /// Trained short trigger phrase for Clear Local (`LFM3-1.7B`) when `numbersAsDigits` is enabled.
+    /// Matches the exact `<custom>` phrasing seen during fine-tuning so small numbers convert reliably
+    /// across all styles (including `very casual` self-corrections like "Dinner at seven? No, make that eight." -> "dinner at 8?").
+    public static let numbersAsDigitsInstruction: String = "Always write numbers as digits."
+
     /// Formats the compact `<style>/<custom>/<dict>/<snippets>/<before>/<after>/<transcript>` payload.
     public static func formatUserPayload(
         transcript: String,
@@ -332,7 +337,13 @@ public enum LocalCleanupPromptBuilder {
             blocks.append("<style>\(styleName)</style>")
         }
 
-        var customParts: [String] = config.formattingInstructions
+        var customParts: [String] = []
+        if config.numbersAsDigits {
+            customParts.append(Self.numbersAsDigitsInstruction)
+        }
+        if config.useBulletPoints {
+            customParts.append(ClearDictationConstants.useBulletPointsInstruction)
+        }
         let custom = escapeDelimiterTags(config.effectiveCustomInstructions)
         if !custom.isEmpty {
             customParts.append(custom)
