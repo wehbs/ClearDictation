@@ -1326,7 +1326,7 @@ public struct DictationPipeline: Sendable {
 
         case .appleSpeech:
             try Task.checkCancellation()
-            let vocabTerms = config.effectiveVocabulary.keys.sorted()
+            let vocabTerms = AppleOnDeviceTranscriber.vocabularyHints(for: config)
             let text = try await AppleOnDeviceTranscriber.transcribe(
                 wavURL: wavURL,
                 languageCode: languageCode,
