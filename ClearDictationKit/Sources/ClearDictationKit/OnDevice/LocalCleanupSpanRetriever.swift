@@ -796,9 +796,10 @@ public enum LocalCleanupSpanRetriever {
     /// Chooses matches when a dictionary produces more than fit (large dictionaries, long dictations).
     ///
     /// Judges each match against the words it covers rather than against its neighbors, so one busy
-    /// phrase can't hide another. The order combines the match score with how close the sounds really
-    /// are and signs that the spoken words were a name or term: capitalized mid-sentence, or not in
-    /// the English lexicon. Look-alikes of everyday words and already-correct spellings come last.
+    /// phrase can't hide another. The order combines the match score with how close the sounds and
+    /// letters really are and signs that the spoken words were a name or term: capitalized
+    /// mid-sentence, or not in the English lexicon. Look-alikes of ordinary words get few slots, and
+    /// already-correct spellings come last.
     private static func selectCrowdedMatches(
         _ matches: [RawMatch],
         transcript: String,
@@ -809,27 +810,92 @@ public enum LocalCleanupSpanRetriever {
         struct Ranked {
             let match: RawMatch
             var quality: Int
+            var isOrdinary = false
         }
         let phonetics = LocalCleanupPhonetics.shared
         let nsTranscript = transcript as NSString
-        var spanTraits: [Int: [Int: (phonemes: [UInt8], bonus: Int, isEveryday: Bool)]] = [:]
+        // Where each sentence's first word begins, and whether it is capitalized.
+        var sentences: [(start: Int, isCapitalized: Bool)] = []
+        var awaitsStart = true
+        var location = 0
+        for character in transcript {
+            if awaitsStart, character.isLetter || character.isNumber {
+                sentences.append((location, !character.isLowercase))
+                awaitsStart = false
+            } else if ".!?:".contains(character) {
+                awaitsStart = true
+            }
+            location += character.utf16.count
+        }
+        func startsSentence(_ location: Int) -> Bool { sentences.contains { $0.start == location } }
+        /// Whether every word in `range` reads as plain English rather than part of a name.
+        ///
+        /// Speech models capitalize names, so a lowercase English word is rarely one. That says nothing
+        /// in a sentence that isn't capitalized at all.
+        func isOrdinaryText(_ range: Range<Int>) -> Bool {
+            let text = nsTranscript.substring(with: NSRange(location: range.lowerBound, length: range.count))
+            let words = asciiWords(in: text)
+            if words.allSatisfy(LocalCleanupVocabularyIndex.commonWords.contains) { return true }
+            guard sentences.last(where: { $0.start <= range.lowerBound })?.isCapitalized == true,
+                  words.allSatisfy({ phonetics.lookupWord($0) != nil }) else { return false }
+            let start = text.firstIndex { !$0.isWhitespace } ?? text.startIndex
+            guard text[start].isUppercase else { return !text.contains(where: \.isUppercase) }
+            let offset = text.utf16.distance(from: text.startIndex, to: start)
+            return startsSentence(range.lowerBound + offset) && !text[text.index(after: start)...].contains(where: \.isUppercase)
+        }
+        typealias Traits = (phonemes: [UInt8], clean: String, wordCount: Int, bonus: Int, isEveryday: Bool, isOrdinary: Bool)
+        var spanTraits: [Int: [Int: Traits]] = [:]
 
-        func traits(of item: RawMatch) -> (phonemes: [UInt8], bonus: Int, isEveryday: Bool) {
+        func traits(of item: RawMatch) -> Traits {
             if let known = spanTraits[item.start]?[item.end] { return known }
             let words = asciiWords(in: item.span)
             var bonus = 0
-            if item.span.first?.isUppercase == true {
-                let before = nsTranscript.substring(to: item.start).trimmingCharacters(in: .whitespacesAndNewlines)
-                if let last = before.last, !".!?:".contains(last) { bonus += 15 }
-            }
+            if item.span.first?.isUppercase == true, !startsSentence(item.start) { bonus += 15 }
             if words.contains(where: { $0.count >= 3 && phonetics.lookupWord($0) == nil }) { bonus += 10 }
+            let isEveryday = words.allSatisfy(LocalCleanupVocabularyIndex.commonWords.contains)
             let result = (
                 phonemes: phonetics.phonemes(for: item.span),
+                clean: cleanAlnum(item.span),
+                wordCount: wordCount(in: item.span),
                 bonus: bonus,
-                isEveryday: words.allSatisfy(LocalCleanupVocabularyIndex.commonWords.contains)
+                isEveryday: isEveryday,
+                isOrdinary: !item.span.contains(where: \.isUppercase) && isOrdinaryText(item.start..<item.end)
             )
             spanTraits[item.start, default: [:]][item.end] = result
             return result
+        }
+
+        // "Tell Ray" ~ "Teri" loses to "Ray" ~ "Rae": the extra word is plain English, and the name alone
+        // matches at least as well. Names split by the speech model ("Lon Hin" ~ "Lonhyn") are untouched.
+        func swallowsOrdinaryWord(_ item: RawMatch) -> Bool {
+            guard !item.reason.hasPrefix("hint"), let term = analyzed[item.term],
+                  traits(of: item).wordCount > term.wordCount else { return false }
+            return matches.contains { other in
+                other.start >= item.start && other.end <= item.end
+                    && (other.end - other.start) < (item.end - item.start)
+                    && other.score >= item.score && !traits(of: other).isOrdinary
+                    && isOrdinaryText(item.start..<other.start) && isOrdinaryText(other.end..<item.end)
+            }
+        }
+
+        /// Share of letters that differ, from 0 (same spelling) to 1. A "sounds like" hint counts as a spelling.
+        func spellingDistance(_ item: RawMatch) -> Double {
+            let span = traits(of: item).clean
+            let term = analyzed[item.term]
+            return ([term?.clean ?? cleanAlnum(item.term)] + (term?.hints.map(\.clean) ?? [])).map { spelling in
+                let longest = max(span.count, spelling.count, 1)
+                let edits = LocalCleanupPromptBuilder.levenshtein(span, spelling, maxDistance: longest)
+                return Double(min(edits, longest)) / Double(longest)
+            }.min() ?? 1
+        }
+        /// Share of sounds that differ, from 0 (same sound) to 1, trusting a "sounds like" hint over the spelling.
+        func soundDistance(_ item: RawMatch) -> Double {
+            let span = traits(of: item).phonemes
+            let term = analyzed[item.term]
+            return ([term?.phonemes ?? []] + (term?.hints.map(\.phonemes) ?? [])).map { sounds in
+                let limit = max(span.count, sounds.count, 1) * 2
+                return Double(min(LocalCleanupPhonetics.scaledPhonemeDistance(sounds, span, maxScaledDistance: limit), limit)) / Double(limit)
+            }.min() ?? 1
         }
 
         var survivors: [Ranked] = []
@@ -851,23 +917,30 @@ public enum LocalCleanupSpanRetriever {
             let isSpellingSibling = item.reason == "phonetic_d1" && item.score >= 68
                 && (localTop.reason == "exact" || localTop.reason == "g2p_exact")
             let isWeak = ["phonetic_d1", "phonetic_d2", "char_d2", "hint_fuzzy"].contains(item.reason)
-            if isWeak, !isSpellingSibling, localTop.score >= 85, item.score <= localTop.score - 18 { continue }
+            let itemTraits = traits(of: item)
+            // Drop weak matches beside a strong one, unless the letters say the weak one is just as close.
+            if isWeak, !isSpellingSibling, localTop.score >= 85, item.score <= localTop.score - 18,
+               itemTraits.isOrdinary || spellingDistance(item) >= spellingDistance(localTop) { continue }
+            if swallowsOrdinaryWord(item) { continue }
 
             // An explicit "sounds like" hint is the person's own instruction, so it is never demoted.
-            let isExplicit = item.reason.hasPrefix("hint") || item.reason == "email_span" || item.reason == "url_span"
-            let spanTraits = traits(of: item)
-            var quality = item.score + spanTraits.bonus
+            // Neither is a saved term said out loud in another form ("one password" ~ "1Password").
+            let isSameText = item.span.lowercased() == item.term.lowercased()
+            let isExplicit = item.reason.hasPrefix("hint") || (item.reason == "exact" && !isSameText) || item.reason == "email_span" || item.reason == "url_span"
+            var quality = item.score + itemTraits.bonus
             if !isExplicit {
-                let termPhonemes = analyzed[item.term]?.phonemes ?? []
-                let longest = max(termPhonemes.count, spanTraits.phonemes.count, 1)
-                let distance = LocalCleanupPhonetics.scaledPhonemeDistance(
-                    termPhonemes, spanTraits.phonemes, maxScaledDistance: longest * 2
-                )
-                quality -= 60 * min(distance, longest * 2) / (longest * 2)
-                if spanTraits.isEveryday { quality -= 60 }
+                let soundGap = soundDistance(item)
+                // Pronunciations of unusual names are guesses, so either signal alone can vouch for a match.
+                // When neither does, chance found the term, and offering it only invites a wrong swap.
+                let letterGap = spellingDistance(item)
+                if item.reason != "exact", min(soundGap, letterGap) > 0.5 { continue }
+                quality -= Int(70 * min(soundGap, letterGap) + 30 * max(soundGap, letterGap))
+                if itemTraits.isEveryday { quality -= 60 } else if itemTraits.isOrdinary { quality -= 40 }
             }
-            if item.span.lowercased() == item.term.lowercased() { quality -= 60 }
-            survivors.append(Ranked(match: item, quality: quality))
+            if isSameText { quality -= 60 }
+            survivors.append(Ranked(
+                match: item, quality: quality, isOrdinary: itemTraits.isOrdinary && !isExplicit && item.reason != "exact"
+            ))
         }
 
         func isBetter(_ a: Ranked, _ b: Ranked) -> Bool {
@@ -898,7 +971,14 @@ public enum LocalCleanupSpanRetriever {
         )
         var picked: [RawMatch] = []
         var pickedExactSpans = Set<String>()
+        // One look-alike of an ordinary word among 30 saved terms is a clue. Among thousands, chance alone
+        // produces several per sentence, so they get fewer slots as the dictionary grows.
+        var ordinaryRoom = max(maxTotal / 4, min(maxTotal, maxTotal * 300 / max(analyzed.count, 1)))
         for item in ranked {
+            if item.isOrdinary {
+                guard ordinaryRoom > 0 else { continue }
+                ordinaryRoom -= 1
+            }
             let spanKey = item.match.span.lowercased()
             let exact = exactBySpan[spanKey]
             if item.match.reason == "exact", pickedExactSpans.contains(spanKey) { continue }
@@ -911,9 +991,15 @@ public enum LocalCleanupSpanRetriever {
             }
             if !isExact { picked.append(item.match) }
         }
+        // Models lean toward the first option listed, so offer the closest one first.
+        let order = Dictionary(
+            survivors.map { ("\($0.match.start):\($0.match.term)", $0.match.reason == "exact" ? 1_000 : $0.quality) },
+            uniquingKeysWith: max
+        )
         return picked.sorted { a, b in
             if a.start != b.start { return a.start < b.start }
-            if a.score != b.score { return a.score > b.score }
+            let (first, second) = (order["\(a.start):\(a.term)"] ?? 0, order["\(b.start):\(b.term)"] ?? 0)
+            if first != second { return first > second }
             return a.term < b.term
         }
     }

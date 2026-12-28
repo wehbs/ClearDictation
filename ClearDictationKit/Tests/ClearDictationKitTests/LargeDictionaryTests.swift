@@ -73,6 +73,51 @@ struct LargeDictionaryTests {
         }
     }
 
+    @Test("A crowded dictionary offers the closest name, not a stretch or a swallowed word")
+    func crowdedMatchesStayClose() {
+        let saved = Self.vocabulary(
+            ["Siobhan": "", "Saban": "", "Rae": "", "Teri": "", "Terry": "", "Lonhyn": "", "Len": "", "Hein": "", "1Password": "", "Saoirse": "neighbor (sounds like 'seersha')"],
+            filler: 3_000
+        )
+        func offers(_ transcript: String) -> [LocalCleanupSpanRetriever.Candidate] {
+            LocalCleanupSpanRetriever.retrieveCandidates(vocabulary: saved, transcript: transcript)
+        }
+
+        // Spelled nearly the same, even though its real pronunciation is unusual.
+        let spelled = offers("The new mockups from Sioban are ready, so please look at them before the call on Friday.")
+        #expect(spelled.first { $0.span == "Sioban" }?.term == "Siobhan")
+
+        // An ordinary neighboring word is not part of the name.
+        let neighbor = offers("Tell Ray to look at the ray of light coming through the window before the guests arrive.")
+        #expect(neighbor.contains { $0.span == "Ray" && $0.term == "Rae" })
+        #expect(!neighbor.contains { $0.span == "Tell Ray" })
+
+        // A name the speech model split in two still matches as a whole.
+        let split = offers("Let me know when Lon Hin finishes painting the garage door and the fence.")
+        #expect(split.contains { $0.span == "Lon Hin" && $0.term == "Lonhyn" })
+
+        // An apostrophe doesn't make a name two words, and a "sounds like" hint counts as its sound.
+        let apostrophe = offers("We moved the tax meeting, and then Sior's is coming over for dinner with the kids.")
+        #expect(apostrophe.contains { $0.span == "Sior's" && $0.term == "Saoirse" })
+
+        // A saved term said out loud in another form is not an ordinary phrase.
+        let spoken = offers("Please save the new login in one password before the meeting starts and send me a note.")
+        #expect(spoken.contains { $0.term == "1Password" })
+    }
+
+    @Test("Ordinary words get fewer suggestions as a dictionary grows")
+    func ordinaryWordsStayQuiet() {
+        let transcript = """
+        I went to the store this morning to pick up some milk, bread and a few things for dinner. The line was \
+        long, but I still made it home in time to cook, clean the kitchen and finish the report.
+        """
+        let candidates = LocalCleanupSpanRetriever.retrieveCandidates(
+            vocabulary: Self.vocabulary([:], filler: 3_000), transcript: transcript
+        )
+        let lookAlikes = candidates.filter { $0.span == $0.span.lowercased() && $0.span != $0.term.lowercased() }
+        #expect(lookAlikes.count <= 3, "\(lookAlikes.map { "\($0.span)=>\($0.term)" })")
+    }
+
     @Test("Ruling out impossible pairs never changes a match")
     func indexIsLossless() {
         let terms = Self.syntheticNames(1_200) + [
