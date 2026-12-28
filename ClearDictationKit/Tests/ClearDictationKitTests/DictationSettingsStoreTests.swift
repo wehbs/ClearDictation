@@ -143,7 +143,7 @@ struct DictationSettingsStoreTests {
             config: roundTripped
         )
         #expect(localPayload.contains("<custom>"))
-        #expect(localPayload.contains(ClearDictationConstants.numbersAsDigitsInstruction))
+        #expect(localPayload.contains(LocalCleanupPromptBuilder.numbersAsDigitsInstruction))
         #expect(localPayload.contains(ClearDictationConstants.useBulletPointsInstruction))
         #expect(!localPayload.contains("Use British spelling."))
 
@@ -155,7 +155,7 @@ struct DictationSettingsStoreTests {
             transcript: "first buy three apples",
             config: bothActive
         )
-        #expect(localWithBoth.contains(ClearDictationConstants.numbersAsDigitsInstruction))
+        #expect(localWithBoth.contains(LocalCleanupPromptBuilder.numbersAsDigitsInstruction))
         #expect(localWithBoth.contains(ClearDictationConstants.useBulletPointsInstruction))
         #expect(localWithBoth.contains("Use British spelling."))
     }
