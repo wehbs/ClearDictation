@@ -621,6 +621,40 @@ Output ONLY the final cleaned dictation text — never translate, never echo <su
         stripCasualTrailingPeriod(text).lowercased()
     }
 
+    private static let snippetURLRegex = try! NSRegularExpression(
+        pattern: #"(?i)(?:https?://|www\.)\S+|[a-z0-9.-]+\.[a-z]{2,}/\S+|(?<![@\w.-])(?:[a-z0-9-]+\.)+[a-z]{2,}(?![@\w-])"#
+    )
+
+    /// Restores the saved casing of URLs from spoken snippets after `veryCasual` lowercasing,
+    /// because URL paths and queries can be case-sensitive. Bare domains keep their saved casing too.
+    static func restoreSnippetURLCase(
+        in text: String,
+        snippets: [String: String],
+        rawTranscript: String
+    ) -> String {
+        var urls: Set<String> = []
+        for (trigger, expansion) in snippets
+        where !LocalCleanupPromptBuilder.matchingSnippetRanges(trigger: trigger, in: rawTranscript).isEmpty {
+            let full = NSRange(expansion.startIndex..., in: expansion)
+            for match in snippetURLRegex.matches(in: expansion, range: full) {
+                guard let range = Range(match.range, in: expansion) else { continue }
+                var url = String(expansion[range])
+                while let last = url.last, ".,;:!?)]}>\"'\u{201D}\u{2019}".contains(last) { url.removeLast() }
+                if url != url.lowercased() { urls.insert(url) }
+            }
+        }
+        // Shortest first, so a longer URL that starts with a shorter one keeps its own casing.
+        return urls.sorted { ($0.count, $0) < ($1.count, $1) }.reduce(text) { result, url in
+            let updated = NSMutableString(string: result)
+            for range in LocalCleanupPromptBuilder.boundaryAlignedOccurrences(
+                of: url, in: result, caseInsensitive: true
+            ).reversed() {
+                updated.replaceCharacters(in: range, with: url)
+            }
+            return updated as String
+        }
+    }
+
     private static func stripEchoedCursorContext(
         _ text: String,
         rawTranscript: String,

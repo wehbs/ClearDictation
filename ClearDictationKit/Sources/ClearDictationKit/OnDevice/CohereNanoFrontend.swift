@@ -329,7 +329,7 @@ public enum CohereNanoFrontend {
         return !rms.isFinite || rms < rmsThreshold
     }
 
-    /// Splits recordings longer than 35 s at the lowest-RMS 100 ms window inside `[28 s, 34.5 s]`.
+    /// Splits recordings longer than 30 s at the lowest-RMS 100 ms window inside `[24 s, 29.9 s]`.
     public static func splitChunks(
         _ samples: [Float],
         maxSamples: Int = maxChunkSamples,

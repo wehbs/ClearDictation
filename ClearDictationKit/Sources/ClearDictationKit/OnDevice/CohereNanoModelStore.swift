@@ -327,7 +327,6 @@ public enum CohereNanoModelStore {
         #endif
     }
 
-    private static let aneVerifiedSHAKey = "cleardictation.cohereNano.aneVerifiedSHA"
     private static let anePlanVerifiedSHAKey = "cleardictation.cohereNano.anePlanVerifiedSHA"
     private static let legacyCompanionANEWarmedSHAKey = "cleardictation.cohereNano.aneWarmedSHA"
     private static let aneRuntimeVerifiedSHAKey = "cleardictation.cohereNano.aneRuntimeVerifiedSHA"
@@ -500,7 +499,6 @@ public enum CohereNanoModelStore {
         let store = defaults ?? sharedDefaults
         store.removeObject(forKey: anePlanUnsupportedSHAKey)
         store.set(token, forKey: anePlanVerifiedSHAKey)
-        store.set(token, forKey: aneVerifiedSHAKey)
     }
 
     /// True when an affirmative `MLComputePlan` inspection rejected Cohere Nano for this artifact,
@@ -555,7 +553,6 @@ public enum CohereNanoModelStore {
     public static func clearANEPlanVerification(defaults: UserDefaults? = nil) {
         let store = defaults ?? sharedDefaults
         store.removeObject(forKey: anePlanVerifiedSHAKey)
-        store.removeObject(forKey: aneVerifiedSHAKey)
         store.removeObject(forKey: legacyCompanionANEWarmedSHAKey)
         store.removeObject(forKey: aneRuntimeVerifiedSHAKey)
         store.removeObject(forKey: anePlanUnsupportedSHAKey)

@@ -7,6 +7,7 @@ final class ClearDictationAppDelegate: NSObject, UIApplicationDelegate {
         _ application: UIApplication,
         didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil
     ) -> Bool {
+        TemporaryExportFiles.removeAll()
         _ = ModelSetupCoordinator.shared
         BackgroundModelDownloadService.shared.reconnectIfNeeded()
         return true

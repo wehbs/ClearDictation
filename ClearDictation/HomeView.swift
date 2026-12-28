@@ -129,7 +129,9 @@ struct HomeView: View {
                 let cohereFailed = usesCohereNano && localModels.isFailed
                 let localCleanupFailed = usesLocalCleanup && localCleanup.isFailed
                 let hasFailure = cohereFailed || localCleanupFailed
-                let isInstalledSetupFailureOnly = localCleanupFailed && localCleanup.hasInstalledFiles && !cohereFailed
+                let isInstalledSetupFailureOnly = hasFailure
+                    && (!cohereFailed || localModels.hasInstalledFiles)
+                    && (!localCleanupFailed || localCleanup.hasInstalledFiles)
 
                 HomeModelProgressCard(
                     showsCohere: usesCohereNano,

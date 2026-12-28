@@ -52,10 +52,6 @@ final class ModelSetupCoordinator {
         case notInstalled(bytes: Int64)
         case failed(String)
 
-        var isComplete: Bool {
-            self == .installed
-        }
-
         var isActive: Bool {
             switch self {
             case .downloading, .preparing, .queued:
@@ -73,10 +69,6 @@ final class ModelSetupCoordinator {
         let phaseTitle: String
         let statusLabel: String?
         let isPausedForBackground: Bool
-
-        var isPreparingOrVerifying: Bool {
-            statusLabel != nil
-        }
     }
 
     static let shared = ModelSetupCoordinator()
@@ -336,11 +328,6 @@ final class ModelSetupCoordinator {
             total += LocalCleanupModelStore.release.bytes
         }
         return total
-    }
-
-    func formattedPendingSize(needsCohere: Bool, needsLocalCleanup: Bool) -> String {
-        let bytes = pendingBytes(needsCohere: needsCohere, needsLocalCleanup: needsLocalCleanup)
-        return ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
     }
 
     func startDownloads(needsCohere: Bool, needsLocalCleanup: Bool) {

@@ -41,6 +41,7 @@
 		B8C3DF7B2884DFABFCB27639 /* ChatGPTAccountSection.swift in Sources */ = {isa = PBXBuildFile; fileRef = 44527679077DD3E920450129 /* ChatGPTAccountSection.swift */; };
 		BCA47A5EE343972A1BBE2D92 /* KeyboardWebCapture.swift in Sources */ = {isa = PBXBuildFile; fileRef = 424312026314D94C0B44C22B /* KeyboardWebCapture.swift */; };
 		BD00E4981162BA49A300DAD6 /* KeyboardLocalSTTRunnerTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = C6D106CDB01ADB37C42FFD5D /* KeyboardLocalSTTRunnerTests.swift */; };
+		C3F440F2302A79C6C097C41B /* TemporaryExportFiles.swift in Sources */ = {isa = PBXBuildFile; fileRef = 93384C93A5B98B13B3916A1B /* TemporaryExportFiles.swift */; };
 		C9898557A74BDC1988E86A2A /* VoiceTrace.swift in Sources */ = {isa = PBXBuildFile; fileRef = B8FD7EECF87BB21B511EDC45 /* VoiceTrace.swift */; };
 		CABDA20ED6E6140DE208D090 /* FeedbackTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 02771491D57A209C303CB350 /* FeedbackTests.swift */; };
 		D93BFD7691530E296AC7A56C /* KeyboardLocalSTTRunner.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2E59679927A8E114262FE451 /* KeyboardLocalSTTRunner.swift */; };
@@ -118,6 +119,7 @@
 		8A308B629D332C1E6BA7D79B /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist; path = Info.plist; sourceTree = "<group>"; };
 		90DB29B0FF52903E667E305D /* CohereNanoDownloadManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CohereNanoDownloadManager.swift; sourceTree = "<group>"; };
 		920F0558CB88C9881A85A346 /* ChatGPTSessionTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ChatGPTSessionTests.swift; sourceTree = "<group>"; };
+		93384C93A5B98B13B3916A1B /* TemporaryExportFiles.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TemporaryExportFiles.swift; sourceTree = "<group>"; };
 		935007DDF1803DD8D425AF69 /* DictationKeyboardView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DictationKeyboardView.swift; sourceTree = "<group>"; };
 		9D13A203B59AA25B59D8C4F9 /* ClearDictationTests.xctest */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.cfbundle; path = ClearDictationTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 		AC92545C3E83B3E990A8039C /* DictionaryView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DictionaryView.swift; sourceTree = "<group>"; };
@@ -233,6 +235,7 @@
 				FAA9160597E860572230C438 /* ScratchpadView.swift */,
 				2045EF7D9D5AA65FC18FF8C5 /* SettingsView.swift */,
 				5691E554FE619829A67A604A /* SnippetsView.swift */,
+				93384C93A5B98B13B3916A1B /* TemporaryExportFiles.swift */,
 				34B42859D21F54C0907FD816 /* ChatGPT */,
 			);
 			path = ClearDictation;
@@ -442,6 +445,7 @@
 				8E9CF672F3A827F83F164802 /* ScratchpadView.swift in Sources */,
 				48A2522815C1194FFAE48DF9 /* SettingsView.swift in Sources */,
 				7C4865349C4DA273278545B3 /* SnippetsView.swift in Sources */,
+				C3F440F2302A79C6C097C41B /* TemporaryExportFiles.swift in Sources */,
 				C9898557A74BDC1988E86A2A /* VoiceTrace.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;

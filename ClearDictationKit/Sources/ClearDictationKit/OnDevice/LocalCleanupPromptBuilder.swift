@@ -569,12 +569,17 @@ public enum LocalCleanupPromptBuilder {
     /// spoken transcript (preventing post-decode cascade expansion of text introduced by another
     /// snippet the LLM already expanded).
     public static func expandUnexpandedSnippets(
-        in output: String,
+        in modelOutput: String,
         snippets: [String: String],
         rawTranscript: String? = nil,
         protectedTerms: Set<String> = []
     ) -> String {
-        guard !output.isEmpty, !snippets.isEmpty else { return output }
+        guard !modelOutput.isEmpty, !snippets.isEmpty else { return modelOutput }
+        let output = rawTranscript.map {
+            repairMisspelledSnippetLinks(
+                in: modelOutput, snippets: snippets, rawTranscript: $0, protectedTerms: protectedTerms
+            )
+        } ?? modelOutput
         let ordered = snippets.compactMap { trigger, expansion -> (trigger: String, expansion: String, key: String)? in
             let t = trigger.trimmingCharacters(in: .whitespacesAndNewlines)
             let e = expansion.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -696,6 +701,54 @@ public enum LocalCleanupPromptBuilder {
             mutable.replaceCharacters(in: replacement.range, with: replacement.expansion)
         }
         return mutable as String
+    }
+
+    /// Models sometimes misspell a link or email while copying a snippet's expansion (for example
+    /// `"cleardication.app"` for `"ClearDictation.app"`). Restores the saved spelling when a link in
+    /// `output` nearly matches one from a spoken snippet and the speaker didn't say it that way.
+    private static func repairMisspelledSnippetLinks(
+        in output: String,
+        snippets: [String: String],
+        rawTranscript: String,
+        protectedTerms: Set<String>
+    ) -> String {
+        let edges = CharacterSet(charactersIn: ".,;:!?()[]{}<>\"'\u{201C}\u{201D}\u{2018}\u{2019}")
+        func links(in text: String) -> [String] {
+            text.split(whereSeparator: \.isWhitespace)
+                .map { $0.trimmingCharacters(in: edges) }
+                .filter { $0.count >= 6 && $0.contains(where: { ".@/".contains($0) }) }
+        }
+        let spoken = snippets.filter { !matchingSnippetRanges(trigger: $0.key, in: rawTranscript).isEmpty }
+        let saved = Set(spoken.values.flatMap(links)).sorted()
+        guard !saved.isEmpty else { return output }
+
+        // Links that are already right: said aloud, in the dictionary, or saved in any snippet.
+        let trusted = Set((links(in: rawTranscript) + protectedTerms + snippets.values.flatMap(links))
+            .map { $0.lowercased() })
+        let isLowercase = output == output.lowercased()
+        var result = output
+        for candidate in Set(links(in: output)) where !trusted.contains(candidate.lowercased()) {
+            let lower = candidate.lowercased()
+            let digits = candidate.filter(\.isNumber)
+            let matches = saved.compactMap { link -> (link: String, distance: Int)? in
+                let limit = min(3, link.count / 6)
+                let distance = levenshtein(lower, link.lowercased(), maxDistance: limit)
+                return distance <= limit && link.filter(\.isNumber) == digits ? (link, distance) : nil
+            }.sorted { $0.distance < $1.distance }
+            guard let best = matches.first,
+                  matches.count == 1 || matches[1].distance > best.distance else { continue }
+            // Keep an all-lowercase output lowercase so a longer expansion still counts as present.
+            let isWholeExpansion = spoken.values.contains {
+                $0.trimmingCharacters(in: .whitespacesAndNewlines) == best.link
+            }
+            let replacement = isLowercase && !isWholeExpansion ? best.link.lowercased() : best.link
+            let updated = NSMutableString(string: result)
+            for range in boundaryAlignedOccurrences(of: candidate, in: result).reversed() {
+                updated.replaceCharacters(in: range, with: replacement)
+            }
+            result = updated as String
+        }
+        return result
     }
 
     static func boundaryAlignedOccurrences(

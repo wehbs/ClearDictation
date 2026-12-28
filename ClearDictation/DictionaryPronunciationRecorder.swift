@@ -978,7 +978,7 @@ final class DictionaryPronunciationRecorder {
                         try session.setActive(true)
                     }
                     let wavURL = FileManager.default.temporaryDirectory
-                        .appendingPathComponent("dict-pronunciation-\(UUID().uuidString).wav")
+                        .appendingPathComponent("\(TemporaryExportFiles.pronunciationPrefix)\(UUID().uuidString).wav")
                     let rec = try AVAudioRecorder(url: wavURL, settings: Self.makeRecorderSettings())
                     rec.prepareToRecord()
                     return (rec, wavURL, shouldActivateNow)
@@ -1215,7 +1215,7 @@ final class DictionaryPronunciationRecorder {
                         wavURL = existingStandbyURL
                     } else {
                         wavURL = FileManager.default.temporaryDirectory
-                            .appendingPathComponent("dict-pronunciation-\(UUID().uuidString).wav")
+                            .appendingPathComponent("\(TemporaryExportFiles.pronunciationPrefix)\(UUID().uuidString).wav")
                         rec = try AVAudioRecorder(url: wavURL, settings: Self.makeRecorderSettings())
                         rec.prepareToRecord()
                     }

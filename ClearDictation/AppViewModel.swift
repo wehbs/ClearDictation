@@ -54,8 +54,9 @@ final class AppViewModel {
     private let pccAvailabilityProvider: @Sendable () -> ApplePrivateCloudAvailability
     private let keyboardFullAccessProvider: @MainActor () -> Bool
     @ObservationIgnored weak var undoManager: UndoManager?
+    @ObservationIgnored var temporaryRoot = FileManager.default.temporaryDirectory
     @ObservationIgnored private var configSaveTask: Task<Void, Never>?
-    @ObservationIgnored private var keyValidationTask: Task<Void, Never>?
+    @ObservationIgnored private var keyValidationTask: Task<Result<Void, Error>, Never>?
     @ObservationIgnored private var lastPersistedConfig: DictationConfig
     @ObservationIgnored private var queuedRootSheet: RootSheet?
     @ObservationIgnored private var hasPendingRestoredOnboarding = false
@@ -732,45 +733,6 @@ final class AppViewModel {
         _ = settingsStore.persistConfigIfUnset(config)
     }
 
-    /// Switches immediately to Apple Private Cloud (and optionally built-in Apple Speech when
-    /// Clear Speech is not yet installed) so users on 8 GB+ hardware can start dictating without
-    /// waiting for pending model downloads.
-    func startWithoutDownloadsUsingAppleCloud(switchSpeechToApple: Bool = true) {
-        syncCleanupFromDiskIfUnedited()
-        syncLanguageFromDiskIfUnedited()
-        confirmSetupChoice()
-        if switchSpeechToApple {
-            config.applyTranscriptionEngineChange(.appleSpeech)
-        }
-        config.applyProviderChange(.applePrivateCloud)
-        saveConfig(explicitlyChangedCleanup: true)
-        pccAvailability = pccAvailabilityProvider()
-        triggerLightHaptic()
-        announce(
-            switchSpeechToApple
-                ? "Using Apple Speech and Apple Private Cloud"
-                : "Using Apple Private Cloud"
-        )
-    }
-
-    /// Switches to the hardware-recommended defaults (e.g. when a restored config selected an
-    /// unsupported local model on a `< 8 GB` iPhone).
-    func switchToHardwareRecommendedModels() {
-        syncCleanupFromDiskIfUnedited()
-        syncLanguageFromDiskIfUnedited()
-        confirmSetupChoice()
-        let recommendedSpeech = hardwareProfile.recommendedSpeechEngine
-        let recommendedCleanup = hardwareProfile.recommendedCleanupProvider(for: currentLanguage)
-        config.applyTranscriptionEngineChange(recommendedSpeech)
-        config.applyProviderChange(recommendedCleanup)
-        saveConfig(explicitlyChangedCleanup: true)
-        if recommendedCleanup == .applePrivateCloud {
-            pccAvailability = pccAvailabilityProvider()
-        }
-        triggerLightHaptic()
-        announce("Switched to recommended models")
-    }
-
     private func syncCleanupFromDiskIfUnedited() {
         let disk = settingsStore.loadConfig()
         let appEditedCleanup = config.provider != lastPersistedConfig.provider
@@ -953,8 +915,10 @@ final class AppViewModel {
                 return .failure(error)
             }
         }
-        keyValidationTask = Task { _ = await task.value }
+        keyValidationTask = task
         let outcome = await task.value
+        // A newer validation, save, or removal cancels this task and owns the key and state now.
+        guard !task.isCancelled else { return false }
         keyValidationTask = nil
 
         switch outcome {
@@ -975,9 +939,7 @@ final class AppViewModel {
             return true
         case .failure(let error):
             if error is CancellationError {
-                if openAIKeyValidationState == .validating {
-                    openAIKeyValidationState = .idle
-                }
+                openAIKeyValidationState = .idle
                 return false
             }
             openAIKeyValidationState = .failed(error.localizedDescription)
@@ -1349,6 +1311,7 @@ final class AppViewModel {
 
     func clearHistory() {
         settingsStore.clearHistory()
+        TemporaryExportFiles.removeHistoryExports(in: temporaryRoot)
         history = []
         historyGeneration = UUID()
         discardObsoleteUndos()

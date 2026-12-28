@@ -1,4 +1,3 @@
-import CryptoKit
 import Darwin
 import Foundation
 import os
@@ -670,7 +669,6 @@ public enum LocalCleanupModelStore {
 
     // MARK: - ANE Verification & Crash Guard Tokens
 
-    private static let aneVerifiedTokenKey = "cleardictation.localCleanup.aneVerifiedToken"
     private static let anePlanVerifiedTokenKey = "cleardictation.localCleanup.anePlanVerifiedToken"
     private static let legacyCompanionANEWarmedTokenKey = "cleardictation.localCleanup.aneWarmedToken"
     private static let aneRuntimeVerifiedTokenKey = "cleardictation.localCleanup.aneRuntimeVerifiedToken"
@@ -780,7 +778,6 @@ public enum LocalCleanupModelStore {
         let store = defaults ?? sharedDefaults
         store.removeObject(forKey: anePlanUnsupportedTokenKey)
         store.set(token, forKey: anePlanVerifiedTokenKey)
-        store.set(token, forKey: aneVerifiedTokenKey)
     }
 
     /// True when an affirmative `MLComputePlan` inspection rejected Clear Local for this artifact,
@@ -835,7 +832,6 @@ public enum LocalCleanupModelStore {
     public static func clearANEPlanVerification(defaults: UserDefaults? = nil) {
         let store = defaults ?? sharedDefaults
         store.removeObject(forKey: anePlanVerifiedTokenKey)
-        store.removeObject(forKey: aneVerifiedTokenKey)
         store.removeObject(forKey: legacyCompanionANEWarmedTokenKey)
         store.removeObject(forKey: aneRuntimeVerifiedTokenKey)
         store.removeObject(forKey: anePlanUnsupportedTokenKey)

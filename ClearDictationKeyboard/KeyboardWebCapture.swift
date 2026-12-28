@@ -1058,7 +1058,7 @@ private extension KeyboardWebCapture {
 
       let activeSessionId = 0;
       let activeGeneration = 0;
-      let capturePhase = 'idle'; // 'idle' | 'starting' | 'recording' | 'draining'
+      let capturePhase = 'idle'; // 'idle' | 'standby' | 'starting' | 'recording' | 'draining'
       let pendingIdleReset = false;
       let mediaStream = null;
       let audioCtx = null;

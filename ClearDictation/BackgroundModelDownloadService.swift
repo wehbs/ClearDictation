@@ -95,7 +95,6 @@ final class BackgroundModelDownloadService: NSObject, @unchecked Sendable {
         var lastBytesWritten: Int64
         var movedFileSuccessfully: Bool
         var validationError: BackgroundDownloadError?
-        var cancelledByUser: Bool
     }
 
     private final class MainActorCompletionBox: @unchecked Sendable {
@@ -208,8 +207,7 @@ final class BackgroundModelDownloadService: NSObject, @unchecked Sendable {
                             attemptedResumeData: false,
                             lastBytesWritten: received,
                             movedFileSuccessfully: false,
-                            validationError: nil,
-                            cancelledByUser: false
+                            validationError: nil
                         )
                     }
                 }
@@ -353,8 +351,7 @@ final class BackgroundModelDownloadService: NSObject, @unchecked Sendable {
                         attemptedResumeData: usedResumeData,
                         lastBytesWritten: initialBytes,
                         movedFileSuccessfully: false,
-                        validationError: nil,
-                        cancelledByUser: false
+                        validationError: nil
                     )
                     prior?.continuation?.resume(throwing: BackgroundDownloadError.cancelled)
                 }
@@ -372,9 +369,7 @@ final class BackgroundModelDownloadService: NSObject, @unchecked Sendable {
 
     func cancel(kind: ModelKind, discardPartial: Bool) {
         let removed = stateLock.withLock { state -> ActiveTransfer? in
-            guard var transfer = state.transfers.removeValue(forKey: kind) else { return nil }
-            transfer.cancelledByUser = true
-            return transfer
+            state.transfers.removeValue(forKey: kind)
         }
         if let removed {
             removed.task.cancel()
@@ -538,8 +533,7 @@ final class BackgroundModelDownloadService: NSObject, @unchecked Sendable {
                 attemptedResumeData: usedResumeData,
                 lastBytesWritten: initialBytes,
                 movedFileSuccessfully: false,
-                validationError: nil,
-                cancelledByUser: false
+                validationError: nil
             )
         }
         settingsStore.recordBackgroundModelDownloadActive()
@@ -554,7 +548,7 @@ final class BackgroundModelDownloadService: NSObject, @unchecked Sendable {
         }
     }
 
-    private static func mapToInstallerError(
+    static func mapToInstallerError(
         _ error: Error,
         received: Int64,
         expected: Int64
@@ -562,12 +556,8 @@ final class BackgroundModelDownloadService: NSObject, @unchecked Sendable {
         if let bgError = error as? BackgroundDownloadError {
             return bgError
         }
-        if error is CancellationError {
-            return .cancelled
-        }
-        if let urlError = error as? URLError, urlError.code == .cancelled {
-            return .cancelled
-        }
+        // `cancel(kind:)` removes the transfer before cancelling its task, so a cancellation that
+        // reaches a registered transfer came from iOS and can be resumed.
         return .interrupted(received: received, expected: expected)
     }
 }
@@ -683,12 +673,6 @@ extension BackgroundModelDownloadService: URLSessionDownloadDelegate {
             return
         }
 
-        if transfer.cancelledByUser {
-            transfer.continuation?.resume(throwing: CancellationError())
-            clearBackgroundFlagIfIdle()
-            return
-        }
-
         if error == nil && transfer.movedFileSuccessfully {
             transfer.progress?(transfer.expectedBytes, transfer.expectedBytes)
             if let continuation = transfer.continuation {
@@ -727,8 +711,7 @@ extension BackgroundModelDownloadService: URLSessionDownloadDelegate {
                     attemptedResumeData: false,
                     lastBytesWritten: 0,
                     movedFileSuccessfully: false,
-                    validationError: nil,
-                    cancelledByUser: false
+                    validationError: nil
                 )
             }
             settingsStore.recordBackgroundModelDownloadActive()
@@ -753,11 +736,7 @@ extension BackgroundModelDownloadService: URLSessionDownloadDelegate {
             resolvedError = .unexpectedResponse
         }
 
-        if resolvedError == .cancelled {
-            transfer.continuation?.resume(throwing: CancellationError())
-        } else {
-            transfer.continuation?.resume(throwing: resolvedError)
-        }
+        transfer.continuation?.resume(throwing: resolvedError)
         clearBackgroundFlagIfIdle()
     }
 

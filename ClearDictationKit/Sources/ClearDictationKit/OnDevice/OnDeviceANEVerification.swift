@@ -483,7 +483,7 @@ public enum NeuralEnginePlacementVerifier {
 /// - `withSerializedLoad` serializes ONLY heavyweight model loads (FIFO with cancellation support).
 ///   `evictNow()`, `handleMemoryWarning()`, and `evictIfIdle` NEVER acquire `withSerializedLoad`, and
 ///   `@MainActor` NEVER awaits `withSerializedLoad`.
-/// - 60 s idle eviction timers check `isLoadInFlight` and defer instead of dropping 1.8 GB from the
+/// - Idle eviction timers check `isLoadInFlight` and defer instead of dropping 1.8 GB from the
 ///   process-wide Neural Engine ledger mid-peer-load.
 public final class OnDeviceModelCoordinator: Sendable {
     public enum ModelID: String, Hashable, Sendable {

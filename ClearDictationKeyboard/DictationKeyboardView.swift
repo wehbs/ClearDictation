@@ -8,15 +8,6 @@ struct DictationKeyboardView: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.colorSchemeContrast) private var colorSchemeContrast
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @ScaledMetric(relativeTo: .subheadline) private var scaledPairTitle: CGFloat = 14.5
-    @ScaledMetric(relativeTo: .subheadline) private var scaledSingleTitle: CGFloat = 15
-    @ScaledMetric(relativeTo: .caption) private var scaledDetail: CGFloat = 12
-    @ScaledMetric(relativeTo: .body) private var scaledTimer: CGFloat = 18
-
-    private var pairTitleSize: CGFloat { min(17, max(12.5, scaledPairTitle)) }
-    private var singleTitleSize: CGFloat { min(20, max(13, scaledSingleTitle)) }
-    private var detailSize: CGFloat { min(14, max(11, scaledDetail)) }
-    private var timerSize: CGFloat { min(22, max(14, scaledTimer)) }
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
     @State private var showStyleTray = false
@@ -1944,15 +1935,6 @@ private struct ChronoDialView: View {
     let palette: KeyboardChromePalette
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @ScaledMetric(relativeTo: .subheadline) private var scaledPairTitle: CGFloat = 14.5
-    @ScaledMetric(relativeTo: .subheadline) private var scaledSingleTitle: CGFloat = 15
-    @ScaledMetric(relativeTo: .caption) private var scaledDetail: CGFloat = 12
-    @ScaledMetric(relativeTo: .body) private var scaledTimer: CGFloat = 18
-
-    private var pairTitleSize: CGFloat { min(17, max(12.5, scaledPairTitle)) }
-    private var singleTitleSize: CGFloat { min(20, max(13, scaledSingleTitle)) }
-    private var detailSize: CGFloat { min(14, max(11, scaledDetail)) }
-    private var timerSize: CGFloat { min(22, max(14, scaledTimer)) }
 
     var body: some View {
         let scale = dialSize / 36.0

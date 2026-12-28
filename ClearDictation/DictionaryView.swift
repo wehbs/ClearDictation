@@ -15,7 +15,7 @@ struct ShareableClearDictTemplate: Transferable {
         FileRepresentation(exportedContentType: .clearDictTemplate) { item in
             let data = try item.template.encodeJSON()
             let dir = FileManager.default.temporaryDirectory
-                .appendingPathComponent("ClearDictationShare", isDirectory: true)
+                .appendingPathComponent(TemporaryExportFiles.templateFolder, isDirectory: true)
                 .appendingPathComponent(UUID().uuidString, isDirectory: true)
             try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
             let url = dir.appendingPathComponent(item.template.suggestedFileName)
