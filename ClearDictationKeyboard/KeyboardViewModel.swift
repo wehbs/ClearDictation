@@ -4,6 +4,15 @@ import Observation
 import os
 import UIKit
 
+extension UITextDocumentProxy {
+    /// UIKit declares `documentIdentifier` non-optional, but it can return nil while the host's
+    /// text field goes away. Reading the property then traps in the `UUID` bridge and kills the
+    /// keyboard, so read it through the Objective-C runtime, where nil is allowed.
+    var safeDocumentIdentifier: UUID? {
+        perform(#selector(getter: UITextDocumentProxy.documentIdentifier))?.takeUnretainedValue() as? UUID
+    }
+}
+
 @MainActor
 @Observable
 final class KeyboardViewModel {
@@ -667,7 +676,7 @@ final class KeyboardViewModel {
         // proxy object later points back at it. Never use a matching text suffix as identity.
         func verifiedProxy(_ proxy: UITextDocumentProxy?) -> UITextDocumentProxy? {
             guard !isFinished, !isDetached else { return nil }
-            guard let proxy, proxy.documentIdentifier == documentIdentifier else {
+            guard let proxy, proxy.safeDocumentIdentifier == documentIdentifier else {
                 detachWithoutRollback()
                 return nil
             }
@@ -780,7 +789,7 @@ final class KeyboardViewModel {
                     for: trimmed,
                     contextBeforeInput: proxy.documentContextBeforeInput
                 )
-                guard !formatted.isEmpty, proxy.documentIdentifier == documentIdentifier else {
+                guard !formatted.isEmpty, proxy.safeDocumentIdentifier == documentIdentifier else {
                     didFailDivergentReconciliation = true
                     return nil
                 }
@@ -809,13 +818,13 @@ final class KeyboardViewModel {
                let before = proxy.documentContextBeforeInput,
                KeyboardViewModel.contextMatchesInsertedTail(before: before, inserted: insertedTotal) {
                 for _ in 0..<deleteCount {
-                    guard proxy.documentIdentifier == documentIdentifier else {
+                    guard proxy.safeDocumentIdentifier == documentIdentifier else {
                         didFailDivergentReconciliation = true
                         return nil
                     }
                     proxy.deleteBackward()
                 }
-                guard proxy.documentIdentifier == documentIdentifier else {
+                guard proxy.safeDocumentIdentifier == documentIdentifier else {
                     didFailDivergentReconciliation = true
                     return nil
                 }
@@ -855,7 +864,7 @@ final class KeyboardViewModel {
             insertedTotal = ""
             emittedInsertedSnapshots.removeAll()
             for _ in 0..<target.count {
-                guard proxy.documentIdentifier == documentIdentifier else { return false }
+                guard proxy.safeDocumentIdentifier == documentIdentifier else { return false }
                 proxy.deleteBackward()
             }
             return true
@@ -1607,12 +1616,20 @@ final class KeyboardViewModel {
 
     func handleTextDidChange() {
         let proxy = visibleProxy
+        let documentID = proxy?.safeDocumentIdentifier
+        // The field's identity can be briefly missing. Wait for the next change instead of treating
+        // that as a different field; insertion, retry and undo all check the identity again.
+        if proxy != nil, documentID == nil,
+           [activeStreamingSession?.documentIdentifier, lastInsertedDocumentID, retryableDocumentID]
+            .contains(where: { $0 != nil }) {
+            return
+        }
         if let expected = lastInsertedText,
-           proxy?.documentIdentifier != lastInsertedDocumentID ||
+           documentID != lastInsertedDocumentID ||
            !Self.contextMatchesInsertedTail(before: proxy?.documentContextBeforeInput ?? "", inserted: expected) {
             lastInsertedText = nil
         }
-        if let retryableDocumentID, proxy?.documentIdentifier != retryableDocumentID {
+        if let retryableDocumentID, documentID != retryableDocumentID {
             dismissError()
         }
         guard let session = activeStreamingSession, !session.isFinished else { return }
@@ -2005,7 +2022,7 @@ final class KeyboardViewModel {
     func retryLastDictation() {
         guard case .error = state else { return }
         guard let wavURL = retryableWavURL else { return }
-        guard let proxy = visibleProxy, proxy.documentIdentifier == retryableDocumentID else {
+        guard let proxy = visibleProxy, proxy.safeDocumentIdentifier == retryableDocumentID else {
             dismissError()
             return
         }
@@ -2054,9 +2071,9 @@ final class KeyboardViewModel {
             return
         }
         guard let proxy = visibleProxy else { return }
-        let documentID = proxy.documentIdentifier
+        let documentID = proxy.safeDocumentIdentifier
         let inserted = Self.formattedInsertion(for: trimmed, contextBeforeInput: proxy.documentContextBeforeInput)
-        guard !inserted.isEmpty, proxy.documentIdentifier == documentID else { return }
+        guard !inserted.isEmpty, proxy.safeDocumentIdentifier == documentID else { return }
         proxy.insertText(inserted)
         lastInsertedDocumentID = documentID
         settingsStore.clearHeldDictation()
@@ -2079,7 +2096,7 @@ final class KeyboardViewModel {
         cancelAutoStart()
         guard let inserted = lastInsertedText, !inserted.isEmpty else { return }
         lastInsertedText = nil
-        guard let proxy = visibleProxy, proxy.documentIdentifier == lastInsertedDocumentID else { return }
+        guard let proxy = visibleProxy, proxy.safeDocumentIdentifier == lastInsertedDocumentID else { return }
 
         // Match against trailing line/suffix because iOS `documentContextBeforeInput` stops at `\n`
         // and truncates long contexts.
@@ -2089,7 +2106,7 @@ final class KeyboardViewModel {
         }
 
         for _ in 0..<inserted.count {
-            guard proxy.documentIdentifier == lastInsertedDocumentID else { return }
+            guard proxy.safeDocumentIdentifier == lastInsertedDocumentID else { return }
             proxy.deleteBackward()
         }
         if case .inserted = state {
@@ -2316,7 +2333,7 @@ final class KeyboardViewModel {
 
         sessionID &+= 1
         let currentSession = sessionID
-        activeStreamingSession = StreamingInsertionSession(documentIdentifier: visibleProxy?.documentIdentifier)
+        activeStreamingSession = StreamingInsertionSession(documentIdentifier: visibleProxy?.safeDocumentIdentifier)
         activeRecordingStartedAt = Date()
         isStartingCapture = true
         pendingReleaseWhileStarting = false
@@ -2784,7 +2801,7 @@ final class KeyboardViewModel {
                     KeyboardLocalSTTRunner.shared.cancelLiveTranscription()
                 }
                 self.pipelineTask = nil
-                guard let original, original.documentIdentifier == streamSession.documentIdentifier else {
+                guard let original, original.safeDocumentIdentifier == streamSession.documentIdentifier else {
                     self.clearRetryableAudio()
                     self.state = .idle
                     return

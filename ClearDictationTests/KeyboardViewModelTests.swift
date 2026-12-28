@@ -12,7 +12,7 @@ import UIKit
 @MainActor
 struct KeyboardViewModelTests {
 
-    private final class MockTextProxy: NSObject, UITextDocumentProxy {
+    private class MockTextProxy: NSObject, UITextDocumentProxy {
         var insertedTexts: [String] = []
         var deletedCount = 0
         var adjustedOffsets: [Int] = []
@@ -43,6 +43,24 @@ struct KeyboardViewModelTests {
         }
         func setMarkedText(_ markedText: String, selectedRange: NSRange) {}
         func unmarkText() {}
+    }
+
+    /// Returns nil from the Objective-C getter, as UIKit does while the host's field goes away.
+    private final class MissingIdentifierProxy: MockTextProxy {
+        var isIdentifierMissing = false
+
+        static let installNullableGetter: Void = {
+            let getter: @convention(block) (MissingIdentifierProxy) -> NSUUID? = { proxy in
+                proxy.isIdentifierMissing ? nil : proxy.stableIdentifier
+            }
+            class_addMethod(
+                MissingIdentifierProxy.self,
+                #selector(getter: UITextDocumentProxy.documentIdentifier),
+                imp_implementationWithBlock(getter),
+                "@@:"
+            )
+        }()
+        let stableIdentifier = NSUUID()
     }
 
     @MainActor
@@ -4515,6 +4533,51 @@ extension KeyboardViewModelTests {
         vm.undoLastDictation()
         #expect(proxy.documentContextBeforeInput == (changeDocument ? "Note: Recovered text." : "Note:"))
         #expect(!vm.canUndoLastDictation)
+    }
+
+    @Test("A briefly missing document identifier neither crashes nor loses the field", arguments: [false, true])
+    func missingDocumentIdentifier(staysMissing: Bool) async throws {
+        _ = MissingIdentifierProxy.installNullableGetter
+        let (store, suite) = makeIsolatedStore()
+        defer { UserDefaults.standard.removePersistentDomain(forName: suite) }
+        let capture = MockAudioCapture()
+        let drain = AsyncStream.makeStream(of: Void.self)
+        capture.drain = drain.stream
+        let proxy = MissingIdentifierProxy()
+        var config = store.loadConfig()
+        config.provider = .applePrivateCloud
+        store.saveConfig(config)
+        let pipeline = DictationPipeline { _, _, _, _ in ("Recovered text.", nil) }
+        let vm = KeyboardViewModel(
+            settingsStore: store, pipeline: pipeline, webCapture: capture,
+            localTranscriber: { _, _ in "recovered text" }, privateCloudPrewarmer: { _ in }
+        )
+        vm.bind(proxyProvider: { proxy }, advanceInputMode: {}, handleInputModeList: { _, _ in })
+        vm.handleAppear(hostView: UIView(), hasFullAccess: true, needsInputModeSwitchKey: false)
+        vm.toggleHandsFreeLock()
+        try #require(await waitUntil { vm.state.isRecording })
+        #expect(proxy.safeDocumentIdentifier == proxy.stableIdentifier as UUID)
+
+        proxy.isIdentifierMissing = true
+        #expect(proxy.safeDocumentIdentifier == nil)
+        vm.handleTextDidChange()
+        proxy.isIdentifierMissing = staysMissing
+        vm.finishRecording()
+        try #require(await waitUntil { capture.stopCalls == 1 })
+        drain.continuation.finish()
+
+        if staysMissing {
+            try #require(await waitUntil { vm.heldDictation?.text == "Recovered text." })
+            #expect(proxy.insertedTexts.isEmpty)
+        } else {
+            try #require(await waitUntil { proxy.documentContextBeforeInput == "Recovered text." })
+            // Undo stays available across a brief gap.
+            proxy.isIdentifierMissing = true
+            vm.handleTextDidChange()
+            proxy.isIdentifierMissing = false
+            vm.undoLastDictation()
+            #expect(proxy.documentContextBeforeInput == "")
+        }
     }
 
     enum Interruption: Sendable, CaseIterable {

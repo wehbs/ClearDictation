@@ -622,11 +622,11 @@ Output ONLY the final cleaned dictation text — never translate, never echo <su
     }
 
     private static let snippetURLRegex = try! NSRegularExpression(
-        pattern: #"(?i)(?:https?://|www\.)\S+|[a-z0-9.-]+\.[a-z]{2,}/\S+"#
+        pattern: #"(?i)(?:https?://|www\.)\S+|[a-z0-9.-]+\.[a-z]{2,}/\S+|(?<![@\w.-])(?:[a-z0-9-]+\.)+[a-z]{2,}(?![@\w-])"#
     )
 
     /// Restores the saved casing of URLs from spoken snippets after `veryCasual` lowercasing,
-    /// because URL paths and queries can be case-sensitive.
+    /// because URL paths and queries can be case-sensitive. Bare domains keep their saved casing too.
     static func restoreSnippetURLCase(
         in text: String,
         snippets: [String: String],

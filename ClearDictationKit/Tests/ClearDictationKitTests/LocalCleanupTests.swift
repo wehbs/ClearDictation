@@ -1807,6 +1807,32 @@ struct LocalCleanupTests {
         #expect(ohSo.contains(where: { $0.span == "webby" && $0.term == "Wehbe" }))
     }
 
+    @Test("A saved snippet link the model misspelled is restored")
+    func misspelledSnippetLinks() {
+        func expand(_ output: String, _ snippets: [String: String], raw: String) -> String {
+            LocalCleanupPromptBuilder.expandUnexpandedSnippets(in: output, snippets: snippets, rawTranscript: raw)
+        }
+        let app = ["app": "ClearDictation.app", "okay": "ok"]
+        for output in ["cleardication.app", "cleardiction.app", "Cleardication.app"] {
+            let fixed = expand("download the \(output)", app, raw: "Download the app.")
+            #expect(fixed == "download the ClearDictation.app")
+            let casual = ClearDictationConstants.restoreSnippetURLCase(
+                in: ClearDictationConstants.applyVeryCasualStyle(fixed), snippets: app, rawTranscript: "Download the app."
+            )
+            #expect(casual == "download the ClearDictation.app")
+        }
+        // Left alone: trigger not spoken, link said aloud, another saved link, and different digits.
+        #expect(expand("see cleardication.app", app, raw: "See cleardication.app") == "see cleardication.app")
+        let two = ["home link": "https://example.com/pageA", "work link": "https://example.com/pageB"]
+        #expect(expand("see https://example.com/pageB", two, raw: "see home link") == "see https://example.com/pageB")
+        let room = ["room link": "example.com/room1"]
+        #expect(expand("join example.com/room2", room, raw: "join room link") == "join example.com/room2")
+        // An email's capitals are not treated as a domain.
+        #expect(ClearDictationConstants.restoreSnippetURLCase(
+            in: "write foo.bar@gmail.com", snippets: ["my email": "Foo.Bar@Gmail.com"], rawTranscript: "write my email"
+        ) == "write foo.bar@gmail.com")
+    }
+
     @Test("levenshtein handles empty strings safely and expandUnexpandedSnippets never cascades across expansions")
     func levenshteinEmptyStringsAndSinglePassSnippets() {
         #expect(LocalCleanupPromptBuilder.levenshtein("", "abc", maxDistance: 3) == 3)
