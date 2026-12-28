@@ -21,6 +21,7 @@ public enum CohereNanoRuntimeError: Error, LocalizedError, Equatable {
     case invalidAudio
     case nonFiniteLogits
     case missingOutput(String)
+    case decoderLimitReached
 
     public var errorDescription: String? {
         switch self {
@@ -50,6 +51,8 @@ public enum CohereNanoRuntimeError: Error, LocalizedError, Equatable {
             "The Clear Speech model produced an invalid result."
         case .missingOutput:
             "The Clear Speech model didn't return a result."
+        case .decoderLimitReached:
+            "Couldn't transcribe that recording. Please try again."
         }
     }
 }
@@ -167,10 +170,6 @@ public final class CohereNanoRuntime: @unchecked Sendable {
         let residualScale: Float?
         let tMel: Int?
         let tEnc: Int?
-    }
-
-    private enum DecodeError: Error {
-        case tokenLimit
     }
 
     private let encoder: MLModel
@@ -336,12 +335,12 @@ public final class CohereNanoRuntime: @unchecked Sendable {
                 if !text.isEmpty {
                     parts.append(text)
                 }
-            } catch DecodeError.tokenLimit {
+            } catch CohereNanoRuntimeError.decoderLimitReached {
                 // First window's KV caches have been released by autoreleasepool. Retry once by
                 // splitting at the quietest valley in the middle 40–60% so dense speech recovers
                 // cleanly instead of returning a silently truncated fragment.
                 try Task.checkCancellation()
-                guard chunk.count >= 16_000 else { throw DecodeError.tokenLimit }
+                guard chunk.count >= 16_000 else { throw CohereNanoRuntimeError.decoderLimitReached }
                 let windows = CohereNanoFrontend.splitChunks(
                     Array(chunk),
                     maxSamples: chunk.count * 3 / 4,
@@ -596,7 +595,7 @@ public final class CohereNanoRuntime: @unchecked Sendable {
             step += 1
         }
         // Exhausting all 256 decoder positions without reaching EOS means the utterance was truncated.
-        guard !hitTokenLimit else { throw DecodeError.tokenLimit }
+        guard !hitTokenLimit else { throw CohereNanoRuntimeError.decoderLimitReached }
         return tokenizer.decode(generated)
     }
 

@@ -429,10 +429,6 @@ final class KeyboardViewModel {
         cancelAutoStart()
     }
 
-    func toggleCleanup() {
-        setCleanupEnabled(!config.isCleanupEnabled)
-    }
-
     private func providerReady(_ provider: CleanupProvider, localCleanupInstalled: Bool? = nil) -> Bool {
         let message: String
         if !hardwareProfile.isCleanupProviderSupported(provider) {
@@ -640,7 +636,6 @@ final class KeyboardViewModel {
     @ObservationIgnored private var proxyProvider: (() -> UITextDocumentProxy?)?
     @ObservationIgnored private var advanceInputModeHandler: (() -> Void)?
     @ObservationIgnored private var handleInputModeListHandler: ((UIView, UIEvent) -> Void)?
-    @ObservationIgnored private var openURLHandler: ((URL) -> Void)?
     @ObservationIgnored private weak var attachedHostView: UIView?
 
     @ObservationIgnored private var isKeyboardVisible = false
@@ -1274,13 +1269,11 @@ final class KeyboardViewModel {
     func bind(
         proxyProvider: @escaping () -> UITextDocumentProxy?,
         advanceInputMode: @escaping () -> Void,
-        handleInputModeList: @escaping (UIView, UIEvent) -> Void,
-        openURL: ((URL) -> Void)? = nil
+        handleInputModeList: @escaping (UIView, UIEvent) -> Void
     ) {
         self.proxyProvider = proxyProvider
         self.advanceInputModeHandler = advanceInputMode
         self.handleInputModeListHandler = handleInputModeList
-        self.openURLHandler = openURL
     }
 
     func handleLoad(hostView: UIView, hasFullAccess: Bool) {
@@ -1600,12 +1593,6 @@ final class KeyboardViewModel {
             default:
                 break
             }
-        }
-    }
-
-    func handleInputModeSwitchKeyChanged(_ needsSwitchKey: Bool) {
-        if needsInputModeSwitchKey != needsSwitchKey {
-            needsInputModeSwitchKey = needsSwitchKey
         }
     }
 
@@ -2891,7 +2878,7 @@ final class KeyboardViewModel {
             switch cohereError {
             case .modelNotInstalled, .hardwareUnsupported, .keyboardLoadPaused, .neuralEngineUnavailable:
                 return false
-            case .lowMemoryHeadroom, .verificationInconclusive, .loadFailed, .invalidResourceSize, .invalidTokenizer, .invalidModelShape, .invalidAudio, .nonFiniteLogits, .missingOutput:
+            case .lowMemoryHeadroom, .verificationInconclusive, .loadFailed, .invalidResourceSize, .invalidTokenizer, .invalidModelShape, .invalidAudio, .nonFiniteLogits, .missingOutput, .decoderLimitReached:
                 return true
             }
         }

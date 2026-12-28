@@ -1,5 +1,8 @@
 import AVFAudio
 import Foundation
+#if canImport(FoundationModels)
+import FoundationModels
+#endif
 import os
 import Testing
 @testable import ClearDictationKit
@@ -14,6 +17,28 @@ struct DictationPipelineTests {
         _ = writer.finish()
         return tempURL
     }
+
+    #if canImport(FoundationModels)
+    @available(iOS 27.0, macOS 27.0, *)
+    @Test("Typed Apple model errors map to fallback reasons without reading localized text")
+    func typedAppleErrorReasons() {
+        let guardrail = LanguageModelError.guardrailViolation(.init(debugDescription: "x"))
+        let refusal = LanguageModelError.refusal(.init(explanation: "x", debugDescription: "x"))
+        let timeout = LanguageModelError.timeout(.init(debugDescription: "x"))
+        for error in [guardrail, refusal] {
+            #expect(AppleOnDeviceCleaner.fallbackError(for: error).fallbackReason == .guardrailRefusal)
+            #expect(ApplePrivateCloudCleaner.fallbackError(for: error).fallbackReason == .guardrailRefusal)
+        }
+        #expect(AppleOnDeviceCleaner.fallbackError(for: timeout).fallbackReason == .timeout)
+        #expect(ApplePrivateCloudCleaner.fallbackError(for: timeout).fallbackReason == .timeout)
+
+        let refused = URLError(.cannotConnectToHost, userInfo: [NSLocalizedDescriptionKey: "Connection refused"])
+        #expect(ApplePrivateCloudCleaner.fallbackError(for: refused).fallbackReason == .offline)
+        #expect(ApplePrivateCloudCleanupError.recoverableFallback(
+            ApplePrivateCloudCleanupError.unavailableDescription
+        ).fallbackReason == .unavailable)
+    }
+    #endif
 
     @Test("Validates missing/empty audio and empty transcript preconditions")
     func validatesPreconditions() async throws {

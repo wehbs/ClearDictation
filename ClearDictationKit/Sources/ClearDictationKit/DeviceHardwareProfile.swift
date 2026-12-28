@@ -8,8 +8,6 @@ import Metal
 public struct DeviceHardwareProfile: Equatable, Sendable {
     /// Minimum physical memory threshold for 8 GB+ iPhones (`iPhone 15 Pro` and newer).
     public static let minimum8GBClassMemory: UInt64 = CohereNanoModelStore.minimumKeyboardPhysicalMemory
-    /// Minimum physical memory threshold for 12 GB+ iPhones (`iPhone 17 Pro`, `Air`, `18 Pro`, `Duo`).
-    public static let minimum12GBClassMemory: UInt64 = 10_500_000_000
     /// Combined storage headroom required to install Cohere Nano (~390 MB settled) followed by
     /// Clear Local (~3.0 GB unpack/compile transient peak).
     public static let combinedLocalModelsFreeSpaceNeeded: Int64 =
@@ -158,18 +156,6 @@ public struct DeviceHardwareProfile: Equatable, Sendable {
         cachedPhysicalMemory >= minimum8GBClassMemory && cachedSupportsApple9NeuralEngine
     }
 
-    public static func detectedPhysicalMemory() -> UInt64 {
-        cachedPhysicalMemory
-    }
-
-    public static func detectedSupportsApple9NeuralEngine() -> Bool {
-        cachedSupportsApple9NeuralEngine
-    }
-
-    public static func detectedAppleIntelligenceHardwareEligible() -> Bool {
-        cachedAppleIntelligenceHardwareEligible
-    }
-
     /// Cached hardware-only snapshot without touching disk space or locale (safe for hot paths
     /// and keyboard UI evaluation).
     public static func currentHardwareOnly() -> DeviceHardwareProfile {
@@ -199,10 +185,6 @@ public struct DeviceHardwareProfile: Equatable, Sendable {
 
     public var hasMinimumOnDeviceRAM: Bool {
         physicalMemory >= Self.minimum8GBClassMemory
-    }
-
-    public var is12GBClass: Bool {
-        physicalMemory >= Self.minimum12GBClassMemory
     }
 
     public var supportsCohereNano: Bool {

@@ -100,6 +100,9 @@ public enum ApplePrivateCloudAvailability: Equatable, Sendable {
 
 public enum ApplePrivateCloudCleanupError: LocalizedError, Equatable, Sendable {
     public static let guardrailFallbackDescription = "Private Cloud safety filter refused this transcript."
+    static let networkDescription = "Couldn't reach Private Cloud. Check your internet connection."
+    static let unavailableDescription = "Private Cloud is temporarily unavailable."
+    static let timeoutDescription = "Private Cloud timed out."
 
     case unavailable(ApplePrivateCloudAvailability)
     case recoverableFallback(String)
@@ -685,7 +688,7 @@ public enum ApplePrivateCloudCleaner {
         case .deviceNotEligible, .requiresIOS27:
             throw ApplePrivateCloudCleanupError.unavailable(daemonAvailability)
         case .systemNotReady:
-            throw ApplePrivateCloudCleanupError.recoverableFallback("Private Cloud is temporarily unavailable.")
+            throw ApplePrivateCloudCleanupError.recoverableFallback(ApplePrivateCloudCleanupError.unavailableDescription)
         case .available, .quotaLimitReached:
             break
         }
@@ -911,7 +914,11 @@ public enum ApplePrivateCloudCleaner {
             protectedTerms: Set(dictionaryCandidates.map(\.term))
         )
         return config.style == .veryCasual
-            ? ClearDictationConstants.applyVeryCasualStyle(expanded)
+            ? ClearDictationConstants.restoreSnippetURLCase(
+                in: ClearDictationConstants.applyVeryCasualStyle(expanded),
+                snippets: config.effectiveSnippets,
+                rawTranscript: rawTranscript
+            )
             : expanded
     }
 
@@ -1146,20 +1153,21 @@ public enum ApplePrivateCloudCleaner {
                             let isoReset = info.resetDate?.ISO8601Format() ?? "nil"
                             Self.logger.notice("pcc server returned quotaLimitReached resetDate=\(isoReset, privacy: .public)")
                             throw ApplePrivateCloudCleanupError.unavailable(.quotaLimitReached(resetDate: info.resetDate))
-                        case .networkFailure, .serviceUnavailable:
-                            throw ApplePrivateCloudCleanupError.recoverableFallback(pccError.localizedDescription)
+                        case .networkFailure:
+                            throw ApplePrivateCloudCleanupError.recoverableFallback(
+                                ApplePrivateCloudCleanupError.networkDescription
+                            )
+                        case .serviceUnavailable:
+                            throw ApplePrivateCloudCleanupError.recoverableFallback(
+                                ApplePrivateCloudCleanupError.unavailableDescription
+                            )
                         @unknown default:
                             throw ApplePrivateCloudCleanupError.recoverableFallback(pccError.localizedDescription)
                         }
                     } catch {
-                        if isGuardrailOrRefusal(error) {
-                            throw ApplePrivateCloudCleanupError.recoverableFallback(
-                                ApplePrivateCloudCleanupError.guardrailFallbackDescription
-                            )
-                        }
                         // Network issues, daily quota limit, or transient PCC unavailability
                         // gracefully fall back to the raw local transcript (or Apple On-Device if enabled).
-                        throw ApplePrivateCloudCleanupError.recoverableFallback(error.localizedDescription)
+                        throw fallbackError(for: error)
                     }
                 }
             )
@@ -1170,6 +1178,25 @@ public enum ApplePrivateCloudCleaner {
     }
 
     #if canImport(FoundationModels)
+    /// Apple localizes its error text, so map typed errors to fixed wording `fallbackReason` recognizes.
+    @available(iOS 27.0, macOS 27.0, *)
+    static func fallbackError(for error: Error) -> ApplePrivateCloudCleanupError {
+        if let lmError = error as? LanguageModelError, case .timeout = lmError {
+            return .recoverableFallback(ApplePrivateCloudCleanupError.timeoutDescription)
+        }
+        if let urlError = error as? URLError, urlError.code != .cancelled {
+            return .recoverableFallback(
+                urlError.code == .timedOut
+                    ? ApplePrivateCloudCleanupError.timeoutDescription
+                    : ApplePrivateCloudCleanupError.networkDescription
+            )
+        }
+        if isGuardrailOrRefusal(error) {
+            return .recoverableFallback(ApplePrivateCloudCleanupError.guardrailFallbackDescription)
+        }
+        return .recoverableFallback(error.localizedDescription)
+    }
+
     @available(iOS 27.0, macOS 27.0, *)
     private static func isGuardrailOrRefusal(_ error: Error) -> Bool {
         if let lmError = error as? LanguageModelError {

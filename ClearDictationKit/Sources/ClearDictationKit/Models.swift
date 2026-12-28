@@ -10,15 +10,6 @@ public enum CleanupProvider: String, Codable, CaseIterable, Sendable, Identifiab
 
     public var id: String { rawValue }
 
-    /// Cleanup providers that perform AI rewriting (excludes `.off`).
-    public static let activeProviders: [CleanupProvider] = [
-        .applePrivateCloud,
-        .localCleanup,
-        .appleIntelligence,
-        .chatGPT,
-        .openAIFast,
-    ]
-
     public var isOpenAI: Bool { self == .chatGPT || requiresOpenAIAPIKey }
 
     public var supportsOfflineFallback: Bool {

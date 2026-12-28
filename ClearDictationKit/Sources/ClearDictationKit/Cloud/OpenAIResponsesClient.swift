@@ -275,19 +275,25 @@ public enum OpenAIResponsesClient {
         let extraSeconds = min(8.0, Double(rawTranscript.count) / 400.0)
         let snippets = config.effectiveSnippets
         func runStream(bearer: String) async throws -> ResponseResult {
-            try await streamResponses(
-                body: body,
-                bearer: bearer, plan: plan,
-                rawTranscript: rawTranscript,
-                snippets: snippets,
-                cursorContext: cursorContext,
-                style: config.style,
-                firstTokenTimeout: .seconds(6.0 + min(3.0, extraSeconds / 2.0)),
-                stallTimeout: .seconds(4.0),
-                totalTimeout: .seconds(15.0 + extraSeconds),
-                session: session,
-                onPartialText: onPartialText
-            )
+            do {
+                return try await streamResponses(
+                    body: body,
+                    bearer: bearer, plan: plan,
+                    rawTranscript: rawTranscript,
+                    snippets: snippets,
+                    cursorContext: cursorContext,
+                    style: config.style,
+                    firstTokenTimeout: .seconds(6.0 + min(3.0, extraSeconds / 2.0)),
+                    stallTimeout: .seconds(4.0),
+                    totalTimeout: .seconds(15.0 + extraSeconds),
+                    session: session,
+                    onPartialText: onPartialText
+                )
+            } catch let urlError as URLError {
+                // Connections can also drop mid-stream, after the response headers arrive.
+                try Task.checkCancellation()
+                throw mapURLError(urlError)
+            }
         }
         do {
             return try await runStream(bearer: resolvedKey)
@@ -520,15 +526,21 @@ public enum OpenAIResponsesClient {
             let normalized = ClearDictationConstants.normalizeAppleCleanupOutput(
                 rawFinal,
                 rawTranscript: rawTranscript,
-                cursorContext: cursorContext,
-                style: style
+                cursorContext: cursorContext
             )
             let expanded = LocalCleanupPromptBuilder.expandUnexpandedSnippets(
                 in: normalized,
                 snippets: snippets,
                 rawTranscript: rawTranscript
             )
-            let finalText = style == .veryCasual ? expanded.lowercased() : expanded
+            // Style last so an expanded snippet can't reintroduce a trailing period.
+            let finalText = style == .veryCasual
+                ? ClearDictationConstants.restoreSnippetURLCase(
+                    in: ClearDictationConstants.applyVeryCasualStyle(expanded),
+                    snippets: snippets,
+                    rawTranscript: rawTranscript
+                )
+                : expanded
             return ResponseResult(text: finalText, cachedTokens: cachedTokens)
         }
     }

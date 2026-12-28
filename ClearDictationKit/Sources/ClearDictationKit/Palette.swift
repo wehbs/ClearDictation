@@ -72,15 +72,4 @@ public enum ClearDictationPalette {
     public static let borderWeakLight = RGBA(gray: 0x16, a: 0.09)
     public static let borderStrongLight = RGBA(gray: 0x16, a: 0.18)
     public static let borderHighContrastLight = RGBA(gray: 0x16, a: 0.36)
-
-    // Status is also conveyed through text and symbols.
-    public static let danger = RGBA(gray: 0xDC)
-    public static let dangerSurface = RGBA(gray: 0xFF, a: 0.09)
-    public static let warning = RGBA(gray: 0xD2)
-    public static let success = RGBA(gray: 0xAD)
-
-    public static let dangerLight = RGBA(gray: 0x2C)
-    public static let dangerSurfaceLight = RGBA(gray: 0x00, a: 0.08)
-    public static let warningLight = RGBA(gray: 0x40)
-    public static let successLight = RGBA(gray: 0x4F)
 }

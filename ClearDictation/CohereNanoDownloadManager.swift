@@ -38,6 +38,7 @@ final class CohereNanoDownloadManager {
     private(set) var partialDownloadBytes: Int64 = 0
     private(set) var isPausedForBackground = false
     private(set) var hasLegacyInstall = false
+    private(set) var hasInstalledFiles = false
     private(set) var appleSpeechStatuses: [String: AppleSpeechStatus] = [:]
 
     var appleSpeechStatus: AppleSpeechStatus {
@@ -145,12 +146,12 @@ final class CohereNanoDownloadManager {
                 self.partialDownloadBytes = validPartialBytes
                 self.hasPartialDownload = (installed == nil) && (validPartialBytes > 0 || hasResumable)
                 self.hasLegacyInstall = (installed == nil) && legacyExists
+                self.hasInstalledFiles = installed != nil
                 if installed != nil {
-                    if isPlanUnsupported {
-                        self.state = .failed(CohereNanoRuntimeError.neuralEngineUnavailable.localizedDescription)
-                    } else {
-                        self.state = .ready(bytesOnDisk: bytes)
-                    }
+                    self.state = Self.resolvedStateForInstalledModel(
+                        bytesOnDisk: bytes,
+                        isPlanMarkedUnsupported: isPlanUnsupported
+                    )
                 } else if hasCompletedArchive && UIApplication.shared.applicationState == .active {
                     self.startDownload()
                 } else if case .failed = self.state {
@@ -160,6 +161,16 @@ final class CohereNanoDownloadManager {
                 }
             }
         }
+    }
+
+    static func resolvedStateForInstalledModel(
+        bytesOnDisk bytes: Int64,
+        isPlanMarkedUnsupported: Bool
+    ) -> State {
+        if isPlanMarkedUnsupported {
+            return .failed(CohereNanoRuntimeError.neuralEngineUnavailable.localizedDescription)
+        }
+        return .ready(bytesOnDisk: bytes)
     }
 
     func resetKeyboardCrashGuard() {
@@ -209,10 +220,11 @@ final class CohereNanoDownloadManager {
             current = .invalid
             return id
         }
-        guard activeID != .invalid else { return }
+        // Restore auto-lock even when iOS already expired (and cleared) the background assertion.
         if !LocalCleanupDownloadManager.shared.isBusy {
             UIApplication.shared.isIdleTimerDisabled = false
         }
+        guard activeID != .invalid else { return }
         UIApplication.shared.endBackgroundTask(activeID)
     }
 
@@ -225,6 +237,7 @@ final class CohereNanoDownloadManager {
         partialDownloadBytes = 0
         isPausedForBackground = false
         hasLegacyInstall = false
+        hasInstalledFiles = true
         downloadTask = nil
         endBackgroundWork()
         hasResolvedStatus = true
@@ -408,6 +421,7 @@ final class CohereNanoDownloadManager {
         isPausedForBackground = false
         hasPartialDownload = false
         partialDownloadBytes = 0
+        hasInstalledFiles = false
         state = .notInstalled
         onDownloadCompleted?(false)
 
@@ -469,6 +483,7 @@ final class CohereNanoDownloadManager {
         partialDownloadBytes = 0
         isPausedForBackground = false
         hasLegacyInstall = false
+        hasInstalledFiles = false
         state = .notInstalled
         onDownloadCompleted?(false)
         CompanionPronunciationWarmup.shared.reset()

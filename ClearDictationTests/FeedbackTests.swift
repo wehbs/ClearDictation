@@ -80,7 +80,14 @@ final class FeedbackTests {
     }
 
     @Test("Clearing history invalidates its outstanding deletes")
-    func clearedHistory() {
+    func clearedHistory() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("feedback-\(UUID().uuidString)", isDirectory: true)
+        let export = root.appendingPathComponent(TemporaryExportFiles.historyFolder, isDirectory: true)
+        try fm.createDirectory(at: export, withIntermediateDirectories: true)
+        try Data("{}".utf8).write(to: export.appendingPathComponent("history.json"))
+        defer { try? fm.removeItem(at: root) }
+        model.temporaryRoot = root
         let manager = UndoManager()
         model.undoManager = manager
         let item = DictationHistoryItem(
@@ -93,6 +100,22 @@ final class FeedbackTests {
         model.clearHistory()
         manager.undo()
         #expect(store.loadHistory().isEmpty)
+        #expect(!fm.fileExists(atPath: export.path))
+    }
+
+    @Test("Launch cleanup removes only leftover exports and pronunciation recordings")
+    func launchCleanup() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("launch-\(UUID().uuidString)", isDirectory: true)
+        defer { try? fm.removeItem(at: root) }
+        for folder in [TemporaryExportFiles.historyFolder, TemporaryExportFiles.templateFolder] {
+            try fm.createDirectory(at: root.appendingPathComponent(folder), withIntermediateDirectories: true)
+        }
+        for name in ["dict-pronunciation-1.wav", "other.wav"] {
+            try Data().write(to: root.appendingPathComponent(name))
+        }
+        TemporaryExportFiles.removeAll(in: root)
+        #expect(try fm.contentsOfDirectory(atPath: root.path) == ["other.wav"])
     }
 
     @Test("Invalid template import surfaces an alert error message")

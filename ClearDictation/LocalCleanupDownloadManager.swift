@@ -462,10 +462,11 @@ final class LocalCleanupDownloadManager {
             current = .invalid
             return id
         }
-        guard activeID != .invalid else { return }
+        // Restore auto-lock even when iOS already expired (and cleared) the background assertion.
         if !CohereNanoDownloadManager.shared.isBusy {
             UIApplication.shared.isIdleTimerDisabled = false
         }
+        guard activeID != .invalid else { return }
         UIApplication.shared.endBackgroundTask(activeID)
     }
 }

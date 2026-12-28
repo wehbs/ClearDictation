@@ -40,8 +40,8 @@ public enum LocalCleanupInstaller {
                 "Downloaded Clear Cleanup archive failed SHA-256 verification."
             case .invalidBundle:
                 "The Clear Cleanup model archive is missing required files."
-            case .insufficientDiskSpace(let needed, _):
-                "Free up at least \(ByteCountFormatter.string(fromByteCount: needed, countStyle: .file)) to install Clear Cleanup."
+            case .insufficientDiskSpace(let needed, let available):
+                "Free up about \(CohereNanoInstaller.storageShortfall(needed: needed, available: available)) more to install Clear Cleanup."
             case .compileFailed(let message):
                 "Could not compile Clear Cleanup model: \(message)"
             }
@@ -191,7 +191,7 @@ public enum LocalCleanupInstaller {
         let existingPartial = CohereNanoModelStore.fileSize(of: partial) ?? 0
         if let free = freeDiskSpace(root),
            free + existingPartial < freeSpaceNeeded {
-            throw InstallError.insufficientDiskSpace(needed: freeSpaceNeeded, available: free)
+            throw InstallError.insufficientDiskSpace(needed: freeSpaceNeeded, available: free + existingPartial)
         }
 
         do {
@@ -286,9 +286,7 @@ public enum LocalCleanupInstaller {
                 try fm.moveItem(at: staging, to: target)
             }
             removeLegacyVersions(in: root, keepingPartialNamed: activePartialName)
-            LocalCleanupModelStore.clearANEPlanVerification()
-            LocalCleanupModelStore.clearKeyboardRuntimeWarmup()
-            LocalCleanupModelStore.makeLoadGuard().reset()
+            resetSharedModelState(for: root)
             return target
         } catch {
             try? fm.removeItem(at: staging)
@@ -640,9 +638,7 @@ public enum LocalCleanupInstaller {
             } else {
                 try fm.moveItem(at: staging, to: target)
             }
-            LocalCleanupModelStore.clearANEPlanVerification()
-            LocalCleanupModelStore.clearKeyboardRuntimeWarmup()
-            LocalCleanupModelStore.makeLoadGuard().reset()
+            resetSharedModelState(for: root)
             return target
         } catch {
             try? fm.removeItem(at: staging)
@@ -679,6 +675,15 @@ public enum LocalCleanupInstaller {
         try? fm.removeItem(at: stagingURL(in: root))
     }
 
+    /// Clears App Group verification, warmup and load-guard state only for the real models folder,
+    /// so installs into a custom root never reset the shared state.
+    private static func resetSharedModelState(for root: URL) {
+        guard root.standardizedFileURL == LocalCleanupModelStore.modelsRoot.standardizedFileURL else { return }
+        LocalCleanupModelStore.clearANEPlanVerification()
+        LocalCleanupModelStore.clearKeyboardRuntimeWarmup()
+        LocalCleanupModelStore.makeLoadGuard().reset()
+    }
+
     @discardableResult
     public static func remove(
         release: LocalCleanupModelStore.Release = LocalCleanupModelStore.release,
@@ -696,9 +701,7 @@ public enum LocalCleanupInstaller {
             try? fm.removeItem(at: url)
         }
         removeLegacyVersions(in: root, keepingPartialNamed: "\(release.asset).partial")
-        LocalCleanupModelStore.clearANEPlanVerification()
-        LocalCleanupModelStore.clearKeyboardRuntimeWarmup()
-        LocalCleanupModelStore.makeLoadGuard().reset()
+        resetSharedModelState(for: root)
         return freed
     }
 

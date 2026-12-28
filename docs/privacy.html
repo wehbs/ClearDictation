@@ -28,13 +28,13 @@
     <article>
         <h1>Privacy Policy</h1>
 
-        <p>Effective date: December 23, 2026</p>
+        <p>Effective date: December 27, 2026</p>
 
         <h2>Overview</h2>
         <p>Clear Dictation is built to be private by design. Clear Dictation requires no account or subscription. There are no ads, analytics SDKs, or tracking. Wehbe LLC does not operate backend servers and does not collect, receive, log, or sell your audio, transcripts, API keys, or typing.</p>
 
         <h2>On-Device Audio &amp; Speech Recognition</h2>
-        <p>When you dictate using the Clear Dictation keyboard, microphone audio is captured locally on your iPhone and transcribed 100% on-device using either Clear Speech (Cohere Transcribe 2.0 Nano, Core ML) or built-in Apple Speech. Temporary audio files are deleted immediately after transcription finishes, or within 30 seconds (and immediately when you dismiss the keyboard) if a retryable error occurs. Your voice audio never leaves your iPhone.</p>
+        <p>When you dictate using the Clear Dictation keyboard, microphone audio is captured locally on your iPhone and transcribed 100% on-device using either Clear Speech (Cohere Transcribe 2.0 Nano, Core ML) or built-in Apple Speech. Temporary audio files are deleted once your dictation finishes processing. If a retryable error occurs, the recording is kept for up to 30 seconds so you can retry, and is deleted immediately if you dismiss the keyboard. If iOS closes the keyboard unexpectedly, a leftover recording may remain in the keyboard's private storage on your iPhone until it is removed during later use of the keyboard. Your voice audio never leaves your iPhone.</p>
 
         <h2>Why the Keyboard Requests "Allow Full Access"</h2>
         <p>iOS requires "Allow Full Access" for the following technical capabilities:</p>
@@ -64,7 +64,7 @@
         <p>If you choose to enter an OpenAI API key, it is stored exclusively in your iPhone's local Keychain (shared only between the Clear Dictation app and keyboard extension) and can be deleted anytime in Settings. Optional API requests are sent directly from your device under <a href="https://openai.com/policies/privacy-policy">OpenAI's Privacy Policy</a>. Wehbe LLC never receives, stores, or has access to your API keys, audio, or transcripts.</p>
 
         <h2>Local Storage &amp; History</h2>
-        <p>Your settings, custom dictionaries, voice snippets, held dictations, and optional dictation history are stored strictly on your device in your local App Group container. You can turn off dictation history or delete all saved entries at any time in the History screen. Shared <code>.cleardict</code> template files are created and imported locally on your device using Apple's standard share and file pickers.</p>
+        <p>Your settings, custom dictionaries, voice snippets, held dictations, and optional dictation history are stored strictly on your device in your local App Group container. You can turn off dictation history in Settings or delete all saved entries in the History screen at any time. Shared <code>.cleardict</code> template files are created and imported locally on your device using Apple's standard share and file pickers.</p>
 
         <h2>Optional On-Device Model Downloads</h2>
         <p>If you choose to download optional on-device models, the app fetches static, SHA-256-verified archives directly from our public GitHub Releases page (<a href="https://github.com/wehbs/ClearDictation/releases">wehbs/ClearDictation</a>):</p>

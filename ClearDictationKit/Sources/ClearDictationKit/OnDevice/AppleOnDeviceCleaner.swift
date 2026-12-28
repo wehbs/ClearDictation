@@ -54,6 +54,9 @@ public enum AppleOnDeviceAvailability: Equatable, Sendable {
 }
 
 public enum AppleOnDeviceCleanupError: LocalizedError, Equatable, Sendable {
+    static let guardrailDescription = "On-device safety guardrail refused this transcript."
+    static let timeoutDescription = "Apple On-Device cleanup timed out."
+
     case unavailable(AppleOnDeviceAvailability)
     case recoverableFallback(String)
 
@@ -266,7 +269,7 @@ public enum AppleOnDeviceCleaner {
                 try await CleanupTimeoutRace.run(
                     timeout: CleanupStreamTimeoutPolicy.onDeviceSafetyCeiling,
                     timeoutError: {
-                        AppleOnDeviceCleanupError.recoverableFallback("Apple On-Device cleanup timed out.")
+                        AppleOnDeviceCleanupError.recoverableFallback(AppleOnDeviceCleanupError.timeoutDescription)
                     },
                     operation: {
                         let localModel = SystemLanguageModel(
@@ -288,8 +291,7 @@ public enum AppleOnDeviceCleaner {
                         let normalized = ClearDictationConstants.normalizeAppleCleanupOutput(
                             response.content,
                             rawTranscript: trimmed,
-                            cursorContext: cursorContext,
-                            style: config.style
+                            cursorContext: cursorContext
                         )
                         guard !normalized.isEmpty else {
                             throw AppleOnDeviceCleanupError.recoverableFallback("On-device model returned empty text.")
@@ -310,7 +312,13 @@ public enum AppleOnDeviceCleaner {
                             snippets: config.effectiveSnippets,
                             rawTranscript: trimmed
                         )
-                        return config.style == .veryCasual ? expanded.lowercased() : expanded
+                        return config.style == .veryCasual
+                            ? ClearDictationConstants.restoreSnippetURLCase(
+                                in: ClearDictationConstants.applyVeryCasualStyle(expanded),
+                                snippets: config.effectiveSnippets,
+                                rawTranscript: trimmed
+                            )
+                            : expanded
                     }
                 )
             }
@@ -356,12 +364,12 @@ public enum AppleOnDeviceCleaner {
                     } catch let retryError as AppleOnDeviceCleanupError {
                         throw retryError
                     } catch {
-                        throw AppleOnDeviceCleanupError.recoverableFallback(error.localizedDescription)
+                        throw fallbackError(for: error)
                     }
                 }
                 // Guardrail violations, context window overflow, or decoding snags fall back cleanly
                 // so the user never loses their dictated text.
-                throw AppleOnDeviceCleanupError.recoverableFallback(error.localizedDescription)
+                throw fallbackError(for: error)
             }
         }
         #endif
@@ -370,6 +378,32 @@ public enum AppleOnDeviceCleaner {
     }
 
     #if canImport(FoundationModels)
+    /// Apple localizes its error text, so map typed errors to fixed wording `fallbackReason` recognizes.
+    @available(iOS 26.0, macOS 26.0, *)
+    static func fallbackError(for error: Error) -> AppleOnDeviceCleanupError {
+        if #available(iOS 27.0, macOS 27.0, *), let modelError = error as? LanguageModelError {
+            switch modelError {
+            case .guardrailViolation, .refusal:
+                return .recoverableFallback(AppleOnDeviceCleanupError.guardrailDescription)
+            case .timeout:
+                return .recoverableFallback(AppleOnDeviceCleanupError.timeoutDescription)
+            default:
+                break
+            }
+        }
+        #if os(macOS)
+        if let genError = error as? LanguageModelSession.GenerationError {
+            switch genError {
+            case .guardrailViolation, .refusal:
+                return .recoverableFallback(AppleOnDeviceCleanupError.guardrailDescription)
+            default:
+                break
+            }
+        }
+        #endif
+        return .recoverableFallback(error.localizedDescription)
+    }
+
     @available(iOS 26.0, macOS 26.0, *)
     private static func isAssetsUnavailable(_ error: Error) -> Bool {
         if #available(iOS 27.0, macOS 27.0, *),

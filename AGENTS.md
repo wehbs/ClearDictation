@@ -18,7 +18,7 @@ Voice-first iOS custom keyboard (`ClearDictationKeyboard`) + SwiftUI companion a
      - **OpenAI Fast** (optional BYOK, `gpt-6.2-sol`, `service_tier: "fast"`, `reasoning.effort: "low"`, explicit 30m developer-block prompt caching, `store: false`, streaming text cleanup after on-device STT — zero audio upload)
      - **Off** (raw on-device speech-to-text, zero LLM rewrite)
      - An optional OpenAI API key is stored in the shared App Group Keychain (`$(AppIdentifierPrefix)wehbellc.ClearDictation`) via `SharedKeychain` in companion Settings only, with zero external purchase/billing links.
-     - Offline/transient Private Cloud, ChatGPT and OpenAI Fast failures fall back cleanly to the raw local transcript (or Apple On-Device cleanup when `fallbackToAppleOnDeviceCleanup` is enabled); PCC safety guardrail refusals automatically retry with Apple On-Device's `.permissiveContentTransformations` mode when available. BYOK configuration errors (missing/invalid API key, quota reached) surface clearly without silent fallback.
+     - Offline/transient Private Cloud, ChatGPT and OpenAI Fast failures fall back cleanly to the raw local transcript (or Apple On-Device cleanup when `fallbackToAppleOnDeviceCleanup` is enabled); PCC safety guardrail refusals automatically retry with Clear Local for English when installed, then with Apple On-Device's `.permissiveContentTransformations` mode when available. BYOK configuration errors (missing/invalid API key, quota reached) surface clearly without silent fallback.
   3. **Extraction & Insertion:** Plain-text normalization (Apple Private Cloud) or structured `@Generable` output normalization (Apple On-Device) + direct `textDocumentProxy.insertText(...)` (or `HeldDictation` fallback if the host field lost focus).
 
 ## Shared Public API Contract (`ClearDictationKit`)
@@ -81,17 +81,34 @@ public struct CustomDictionary: Codable, Identifiable, Equatable, Sendable {
     public static func normalizedStyles(_ styles: [DictationStyle]) -> [DictationStyle]
 }
 
+public struct DictationSnippet: Codable, Identifiable, Equatable, Sendable {
+    public let id: UUID
+    public var trigger: String
+    public var expansion: String
+}
+
+public enum KeepMicReadyDuration: String, Codable, CaseIterable, Sendable, Identifiable {
+    case off, oneMinute, twoMinutes, fiveMinutes, whileOpen
+}
+
 public struct DictationConfig: Codable, Equatable, Sendable {
     public var transcriptionEngine: TranscriptionEngine
     public var provider: CleanupProvider
+    public var lastActiveProvider: CleanupProvider
     public var language: String
+    public var rememberedAutoLanguage: Bool
     public var vocabulary: [String: String]
     public var customDictionaries: [CustomDictionary]
+    public var snippets: [DictationSnippet]
     public var style: DictationStyle
     public var customInstructions: String
+    public var customInstructionsEnabled: Bool
+    public var numbersAsDigits: Bool
+    public var useBulletPoints: Bool
     public var hapticsEnabled: Bool
     public var saveHistory: Bool
     public var autoStartOnOpen: Bool
+    public var keepMicReady: KeepMicReadyDuration
     public var fallbackToAppleOnDeviceCleanup: Bool
     public static let `default`: DictationConfig
     public func effectiveVocabulary(for targetStyle: DictationStyle) -> [String: String]
@@ -113,9 +130,16 @@ public struct DictationHistoryItem: Codable, Identifiable, Equatable, Sendable {
     public let transcriptionEngine: TranscriptionEngine?
     public let provider: CleanupProvider
     public let model: String
+    public let style: DictationStyle?
+    public let language: String?
     public let transcriptionMs: Int
     public let cleanupMs: Int
     public let cachedInputTokens: Int?
+    public let fallbackReason: CleanupFallbackReason?
+    public let fallbackDetail: String?
+    public let attemptedCloudMs: Int?
+    public let micStart: CaptureStartupMetrics?
+    public let localCleanup: LocalCleanupMetrics?
 }
 
 public struct LocalTranscriptionOutput: Sendable, Equatable {
@@ -139,7 +163,7 @@ public enum CleanupOutcome: String, Codable, Equatable, Sendable {
 }
 
 public enum CleanupFallbackReason: String, Codable, Equatable, Sendable {
-    case offline, quotaLimitReached, unavailable, guardrailRefusal, timeout, emptyResponse, error
+    case offline, quotaLimitReached, unavailable, guardrailRefusal, timeout, emptyResponse, invalidOutput, error
 }
 
 public struct DictationResult: Sendable, Equatable {
@@ -151,11 +175,14 @@ public struct DictationResult: Sendable, Equatable {
     public let cachedInputTokens: Int?
     public let usedOfflineFallback: Bool
     public let cleanupOutcome: CleanupOutcome
+    public let fallbackProvider: CleanupProvider?
     public let fallbackReason: CleanupFallbackReason?
+    public let fallbackDetail: String?
     public let attemptedCloudMs: Int?
+    public let localCleanupMetrics: LocalCleanupMetrics?
 }
 
-public final class DictationSettingsStore: Sendable {
+public final class DictationSettingsStore: @unchecked Sendable {
     public static let shared: DictationSettingsStore
     public init(suiteName: String? = ClearDictationConstants.appGroupID)
     public func loadConfig() -> DictationConfig
@@ -193,18 +220,25 @@ public struct DictationPipeline: Sendable {
     public typealias LocalTranscriber = @Sendable (URL, DictationConfig) async throws -> String
     public typealias LocalTranscriberWithEngine = @Sendable (URL, DictationConfig) async throws -> LocalTranscriptionOutput
     public typealias LocalCleaner = @Sendable (String, DictationConfig) async throws -> String
+    public typealias LocalCleanupCleaner = @Sendable (String, DictationConfig) async throws -> String
     public typealias PrivateCloudCleaner = @Sendable (String, DictationConfig) async throws -> String
     public typealias OpenAICleaner = @Sendable (String, DictationConfig) async throws -> (text: String, cachedTokens: Int?)
 
     public init()
-    public func cleanupTranscript(_ rawTranscript: String, config: DictationConfig) async throws -> (text: String, cachedTokens: Int?)
+    public func cleanupTranscript(_ rawTranscript: String, config: DictationConfig, cursorContext: CursorContext? = nil) async throws -> (text: String, cachedTokens: Int?)
     public func run(
         wavURL: URL,
         config: DictationConfig,
+        cursorContext: CursorContext? = nil,
         onStage: (@Sendable (PipelineStage) -> Void)? = nil,
+        onPartialCleanup: (@Sendable (String) -> Void)? = nil,
+        onStreamingReset: (@Sendable () -> Void)? = nil,
         localTranscriber: LocalTranscriber? = nil,
         localTranscriberWithEngine: LocalTranscriberWithEngine? = nil,
         localCleaner: LocalCleaner? = nil,
+        localCleanupCleaner: LocalCleanupCleaner? = nil,
+        beforeLocalCleanupLoad: (@Sendable () async -> Void)? = nil,
+        onLocalCleanupLoadingChanged: (@Sendable (Bool) -> Void)? = nil,
         privateCloudCleaner: PrivateCloudCleaner? = nil,
         openAICleaner: OpenAICleaner? = nil
     ) async throws -> DictationResult

@@ -575,7 +575,8 @@ struct OnboardingSheetView: View {
                 countStyle: .file
             )
             let buttonTitle: String = {
-                if !pendingCohere && pendingLocalCleanup && localCleanup.hasInstalledFiles {
+                if (!pendingCohere || localModels.hasInstalledFiles)
+                    && (!pendingLocalCleanup || localCleanup.hasInstalledFiles) {
                     return "Retry"
                 }
                 if cohereFailed || cleanupFailed {

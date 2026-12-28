@@ -1636,7 +1636,13 @@ public final class LocalCleanupRuntime: @unchecked Sendable {
         ) {
             return rawTranscript.trimmingCharacters(in: .whitespacesAndNewlines)
         }
-        return normalized
+        return config.style == .veryCasual
+            ? ClearDictationConstants.restoreSnippetURLCase(
+                in: normalized,
+                snippets: effectiveSnippets,
+                rawTranscript: rawTranscript
+            )
+            : normalized
     }
 
     private static func restoreLiteralEscapedDelimiters(
@@ -2779,14 +2785,6 @@ public actor LocalCleanupRuntimeCache {
             guard state.isLoading else { return }
             LocalCleanupModelStore.makeLoadGuard().beginLoad()
         }
-    }
-
-    public func hasCachedRuntime(for installed: LocalCleanupModelStore.Installed? = nil) -> Bool {
-        guard cachedRuntime != nil else { return false }
-        if let installed {
-            return cachedInstalled == installed
-        }
-        return true
     }
 
     /// Pre-loads and compiles the Neural Engine E5RT shader cache inside the active process

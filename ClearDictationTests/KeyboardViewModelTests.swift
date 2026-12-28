@@ -235,8 +235,7 @@ struct KeyboardViewModelTests {
         vm.bind(
             proxyProvider: { proxy },
             advanceInputMode: {},
-            handleInputModeList: { _, _ in },
-            openURL: { _ in }
+            handleInputModeList: { _, _ in }
         )
         vm.handleAppear(hostView: UIView(), hasFullAccess: true, needsInputModeSwitchKey: true)
 
@@ -287,8 +286,7 @@ struct KeyboardViewModelTests {
         vm.bind(
             proxyProvider: { proxy },
             advanceInputMode: {},
-            handleInputModeList: { _, _ in },
-            openURL: { _ in }
+            handleInputModeList: { _, _ in }
         )
         vm.handleAppear(hostView: UIView(), hasFullAccess: true, needsInputModeSwitchKey: true)
 
@@ -322,7 +320,7 @@ struct KeyboardViewModelTests {
             webCapture: capture,
             localTranscriber: { _, _ in "" }
         )
-        vm.bind(proxyProvider: { nil }, advanceInputMode: {}, handleInputModeList: { _, _ in }, openURL: { _ in })
+        vm.bind(proxyProvider: { nil }, advanceInputMode: {}, handleInputModeList: { _, _ in })
         vm.handleAppear(hostView: UIView(), hasFullAccess: true, needsInputModeSwitchKey: true)
 
         vm.toggleHandsFreeLock()
@@ -342,7 +340,7 @@ struct KeyboardViewModelTests {
             webCapture: capture,
             localTranscriber: { _, _ in "" }
         )
-        vm.bind(proxyProvider: { nil }, advanceInputMode: {}, handleInputModeList: { _, _ in }, openURL: { _ in })
+        vm.bind(proxyProvider: { nil }, advanceInputMode: {}, handleInputModeList: { _, _ in })
         vm.handleAppear(hostView: UIView(), hasFullAccess: true, needsInputModeSwitchKey: true)
 
         vm.toggleHandsFreeLock()
@@ -367,7 +365,7 @@ struct KeyboardViewModelTests {
             webCapture: capture,
             localTranscriber: { _, _ in "" }
         )
-        vm.bind(proxyProvider: { nil }, advanceInputMode: {}, handleInputModeList: { _, _ in }, openURL: { _ in })
+        vm.bind(proxyProvider: { nil }, advanceInputMode: {}, handleInputModeList: { _, _ in })
         vm.handleAppear(hostView: UIView(), hasFullAccess: true, needsInputModeSwitchKey: true)
 
         vm.toggleHandsFreeLock()
@@ -392,7 +390,7 @@ struct KeyboardViewModelTests {
             localTranscriber: { _, _ in "" },
             autoStartDelay: .milliseconds(20)
         )
-        vm.bind(proxyProvider: { nil }, advanceInputMode: {}, handleInputModeList: { _, _ in }, openURL: { _ in })
+        vm.bind(proxyProvider: { nil }, advanceInputMode: {}, handleInputModeList: { _, _ in })
         vm.handleAppear(hostView: UIView(), hasFullAccess: true, needsInputModeSwitchKey: true)
         vm.handleDidAppear()
 
@@ -432,7 +430,7 @@ struct KeyboardViewModelTests {
             },
             privateCloudCleaner: { _, _ in "Saved while dismissed." }
         )
-        vm.bind(proxyProvider: { proxy }, advanceInputMode: {}, handleInputModeList: { _, _ in }, openURL: { _ in })
+        vm.bind(proxyProvider: { proxy }, advanceInputMode: {}, handleInputModeList: { _, _ in })
         vm.handleAppear(hostView: UIView(), hasFullAccess: true, needsInputModeSwitchKey: true)
 
         vm.toggleHandsFreeLock()
@@ -459,7 +457,7 @@ struct KeyboardViewModelTests {
             webCapture: capture,
             localTranscriber: { _, _ in "" }
         )
-        vm.bind(proxyProvider: { nil }, advanceInputMode: {}, handleInputModeList: { _, _ in }, openURL: { _ in })
+        vm.bind(proxyProvider: { nil }, advanceInputMode: {}, handleInputModeList: { _, _ in })
         vm.handleAppear(hostView: UIView(), hasFullAccess: true, needsInputModeSwitchKey: true)
 
         // Idle -> teardown allowed.
@@ -497,7 +495,7 @@ struct KeyboardViewModelTests {
             privateCloudPrewarmer: { counter.prewarmConfigs.append($0) },
             privateCloudCacheClearer: { counter.clearCount += 1 }
         )
-        vm.bind(proxyProvider: { nil }, advanceInputMode: {}, handleInputModeList: { _, _ in }, openURL: { _ in })
+        vm.bind(proxyProvider: { nil }, advanceInputMode: {}, handleInputModeList: { _, _ in })
 
         // Passive appear without auto-start must NOT prewarm (protects Apple PCC burst rate limit).
         vm.handleAppear(hostView: UIView(), hasFullAccess: true, needsInputModeSwitchKey: true)
@@ -527,7 +525,7 @@ struct KeyboardViewModelTests {
             privateCloudPrewarmer: { counter.prewarmConfigs.append($0) },
             privateCloudCacheClearer: { counter.clearCount += 1 }
         )
-        vmOnDevice.bind(proxyProvider: { nil }, advanceInputMode: {}, handleInputModeList: { _, _ in }, openURL: { _ in })
+        vmOnDevice.bind(proxyProvider: { nil }, advanceInputMode: {}, handleInputModeList: { _, _ in })
         vmOnDevice.handleAppear(hostView: UIView(), hasFullAccess: true, needsInputModeSwitchKey: true)
         vmOnDevice.toggleHandsFreeLock()
         #expect(counter.prewarmConfigs.count == 1)
@@ -554,7 +552,7 @@ struct KeyboardViewModelTests {
             privateCloudCacheClearer: { autoCounter.clearCount += 1 },
             autoStartDelay: .milliseconds(10)
         )
-        vmAuto.bind(proxyProvider: { nil }, advanceInputMode: {}, handleInputModeList: { _, _ in }, openURL: { _ in })
+        vmAuto.bind(proxyProvider: { nil }, advanceInputMode: {}, handleInputModeList: { _, _ in })
         vmAuto.handleAppear(hostView: UIView(), hasFullAccess: true, needsInputModeSwitchKey: true)
         #expect(autoCounter.prewarmConfigs.isEmpty)
         vmAuto.handleDidAppear()
@@ -586,7 +584,7 @@ struct KeyboardViewModelTests {
             privateCloudCleaner: { _, _ in "Engine check." },
             privateCloudPrewarmer: { _ in }
         )
-        vm.bind(proxyProvider: { proxy }, advanceInputMode: {}, handleInputModeList: { _, _ in }, openURL: { _ in })
+        vm.bind(proxyProvider: { proxy }, advanceInputMode: {}, handleInputModeList: { _, _ in })
         vm.handleAppear(hostView: UIView(), hasFullAccess: true, needsInputModeSwitchKey: true)
 
         vm.toggleHandsFreeLock()
@@ -907,7 +905,7 @@ struct KeyboardViewModelTests {
             },
             privateCloudPrewarmer: { _ in }
         )
-        vm.bind(proxyProvider: { proxy }, advanceInputMode: {}, handleInputModeList: { _, _ in }, openURL: { _ in })
+        vm.bind(proxyProvider: { proxy }, advanceInputMode: {}, handleInputModeList: { _, _ in })
         vm.handleAppear(hostView: UIView(), hasFullAccess: true, needsInputModeSwitchKey: false)
 
         // Full Access is enabled -> setupIssue must stay nil even when Apple cleanup isn't eligible.
@@ -958,7 +956,7 @@ struct KeyboardViewModelTests {
             },
             privateCloudPrewarmer: { _ in }
         )
-        rawVM.bind(proxyProvider: { rawProxy }, advanceInputMode: {}, handleInputModeList: { _, _ in }, openURL: { _ in })
+        rawVM.bind(proxyProvider: { rawProxy }, advanceInputMode: {}, handleInputModeList: { _, _ in })
         rawVM.handleAppear(hostView: UIView(), hasFullAccess: true, needsInputModeSwitchKey: false)
 
         rawVM.toggleHandsFreeLock()
@@ -993,7 +991,7 @@ struct KeyboardViewModelTests {
             },
             privateCloudPrewarmer: { _ in }
         )
-        onDeviceVM.bind(proxyProvider: { onDeviceProxy }, advanceInputMode: {}, handleInputModeList: { _, _ in }, openURL: { _ in })
+        onDeviceVM.bind(proxyProvider: { onDeviceProxy }, advanceInputMode: {}, handleInputModeList: { _, _ in })
         onDeviceVM.handleAppear(hostView: UIView(), hasFullAccess: true, needsInputModeSwitchKey: false)
 
         onDeviceVM.toggleHandsFreeLock()
@@ -1025,7 +1023,7 @@ struct KeyboardViewModelTests {
             },
             privateCloudPrewarmer: { _ in }
         )
-        clearLocalVM.bind(proxyProvider: { clearLocalProxy }, advanceInputMode: {}, handleInputModeList: { _, _ in }, openURL: { _ in })
+        clearLocalVM.bind(proxyProvider: { clearLocalProxy }, advanceInputMode: {}, handleInputModeList: { _, _ in })
         clearLocalVM.handleAppear(hostView: UIView(), hasFullAccess: true, needsInputModeSwitchKey: false)
 
         clearLocalVM.toggleHandsFreeLock()
@@ -1059,7 +1057,7 @@ struct KeyboardViewModelTests {
             localTranscriber: { _, _ in "" },
             autoStartDelay: .milliseconds(60)
         )
-        vm.bind(proxyProvider: { nil }, advanceInputMode: {}, handleInputModeList: { _, _ in }, openURL: { _ in })
+        vm.bind(proxyProvider: { nil }, advanceInputMode: {}, handleInputModeList: { _, _ in })
         vm.handleAppear(hostView: UIView(), hasFullAccess: true, needsInputModeSwitchKey: false)
         vm.handleDidAppear()
 
@@ -1105,7 +1103,7 @@ struct KeyboardViewModelTests {
             webCapture: MockAudioCapture(),
             localTranscriber: { _, _ in "" }
         )
-        vm.bind(proxyProvider: { nil }, advanceInputMode: {}, handleInputModeList: { _, _ in }, openURL: { _ in })
+        vm.bind(proxyProvider: { nil }, advanceInputMode: {}, handleInputModeList: { _, _ in })
         vm.handleAppear(hostView: UIView(), hasFullAccess: true, needsInputModeSwitchKey: false)
 
         // 1. Clear Local + English hides Auto and keeps cleanup active.
@@ -1216,7 +1214,7 @@ struct KeyboardViewModelTests {
             localTranscriber: { _, _ in "" },
             cohereModelInstalledChecker: { false }
         )
-        missingCohereVM.bind(proxyProvider: { nil }, advanceInputMode: {}, handleInputModeList: { _, _ in }, openURL: { _ in })
+        missingCohereVM.bind(proxyProvider: { nil }, advanceInputMode: {}, handleInputModeList: { _, _ in })
         missingCohereVM.handleAppear(hostView: UIView(), hasFullAccess: true, needsInputModeSwitchKey: false)
         #expect(missingCohereVM.setupIssue == .modelSetupRequired)
         #expect(missingCohereVM.state == .idle)
@@ -1245,7 +1243,7 @@ struct KeyboardViewModelTests {
             webCapture: MockAudioCapture(),
             localTranscriber: { _, _ in "" }
         )
-        kb.bind(proxyProvider: { nil }, advanceInputMode: {}, handleInputModeList: { _, _ in }, openURL: { _ in })
+        kb.bind(proxyProvider: { nil }, advanceInputMode: {}, handleInputModeList: { _, _ in })
         kb.handleAppear(hostView: UIView(), hasFullAccess: true, needsInputModeSwitchKey: false)
 
         #expect(kb.availableLanguages == [.english, .spanish])
@@ -1815,7 +1813,7 @@ struct KeyboardViewModelTests {
             localTranscriber: { _, _ in "" },
             privateCloudPrewarmer: { _ in }
         )
-        vm.bind(proxyProvider: { proxy }, advanceInputMode: {}, handleInputModeList: { _, _ in }, openURL: { _ in })
+        vm.bind(proxyProvider: { proxy }, advanceInputMode: {}, handleInputModeList: { _, _ in })
         vm.handleAppear(hostView: UIView(), hasFullAccess: true, needsInputModeSwitchKey: false)
 
         // 1. Disappearing while idle closes any suspended AudioContext so backgrounding doesn't leave a stale graph.
@@ -2145,7 +2143,7 @@ struct KeyboardViewModelTests {
             privateCloudCleaner: { _, _ in "Hello world." },
             privateCloudPrewarmer: { _ in }
         )
-        vm.bind(proxyProvider: { proxy }, advanceInputMode: {}, handleInputModeList: { _, _ in }, openURL: { _ in })
+        vm.bind(proxyProvider: { proxy }, advanceInputMode: {}, handleInputModeList: { _, _ in })
         vm.handleAppear(hostView: UIView(), hasFullAccess: true, needsInputModeSwitchKey: true)
 
         // Insert a dictation so Undo becomes available.
@@ -2195,7 +2193,7 @@ struct KeyboardViewModelTests {
             webCapture: MockAudioCapture(),
             localTranscriber: { _, _ in "" }
         )
-        vm.bind(proxyProvider: { nil }, advanceInputMode: {}, handleInputModeList: { _, _ in }, openURL: { _ in })
+        vm.bind(proxyProvider: { nil }, advanceInputMode: {}, handleInputModeList: { _, _ in })
         vm.handleAppear(hostView: UIView(), hasFullAccess: true, needsInputModeSwitchKey: true)
 
         // Idle -> no warmup presentation.
@@ -2256,7 +2254,7 @@ struct KeyboardViewModelTests {
             localSTTWarmupHandler: { engine in postWarmupEngines.append(engine) },
             idleWarmupHintDelay: .milliseconds(30)
         )
-        vm.bind(proxyProvider: { nil }, advanceInputMode: {}, handleInputModeList: { _, _ in }, openURL: { _ in })
+        vm.bind(proxyProvider: { nil }, advanceInputMode: {}, handleInputModeList: { _, _ in })
         vm.handleAppear(hostView: UIView(), hasFullAccess: true, needsInputModeSwitchKey: true)
         postWarmupEngines.removeAll()
 
@@ -2335,7 +2333,7 @@ struct KeyboardViewModelTests {
             localSTTWarmupHandler: { _ in },
             localCleanupWarmPrewarmer: { warmPrewarmCalls += 1 }
         )
-        vm.bind(proxyProvider: { nil }, advanceInputMode: {}, handleInputModeList: { _, _ in }, openURL: { _ in })
+        vm.bind(proxyProvider: { nil }, advanceInputMode: {}, handleInputModeList: { _, _ in })
         vm.handleAppear(hostView: UIView(), hasFullAccess: true, needsInputModeSwitchKey: true)
 
         // Appear alone must not fire recording-time warm prewarm.
@@ -2388,7 +2386,7 @@ struct KeyboardViewModelTests {
             localSTTWarmupHandler: { postWarmupEngines.append($0) },
             idleWarmupHintDelay: .milliseconds(30)
         )
-        vm.bind(proxyProvider: { nil }, advanceInputMode: {}, handleInputModeList: { _, _ in }, openURL: { _ in })
+        vm.bind(proxyProvider: { nil }, advanceInputMode: {}, handleInputModeList: { _, _ in })
         vm.handleAppear(hostView: UIView(), hasFullAccess: true, needsInputModeSwitchKey: true)
         postWarmupEngines.removeAll()
 
@@ -2429,7 +2427,7 @@ struct KeyboardViewModelTests {
             localTranscriber: { _, _ in "ok" },
             privateCloudPrewarmer: { _ in }
         )
-        vm.bind(proxyProvider: { proxy }, advanceInputMode: {}, handleInputModeList: { _, _ in }, openURL: { _ in })
+        vm.bind(proxyProvider: { proxy }, advanceInputMode: {}, handleInputModeList: { _, _ in })
         vm.handleAppear(hostView: UIView(), hasFullAccess: true, needsInputModeSwitchKey: true)
 
         // 1. Cancelled touch (< 0.35 s or >= 0.35 s) must cancel rather than locking Hands-Free or transcribing.
@@ -2608,6 +2606,15 @@ struct KeyboardViewModelTests {
         })
         #expect(vm.canRetryLastCapture == true)
 
+        // Runaway decoding also offers Retry and inserts nothing.
+        errorBox.nextError = CohereNanoRuntimeError.decoderLimitReached
+        vm.retryLastDictation()
+        #expect(await waitUntil {
+            vm.state == .error("Couldn't transcribe that recording. Please try again.")
+        })
+        #expect(vm.canRetryLastCapture == true)
+        #expect(proxy.insertedTexts.isEmpty)
+
         // Affirmative .neuralEngineUnavailable is non-retryable and discards WAV.
         errorBox.nextError = CohereNanoRuntimeError.neuralEngineUnavailable
         vm.retryLastDictation()
@@ -2691,7 +2698,7 @@ struct KeyboardViewModelTests {
             },
             openAIKeyChecker: { true }
         )
-        vm.bind(proxyProvider: { proxy }, advanceInputMode: {}, handleInputModeList: { _, _ in }, openURL: { _ in })
+        vm.bind(proxyProvider: { proxy }, advanceInputMode: {}, handleInputModeList: { _, _ in })
         vm.handleAppear(hostView: UIView(), hasFullAccess: true, needsInputModeSwitchKey: false)
 
         vm.toggleHandsFreeLock()
@@ -2754,7 +2761,7 @@ struct KeyboardViewModelTests {
             webCapture: MockAudioCapture(),
             localTranscriber: { _, _ in "" }
         )
-        vm.bind(proxyProvider: { nil }, advanceInputMode: {}, handleInputModeList: { _, _ in }, openURL: { _ in })
+        vm.bind(proxyProvider: { nil }, advanceInputMode: {}, handleInputModeList: { _, _ in })
         vm.handleAppear(hostView: UIView(), hasFullAccess: true, needsInputModeSwitchKey: true)
 
         let stage2Start = Date()
@@ -2806,7 +2813,7 @@ struct KeyboardViewModelTests {
             cohereModelInstalledChecker: { modelFlags.withLock { $0.cohere } },
             localCleanupModelInstalledChecker: { modelFlags.withLock { $0.cleanup } }
         )
-        vm.bind(proxyProvider: { proxy }, advanceInputMode: {}, handleInputModeList: { _, _ in }, openURL: { _ in })
+        vm.bind(proxyProvider: { proxy }, advanceInputMode: {}, handleInputModeList: { _, _ in })
 
         // 1. Without Full Access -> .fullAccessRequired.
         vm.handleAppear(hostView: UIView(), hasFullAccess: false, needsInputModeSwitchKey: true)
@@ -3074,7 +3081,7 @@ struct AppViewModelCompatibilityTests {
         #expect(lowVM.setCleanupEnabled(true) == true)
         #expect(lowVM.config.provider == .chatGPT)
 
-        // 2. 8 GB+ English fresh install: Cohere Nano + Clear Local, and "Start Without Downloads" switches to Apple Speech + PCC.
+        // 2. 8 GB+ English fresh install: Cohere Nano + Clear Local, and the Apple Private Cloud setup option switches to Apple Speech + PCC.
         let enSuite = "test.cleardictation.appvm.en8.\(UUID().uuidString)"
         let enProfile = DeviceHardwareProfile(
             physicalMemory: 8_000_000_000,
@@ -3100,7 +3107,11 @@ struct AppViewModelCompatibilityTests {
         #expect(enVM.recommendedCleanupProvider == .localCleanup)
         #expect(enVM.isCleanupReady == false)
 
-        enVM.startWithoutDownloadsUsingAppleCloud()
+        enVM.commitSetupOption(OnboardingSetupOption(
+            kind: .applePrivateCloud, title: "Apple Private Cloud", subtitle: "", metadata: "", badge: nil,
+            primaryActionTitle: "", speechEngine: .appleSpeech, cleanupProvider: .applePrivateCloud,
+            requiresCohereDownload: false, requiresClearLocalDownload: false, requiresChatGPTSignIn: false
+        ))
         #expect(enVM.config.transcriptionEngine == .appleSpeech)
         #expect(enVM.config.provider == .applePrivateCloud)
         #expect(enVM.isCleanupReady == true)
@@ -3108,7 +3119,7 @@ struct AppViewModelCompatibilityTests {
         // Keeping already-installed Cohere Nano switches only cleanup to Apple Private Cloud.
         enVM.selectTranscriptionEngine(.cohereNano)
         enVM.selectProvider(.localCleanup)
-        enVM.startWithoutDownloadsUsingAppleCloud(switchSpeechToApple: false)
+        enVM.selectProvider(.applePrivateCloud)
         #expect(enVM.config.transcriptionEngine == .cohereNano)
         #expect(enVM.config.provider == .applePrivateCloud)
 
@@ -3685,6 +3696,37 @@ struct AppViewModelCompatibilityTests {
         #expect(vm.isCleanupReady == false)
     }
 
+    @Test("A key saved or removed during validation is not overwritten when validation finishes")
+    func staleOpenAIKeyValidationIsIgnored() async {
+        let suite = "test.cleardictation.appvm.openai.stale.\(UUID().uuidString)"
+        let store = DictationSettingsStore(suiteName: suite)
+        defer { UserDefaults.standard.removePersistentDomain(forName: suite) }
+        let keychain = SharedKeychain(service: "wehbellc.ClearDictation.appvm.tests.\(UUID().uuidString)")
+        defer { try? keychain.deleteOpenAIAPIKey() }
+
+        let (started, startedContinuation) = AsyncStream.makeStream(of: Void.self)
+        let (release, releaseContinuation) = AsyncStream.makeStream(of: Void.self)
+        let vm = AppViewModel(
+            settingsStore: store,
+            keychain: keychain,
+            openAIKeyValidator: { _ in
+                startedContinuation.yield()
+                // Ignore cancellation, like a request whose response already arrived.
+                await Task.detached { for await _ in release { break } }.value
+            },
+            micPermission: .granted,
+            isKeyboardEnabled: true
+        )
+
+        let validation = Task { await vm.validateOpenAIAPIKey(draft: "sk-old") }
+        for await _ in started { break }
+        #expect(vm.saveOpenAIAPIKey("sk-new"))
+        releaseContinuation.yield()
+        #expect(await validation.value == false)
+        #expect(keychain.loadOpenAIAPIKey() == "sk-new")
+        #expect(vm.openAIKeyValidationState == .idle)
+    }
+
     @Test("SharedKeychain saves, trims, overwrites, clears on blank, and deletes OpenAI API keys in iOS app host")
     func sharedKeychainLifecycleInAppHost() throws {
         let service = "wehbellc.ClearDictation.ios.tests.\(UUID().uuidString)"
@@ -4074,10 +4116,14 @@ struct AppViewModelCompatibilityTests {
         #expect(store.loadConfig().language == "en")
         #expect(store.loadConfig().rememberedAutoLanguage == true)
 
-        // 4. Onboarding "Start Without Downloads" switching to Apple Speech from Auto reconciles language cleanly.
+        // 4. An onboarding option switching to Apple Speech from Auto reconciles language cleanly.
         appVM.selectTranscriptionEngine(.cohereNano)
         #expect(appVM.currentLanguage == .auto)
-        appVM.startWithoutDownloadsUsingAppleCloud(switchSpeechToApple: true)
+        appVM.commitSetupOption(OnboardingSetupOption(
+            kind: .applePrivateCloud, title: "Apple Private Cloud", subtitle: "", metadata: "", badge: nil,
+            primaryActionTitle: "", speechEngine: .appleSpeech, cleanupProvider: .applePrivateCloud,
+            requiresCohereDownload: false, requiresClearLocalDownload: false, requiresChatGPTSignIn: false
+        ))
         #expect(appVM.config.transcriptionEngine == .appleSpeech)
         #expect(appVM.currentLanguage == .english)
         #expect(appVM.availableLanguages == [.english, .spanish])
@@ -4169,6 +4215,24 @@ struct AppViewModelCompatibilityTests {
             isPlanMarkedUnsupported: true
         )
         #expect(unsupported == .failed(LocalCleanupDownloadManager.aneVerificationFailedMessage))
+    }
+
+    @Test("Installed Clear Speech marked unsupported resolves to a failure, not a missing download")
+    func clearSpeechInstalledStateResolution() {
+        #expect(CohereNanoDownloadManager.resolvedStateForInstalledModel(
+            bytesOnDisk: 390_000_000, isPlanMarkedUnsupported: false
+        ) == .ready(bytesOnDisk: 390_000_000))
+        #expect(CohereNanoDownloadManager.resolvedStateForInstalledModel(
+            bytesOnDisk: 390_000_000, isPlanMarkedUnsupported: true
+        ) == .failed(CohereNanoRuntimeError.neuralEngineUnavailable.localizedDescription))
+    }
+
+    @Test("A transfer cancelled by iOS is resumable")
+    func systemCancelledTransferIsInterrupted() {
+        for error in [URLError(.cancelled), CancellationError()] as [Error] {
+            #expect(BackgroundModelDownloadService.mapToInstallerError(error, received: 40, expected: 100)
+                == .interrupted(received: 40, expected: 100))
+        }
     }
 
     @Test("AppViewModel restores onboarding sheet once after iOS Settings permission relaunch within TTL")

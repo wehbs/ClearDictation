@@ -658,6 +658,23 @@ struct CohereNanoArchiveAndInstallerTests {
         }
         #expect(CohereNanoModelStore.hasLegacyInstall(in: rootTight) == true)
 
+        // A saved partial counts toward the space already covered.
+        let rootPartial = tmp.appendingPathComponent("models-partial", isDirectory: true)
+        try fm.createDirectory(at: rootPartial, withIntermediateDirectories: true)
+        try Data([1]).write(to: CohereNanoInstaller.partialURL(for: v2Release, in: rootPartial))
+        await #expect(throws: CohereNanoInstaller.InstallError.insufficientDiskSpace(
+            needed: CohereNanoInstaller.freeSpaceNeeded,
+            available: CohereNanoInstaller.freeSpaceNeeded - 99
+        )) {
+            _ = try await CohereNanoInstaller.install(
+                release: v2Release,
+                root: rootPartial,
+                fetch: { _ in Issue.record("Should not fetch without enough space") },
+                compile: stubCompile,
+                freeDiskSpace: { _ in CohereNanoInstaller.freeSpaceNeeded - 100 }
+            )
+        }
+
         _ = try await CohereNanoInstaller.install(
             release: v2Release,
             root: rootTight,
@@ -667,6 +684,15 @@ struct CohereNanoArchiveAndInstallerTests {
         )
         #expect(CohereNanoModelStore.hasLegacyInstall(in: rootTight) == false)
         #expect(CohereNanoModelStore.installed(in: rootTight.appendingPathComponent(CohereNanoModelStore.folderName), release: v2Release) != nil)
+    }
+
+    @Test("Low-storage messages show the extra space needed, rounded up")
+    func lowStorageMessages() {
+        let speech = CohereNanoInstaller.InstallError.insufficientDiskSpace(needed: 1_200_000_000, available: 1_050_000_000)
+        let cleanup = LocalCleanupInstaller.InstallError.insufficientDiskSpace(needed: 3_000_000_000, available: 2_999_999_999)
+        let shown = { (bytes: Int64) in ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file) }
+        #expect(speech.errorDescription == "Free up about \(shown(200_000_000)) more to install Clear Speech.")
+        #expect(cleanup.errorDescription == "Free up about \(shown(100_000_000)) more to install Clear Cleanup.")
     }
 
     #if os(macOS)

@@ -38,8 +38,8 @@ public enum CohereNanoInstaller {
                 "Downloaded Clear Speech archive failed SHA-256 verification."
             case .invalidBundle:
                 "The downloaded Clear Speech archive is missing required files."
-            case .insufficientDiskSpace(let needed, _):
-                "Free up at least \(ByteCountFormatter.string(fromByteCount: needed, countStyle: .file)) to install Clear Speech."
+            case .insufficientDiskSpace(let needed, let available):
+                "Free up about \(CohereNanoInstaller.storageShortfall(needed: needed, available: available)) more to install Clear Speech."
             case .compileFailed(let message):
                 "Could not compile Core ML model: \(message)"
             }
@@ -96,6 +96,13 @@ public enum CohereNanoInstaller {
     /// Transient peak during unpack + Core ML compile is ~1.06 GB; settled on disk is ~390 MB.
     public static let freeSpaceNeeded: Int64 = 1_200_000_000
 
+    /// Extra space to free, rounded up to the next 100 MB. Shared by both model installers.
+    static func storageShortfall(needed: Int64, available: Int64) -> String {
+        let step: Int64 = 100_000_000
+        let steps = max(1, (needed - available + step - 1) / step)
+        return ByteCountFormatter.string(fromByteCount: steps * step, countStyle: .file)
+    }
+
     public static func partialURL(
         for release: CohereNanoModelStore.Release = CohereNanoModelStore.release,
         in root: URL = CohereNanoModelStore.modelsRoot
@@ -144,7 +151,7 @@ public enum CohereNanoInstaller {
                 // Reclaim retired v1 storage up front only when needed to fit the v2 upgrade.
                 removeLegacyVersions(in: root, keepingPartialNamed: activePartialName)
             } else {
-                throw InstallError.insufficientDiskSpace(needed: freeSpaceNeeded, available: free)
+                throw InstallError.insufficientDiskSpace(needed: freeSpaceNeeded, available: free + existingPartial)
             }
         }
 
