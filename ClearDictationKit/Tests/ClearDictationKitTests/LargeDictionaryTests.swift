@@ -53,6 +53,26 @@ struct LargeDictionaryTests {
         }
     }
 
+    @Test("A correctly spoken saved name is never offered only as a different name")
+    func exactMatchesKeepTheirSpelling() {
+        let transcript = """
+        Dean already signed the contract, so please remind Heath to keep Chai away from the kitchen while Marek \
+        and Tessa set up the trays, then ask Dean and Opal about the parking and tell Corbin the room is ready.
+        """
+        let saved = ["Dean": "broker", "Chai": "dog", "Heath": "brother", "Marek": "therapist", "Opal": "grandmother"]
+        let rivals = ["Donn": "", "Dino": "", "Shai": "", "Heth": "", "Merrick": "neighbor", "Tess": "", "Corban": ""]
+        for filler in [0, 500, 3_000] {
+            let candidates = LocalCleanupSpanRetriever.retrieveCandidates(
+                vocabulary: Self.vocabulary(saved.merging(rivals) { a, _ in a }, filler: filler),
+                transcript: transcript
+            )
+            for (span, options) in Dictionary(grouping: candidates, by: \.span) where saved[span] != nil {
+                #expect(options.contains { $0.term == span }, "\(span) offered only as \(options.map(\.term))")
+                #expect(options.allSatisfy { $0.term == span || !$0.clue.isEmpty })
+            }
+        }
+    }
+
     @Test("Ruling out impossible pairs never changes a match")
     func indexIsLossless() {
         let terms = Self.syntheticNames(1_200) + [

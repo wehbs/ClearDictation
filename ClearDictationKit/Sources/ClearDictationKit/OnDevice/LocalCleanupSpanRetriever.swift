@@ -630,6 +630,17 @@ public enum LocalCleanupSpanRetriever {
 
         guard !rawMatches.isEmpty else { return [] }
 
+        // When the spoken words already are a saved term, only an alternative with a clue gives the
+        // model a reason to change them. Bare look-alikes would just invite a wrong swap.
+        let exactSpans = Set(rawMatches.lazy.filter { $0.reason == "exact" }.map { $0.start..<$0.end })
+        if useG2P, !exactSpans.isEmpty {
+            rawMatches.removeAll { item in
+                item.reason != "exact" && !item.reason.hasPrefix("hint")
+                    && item.clue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    && exactSpans.contains(item.start..<item.end)
+            }
+        }
+
         // Sort deterministically: (spanStart, -score, term.lowercased(), term)
         rawMatches.sort { a, b in
             if a.start != b.start { return a.start < b.start }
@@ -880,7 +891,27 @@ public enum LocalCleanupSpanRetriever {
             ranked.append(item)
         }
         ranked.sort(by: isBetter)
-        return ranked.prefix(maxTotal).map(\.match).sorted { a, b in
+        // Never offer an alternative spelling without also offering the exact match it competes with.
+        let exactBySpan = Dictionary(
+            survivors.lazy.filter { $0.match.reason == "exact" }.map { ($0.match.span.lowercased(), $0.match) },
+            uniquingKeysWith: { first, _ in first }
+        )
+        var picked: [RawMatch] = []
+        var pickedExactSpans = Set<String>()
+        for item in ranked {
+            let spanKey = item.match.span.lowercased()
+            let exact = exactBySpan[spanKey]
+            if item.match.reason == "exact", pickedExactSpans.contains(spanKey) { continue }
+            let needsExact = exact != nil && !pickedExactSpans.contains(spanKey)
+            let isExact = item.match.reason == "exact"
+            guard picked.count + (needsExact && !isExact ? 2 : 1) <= maxTotal else { continue }
+            if needsExact, let exact {
+                picked.append(exact)
+                pickedExactSpans.insert(spanKey)
+            }
+            if !isExact { picked.append(item.match) }
+        }
+        return picked.sorted { a, b in
             if a.start != b.start { return a.start < b.start }
             if a.score != b.score { return a.score > b.score }
             return a.term < b.term
