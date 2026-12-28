@@ -737,6 +737,7 @@ final class KeyboardLocalSTTRunner {
         } else {
             releaseCachedRuntime()
         }
+        LocalCleanupSpanRetriever.releasePreparedVocabulary()
         Task {
             await AppleOnDeviceTranscriber.releaseRetainedModels()
         }
@@ -750,6 +751,9 @@ final class KeyboardLocalSTTRunner {
     /// - When Apple Speech is explicitly selected in Settings, streams PCM directly into `SpeechAnalyzer`.
     func beginLiveTranscription(config: DictationConfig, deferWarmupUntilLive: Bool = false) {
         cancelLiveTranscription()
+        if config.provider != .off {
+            Task.detached(priority: .utility) { LocalCleanupSpanRetriever.prepare(for: config) }
+        }
         let languageCode = config.resolvedLanguage.rawValue
 
         switch config.transcriptionEngine {
@@ -772,7 +776,7 @@ final class KeyboardLocalSTTRunner {
 
         case .appleSpeech:
             usedAppleSpeechInProcess = true
-            let vocabTerms = config.effectiveVocabulary.keys.sorted()
+            let vocabTerms = AppleOnDeviceTranscriber.vocabularyHints(for: config)
             if let appleSession = AppleOnDeviceTranscriber.makeLiveSession(
                 languageCode: languageCode,
                 vocabularyTerms: vocabTerms
@@ -1069,7 +1073,7 @@ final class KeyboardLocalSTTRunner {
             }
 
             try Task.checkCancellation()
-            let vocabTerms = config.effectiveVocabulary.keys.sorted()
+            let vocabTerms = AppleOnDeviceTranscriber.vocabularyHints(for: config)
             let text = try await AppleOnDeviceTranscriber.transcribe(
                 wavURL: wavURL,
                 languageCode: languageCode,

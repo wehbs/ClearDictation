@@ -823,7 +823,7 @@ public enum ApplePrivateCloudCleaner {
         let shouldIncludeRawVocab = includeRawVocabulary ?? (config.resolvedLanguage == .spanish)
         if shouldIncludeRawVocab {
             let effectiveVocab = config.effectiveVocabulary
-            if !effectiveVocab.isEmpty {
+            if !effectiveVocab.isEmpty, LocalCleanupVocabularyIndex.fitsInline(effectiveVocab) {
                 let vocabJSON = ClearDictationConstants.encodeVocabularyJSON(effectiveVocab)
                 sections.append("<vocabulary>\n\(vocabJSON)\n</vocabulary>")
             }
@@ -859,6 +859,10 @@ public enum ApplePrivateCloudCleaner {
             referentialClueLabel: true
         )
         let userFallbackVocabJSON: String? = {
+            // Too large for the prewarmed Spanish instructions: send the relevant entries here instead.
+            if config.resolvedLanguage == .spanish {
+                return ClearDictationConstants.relevantVocabularyJSON(effectiveVocab, transcript: transcript)
+            }
             guard config.resolvedLanguage == .auto,
                   !effectiveVocab.isEmpty,
                   LocalCleanupPromptBuilder.shouldBypassForNonEnglish(
@@ -867,6 +871,9 @@ public enum ApplePrivateCloudCleaner {
                   )
             else {
                 return nil
+            }
+            guard LocalCleanupVocabularyIndex.fitsInline(effectiveVocab) else {
+                return ClearDictationConstants.relevantVocabularyJSON(effectiveVocab, transcript: transcript)
             }
             return ClearDictationConstants.encodeVocabularyJSON(effectiveVocab)
         }()

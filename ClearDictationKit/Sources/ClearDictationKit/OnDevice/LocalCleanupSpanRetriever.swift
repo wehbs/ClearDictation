@@ -60,6 +60,35 @@ public enum LocalCleanupSpanRetriever {
         let pk1: String
         let pk2: String
         let phonemes: [UInt8]
+        let vowelKey: String
+        let signature: LocalCleanupVocabularyIndex.SpanSignature
+
+        init(raw: String, start: Int, end: Int, clean: String, cleanNum: String, useG2P: Bool) {
+            self.raw = raw
+            self.start = start
+            self.end = end
+            self.clean = clean
+            self.cleanNum = cleanNum
+            pk1 = LocalCleanupPromptBuilder.phoneticKey(raw)
+            pk2 = secondaryPhoneticKey(raw)
+            phonemes = useG2P ? LocalCleanupPhonetics.shared.phonemes(for: raw) : []
+            vowelKey = vowelPhoneticKey(raw)
+            let words = raw.split(whereSeparator: \.isWhitespace)
+            let wordCount = max(1, words.count)
+            signature = .init(
+                wordCount: wordCount,
+                isSpelledLetters: words.allSatisfy { $0.count == 1 && isASCIIAlpha(String($0)) },
+                hasTechAbbreviationWord: wordCount == 2 && asciiWords(in: raw).contains {
+                    ["control", "cuddle", "cuttle", "config", "library"].contains($0)
+                },
+                clean: .init(clean),
+                cleanNumberHash: cleanNum.hashValue,
+                pk1: .init(pk1),
+                pk2: .init(pk2),
+                vowelHash: vowelKey.hashValue,
+                phonemes: .init(phonemes: phonemes)
+            )
+        }
     }
 
     private struct RawMatch {
@@ -368,6 +397,17 @@ public enum LocalCleanupSpanRetriever {
 
     // MARK: - Per-Span Retrieval
 
+    /// Analyzes `config`'s active dictionary ahead of time (e.g. while the person is still speaking),
+    /// so the first cleanup with a large dictionary doesn't pay for it.
+    public static func prepare(for config: DictationConfig) {
+        _ = LocalCleanupVocabularyIndex.terms(for: config.effectiveVocabulary, useG2P: true)
+    }
+
+    /// Frees analyzed dictionary terms under memory pressure. They are rebuilt on next use.
+    public static func releasePreparedVocabulary() {
+        LocalCleanupVocabularyIndex.releaseCache()
+    }
+
     /// Retrieves grounded per-span dictionary candidates in transcript appearance order.
     /// Zero-match dictionary entries are NEVER returned.
     public static func retrieveCandidates(
@@ -491,6 +531,8 @@ public enum LocalCleanupSpanRetriever {
             urlSpans.append((nsTranscript.substring(with: r), r.location, r.location + r.length))
         }
 
+        let analyzed = LocalCleanupVocabularyIndex.terms(for: vocabulary, useG2P: useG2P)
+
         // Group email entries by local-part for exact-domain sibling pruning.
         var emailsByLocal: [String: [String]] = [:]
         for term in vocabulary.keys where term.contains("@") {
@@ -509,7 +551,7 @@ public enum LocalCleanupSpanRetriever {
         var exactSingleWordVocab: Set<String> = []
         if useG2P {
             for term in vocabulary.keys where !term.contains("@") && !term.contains(" ") && !term.contains(".") {
-                let c = cleanAlnum(term)
+                let c = analyzed[term]?.clean ?? cleanAlnum(term)
                 if c.count >= 3 && isASCIIAlpha(c) {
                     exactSingleWordVocab.insert(c)
                 }
@@ -518,6 +560,7 @@ public enum LocalCleanupSpanRetriever {
 
         var rawMatches: [RawMatch] = []
         for (term, clue) in vocabulary {
+            guard let features = analyzed[term] else { continue }
             if term.contains("@") {
                 if let match = scoreEmailEntry(
                     term: term,
@@ -531,7 +574,7 @@ public enum LocalCleanupSpanRetriever {
                 ) {
                     rawMatches.append(match)
                 }
-            } else if !term.contains(" ") && Self.isURLTerm(term, useG2P: useG2P) {
+            } else if features.isURL {
                 let termTLD = useG2P ? domainTLD(of: term) : nil
                 let hasLiteralOrSpokenURL = hasRegexMatch(urlCueRegex, in: foldedTr)
                     || (termTLD.map { hasDomainCue(forTLD: $0, in: foldedTr) } ?? false)
@@ -566,10 +609,10 @@ public enum LocalCleanupSpanRetriever {
                     }
                 }
                 if !matched {
-                    rawMatches.append(contentsOf: scoreNormalEntry(term: term, clue: clue, ngramSpans: ngramSpans, useG2P: useG2P))
+                    rawMatches.append(contentsOf: scoreNormalEntry(term: term, clue: clue, features: features, ngramSpans: ngramSpans, useG2P: useG2P))
                 }
             } else {
-                rawMatches.append(contentsOf: scoreNormalEntry(term: term, clue: clue, ngramSpans: ngramSpans, useG2P: useG2P))
+                rawMatches.append(contentsOf: scoreNormalEntry(term: term, clue: clue, features: features, ngramSpans: ngramSpans, useG2P: useG2P))
             }
         }
 
@@ -578,6 +621,7 @@ public enum LocalCleanupSpanRetriever {
         // when no saved `@` email matched the span.
         rawMatches.append(contentsOf: synthesizeGluedEmailLocalPartMatches(
             vocabulary: vocabulary,
+            analyzed: analyzed,
             transcript: transcript,
             emailSpans: emailSpans,
             existingMatches: rawMatches,
@@ -598,11 +642,19 @@ public enum LocalCleanupSpanRetriever {
 
         // Deduplicate same (term, overlapping_span) keeping highest score.
         var byTermDedup: [RawMatch] = []
+        var keptRangesByTerm: [String: [Range<Int>]] = [:]
         for item in rawMatches {
-            if byTermDedup.contains(where: { $0.term == item.term && !(item.end <= $0.start || item.start >= $0.end) }) {
+            let range = item.start..<item.end
+            if keptRangesByTerm[item.term, default: []].contains(where: { $0.overlaps(range) }) {
                 continue
             }
+            keptRangesByTerm[item.term, default: []].append(range)
             byTermDedup.append(item)
+        }
+
+        // Far more matches than can fit: skip clustering, which would chain neighbors together.
+        if useG2P, byTermDedup.count > maxTotal * 8 {
+            return makeCandidates(selectCrowdedMatches(byTermDedup, transcript: transcript, analyzed: analyzed, maxPerSpan: maxPerSpan, maxTotal: maxTotal))
         }
 
         // Group overlapping matches into span clusters in transcript order.
@@ -630,6 +682,7 @@ public enum LocalCleanupSpanRetriever {
         }
 
         var selected: [RawMatch] = []
+        var overflowed = false
         for var cl in clusters {
             cl.sort { a, b in
                 if a.score != b.score { return a.score > b.score }
@@ -646,7 +699,7 @@ public enum LocalCleanupSpanRetriever {
             var kept: [RawMatch] = []
             var keptCountBySpan: [String: Int] = [:]
             let clusterSafetyLimit = useG2P ? max(maxPerSpan * 2, 6) : maxPerSpan
-            for item in cl {
+            for (position, item) in cl.enumerated() {
                 if hasStrongEmail {
                     if item.reason != "email_span" { continue }
                 } else if hasStrongURL {
@@ -681,11 +734,13 @@ public enum LocalCleanupSpanRetriever {
                     let spanKey = "\(item.start):\(item.end)"
                     let spanLimit = item.score >= 85 ? max(maxPerSpan, 5) : maxPerSpan
                     if (keptCountBySpan[spanKey] ?? 0) >= spanLimit {
+                        overflowed = true
                         continue
                     }
                     kept.append(item)
                     keptCountBySpan[spanKey, default: 0] += 1
                     if kept.count >= clusterSafetyLimit {
+                        if position < cl.count - 1 { overflowed = true }
                         break
                     }
                 } else {
@@ -708,17 +763,13 @@ public enum LocalCleanupSpanRetriever {
             }
         }
 
+        if useG2P, overflowed || finalItems.count > maxTotal {
+            return makeCandidates(selectCrowdedMatches(byTermDedup, transcript: transcript, analyzed: analyzed, maxPerSpan: maxPerSpan, maxTotal: maxTotal))
+        }
+
         // Enforce global cap maxTotal while preserving transcript appearance order.
-        // In G2P mode, prioritize differing candidates (genuine ASR misspellings like
-        // "Shemansky" => Szymanski) ahead of exact identity homophones ("dawn" => Dawn)
-        // so common-word homophones can never starve actual spelling corrections.
         if finalItems.count > maxTotal {
             let rankedIndices = finalItems.indices.sorted { i, j in
-                if useG2P {
-                    let iDiff = finalItems[i].span.lowercased() != finalItems[i].term.lowercased()
-                    let jDiff = finalItems[j].span.lowercased() != finalItems[j].term.lowercased()
-                    if iDiff != jDiff { return iDiff }
-                }
                 if finalItems[i].score != finalItems[j].score {
                     return finalItems[i].score > finalItems[j].score
                 }
@@ -728,7 +779,130 @@ public enum LocalCleanupSpanRetriever {
             finalItems = finalItems.enumerated().compactMap { keepSet.contains($0.offset) ? $0.element : nil }
         }
 
-        return finalItems.enumerated().map { offset, item in
+        return makeCandidates(finalItems)
+    }
+
+    /// Chooses matches when a dictionary produces more than fit (large dictionaries, long dictations).
+    ///
+    /// Judges each match against the words it covers rather than against its neighbors, so one busy
+    /// phrase can't hide another. The order combines the match score with how close the sounds really
+    /// are and signs that the spoken words were a name or term: capitalized mid-sentence, or not in
+    /// the English lexicon. Look-alikes of everyday words and already-correct spellings come last.
+    private static func selectCrowdedMatches(
+        _ matches: [RawMatch],
+        transcript: String,
+        analyzed: [String: LocalCleanupVocabularyIndex.Term],
+        maxPerSpan: Int,
+        maxTotal: Int
+    ) -> [RawMatch] {
+        struct Ranked {
+            let match: RawMatch
+            var quality: Int
+        }
+        let phonetics = LocalCleanupPhonetics.shared
+        let nsTranscript = transcript as NSString
+        var spanTraits: [Int: [Int: (phonemes: [UInt8], bonus: Int, isEveryday: Bool)]] = [:]
+
+        func traits(of item: RawMatch) -> (phonemes: [UInt8], bonus: Int, isEveryday: Bool) {
+            if let known = spanTraits[item.start]?[item.end] { return known }
+            let words = asciiWords(in: item.span)
+            var bonus = 0
+            if item.span.first?.isUppercase == true {
+                let before = nsTranscript.substring(to: item.start).trimmingCharacters(in: .whitespacesAndNewlines)
+                if let last = before.last, !".!?:".contains(last) { bonus += 15 }
+            }
+            if words.contains(where: { $0.count >= 3 && phonetics.lookupWord($0) == nil }) { bonus += 10 }
+            let result = (
+                phonemes: phonetics.phonemes(for: item.span),
+                bonus: bonus,
+                isEveryday: words.allSatisfy(LocalCleanupVocabularyIndex.commonWords.contains)
+            )
+            spanTraits[item.start, default: [:]][item.end] = result
+            return result
+        }
+
+        var survivors: [Ranked] = []
+        for item in matches {
+            var localTop = item
+            var isCovered = false
+            for other in matches where other.start < item.end && item.start < other.end {
+                let isStrongAddress = other.score >= 110 && (other.reason == "email_span" || other.reason == "url_span")
+                let isWiderExact = other.reason == "exact" && other.score == 100 && item.reason != "exact"
+                    && other.start <= item.start && item.end <= other.end
+                    && (other.end - other.start) > (item.end - item.start)
+                if (isStrongAddress && item.reason != other.reason) || isWiderExact {
+                    isCovered = true
+                    break
+                }
+                if other.score > localTop.score { localTop = other }
+            }
+            if isCovered { continue }
+            let isSpellingSibling = item.reason == "phonetic_d1" && item.score >= 68
+                && (localTop.reason == "exact" || localTop.reason == "g2p_exact")
+            let isWeak = ["phonetic_d1", "phonetic_d2", "char_d2", "hint_fuzzy"].contains(item.reason)
+            if isWeak, !isSpellingSibling, localTop.score >= 85, item.score <= localTop.score - 18 { continue }
+
+            // An explicit "sounds like" hint is the person's own instruction, so it is never demoted.
+            let isExplicit = item.reason.hasPrefix("hint") || item.reason == "email_span" || item.reason == "url_span"
+            let spanTraits = traits(of: item)
+            var quality = item.score + spanTraits.bonus
+            if !isExplicit {
+                let termPhonemes = analyzed[item.term]?.phonemes ?? []
+                let longest = max(termPhonemes.count, spanTraits.phonemes.count, 1)
+                let distance = LocalCleanupPhonetics.scaledPhonemeDistance(
+                    termPhonemes, spanTraits.phonemes, maxScaledDistance: longest * 2
+                )
+                quality -= 60 * min(distance, longest * 2) / (longest * 2)
+                if spanTraits.isEveryday { quality -= 60 }
+            }
+            if item.span.lowercased() == item.term.lowercased() { quality -= 60 }
+            survivors.append(Ranked(match: item, quality: quality))
+        }
+
+        func isBetter(_ a: Ranked, _ b: Ranked) -> Bool {
+            if a.quality != b.quality { return a.quality > b.quality }
+            if a.match.score != b.match.score { return a.match.score > b.match.score }
+            if a.match.start != b.match.start { return a.match.start < b.match.start }
+            return a.match.term < b.match.term
+        }
+
+        // Repeated words share one slot, because prompts already list every occurrence of a span.
+        var ranked: [Ranked] = []
+        var countBySpan: [String: Int] = [:]
+        var seenPairs = Set<String>()
+        for var item in survivors.sorted(by: isBetter) {
+            let spanKey = item.match.span.lowercased()
+            guard seenPairs.insert("\(spanKey)\u{001F}\(item.match.term)").inserted else { continue }
+            let rank = countBySpan[spanKey, default: 0]
+            guard rank < maxPerSpan else { continue }
+            countBySpan[spanKey] = rank + 1
+            item.quality -= 8 * rank
+            ranked.append(item)
+        }
+        ranked.sort(by: isBetter)
+        return ranked.prefix(maxTotal).map(\.match).sorted { a, b in
+            if a.start != b.start { return a.start < b.start }
+            if a.score != b.score { return a.score > b.score }
+            return a.term < b.term
+        }
+    }
+
+    /// Every scored pair for `transcript`, with or without the index, so tests can prove they agree.
+    static func scoredPairs(
+        _ analyzed: [String: LocalCleanupVocabularyIndex.Term],
+        transcript: String,
+        usingIndex: Bool
+    ) -> [String] {
+        let spans = buildNgramSpans(transcript: transcript, tokens: tokenizeWords(transcript), maxN: 4, useG2P: true)
+        return analyzed.flatMap { term, features in
+            scoreNormalEntry(
+                term: term, clue: features.clue, features: features, ngramSpans: spans, useG2P: true, usingIndex: usingIndex
+            ).map { "\(term)|\($0.start)-\($0.end)|\($0.score)|\($0.reason)" }
+        }.sorted()
+    }
+
+    private static func makeCandidates(_ matches: [RawMatch]) -> [Candidate] {
+        matches.enumerated().map { offset, item in
             Candidate(
                 id: offset + 1,
                 span: item.span,
@@ -1741,9 +1915,7 @@ public enum LocalCleanupSpanRetriever {
                     end: endPos,
                     clean: clean,
                     cleanNum: cleanNum,
-                    pk1: LocalCleanupPromptBuilder.phoneticKey(baseSlice),
-                    pk2: secondaryPhoneticKey(baseSlice),
-                    phonemes: useG2P ? LocalCleanupPhonetics.shared.phonemes(for: baseSlice) : []
+                    useG2P: useG2P
                 ))
                 // Also preserve the unstripped single-word possessive form in G2P mode so short
                 // `-x`/`-s` names misheard as possessives (e.g. "Nick's" -> "Nyx", "Mack's" -> "Max")
@@ -1758,9 +1930,7 @@ public enum LocalCleanupSpanRetriever {
                             end: last.end,
                             clean: fullClean,
                             cleanNum: spokenDigits[fullClean] ?? fullClean,
-                            pk1: LocalCleanupPromptBuilder.phoneticKey(rawSlice),
-                            pk2: secondaryPhoneticKey(rawSlice),
-                            phonemes: LocalCleanupPhonetics.shared.phonemes(for: rawSlice)
+                            useG2P: useG2P
                         ))
                     }
                 }
@@ -2087,57 +2257,34 @@ public enum LocalCleanupSpanRetriever {
     private static func scoreNormalEntry(
         term: String,
         clue: String,
+        features: LocalCleanupVocabularyIndex.Term,
         ngramSpans: [NgramSpan],
-        useG2P: Bool
+        useG2P: Bool,
+        usingIndex: Bool = true
     ) -> [RawMatch] {
-        let tClean = cleanAlnum(term)
+        let tClean = features.clean
         guard !tClean.isEmpty else { return [] }
-        // For symbol terms ("AT&T", "S&P 500", "P&L", "CI/CD", "C#") in G2P mode, compute spoken
-        // expansions so "&" / "/" / "#" match spoken transcripts ("A T and T", "S and P 500",
-        // "CI slash CD") without stripping "&" into "AT" and colliding with ordinary prepositions.
-        let hasSpokenSymbol = term.contains("&") || term.contains("/") || term.contains("#") || term.contains("+")
-        let phoneticTerm: String = {
-            guard useG2P && hasSpokenSymbol else { return term }
-            var s = term
-            if s.contains("++") { s = s.replacingOccurrences(of: "++", with: " plus plus ") }
-            if s.contains("#") { s = s.replacingOccurrences(of: "#", with: " sharp ") }
-            if s.contains("&") { s = s.replacingOccurrences(of: "&", with: " and ") }
-            if s.contains("/"), !s.contains("://") { s = s.replacingOccurrences(of: "/", with: " slash ") }
-            return s
-        }()
-        let tExpandedClean = (useG2P && hasSpokenSymbol) ? cleanAlnum(phoneticTerm) : ""
-        let tPhoneticCleanLen = cleanAlnum(phoneticTerm).count
-        let tPK1 = LocalCleanupPromptBuilder.phoneticKey(phoneticTerm)
-        let tPK2 = secondaryPhoneticKey(phoneticTerm)
-        let tVPK = vowelPhoneticKey(phoneticTerm)
-        let tPhonemes = useG2P ? LocalCleanupPhonetics.shared.phonemes(for: term) : []
-        let hints = extractPronunciationHints(from: clue)
-        let hintData: [(hc: String, hpk1: String, hpk2: String, hph: [UInt8], nWords: Int)] = hints.compactMap { h in
-            let hc = cleanAlnum(h)
-            guard !hc.isEmpty else { return nil }
-            let nWords = max(1, h.replacingOccurrences(of: "-", with: " ").split(whereSeparator: \.isWhitespace).count)
-            return (
-                hc,
-                LocalCleanupPromptBuilder.phoneticKey(h),
-                secondaryPhoneticKey(h),
-                useG2P ? LocalCleanupPhonetics.shared.phonemes(for: h) : [],
-                nWords
-            )
-        }
-        let nsTerm = term as NSString
-        let nTermWords = max(1, wordSpanRegex.numberOfMatches(in: term, range: NSRange(location: 0, length: nsTerm.length)))
-        let termHasAcronymUpper = term.filter(\.isUppercase).count >= 2
+        let hasSpokenSymbol = features.hasSpokenSymbol
+        let tExpandedClean = features.expandedClean
+        let tPhoneticCleanLen = features.phoneticCleanLength
+        let tPK1 = features.pk1
+        let tPK2 = features.pk2
+        let tVPK = features.vowelKey
+        let tPhonemes = features.phonemes
+        let hintData = features.hints
+        let nTermWords = features.wordCount
+        let termHasAcronymUpper = features.hasAcronymUppercase
 
         var hits: [RawMatch] = []
-        for sp in ngramSpans {
-            let spWords = sp.raw.split(whereSeparator: \.isWhitespace)
-            let nSpWords = max(1, spWords.count)
+        for sp in ngramSpans
+            where !usingIndex || LocalCleanupVocabularyIndex.couldMatch(features, sp.signature, useG2P: useG2P) {
+            let nSpWords = sp.signature.wordCount
             // When the user explicitly spells out 3+ single ASCII letters (e.g. "R E N E", "A B E L",
             // "M I L E S"), only allow acronyms (>=2 uppercase letters like qPCR/JFK/CEO) or explicit
             // pronunciation-hint matches — never overwrite spelled letters with ordinary person names.
             if useG2P && nSpWords >= 3 && !termHasAcronymUpper
-                && spWords.allSatisfy({ $0.count == 1 && isASCIIAlpha(String($0)) })
-                && !hintData.contains(where: { $0.hc == sp.clean }) {
+                && sp.signature.isSpelledLetters
+                && !hintData.contains(where: { $0.clean == sp.clean }) {
                 continue
             }
             var bestScore = 0
@@ -2152,7 +2299,9 @@ public enum LocalCleanupSpanRetriever {
 
             // 2. Clue pronunciation hint match.
             if bestScore < 95 && !hintData.isEmpty {
-                for (hc, hpk1, hpk2, hph, nHintWords) in hintData {
+                for hint in hintData {
+                    let (hc, hpk1, hpk2, hph) = (hint.clean, hint.pk1, hint.pk2, hint.phonemes)
+                    let nHintWords = hint.wordCount
                     if hc == sp.clean || hc == sp.cleanNum {
                         if 95 > bestScore {
                             bestScore = 95
@@ -2266,7 +2415,7 @@ public enum LocalCleanupSpanRetriever {
 
             // 3c. Vowel-preserving phonetic match for short vowel-heavy names (Leah <-> Lia).
             if bestScore < 82 && tPK1.count <= 2 && tPhoneticCleanLen >= 2 && sp.clean.count >= 2 {
-                let spVPK = vowelPhoneticKey(sp.raw)
+                let spVPK = sp.vowelKey
                 if !tVPK.isEmpty && spVPK == tVPK && abs(tPhoneticCleanLen - sp.clean.count) <= 2 {
                     bestScore = 82
                     reason = "vowel_phonetic_exact"
@@ -2311,7 +2460,7 @@ public enum LocalCleanupSpanRetriever {
                 && tPhonemes.count >= 5 && sp.phonemes.count >= 5
                 && tPhonemes.first == sp.phonemes.first
                 && abs(tClean.count - sp.clean.count) <= 3
-                && LocalCleanupPhonetics.shared.lookupWord(tClean) == nil
+                && features.lexiconPhonemes == nil
             if useG2P && bestScore < 76 && min(tPhonemes.count, sp.phonemes.count) >= 3
                 && (nSpWords == 1 || nTermWords > 1 || allowMultiWordOOVNear) {
                 let phDist = LocalCleanupPhonetics.scaledPhonemeDistance(tPhonemes, sp.phonemes, maxScaledDistance: 2)
@@ -2402,7 +2551,7 @@ public enum LocalCleanupSpanRetriever {
                 // 3) ALL-CAPS acronym (>=4 chars) vs <=3-char common word: veto phonetic_exact when dist >= 4 ("Hop" vs "HIPAA").
                 if useG2P && nSpWords == 1 && nTermWords == 1 && hintData.isEmpty,
                    let spanLex = LocalCleanupPhonetics.shared.lookupWord(sp.clean) {
-                    if let termLex = LocalCleanupPhonetics.shared.lookupWord(tClean) {
+                    if let termLex = features.lexiconPhonemes {
                         if (reason == "phonetic_d2" || reason == "char_d2")
                             && LocalCleanupPhonetics.scaledPhonemeDistance(termLex, spanLex, maxScaledDistance: 3) > 3 {
                             continue
@@ -2482,6 +2631,7 @@ public enum LocalCleanupSpanRetriever {
     /// refusing ambiguous or competing-spelling decompositions.
     private static func synthesizeGluedEmailLocalPartMatches(
         vocabulary: [String: String],
+        analyzed: [String: LocalCleanupVocabularyIndex.Term],
         transcript: String,
         emailSpans: [(span: String, start: Int, end: Int)],
         existingMatches: [RawMatch],
@@ -2491,8 +2641,9 @@ public enum LocalCleanupSpanRetriever {
 
         var vocabExactClean = Set<String>()
         var dictTerms: [GluedEmailDictTerm] = []
-        for (term, clue) in vocabulary {
-            let tc = cleanAlnum(term)
+        for term in vocabulary.keys {
+            guard let features = analyzed[term] else { continue }
+            let tc = features.clean
             if !tc.isEmpty { vocabExactClean.insert(tc) }
             guard !term.contains("@"),
                   !term.contains("/"),
@@ -2502,15 +2653,15 @@ public enum LocalCleanupSpanRetriever {
                   !term.contains("&"),
                   !term.contains("("),
                   !term.contains(")"),
-                  !Self.isURLTerm(term, useG2P: useG2P) else { continue }
+                  !features.isURL else { continue }
             guard tc.count >= 3, isASCIIAlpha(tc) else { continue }
-            let hints = Set(extractPronunciationHints(from: clue).map { cleanAlnum($0) }.filter { $0.count >= 2 })
+            let hints = Set(features.hints.map(\.clean).filter { $0.count >= 2 })
             dictTerms.append(GluedEmailDictTerm(
                 term: term,
                 tClean: tc,
-                tPK1: LocalCleanupPromptBuilder.phoneticKey(term),
-                tPK2: secondaryPhoneticKey(term),
-                tPhonemes: useG2P ? LocalCleanupPhonetics.shared.phonemes(for: term) : [],
+                tPK1: features.pk1,
+                tPK2: features.pk2,
+                tPhonemes: features.phonemes,
                 hintCleans: hints
             ))
         }
@@ -2926,7 +3077,7 @@ public enum LocalCleanupSpanRetriever {
         return s
     }
 
-    private static func isURLTerm(_ term: String, useG2P: Bool) -> Bool {
+    static func isURLTerm(_ term: String, useG2P: Bool) -> Bool {
         let lower = term.lowercased()
         if lower.hasPrefix("http://") || lower.hasPrefix("https://") {
             return true
@@ -2980,6 +3131,14 @@ public enum LocalCleanupSpanRetriever {
             prev = ch
         }
         return out
+    }
+
+    static func asciiWords(in text: String) -> [String] {
+        splitAlnumTokens(LocalCleanupPromptBuilder.foldASCII(text))
+    }
+
+    static func wordCount(in term: String) -> Int {
+        max(1, wordSpanRegex.numberOfMatches(in: term, range: NSRange(location: 0, length: (term as NSString).length)))
     }
 
     private static func splitAlnumTokens(_ foldedASCII: String) -> [String] {

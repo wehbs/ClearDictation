@@ -167,7 +167,7 @@ public enum OpenAIResponsesClient {
         }
 
         let effectiveVocab = config.effectiveVocabulary
-        if !effectiveVocab.isEmpty {
+        if !effectiveVocab.isEmpty, LocalCleanupVocabularyIndex.fitsInline(effectiveVocab) {
             let vocabJSON = ClearDictationConstants.encodeVocabularyJSON(effectiveVocab)
             sections.append("<vocabulary>\n\(vocabJSON)\n</vocabulary>")
         }
@@ -190,8 +190,9 @@ public enum OpenAIResponsesClient {
         stream: Bool = true
     ) throws -> Data {
         let developerPrompt = buildDeveloperPrompt(config: config)
+        let vocabulary = config.effectiveVocabulary
         let candidates = LocalCleanupSpanRetriever.retrieveCandidatesWithCursorContext(
-            vocabulary: config.effectiveVocabulary,
+            vocabulary: vocabulary,
             transcript: transcript,
             cursorContext: cursorContext
         )
@@ -202,6 +203,7 @@ public enum OpenAIResponsesClient {
         let userPrompt = ClearDictationConstants.formatUserPrompt(
             transcript: transcript,
             cursorContext: cursorContext,
+            vocabularyJSON: ClearDictationConstants.relevantVocabularyJSON(vocabulary, transcript: transcript),
             vocabularyCandidatesBlock: candidatesBlock
         )
         if config.provider == .chatGPT {

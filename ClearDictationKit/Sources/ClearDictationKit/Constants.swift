@@ -530,6 +530,13 @@ Output ONLY the final cleaned dictation text — never translate, never echo <su
         return encodeVocabularyJSON(snippets)
     }
 
+    /// The entries relevant to `transcript` when `vocabulary` is too large to send in full, otherwise `nil`.
+    static func relevantVocabularyJSON(_ vocabulary: [String: String], transcript: String) -> String? {
+        guard !LocalCleanupVocabularyIndex.fitsInline(vocabulary) else { return nil }
+        let relevant = LocalCleanupVocabularyIndex.relevantEntries(in: vocabulary, transcript: transcript)
+        return relevant.isEmpty ? nil : encodeVocabularyJSON(relevant)
+    }
+
     /// Encodes a dictionary as deterministic sorted JSON for prompt injection, escaping protected XML delimiter tags.
     static func encodeVocabularyJSON(_ vocabulary: [String: String]) -> String {
         guard !vocabulary.isEmpty else { return "{}" }

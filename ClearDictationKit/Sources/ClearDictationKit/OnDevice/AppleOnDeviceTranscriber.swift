@@ -430,12 +430,20 @@ public enum AppleOnDeviceTranscriber {
         }
     }
 
+    /// The recognition hints for `config`'s active dictionary, most useful first when it has more
+    /// terms than the recognizer accepts.
+    public static func vocabularyHints(for config: DictationConfig) -> [String] {
+        LocalCleanupVocabularyIndex.speechHints(for: config.effectiveVocabulary) {
+            DictationSettingsStore.shared.loadHistory().map(\.cleanedText)
+        }
+    }
+
     static func sanitizeVocabularyTerms(_ vocabularyTerms: [String]) -> [String] {
         Array(
             vocabularyTerms
                 .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
                 .filter { $0.count >= 2 && $0.count <= 64 }
-                .prefix(100)
+                .prefix(LocalCleanupVocabularyIndex.maxSpeechHints)
         )
     }
     #endif
