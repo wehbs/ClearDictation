@@ -559,6 +559,7 @@ Output ONLY the final cleaned dictation text — never translate, never echo <su
 
     /// Normalizes Apple Foundation Models output (both plain text and `@Generable` responses):
     /// strips `<output>...</output>` or echoed `<transcript>...</transcript>` only when explicitly wrapped,
+    /// removes a stray trailing `</transcript>` (the model can echo it after a cut-off sentence),
     /// strips a single outer pair of quotation marks when the raw transcript wasn't quoted and no interior quotes exist,
     /// removes any accidentally echoed `before_cursor` / `after_cursor` surrounding text, and enforces
     /// `veryCasual` 100% lowercase and trailing-period omission deterministically.
@@ -590,6 +591,8 @@ Output ONLY the final cleaned dictation text — never translate, never echo <su
         {
             cleaned = String(cleaned[openRange.upperBound..<closeRange.lowerBound])
                 .trimmingCharacters(in: .whitespacesAndNewlines)
+        } else if !preserveTranscriptTag {
+            cleaned = trimmingTrailingTranscriptTag(cleaned, rawTranscript: rawTranscript)
         }
         if !preserveOuterQuotes {
             if cleaned.count >= 2,
@@ -621,6 +624,23 @@ Output ONLY the final cleaned dictation text — never translate, never echo <su
             cleaned = applyVeryCasualStyle(cleaned)
         }
         return cleaned
+    }
+
+    /// Removes a `</transcript>` left at the very end of cleaned text, unless it was dictated. With
+    /// `includingPartial`, also removes a half-streamed one (`</trans`) so it never shows in live text.
+    static func trimmingTrailingTranscriptTag(
+        _ text: String,
+        rawTranscript: String,
+        includingPartial: Bool = false
+    ) -> String {
+        guard !rawTranscript.localizedCaseInsensitiveContains("</transcript"),
+              !rawTranscript.localizedCaseInsensitiveContains("slash transcript"),
+              let tagStart = text.lastIndex(of: "<")
+        else { return text }
+        let closeTag = "</transcript>"
+        let tail = text[tagStart...].lowercased()
+        guard tail == closeTag || (includingPartial && closeTag.hasPrefix(tail)) else { return text }
+        return text[..<tagStart].trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     /// Enforces `veryCasual` 100% lowercase and trailing-period omission (while preserving abbreviations).

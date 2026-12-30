@@ -1505,8 +1505,12 @@ public final class LocalCleanupRuntime: @unchecked Sendable {
             }
 
             if let onPartialText, generated.count >= 4, generated.count % 4 == 0 {
-                let partial = tokenizer.decodeStreamingPrefix(generated, skipSpecialTokens: true)
-                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                let partial = ClearDictationConstants.trimmingTrailingTranscriptTag(
+                    tokenizer.decodeStreamingPrefix(generated, skipSpecialTokens: true)
+                        .trimmingCharacters(in: .whitespacesAndNewlines),
+                    rawTranscript: rawTranscriptLower,
+                    includingPartial: true
+                )
                 if !partial.isEmpty, !partial.hasPrefix("<"), !partial.hasPrefix("\"") {
                     onPartialText(partial)
                 }
