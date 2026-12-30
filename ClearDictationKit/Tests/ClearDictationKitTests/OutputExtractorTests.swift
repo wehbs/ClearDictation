@@ -136,6 +136,49 @@ struct OutputExtractorTests {
         )
     }
 
+    @Test("A stray trailing </transcript> is removed from final and live text, but a dictated one is kept")
+    func strayTrailingTranscriptTag() {
+        let raw = "Yeah, you go to page one hundred two, and when you press the"
+        #expect(
+            LocalCleanupRuntime.normalizeOutput(
+                "Yeah, you go to page 102, and when you press the\n</transcript>",
+                rawTranscript: raw,
+                config: .default
+            ) == "Yeah, you go to page 102, and when you press the"
+        )
+        #expect(
+            ClearDictationConstants.normalizeAppleCleanupOutput(
+                "Close it with </transcript>",
+                rawTranscript: "close it with </transcript>"
+            ) == "Close it with </transcript>"
+        )
+        #expect(
+            ClearDictationConstants.normalizeAppleCleanupOutput(
+                "Close it with </transcript>",
+                rawTranscript: "close it with slash transcript"
+            ) == "Close it with </transcript>"
+        )
+        #expect(
+            ClearDictationConstants.normalizeAppleCleanupOutput(
+                "Write </transcript> to finish.",
+                rawTranscript: "write the closing tag to finish"
+            ) == "Write </transcript> to finish."
+        )
+
+        for partial in ["press the\n</", "press the\n</trans", "press the\n</transcript>"] {
+            #expect(
+                ClearDictationConstants.trimmingTrailingTranscriptTag(
+                    partial, rawTranscript: raw, includingPartial: true
+                ) == "press the"
+            )
+        }
+        #expect(
+            ClearDictationConstants.trimmingTrailingTranscriptTag(
+                "keep it < 5", rawTranscript: raw, includingPartial: true
+            ) == "keep it < 5"
+        )
+    }
+
     @Test("SingleUsePrewarmCache deduplicates within reuseWindow, enforces single-use, and expires stale slots")
     func singleUsePrewarmCacheLifecycle() {
         var cache = SingleUsePrewarmCache<String>()
