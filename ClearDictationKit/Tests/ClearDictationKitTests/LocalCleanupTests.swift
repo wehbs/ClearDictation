@@ -1816,9 +1816,7 @@ struct LocalCleanupTests {
         for output in ["cleardication.app", "cleardiction.app", "Cleardication.app"] {
             let fixed = expand("download the \(output)", app, raw: "Download the app.")
             #expect(fixed == "download the ClearDictation.app")
-            let casual = ClearDictationConstants.restoreSnippetURLCase(
-                in: ClearDictationConstants.applyVeryCasualStyle(fixed), snippets: app, rawTranscript: "Download the app."
-            )
+            let casual = VeryCasualStyler(snippets: app, rawTranscript: "Download the app.").finish(fixed)
             #expect(casual == "download the ClearDictation.app")
         }
         // Left alone: trigger not spoken, link said aloud, another saved link, and different digits.
@@ -1827,10 +1825,6 @@ struct LocalCleanupTests {
         #expect(expand("see https://example.com/pageB", two, raw: "see home link") == "see https://example.com/pageB")
         let room = ["room link": "example.com/room1"]
         #expect(expand("join example.com/room2", room, raw: "join room link") == "join example.com/room2")
-        // An email's capitals are not treated as a domain.
-        #expect(ClearDictationConstants.restoreSnippetURLCase(
-            in: "write foo.bar@gmail.com", snippets: ["my email": "Foo.Bar@Gmail.com"], rawTranscript: "write my email"
-        ) == "write foo.bar@gmail.com")
     }
 
     @Test("levenshtein handles empty strings safely and expandUnexpandedSnippets never cascades across expansions")

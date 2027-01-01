@@ -173,6 +173,7 @@ struct SnippetStandIns: Sendable {
         guard !isEmpty else { return text }
         let source = text as NSString
         let result = NSMutableString(string: text)
+        var endsWithSnippet = false
         for match in matches(in: text).reversed() {
             var range = match.range
             let end = NSMaxRange(range)
@@ -181,13 +182,14 @@ struct SnippetStandIns: Sendable {
                 let spoken = entries[match.index].spoken
                 saved = isVeryCasual ? spoken.lowercased() : spoken
             } else {
-                saved = styled(entries[match.index].expansion)
+                saved = entries[match.index].expansion
                 let next = end < source.length ? source.substring(with: NSRange(location: end, length: 1)) : ""
                 if Self.replacesNext(next, after: saved) {
                     range.length += 1
                 } else if ",;:?!".contains(next), !next.isEmpty, Self.endsSentence(saved) {
                     saved.removeLast()
                 }
+                if NSMaxRange(range) == source.length { endsWithSnippet = true }
             }
             // "Alex at snip1.app" can come back as "alex@snip1.app".
             if range.location > 0, source.substring(with: NSRange(location: range.location - 1, length: 1)) == "@" {
@@ -197,7 +199,8 @@ struct SnippetStandIns: Sendable {
             result.replaceCharacters(in: range, with: saved)
         }
         let restored = result as String
-        return isVeryCasual ? ClearDictationConstants.stripCasualTrailingPeriod(restored) : restored
+        // Very casual drops the message's final period, but not one that was saved with a snippet.
+        return isVeryCasual && !endsWithSnippet ? ClearDictationConstants.stripCasualTrailingPeriod(restored) : restored
     }
 
     /// Saved text that already ends a sentence doesn't need another mark, nor a link ending in "/" another slash.
@@ -250,7 +253,7 @@ struct SnippetStandIns: Sendable {
         for match in matches(in: live as String).reversed() where Self.isWordSwap(entries[match.index].expansion) {
             let start = match.range.location
             if start > 0, live.substring(with: NSRange(location: start - 1, length: 1)) == "@" { continue }
-            live.replaceCharacters(in: match.range, with: styled(entries[match.index].expansion))
+            live.replaceCharacters(in: match.range, with: entries[match.index].expansion)
         }
         var settled = Substring(live as String)
         if let standIn = settled.range(
@@ -268,13 +271,5 @@ struct SnippetStandIns: Sendable {
         expansion.range(
             of: #"^\p{L}[\p{Ll}'’]*(?: \p{L}[\p{Ll}'’]*){0,2}$"#, options: .regularExpression
         ) != nil
-    }
-
-    /// Very casual text is all lowercase, except links, whose capitals can matter.
-    private func styled(_ expansion: String) -> String {
-        guard isVeryCasual else { return expansion }
-        return ClearDictationConstants.restoreSnippetURLCase(
-            in: expansion.lowercased(), snippets: ["snippet": expansion], rawTranscript: "snippet"
-        )
     }
 }

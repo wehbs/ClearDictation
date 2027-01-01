@@ -84,11 +84,14 @@ struct SnippetStandInTests {
         #expect(s.restore("snip1.app then snip2.app") == "second snip2.app $1 then done")
     }
 
-    @Test("Very casual text stays lowercase but links keep their capitals")
+    @Test("Very casual text is lowercase around snippets, which stay exactly as saved")
     func veryCasual() {
         let s = standIns("home address and calendar link and parking note", style: .veryCasual)
         #expect(s.restore("snip1.app and snip2.app and snip3.app")
-            == "18 juniper lane, asheville, nc 28801 and https://cal.example/Rowan/30min and use the north garage")
+            == "18 Juniper Lane, Asheville, NC 28801 and https://cal.example/Rowan/30min and Use the north garage.")
+        // The saved period only goes when the speaker carries on after it.
+        #expect(s.restore("see snip3.app, ok") == "see Use the north garage, ok")
+        #expect(s.restore("snip3.app then home.") == "Use the north garage. then home")
     }
 
     @Test("Live text stops at the first snippet, however the model spells its stand-in")
@@ -113,7 +116,7 @@ struct SnippetStandInTests {
         #expect(s.transcript == "snip1.app, I tested it. Send it to snip2.app, snip1.app?")
         let model = "snip1.app, i tested it. send it to snip2.app, snip1.app?"
         let final = s.restoreFinal(model)
-        #expect(final == "ok, i tested it. send it to 18 juniper lane, ok?")
+        #expect(final == "ok, i tested it. send it to 18 Juniper Lane, ok?")
         var last = ""
         for count in 1...model.count {
             let live = s.restorePartial(String(model.prefix(count)))

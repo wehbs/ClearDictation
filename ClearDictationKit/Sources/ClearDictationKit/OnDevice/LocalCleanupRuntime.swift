@@ -1633,11 +1633,7 @@ public final class LocalCleanupRuntime: @unchecked Sendable {
             return rawTranscript.trimmingCharacters(in: .whitespacesAndNewlines)
         }
         return config.style == .veryCasual
-            ? ClearDictationConstants.restoreSnippetURLCase(
-                in: normalized,
-                snippets: effectiveSnippets,
-                rawTranscript: rawTranscript
-            )
+            ? VeryCasualStyler(snippets: effectiveSnippets, rawTranscript: rawTranscript).finish(normalized)
             : normalized
     }
 

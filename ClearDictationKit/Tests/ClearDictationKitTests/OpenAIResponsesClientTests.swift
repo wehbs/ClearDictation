@@ -445,8 +445,8 @@ extension OpenAIResponsesClientTests {
         }
     }
 
-    @Test("Very casual drops the trailing period from an expanded snippet")
-    func veryCasualSnippetTrailingPeriod() async throws {
+    @Test("Very casual keeps an expanded snippet exactly as saved, final period included")
+    func veryCasualSnippetStaysExact() async throws {
         let id = UUID().uuidString
         defer { MockOpenAIURLProtocol.unregister(id: id) }
         let body = #"data: {"type":"response.output_text.delta","delta":"See you at my office"}"# + "\n\n"
@@ -462,10 +462,35 @@ extension OpenAIResponsesClientTests {
             firstTokenTimeout: .seconds(6), stallTimeout: .seconds(4), totalTimeout: .seconds(15),
             session: session, onPartialText: nil
         )
-        #expect(result.text == "see you at 12 main street, floor 3")
+        #expect(result.text == "see you at 12 Main Street, Floor 3.")
     }
 
-    @Test("Very casual keeps the saved casing of URLs in spoken snippets")
+    @Test("Very casual live text shows a snippet only once it can be typed exactly as saved")
+    func veryCasualSnippetLiveText() async throws {
+        let id = UUID().uuidString
+        defer { MockOpenAIURLProtocol.unregister(id: id) }
+        let body = ["Send it to", " 18 juniper", " Lane", " when", " you can."].map {
+            #"data: {"type":"response.output_text.delta","delta":"\#($0)"}"# + "\n\n"
+        }.joined() + #"data: {"type":"response.completed","response":{}}"# + "\n\n"
+        let session = makeMockSession(id: id) { request in
+            let response = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil,
+                                           headerFields: ["Content-Type": "text/event-stream"])!
+            return (response, Data(body.utf8))
+        }
+        let partials = OSAllocatedUnfairLock(initialState: [String]())
+        let result = try await OpenAIResponsesClient.streamResponses(
+            body: Data(), bearer: "test", plan: false, rawTranscript: "send it to my home address when you can",
+            snippets: ["my home address": "18 Juniper Lane"], cursorContext: nil, style: .veryCasual,
+            firstTokenTimeout: .seconds(6), stallTimeout: .seconds(4), totalTimeout: .seconds(15),
+            session: session, onPartialText: { text in partials.withLock { $0.append(text) } }
+        )
+        #expect(partials.withLock { $0 } == [
+            "send it to", "send it to 18 Juniper Lane when", "send it to 18 Juniper Lane when you can.",
+        ])
+        #expect(result.text == "send it to 18 Juniper Lane when you can")
+    }
+
+    @Test("Every cleanup mode keeps a snippet with a link exactly as saved in very casual")
     func veryCasualSnippetURLCase() async throws {
         let id = UUID().uuidString
         defer { MockOpenAIURLProtocol.unregister(id: id) }
@@ -477,7 +502,7 @@ extension OpenAIResponsesClientTests {
             return (response, Data(body.utf8))
         }
         let snippets = ["my zoom link": "My Room: https://zoom.us/j/12?pwd=AbC."]
-        let expected = "join my room: https://zoom.us/j/12?pwd=AbC"
+        let expected = "join My Room: https://zoom.us/j/12?pwd=AbC."
         let result = try await OpenAIResponsesClient.streamResponses(
             body: Data(), bearer: "test", plan: false, rawTranscript: "join my zoom link",
             snippets: snippets, cursorContext: nil, style: .veryCasual,
@@ -500,8 +525,7 @@ extension OpenAIResponsesClientTests {
     @Test("Snippet URL casing only applies to spoken snippets and prefers the longest URL")
     func snippetURLCaseScope() {
         let snippets = ["short one": "x.co/Ab", "long one": "(x.co/AB/Cd)", "unspoken": "y.co/Zz"]
-        #expect(ClearDictationConstants.restoreSnippetURLCase(
-            in: "see x.co/ab and x.co/ab/cd or y.co/zz", snippets: snippets, rawTranscript: "short one long one"
-        ) == "see x.co/Ab and x.co/AB/Cd or y.co/zz")
+        #expect(VeryCasualStyler(snippets: snippets, rawTranscript: "short one long one")
+            .finish("see x.co/ab and x.co/ab/cd or y.co/zz") == "see x.co/Ab and x.co/AB/Cd or y.co/zz")
     }
 }
