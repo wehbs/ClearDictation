@@ -716,18 +716,44 @@ public final class LocalCleanupRuntime: @unchecked Sendable {
             )
         }
 
+        // Snippets are inserted by code: the model only sees a stand-in for each spoken trigger.
+        let standIns = SnippetStandIns(
+            transcript: trimmedRaw,
+            snippets: config.effectiveSnippets,
+            style: config.style,
+            vocabulary: config.effectiveVocabulary
+        )
+        var modelConfig = config
+        modelConfig.snippets = []
+        var restoredPartial = onPartialText
+        if let onPartialText, !standIns.isEmpty {
+            restoredPartial = { partial in onPartialText(standIns.restorePartial(partial)) }
+        }
+        let cleaned = try cleanStandInTranscript(
+            standIns.transcript,
+            config: modelConfig,
+            cursorContext: cursorContext,
+            onPartialText: restoredPartial
+        )
+        return (standIns.restoreFinal(cleaned.text), cleaned.telemetry)
+    }
+
+    private func cleanStandInTranscript(
+        _ trimmedRaw: String,
+        config: DictationConfig,
+        cursorContext: CursorContext?,
+        onPartialText: (@Sendable (String) -> Void)?
+    ) throws -> (text: String, telemetry: InferenceTelemetry) {
         // Snapshot prefill state once so prompt slot sizing and autoregressive decode stay
         // consistent if background `prefill` compilation attaches mid-call.
         let prefillSnapshot = prefillState.withLock { $0 }
 
         let rawTokenCount = tokenizer.encode(trimmedRaw).count
-        let extraSnippetTokens = estimatedExtraSnippetTokens(for: trimmedRaw, snippets: config.effectiveSnippets)
         if rawTokenCount <= Self.fastSingleChunkTranscriptTokens {
             return try cleanSingleChunk(
                 rawTranscript: trimmedRaw,
                 config: config,
                 cursorContext: cursorContext,
-                extraSnippetTokens: extraSnippetTokens,
                 prefill: prefillSnapshot,
                 onPartialText: onPartialText
             )
@@ -752,14 +778,12 @@ public final class LocalCleanupRuntime: @unchecked Sendable {
         if Self.canRunSinglePass(
             startSlot: fullSlot,
             transcriptTokens: rawTokenCount,
-            maxSeqLen: architecture.maxSeqLen,
-            extraSnippetTokens: extraSnippetTokens
+            maxSeqLen: architecture.maxSeqLen
         ) {
             return try cleanSingleChunk(
                 rawTranscript: trimmedRaw,
                 config: config,
                 cursorContext: cursorContext,
-                extraSnippetTokens: extraSnippetTokens,
                 prebuiltPrompt: fullPrompt,
                 prefill: prefillSnapshot,
                 onPartialText: onPartialText
@@ -803,12 +827,10 @@ public final class LocalCleanupRuntime: @unchecked Sendable {
             } else {
                 chunkPartial = nil
             }
-            let chunkSnippetExtra = estimatedExtraSnippetTokens(for: chunk, snippets: config.effectiveSnippets)
             let partResult = try cleanSingleChunk(
                 rawTranscript: chunk,
                 config: config,
                 cursorContext: chunkCursor,
-                extraSnippetTokens: chunkSnippetExtra,
                 prefill: prefillSnapshot,
                 onPartialText: chunkPartial
             )
@@ -834,30 +856,10 @@ public final class LocalCleanupRuntime: @unchecked Sendable {
         )
     }
 
-    private func estimatedExtraSnippetTokens(
-        for transcript: String,
-        snippets: [String: String]
-    ) -> Int {
-        guard !snippets.isEmpty else { return 0 }
-        var extra = 0
-        for (rawTrigger, expansion) in snippets {
-            let trig = rawTrigger.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !trig.isEmpty else { continue }
-            let matchCount = LocalCleanupPromptBuilder.matchingSnippetRanges(trigger: trig, in: transcript).count
-            guard matchCount > 0 else { continue }
-            let diff = tokenizer.encode(expansion).count - tokenizer.encode(trig).count
-            if diff > 0 {
-                extra += diff * matchCount
-            }
-        }
-        return min(extra, max(64, architecture.maxSeqLen / 2))
-    }
-
     private func cleanSingleChunk(
         rawTranscript: String,
         config: DictationConfig,
         cursorContext: CursorContext?,
-        extraSnippetTokens: Int = 0,
         prebuiltPrompt: (ids: [Int32], candidates: [LocalCleanupSpanRetriever.Candidate])? = nil,
         prefill: PrefillState,
         onPartialText: (@Sendable (String) -> Void)?
@@ -865,8 +867,7 @@ public final class LocalCleanupRuntime: @unchecked Sendable {
         let transcriptTokens = tokenizer.encode(rawTranscript).count
         let desiredOutputBudget = Self.desiredOutputBudget(
             forTranscriptTokens: transcriptTokens,
-            maxSeqLen: architecture.maxSeqLen,
-            extraSnippetTokens: extraSnippetTokens
+            maxSeqLen: architecture.maxSeqLen
         )
         let (promptIDs, retrievedCandidates) = prebuiltPrompt ?? buildFittingPromptIDs(
             rawTranscript: rawTranscript,
@@ -919,21 +920,8 @@ public final class LocalCleanupRuntime: @unchecked Sendable {
             spellSnapped = generatedText
         }
 
-        let effectiveSnippets = config.effectiveSnippets
-        let postProcessed: String
-        if !effectiveSnippets.isEmpty {
-            postProcessed = LocalCleanupPromptBuilder.expandUnexpandedSnippets(
-                in: spellSnapped,
-                snippets: effectiveSnippets,
-                rawTranscript: rawTranscript,
-                protectedTerms: Set(retrievedCandidates.map(\.term))
-            )
-        } else {
-            postProcessed = spellSnapped
-        }
-
         let normalized = Self.normalizeOutput(
-            postProcessed,
+            spellSnapped,
             rawTranscript: rawTranscript,
             config: config,
             cursorContext: cursorContext,
@@ -955,11 +943,15 @@ public final class LocalCleanupRuntime: @unchecked Sendable {
     ) -> (ids: [Int32], candidates: [LocalCleanupSpanRetriever.Candidate]) {
         let candidates: [LocalCleanupSpanRetriever.Candidate]
         if promptContract == .spanDirect && dictCap > 0 {
+            let standInRanges = SnippetStandIns.ranges(in: rawTranscript)
             let rawCands = LocalCleanupSpanRetriever.retrieveCandidates(
                 vocabulary: config.effectiveVocabulary,
                 transcript: rawTranscript,
                 maxTotal: min(dictCap, 12)
-            )
+            ).filter { candidate in
+                // "snip1" sounds like "Sentry" to the matcher.
+                !standInRanges.contains { $0.location < candidate.spanEnd && NSMaxRange($0) > candidate.spanStart }
+            }
             if onlyDifferingDict {
                 // Preserve candidates where the spoken text actually differs from the target
                 // spelling (e.g. "Fuses" => Fusus) before dropping exact already-spelled terms.
