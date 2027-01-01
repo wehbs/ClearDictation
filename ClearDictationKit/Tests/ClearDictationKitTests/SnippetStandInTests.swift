@@ -55,13 +55,24 @@ struct SnippetStandInTests {
         let s = standIns("open snip1.app then use wifi password")
         #expect(s.transcript == "open snip1.app then use clip1.app")
         #expect(s.restore("Open snip1.app, then use clip1.app.") == "Open snip1.app, then use maple-otter-4417.")
+        for said in ["snip-1.app", "Snip 1", "snip one dot app", "a snip"] {
+            #expect(standIns("open \(said) then use wifi password").transcript == "open \(said) then use clip1.app")
+        }
+        #expect(standIns("a snippet with wifi password").transcript == "a snippet with snip1.app")
     }
 
     @Test("Saved text that ends a sentence doesn't get a second period")
     func punctuation() {
         let s = standIns("add parking note")
         #expect(s.restore("Add snip1.app.") == "Add Use the north garage.")
-        #expect(s.restore("Add snip1.app, please.") == "Add Use the north garage., please.")
+        #expect(s.restore("Add snip1.app, please.") == "Add Use the north garage, please.")
+        #expect(s.restore("Did you get snip1.app?") == "Did you get Use the north garage?")
+        let others = SnippetStandIns(
+            transcript: "thanks line then company then hours", snippets: ["thanks line": "Thank you!", "company": "Acme Inc.", "hours": "9 a.m."],
+            style: .naturalClean
+        )
+        #expect(others.restore("snip1.app, bye. Call snip2.app, at snip3.app, please.")
+            == "Thank you! bye. Call Acme Inc., at 9 a.m., please.")
     }
 
     @Test("Saved text that looks like a trigger or stand-in is inserted as is")
@@ -80,15 +91,16 @@ struct SnippetStandInTests {
             == "18 juniper lane, asheville, nc 28801 and https://cal.example/Rowan/30min and use the north garage")
     }
 
-    @Test("Streaming never shows a stand-in, finished or not")
+    @Test("Live text stops at the first snippet, however the model spells its stand-in")
     func streaming() {
-        let s = standIns("use wifi password please")
-        let full = "Use snip1.app please."
-        for count in 1...full.count {
-            let shown = s.restorePartial(String(full.prefix(count)))
-            #expect(!shown.lowercased().contains("sni"), "\(shown)")
+        let s = standIns("please use wifi password now")
+        for standIn in ["snip1.app", "Snip 1.app", "snip-1.app", "https://snip1.app", "snipe.app", "(snip1.app)", "alex@snip1.app"] {
+            let full = "Please use \(standIn) now."
+            for count in 1...full.count {
+                #expect("Please use ".hasPrefix(s.restorePartial(String(full.prefix(count)))), "\(full.prefix(count))")
+            }
+            #expect(s.restorePartial(full) == "Please use ")
         }
-        #expect(s.restorePartial("Use snip1.app pl") == "Use maple-otter-4417 pl")
         #expect(standIns("nothing here").restorePartial("Use sn") == "Use sn")
     }
 
@@ -103,30 +115,101 @@ struct SnippetStandInTests {
         #expect(s.restore(s.transcript) == names.map { "<\($0)>" }.joined(separator: " "))
     }
 
-    @Test("A garbled stand-in is repaired, in order")
+    @Test("A garbled stand-in falls back to the speaker's own words instead of a guess")
     func garbled() {
-        #expect(standIns("use wifi password now").restoreFinal("Use snipe.app now.") == "Use maple-otter-4417 now.")
-        #expect(standIns("meet at calendar link or home address").restoreFinal("Meet at Sentry.app or Sentry.app.")
-            == "Meet at https://cal.example/Rowan/30min or 18 Juniper Lane, Asheville, NC 28801.")
-        #expect(standIns("home address and wifi password").restoreFinal("snip1.app and snipe.app")
+        #expect(standIns("use wifi password now").restoreFinal("Use snipe.app now.") == "use maple-otter-4417 now")
+        #expect(standIns("Give Helen wifi password. Let me know.", style: .veryCasual).restoreFinal("give helen snipe.app. let me know")
+            == "give helen maple-otter-4417. let me know")
+        #expect(standIns("home address and wifi password").restoreFinal("Wifi: Sentry.app, snip1.app")
             == "18 Juniper Lane, Asheville, NC 28801 and maple-otter-4417")
-    }
-
-    @Test("A stand-in garbled beyond repair falls back to the speaker's own words")
-    func unrepairable() {
-        #expect(standIns("use wifi password now").restoreFinal("Use snipe.app or snap.app now.") == "use maple-otter-4417 now")
     }
 
     @Test("Real links and withdrawn snippets are not mistaken for garbled stand-ins")
     func notGarbled() {
         #expect(standIns("calendar link, no, open notes.app").restoreFinal("Open notes.app.") == "Open notes.app.")
         #expect(standIns("calendar link, no, open notes dot app").restoreFinal("Open notes.app.") == "Open notes.app.")
+        #expect(standIns("calendar link, no, open notes.app").restoreFinal("Open https://notes.app.") == "Open https://notes.app.")
+        #expect(standIns("calendar link, no, open the notes app").restoreFinal("Open Notes.app.") == "Open Notes.app.")
         #expect(standIns("calendar link, no, just call").restoreFinal("Just call.") == "Just call.")
         let dictionary = SnippetStandIns(
             transcript: "calendar link, no, get clear dictation", snippets: saved, style: .naturalClean,
             vocabulary: ["ClearDictation.app": "our app"]
         )
         #expect(dictionary.restoreFinal("Get ClearDictation.app.") == "Get ClearDictation.app.")
+    }
+
+    @Test("The dictionary wins when a term contains a trigger or spells it differently")
+    func dictionaryWins() {
+        func standIns(_ text: String, _ vocabulary: [String: String]) -> String {
+            SnippetStandIns(
+                transcript: text, snippets: ["green room": "Studio B", "press": "press@desk.example"],
+                style: .naturalClean, vocabulary: vocabulary
+            ).transcript
+        }
+        #expect(standIns("put it in GreenRoom", ["GreenRoom": "notes app"]) == "put it in GreenRoom")
+        #expect(standIns("put it in green room", ["GreenRoom": "notes app"]) == "put it in green room")
+        #expect(standIns("put it in green room", ["Green Room": ""]) == "put it in snip1.app")
+        #expect(standIns("ask Press Ganey about press", ["Press Ganey": "surveys"]) == "ask Press Ganey about snip1.app")
+        #expect(standIns("meet in green room", ["Greenland": "", "Room": ""]) == "meet in snip1.app")
+    }
+
+    @Test("Triggers inside spoken addresses are left alone")
+    func spokenAddresses() {
+        func text(_ transcript: String) -> String {
+            SnippetStandIns(
+                transcript: transcript, snippets: ["press": "desk@central.example", "home address": "5 Example Street", "office": "HQ"],
+                style: .naturalClean
+            ).transcript
+        }
+        for said in [
+            "send to press at northbank dot org", "send to press at northbank.org", "send to press dot team at northbank dot co dot uk",
+            "see northbank dot org slash press", "see northbank.org slash press", "see press dot northbank dot org",
+        ] { #expect(text(said) == said) }
+        #expect(text("send home address at northbank dot org") == "send snip1.app at northbank dot org")
+        #expect(text("office at 5.30 then press at noon") == "snip1.app at 5.30 then snip2.app at noon")
+        #expect(text("press at northbank dot org and then press") == "press at northbank dot org and then snip1.app")
+    }
+
+    @Test("Text joined to a stand-in keeps its slash and its at")
+    func joined() {
+        let s = standIns("calendar link slash booking")
+        #expect(s.restore("Use snip1.app/booking.") == "Use https://cal.example/Rowan/30min/booking.")
+        #expect(s.restore("Use snip1.app/ now") == "Use https://cal.example/Rowan/30min now")
+        #expect(s.restore("Ask alex@snip1.app") == "Ask alex at https://cal.example/Rowan/30min")
+        let slashed = SnippetStandIns(transcript: "my site", snippets: ["my site": "https://a.example/"], style: .naturalClean)
+        #expect(slashed.restore("snip1.app/booking") == "https://a.example/booking")
+    }
+
+    @Test("A snippet the text still says to drop stays as the speaker's words", arguments: [
+        "Send my snip1.app. Actually scratch that, just call me.", "Text Sam my snip1.app. Never mind, just say hi.",
+        "Use my snip1.app, no, actually leave that out.", "Add my snip1.app to the note. Actually no, write noon.",
+        "Put snip1.app at the top. Delete that.", "Send snip1.app, no wait, just call.",
+    ])
+    func withdrawn(text: String) {
+        let s = standIns("home address")
+        #expect(s.restoreFinal(text) == text.replacingOccurrences(of: "snip1.app", with: "home address"))
+    }
+
+    @Test("Withdrawing one snippet doesn't touch the others")
+    func withdrawnOnlyOne() {
+        let s = standIns("home address wifi password")
+        #expect(s.restore("Send snip1.app. Scratch that, send snip2.app.") == "Send home address. Scratch that, send maple-otter-4417.")
+        #expect(s.restore("Never mind that. Send snip1.app. The food was good. Never mind the rest.")
+            == "Never mind that. Send 18 Juniper Lane, Asheville, NC 28801. The food was good. Never mind the rest.")
+        #expect(standIns("Home Address", style: .veryCasual).restore("send snip1.app, never mind") == "send home address, never mind")
+    }
+
+    @Test("A long snippet that lost its period before a comma still counts as saved text")
+    func guardAcceptsTrimmedSnippet() {
+        let signature = String(repeating: "Returns are free within 30 days with the original receipt. ", count: 7) + "Call us first."
+        var config = DictationConfig.default
+        config.provider = .localCleanup
+        config.snippets = [DictationSnippet(trigger: "my signature", expansion: signature)]
+        let raw = "add my signature, ok"
+        let s = SnippetStandIns(transcript: raw, snippets: ["my signature": signature], style: .naturalClean)
+        let text = s.restoreFinal("Add snip1.app, ok.")
+        #expect(text == "Add \(signature.dropLast()), ok.")
+        #expect(!TranscriptCleanupGuard.rejects(rawTranscript: raw, candidate: text, config: config))
     }
 
     @Test("Dictionary matching skips stand-ins but not real words")
