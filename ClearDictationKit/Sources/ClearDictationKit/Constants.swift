@@ -749,7 +749,7 @@ Output ONLY the final cleaned dictation text — never translate, never echo <su
         return result
     }
 
-    private static func stripCasualTrailingPeriod(_ text: String) -> String {
+    static func stripCasualTrailingPeriod(_ text: String) -> String {
         guard text.hasSuffix("."), !text.hasSuffix("..") else { return text }
         let lower = text.lowercased()
         let protectedSuffixes = [
