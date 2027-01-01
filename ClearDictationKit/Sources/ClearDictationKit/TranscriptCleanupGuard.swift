@@ -98,15 +98,13 @@ enum TranscriptCleanupGuard {
         guard !config.snippets.isEmpty else { return candidate }
         var replacements: [(range: Range<String.Index>, trigger: String)] = []
         for (trigger, expansion) in config.effectiveSnippets.sorted(by: { $0.value.count > $1.value.count }) {
-            let styled = config.style == .veryCasual
-                ? ClearDictationConstants.applyVeryCasualStyle(expansion) : expansion
             var occurrences = LocalCleanupPromptBuilder.boundaryAlignedOccurrences(
-                of: styled, in: candidate, caseInsensitive: true
+                of: expansion, in: candidate, caseInsensitive: true
             )
-            if occurrences.isEmpty, styled.hasSuffix(".") {
-                // `SnippetStandIns` drops a final period before a comma or question mark.
+            if occurrences.isEmpty, expansion.hasSuffix(".") {
+                // A final period is dropped before a comma or question mark.
                 occurrences = LocalCleanupPromptBuilder.boundaryAlignedOccurrences(
-                    of: String(styled.dropLast()), in: candidate, caseInsensitive: true
+                    of: String(expansion.dropLast()), in: candidate, caseInsensitive: true
                 )
             }
             guard !occurrences.isEmpty else { continue }

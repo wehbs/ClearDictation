@@ -888,7 +888,7 @@ public enum ApplePrivateCloudCleaner {
 
     /// Runs deterministic post-decode normalization, spoken-email joining, dictionary-only spell-snapping,
     /// non-cascading snippet expansion, and final `veryCasual` styling (last, so snippets never
-    /// double-expand or leak trailing periods).
+    /// double-expand and keep their saved text).
     static func postProcess(
         _ rawContent: String,
         rawTranscript: String,
@@ -921,11 +921,7 @@ public enum ApplePrivateCloudCleaner {
             protectedTerms: Set(dictionaryCandidates.map(\.term))
         )
         return config.style == .veryCasual
-            ? ClearDictationConstants.restoreSnippetURLCase(
-                in: ClearDictationConstants.applyVeryCasualStyle(expanded),
-                snippets: config.effectiveSnippets,
-                rawTranscript: rawTranscript
-            )
+            ? VeryCasualStyler(snippets: config.effectiveSnippets, rawTranscript: rawTranscript).finish(expanded)
             : expanded
     }
 
@@ -1083,6 +1079,8 @@ public enum ApplePrivateCloudCleaner {
                                     maximumResponseTokens: maxResponseTokens
                                 )
 
+                                let casualStyler = config.style == .veryCasual && onPartialText != nil
+                                    ? VeryCasualStyler(snippets: config.effectiveSnippets, rawTranscript: trimmed) : nil
                                 var canStreamLive = onPartialText != nil
                                 var sawFirstNonEmpty = false
                                 var lastEmitted = ""
@@ -1121,7 +1119,7 @@ public enum ApplePrivateCloudCleaner {
                                         rawTranscript: trimmed,
                                         cursorContext: cursorContext
                                     ) {
-                                        let styledStable = config.style == .veryCasual ? stable.lowercased() : stable
+                                        let styledStable = casualStyler?.live(stable) ?? stable
                                         sawFirstNonEmpty = true
                                         if styledStable.utf8.count > lastEmitted.utf8.count && styledStable.hasPrefix(lastEmitted) {
                                             lastEmitted = styledStable

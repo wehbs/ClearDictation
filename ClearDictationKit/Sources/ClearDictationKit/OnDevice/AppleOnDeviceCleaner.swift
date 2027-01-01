@@ -313,11 +313,7 @@ public enum AppleOnDeviceCleaner {
                             rawTranscript: trimmed
                         )
                         return config.style == .veryCasual
-                            ? ClearDictationConstants.restoreSnippetURLCase(
-                                in: ClearDictationConstants.applyVeryCasualStyle(expanded),
-                                snippets: config.effectiveSnippets,
-                                rawTranscript: trimmed
-                            )
+                            ? VeryCasualStyler(snippets: config.effectiveSnippets, rawTranscript: trimmed).finish(expanded)
                             : expanded
                     }
                 )

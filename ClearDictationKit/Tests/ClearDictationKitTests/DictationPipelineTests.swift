@@ -1551,7 +1551,7 @@ struct DictationPipelineTests {
         #expect(!explicitEsPrompt.prompt.contains("<vocabulary>\n"))
 
         // 2d. ApplePrivateCloudCleaner.postProcess preserves `veryCasual` without double-expanding
-        //     self-containing snippets or leaking trailing periods from snippet expansions.
+        //     self-containing snippets, and keeps snippet expansions exactly as saved.
         var vcSnippetCfg = DictationConfig.default
         vcSnippetCfg.style = .veryCasual
         vcSnippetCfg.snippets = [
@@ -1565,7 +1565,7 @@ struct DictationPipelineTests {
             config: vcSnippetCfg,
             dictionaryCandidates: []
         )
-        #expect(noDoubleMixed == "share self contained: ready with the team")
+        #expect(noDoubleMixed == "share Self Contained: Ready with the team")
         // Case B: model outputs already-lowercase already-expanded self-containing snippet directly.
         let noDoubleLower = ApplePrivateCloudCleaner.postProcess(
             "share self contained: ready with the team",
@@ -1573,15 +1573,15 @@ struct DictationPipelineTests {
             config: vcSnippetCfg,
             dictionaryCandidates: []
         )
-        #expect(noDoubleLower == "share self contained: ready with the team")
-        // Case C: unexpanded snippet whose expansion ends with a period drops trailing period in veryCasual.
-        let signoffNoPeriod = ApplePrivateCloudCleaner.postProcess(
+        #expect(noDoubleLower == "share Self Contained: Ready with the team")
+        // Case C: a snippet saved with a final period keeps it in veryCasual.
+        let signoff = ApplePrivateCloudCleaner.postProcess(
             "See you soon, my signoff",
             rawTranscript: "see you soon my signoff",
             config: vcSnippetCfg,
             dictionaryCandidates: []
         )
-        #expect(signoffNoPeriod == "see you soon, thanks, shamir")
+        #expect(signoff == "see you soon, Thanks, Shamir.")
         // Case D: unjoined spoken email joins cleanly before postDecodeSpellSnap.
         var emailCfg = DictationConfig.default
         emailCfg.vocabulary = ["astridwehbe@icloud.com": "daughter's email"]

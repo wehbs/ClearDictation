@@ -473,6 +473,8 @@ public enum OpenAIResponsesClient {
                 throw parseHTTPError(statusCode: http.statusCode, body: errorData)
             }
 
+            let casualStyler = style == .veryCasual
+                ? VeryCasualStyler(snippets: snippets, rawTranscript: rawTranscript) : nil
             var accumulated = ""
             var completedFallbackText: String?
             var cachedTokens: Int?
@@ -502,7 +504,7 @@ public enum OpenAIResponsesClient {
                            rawTranscript: rawTranscript,
                            cursorContext: cursorContext
                        ) {
-                        let styledPrefix = style == .veryCasual ? safePrefix.lowercased() : safePrefix
+                        let styledPrefix = casualStyler?.live(safePrefix) ?? safePrefix
                         if styledPrefix.count > lastEmittedPrefix.count,
                            styledPrefix.hasPrefix(lastEmittedPrefix) {
                             lastEmittedPrefix = styledPrefix
@@ -535,14 +537,7 @@ public enum OpenAIResponsesClient {
                 snippets: snippets,
                 rawTranscript: rawTranscript
             )
-            // Style last so an expanded snippet can't reintroduce a trailing period.
-            let finalText = style == .veryCasual
-                ? ClearDictationConstants.restoreSnippetURLCase(
-                    in: ClearDictationConstants.applyVeryCasualStyle(expanded),
-                    snippets: snippets,
-                    rawTranscript: rawTranscript
-                )
-                : expanded
+            let finalText = casualStyler?.finish(expanded) ?? expanded
             return ResponseResult(text: finalText, cachedTokens: cachedTokens)
         }
     }
