@@ -899,6 +899,21 @@ struct KeyboardViewModelTests {
         #expect(!cancelSession.hasInserted)
     }
 
+    @Test("Live text that pauses after a space keeps that space when the rest arrives")
+    func streamingKeepsSpaceAfterPause() {
+        for before in ["", "Hey", "Hey "] {
+            let proxy = MockTextProxy()
+            proxy.documentContextBeforeInput = before
+            let session = KeyboardViewModel.StreamingInsertionSession(documentIdentifier: proxy.documentIdentifier)
+            session.applyPartial("send ", to: proxy)
+            session.applyPartial("send it to ", to: proxy)
+            _ = session.finalize(with: "send it to 18 juniper lane", on: proxy)
+            let gap = before == "Hey" ? " " : ""
+            #expect(proxy.documentContextBeforeInput == before + gap + "send it to 18 juniper lane")
+            #expect(proxy.deletedCount == 0)
+        }
+    }
+
     @Test("Keyboard dictates smoothly and inserts raw transcript when AI cleanup is unavailable on device")
     func nonAppleIntelligenceDeviceDictatesWithRawFallback() async {
         let (store, suite) = makeIsolatedStore()

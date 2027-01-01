@@ -177,7 +177,7 @@ struct SnippetStandIns: Sendable {
             var range = match.range
             let end = NSMaxRange(range)
             var saved: String
-            if Self.isWithdrawn(after: source.substring(from: end)) {
+            if !Self.isWordSwap(entries[match.index].expansion), Self.isWithdrawn(after: source.substring(from: end)) {
                 let spoken = entries[match.index].spoken
                 saved = isVeryCasual ? spoken.lowercased() : spoken
             } else {
@@ -239,17 +239,35 @@ struct SnippetStandIns: Sendable {
         withdrawalRegex.firstMatch(in: rest, range: NSRange(rest.startIndex..., in: rest)) != nil
     }
 
-    /// Live text up to the first stand-in. The speaker may still take a snippet back, so saved text
-    /// only appears once cleanup has finished. The word still being written is held back too.
+    /// Live text up to the first stand-in whose saved text has to wait. The speaker may still take an
+    /// address or link back, so those only appear once cleanup has finished, but word swaps show right
+    /// away. The word still being written is held back too. Never ends in a space, because the keyboard
+    /// trims what it inserts and would lose it.
     func restorePartial(_ text: String) -> String {
         guard !isEmpty else { return text }
         guard let lastSpace = text.lastIndex(where: \.isWhitespace) else { return "" }
-        let settled = text[...lastSpace]
-        guard let standIn = settled.range(
+        let live = NSMutableString(string: String(text[..<lastSpace]))
+        for match in matches(in: live as String).reversed() where Self.isWordSwap(entries[match.index].expansion) {
+            let start = match.range.location
+            if start > 0, live.substring(with: NSRange(location: start - 1, length: 1)) == "@" { continue }
+            live.replaceCharacters(in: match.range, with: styled(entries[match.index].expansion))
+        }
+        var settled = Substring(live as String)
+        if let standIn = settled.range(
             of: #"(?<![\p{L}\p{N}])"# + prefix, options: [.regularExpression, .caseInsensitive]
-        ) else { return String(settled) }
-        let before = settled[..<standIn.lowerBound]
-        return before.lastIndex(where: \.isWhitespace).map { String(before[...$0]) } ?? ""
+        ) {
+            settled = settled[..<standIn.lowerBound]
+            settled = settled.lastIndex(where: \.isWhitespace).map { settled[..<$0] } ?? ""
+        }
+        return settled.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// A snippet that only respells a few everyday words ("okay" → "ok", "brb" → "be right back").
+    /// There is nothing private in it to hold back or to take back ("Okay, never mind").
+    private static func isWordSwap(_ expansion: String) -> Bool {
+        expansion.range(
+            of: #"^\p{L}[\p{Ll}'’]*(?: \p{L}[\p{Ll}'’]*){0,2}$"#, options: .regularExpression
+        ) != nil
     }
 
     /// Very casual text is all lowercase, except links, whose capitals can matter.

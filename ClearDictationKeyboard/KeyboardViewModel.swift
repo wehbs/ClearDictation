@@ -693,6 +693,9 @@ final class KeyboardViewModel {
         private(set) var didFailDivergentReconciliation = false
 
         func applyPartial(_ partial: String, to proxy: UITextDocumentProxy?) {
+            // Track only what gets typed: `formattedInsertion` trims, so a remembered trailing space
+            // would be missing from the field ("send it to18 Juniper Lane").
+            let partial = partial.trimmingCharacters(in: .whitespacesAndNewlines)
             guard acceptsPartials, !partial.isEmpty, let proxy = verifiedProxy(proxy) else { return }
             // Never stream live partials into password/secure fields where context cannot be verified.
             if proxy.isSecureTextEntry == true { return }

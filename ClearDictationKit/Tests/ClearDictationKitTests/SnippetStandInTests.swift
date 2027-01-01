@@ -99,9 +99,34 @@ struct SnippetStandInTests {
             for count in 1...full.count {
                 #expect("Please use ".hasPrefix(s.restorePartial(String(full.prefix(count)))), "\(full.prefix(count))")
             }
-            #expect(s.restorePartial(full) == "Please use ")
+            #expect(s.restorePartial(full) == "Please use")
         }
         #expect(standIns("nothing here").restorePartial("Use sn") == "Use sn")
+    }
+
+    @Test("Word swaps show live, while addresses and codes still wait")
+    func liveWordSwaps() {
+        let s = SnippetStandIns(
+            transcript: "Okay, I tested it. Send it to my home address, okay?",
+            snippets: ["okay": "ok", "my home address": "18 Juniper Lane", "door code": "ABcXyZ"], style: .veryCasual
+        )
+        #expect(s.transcript == "snip1.app, I tested it. Send it to snip2.app, snip1.app?")
+        let model = "snip1.app, i tested it. send it to snip2.app, snip1.app?"
+        let final = s.restoreFinal(model)
+        #expect(final == "ok, i tested it. send it to 18 juniper lane, ok?")
+        var last = ""
+        for count in 1...model.count {
+            let live = s.restorePartial(String(model.prefix(count)))
+            #expect(final.hasPrefix(live) && live.hasPrefix(last), "\(live)")
+            #expect(live.last?.isWhitespace != true)
+            last = live
+        }
+        #expect(last == "ok, i tested it. send it to")
+        // Nothing to take back: "okay" stays swapped. A code is still held and still withdrawn.
+        #expect(s.restore("snip1.app, never mind") == "ok, never mind")
+        let code = SnippetStandIns(transcript: "use door code", snippets: ["door code": "ABcXyZ"], style: .naturalClean)
+        #expect(code.restorePartial("Use snip1.app for now") == "Use")
+        #expect(code.restore("Use snip1.app. Scratch that.") == "Use door code. Scratch that.")
     }
 
     @Test("Many snippets in one dictation keep their own text")
